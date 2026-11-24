@@ -38,6 +38,26 @@
 <p class="help">Choose a name from the list, such as <code>America/Los_Angeles</code>. Leave it empty to use the server's default time zone.</p>
 </div>
 </div>
+<div class="field-row">
+<div class="field">
+<label for="date-format">Date format</label>
+<select id="date-format" name="date_format">
+{%- for option in date_formats %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{%- endfor %}
+</select>
+<p class="help">How dates are written. Each option shows 24 November 2026.</p>
+</div>
+<div class="field">
+<label for="time-format">Time format</label>
+<select id="time-format" name="time_format">
+{%- for option in time_formats %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{%- endfor %}
+</select>
+<p class="help">How times of day are written. Each option shows 9:05 in the evening.</p>
+</div>
+</div>
 <div class="form-actions">
 <button type="submit" class="button-primary">Save profile</button>
 </div>

@@ -62,7 +62,7 @@ use std::time::Duration;
 
 use doozers_store::{
     ImportedUser, InviteKind, LinkRedeemed, NewIdentity, NewUser, Role, Store, StoredUser,
-    UserState, Verification, canonical_identity,
+    UserPreferences, UserState, Verification, canonical_identity,
 };
 use doozers_types::{InboundMessage, NativeId, Timestamp, UserId};
 use jiff::tz::TimeZone;
@@ -72,6 +72,7 @@ use tracing::{info, warn};
 
 use crate::config::{Config, Identity, parse_timezone};
 use crate::identity;
+use crate::time_format::{DateFormat, TimeFormat};
 
 /// How long an invite or recovery link works.
 pub const INVITE_TTL: Duration = Duration::from_secs(72 * 60 * 60);
@@ -112,6 +113,10 @@ pub struct User {
     /// The user's time zone, for message time prefixes and job schedules. `None`:
     /// `core.timezone`, else the system time zone.
     pub timezone: Option<TimeZone>,
+    /// How the user's dates are written in the web UI: the default if they chose none.
+    pub date_format: DateFormat,
+    /// How the user's times of day are written in the web UI: the default if they chose none.
+    pub time_format: TimeFormat,
     /// The identity jobs and proactive messages go to; one of `identities`. `None` if the user
     /// has no identity a channel can reach.
     pub default_identity: Option<Identity>,
@@ -547,6 +552,8 @@ fn to_user(stored: StoredUser) -> Result<User, UsersError> {
         role: stored.role,
         state: stored.state,
         timezone,
+        date_format: DateFormat::from_stored(stored.date_format.as_deref()),
+        time_format: TimeFormat::from_stored(stored.time_format.as_deref()),
         default_identity,
         identities,
     })
@@ -591,6 +598,30 @@ fn check_timezone(name: &str) -> Result<(), UserError> {
             "unknown time zone {name:?}: choose one from the list"
         ))
     })
+}
+
+/// Checks the preferences a web form submitted: the time zone is one `doozers.toml` accepts, and
+/// the date and time format are the stored name of one of ours. The forms offer lists, so the
+/// messages send the user back to them.
+fn check_preferences(preferences: UserPreferences<'_>) -> Result<(), UserError> {
+    if let Some(name) = preferences.timezone {
+        check_timezone(name)?;
+    }
+    if let Some(name) = preferences.date_format
+        && DateFormat::parse(name).is_none()
+    {
+        return Err(UserError::Invalid(format!(
+            "unknown date format {name:?}: choose one from the list"
+        )));
+    }
+    if let Some(name) = preferences.time_format
+        && TimeFormat::parse(name).is_none()
+    {
+        return Err(UserError::Invalid(format!(
+            "unknown time format {name:?}: choose one from the list"
+        )));
+    }
+    Ok(())
 }
 
 /// Checks an identity's parts: together they are a valid [`Identity`].
@@ -765,64 +796,62 @@ impl Users {
         Ok(to_user(stored)?)
     }
 
-    /// Sets the display name and time zone of user `id`: the profile a user edits on their account
-    /// page. The display name is checked as when a user is created, and `timezone`, an IANA name
-    /// or `None` for none, is checked as a time zone in `doozers.toml` is.
+    /// Sets the display name and preferences of user `id`: the profile a user edits on their
+    /// account page. The display name is checked as when a user is created. In `preferences`, the
+    /// time zone, an IANA name, is checked as a time zone in `doozers.toml` is, and the date and
+    /// time format must be the stored name of a [`DateFormat`] or [`TimeFormat`]. `None` for any
+    /// of them is the default.
     ///
     /// # Errors
     ///
-    /// [`UserError::Invalid`] for a display name or time zone that isn't valid, and
+    /// [`UserError::Invalid`] for a display name or preference that isn't valid, and
     /// [`UserError::NoSuchUser`].
     pub async fn set_profile(
         &self,
         id: &UserId,
         display_name: &str,
-        timezone: Option<&str>,
+        preferences: UserPreferences<'_>,
         now: Timestamp,
     ) -> Result<User, UserError> {
         let display_name = display_name.trim();
         check_display_name(display_name)?;
-        if let Some(name) = timezone {
-            check_timezone(name)?;
-        }
+        check_preferences(preferences)?;
         let _changing = self.changing.lock().await;
         let stored = self
             .store
-            .user_profile_set(id, display_name, timezone, now)
+            .user_profile_set(id, display_name, preferences, now)
             .await
             .map_err(|e| UserError::from_store(e, id))?;
         self.publish().await?;
         Ok(to_user(stored)?)
     }
 
-    /// Sets the username, display name, and time zone of user `id` in one change: what an admin
+    /// Sets the username, display name, and preferences of user `id` in one change: what an admin
     /// edits on the user's page. The username is checked as when a user is created and is unique
-    /// without regard to case (the user may change its case), the display name and `timezone` as
-    /// in [`set_profile`](Self::set_profile). A user's id never changes, so nothing else follows
-    /// the new username.
+    /// without regard to case (the user may change its case), the display name and `preferences`
+    /// as in [`set_profile`](Self::set_profile). A user's id never changes, so nothing else
+    /// follows the new username.
     ///
     /// # Errors
     ///
-    /// [`UserError::Invalid`] for a username, display name, or time zone that isn't valid,
+    /// [`UserError::Invalid`] for a username, display name, or preference that isn't valid,
     /// [`UserError::UsernameTaken`], and [`UserError::NoSuchUser`]. Nothing changes then.
     pub async fn set_details(
         &self,
         id: &UserId,
         username: &str,
         display_name: &str,
-        timezone: Option<&str>,
+        preferences: UserPreferences<'_>,
         now: Timestamp,
     ) -> Result<User, UserError> {
         let display_name = display_name.trim();
         check_username(username)?;
         check_display_name(display_name)?;
-        if let Some(name) = timezone {
-            check_timezone(name)?;
-        }
+        check_preferences(preferences)?;
         let _changing = self.changing.lock().await;
         let stored = self
             .store
-            .user_details_set(id, username, display_name, timezone, now)
+            .user_details_set(id, username, display_name, preferences, now)
             .await
             .map_err(|e| UserError::from_store(e, id))?;
         self.publish().await?;
@@ -1182,6 +1211,8 @@ impl User {
             role: Role::Member,
             state: UserState::Active,
             timezone: None,
+            date_format: DateFormat::default(),
+            time_format: TimeFormat::default(),
             default_identity: None,
             identities: identities
                 .iter()
@@ -1233,6 +1264,8 @@ pub(crate) fn legacy_owner_users(config: &Config) -> Vec<User> {
             role: user.role,
             state: UserState::Active,
             timezone: user.timezone,
+            date_format: None,
+            time_format: None,
             default_identity: user.default_identity,
             created_at: Timestamp::UNIX_EPOCH,
             updated_at: Timestamp::UNIX_EPOCH,
@@ -1779,7 +1812,11 @@ mod tests {
             .set_profile(
                 &id("ann"),
                 "  Ann Example ",
-                Some("America/Los_Angeles"),
+                UserPreferences {
+                    timezone: Some("America/Los_Angeles"),
+                    date_format: Some("dd/mm/yyyy"),
+                    time_format: Some("HH:mm"),
+                },
                 at(1),
             )
             .await
@@ -1788,7 +1825,7 @@ mod tests {
         // Padding doesn't count towards the length: a name that fits once trimmed is kept.
         let padded = format!(" {} ", "x".repeat(MAX_DISPLAY_NAME_CHARS));
         let long = users
-            .set_profile(&id("ann"), &padded, None, at(1))
+            .set_profile(&id("ann"), &padded, UserPreferences::default(), at(1))
             .await
             .unwrap();
         assert_eq!(long.display_name.chars().count(), MAX_DISPLAY_NAME_CHARS);
@@ -1796,7 +1833,11 @@ mod tests {
             .set_profile(
                 &id("ann"),
                 "Ann Example",
-                Some("America/Los_Angeles"),
+                UserPreferences {
+                    timezone: Some("America/Los_Angeles"),
+                    date_format: Some("dd/mm/yyyy"),
+                    time_format: Some("HH:mm"),
+                },
                 at(1),
             )
             .await
@@ -1807,35 +1848,92 @@ mod tests {
             seen.timezone.as_ref().and_then(|zone| zone.iana_name()),
             Some("America/Los_Angeles")
         );
+        assert_eq!(
+            (seen.date_format, seen.time_format),
+            (DateFormat::DayFirst, TimeFormat::TwentyFourHour)
+        );
         users
-            .set_profile(&id("ann"), "Ann", None, at(2))
+            .set_profile(&id("ann"), "Ann", UserPreferences::default(), at(2))
             .await
             .unwrap();
-        assert!(list.get().user(&id("ann")).unwrap().timezone.is_none());
+        let reset = list.get().user(&id("ann")).unwrap().clone();
+        assert!(reset.timezone.is_none());
+        assert_eq!(
+            (reset.date_format, reset.time_format),
+            (DateFormat::default(), TimeFormat::default())
+        );
 
-        for (name, zone) in [
-            ("", None),
-            ("   ", None),
-            ("Ann\u{7}", None),
-            (&"x".repeat(MAX_DISPLAY_NAME_CHARS + 1), None),
-            ("Ann", Some("Mars/Olympus")),
-            ("Ann", Some("")),
+        let zone = |timezone| UserPreferences {
+            timezone,
+            ..UserPreferences::default()
+        };
+        let date = |date_format| UserPreferences {
+            date_format,
+            ..UserPreferences::default()
+        };
+        let time = |time_format| UserPreferences {
+            time_format,
+            ..UserPreferences::default()
+        };
+        for (name, preferences) in [
+            ("", zone(None)),
+            ("   ", zone(None)),
+            ("Ann\u{7}", zone(None)),
+            (&"x".repeat(MAX_DISPLAY_NAME_CHARS + 1), zone(None)),
+            ("Ann", zone(Some("Mars/Olympus"))),
+            ("Ann", zone(Some(""))),
+            ("Ann", date(Some("DD.MM.YYYY"))),
+            ("Ann", date(Some(""))),
+            ("Ann", date(Some("HH:mm"))),
+            ("Ann", time(Some("h:mm"))),
+            ("Ann", time(Some("yyyy-mm-dd"))),
         ] {
             let err = users
-                .set_profile(&id("ann"), name, zone, at(3))
+                .set_profile(&id("ann"), name, preferences, at(3))
                 .await
                 .unwrap_err();
             assert!(
                 matches!(err, UserError::Invalid(_)),
-                "{name:?} {zone:?}: {err}"
+                "{name:?} {preferences:?}: {err}"
             );
         }
         assert_eq!(list.get().user(&id("ann")).unwrap().display_name, "Ann");
         let err = users
-            .set_profile(&id("nobody"), "Nobody", None, at(3))
+            .set_profile(&id("nobody"), "Nobody", UserPreferences::default(), at(3))
             .await
             .unwrap_err();
         assert!(matches!(err, UserError::NoSuchUser(_)), "{err}");
+    }
+
+    #[test]
+    fn a_stored_format_this_version_does_not_know_is_the_default() {
+        let stored = |date: Option<&str>, time: Option<&str>| StoredUser {
+            id: id("ann"),
+            username: "ann".to_owned(),
+            display_name: "Ann".to_owned(),
+            role: Role::Member,
+            state: UserState::Active,
+            timezone: None,
+            date_format: date.map(str::to_owned),
+            time_format: time.map(str::to_owned),
+            default_identity: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+            last_sign_in_at: None,
+            identities: Vec::new(),
+        };
+        let known = to_user(stored(Some("yyyy-mm-dd"), Some("HH:mm"))).unwrap();
+        assert_eq!(
+            (known.date_format, known.time_format),
+            (DateFormat::Iso, TimeFormat::TwentyFourHour)
+        );
+        for (date, time) in [(None, None), (Some("yy/mm/dd"), Some("hh:mm"))] {
+            let user = to_user(stored(date, time)).unwrap();
+            assert_eq!(
+                (user.date_format, user.time_format),
+                (DateFormat::default(), TimeFormat::default())
+            );
+        }
     }
 
     #[tokio::test]
@@ -1846,7 +1944,17 @@ mod tests {
         users.create(member("bob"), vec![], at(0)).await.unwrap();
 
         let ann = users
-            .set_details(&id("ann"), "ann.b", " Ann B ", Some("Europe/London"), at(1))
+            .set_details(
+                &id("ann"),
+                "ann.b",
+                " Ann B ",
+                UserPreferences {
+                    timezone: Some("Europe/London"),
+                    date_format: Some("mm/dd/yyyy"),
+                    time_format: Some("h:mm aa"),
+                },
+                at(1),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1866,38 +1974,81 @@ mod tests {
                 .and_then(|zone| zone.iana_name()),
             Some("Europe/London")
         );
+        assert_eq!(
+            (
+                directory.user(&id("ann")).unwrap().date_format,
+                directory.user(&id("ann")).unwrap().time_format
+            ),
+            (DateFormat::MonthFirst, TimeFormat::TwelveHour)
+        );
 
-        // Another user's username in any case, a username or time zone that isn't valid, and an
-        // unknown user are refused, and the name and zone typed with them aren't kept.
+        // Another user's username in any case, a username or preference that isn't valid, and an
+        // unknown user are refused, and the name and preferences typed with them aren't kept.
+        let none = UserPreferences::default();
         let cases = [
-            ("BOB", "Changed", None),
-            ("", "Changed", None),
-            ("a b", "Changed", None),
+            ("BOB", "Changed", none),
+            ("", "Changed", none),
+            ("a b", "Changed", none),
             (
                 "x".repeat(MAX_USERNAME_CHARS + 1).leak() as &str,
                 "Changed",
-                None,
+                none,
             ),
-            ("ann.b", "", None),
-            ("ann.b", "Changed", Some("Mars/Olympus")),
+            ("ann.b", "", none),
+            (
+                "ann.b",
+                "Changed",
+                UserPreferences {
+                    timezone: Some("Mars/Olympus"),
+                    ..none
+                },
+            ),
+            (
+                "ann.b",
+                "Changed",
+                UserPreferences {
+                    date_format: Some("mm/dd/yy"),
+                    ..none
+                },
+            ),
+            (
+                "ann.b",
+                "Changed",
+                UserPreferences {
+                    time_format: Some("hh:mm"),
+                    ..none
+                },
+            ),
         ];
-        for (username, display_name, zone) in cases {
+        for (username, display_name, preferences) in cases {
             let err = users
-                .set_details(&id("ann"), username, display_name, zone, at(2))
+                .set_details(&id("ann"), username, display_name, preferences, at(2))
                 .await
                 .unwrap_err();
             assert!(
                 matches!(err, UserError::Invalid(_) | UserError::UsernameTaken),
-                "{username:?} {zone:?}: {err}"
+                "{username:?} {preferences:?}: {err}"
             );
         }
         let err = users
-            .set_details(&id("ann"), "bob", "Changed", None, at(2))
+            .set_details(
+                &id("ann"),
+                "bob",
+                "Changed",
+                UserPreferences::default(),
+                at(2),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, UserError::UsernameTaken), "{err}");
         let err = users
-            .set_details(&id("nobody"), "nobody", "Nobody", None, at(2))
+            .set_details(
+                &id("nobody"),
+                "nobody",
+                "Nobody",
+                UserPreferences::default(),
+                at(2),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, UserError::NoSuchUser(_)), "{err}");

@@ -118,6 +118,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0024_user_last_sign_in",
         sql: include_str!("migrations/0024_user_last_sign_in.sql"),
     },
+    Migration {
+        name: "0025_user_date_time_formats",
+        sql: include_str!("migrations/0025_user_date_time_formats.sql"),
+    },
 ];
 
 /// The schema version this binary writes.
@@ -447,6 +451,33 @@ mod tests {
             times,
             [("ann".to_owned(), Some(8)), ("bob".to_owned(), None)]
         );
+    }
+
+    #[test]
+    fn the_date_time_format_migration_leaves_existing_users_on_the_defaults() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..24], None).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, username, display_name, role, state, created_at, updated_at)
+             VALUES ('ann', 'ann', 'Ann', 'member', 'active', 1, 1);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS, None).unwrap();
+        let formats: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT date_format, time_format FROM users WHERE id = 'ann'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(formats, (None, None));
+        conn.execute(
+            "UPDATE users SET date_format = 'yyyy-mm-dd', time_format = 'HH:mm'",
+            [],
+        )
+        .unwrap();
+        let empty = conn.execute("UPDATE users SET date_format = ''", []);
+        assert!(empty.is_err(), "an empty name is not a format");
     }
 
     #[test]

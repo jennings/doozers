@@ -7,6 +7,7 @@ use super::admin_users::{Pages, stale_admin};
 use super::agents::guest;
 use super::ssh_keys::url_encode;
 use super::*;
+use crate::time_format::{DateFormat, TimeFormat};
 
 /// What a request got back.
 struct Reply {
@@ -567,6 +568,98 @@ async fn an_admin_edits_a_users_details_and_a_refused_edit_changes_nothing() {
         )
         .await;
     assert_eq!(take.status, StatusCode::SEE_OTHER, "{}", take.body);
+}
+
+#[tokio::test]
+async fn an_admin_sets_a_users_date_and_time_formats_like_the_time_zone() {
+    let p = Pages::new().await;
+    let owner = session_of(&p.env, "owner").await;
+    let page = p.page(&owner, "/admin/users/mia").await;
+    for expected in [
+        r#"<select id="date-format" name="date_format">"#,
+        r#"<option value="yyyy-mm-dd">2026-11-24</option>"#,
+        r#"<option value="" selected>24 Nov 26 (default)</option>"#,
+        r#"<select id="time-format" name="time_format">"#,
+        r#"<option value="HH:mm">21:05</option>"#,
+        r#"<option value="" selected>9:05 pm (default)</option>"#,
+    ] {
+        assert!(page.body.contains(expected), "{expected}\n{}", page.body);
+    }
+
+    let saved = p
+        .submit(
+            &owner,
+            "/admin/users/mia/details",
+            &[
+                ("username", "mia"),
+                ("display_name", "Mia"),
+                ("timezone", ""),
+                ("date_format", "mm/dd/yyyy"),
+                ("time_format", "HH:mm"),
+            ],
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    let mia = p.user("mia").unwrap();
+    assert_eq!(
+        (mia.date_format, mia.time_format),
+        (DateFormat::MonthFirst, TimeFormat::TwentyFourHour)
+    );
+    let html = p.page(&owner, "/admin/users/mia").await.body;
+    assert!(
+        html.contains(r#"<option value="mm/dd/yyyy" selected>11/24/2026</option>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<option value="HH:mm" selected>21:05</option>"#),
+        "{html}"
+    );
+
+    // A refused format shows the page with why and writes nothing, not even the fields that were
+    // fine.
+    let refused = p
+        .submit(
+            &owner,
+            "/admin/users/mia/details",
+            &[
+                ("username", "mia"),
+                ("display_name", "Changed"),
+                ("timezone", "Asia/Tokyo"),
+                ("date_format", "yy"),
+                ("time_format", ""),
+            ],
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert!(
+        refused.body.contains("unknown date format"),
+        "{}",
+        refused.body
+    );
+    let mia = p.user("mia").unwrap();
+    assert_eq!(mia.display_name, "Mia");
+    assert!(mia.timezone.is_none());
+    assert_eq!(mia.date_format, DateFormat::MonthFirst);
+
+    // An empty value is the default.
+    let cleared = p
+        .submit(
+            &owner,
+            "/admin/users/mia/details",
+            &[
+                ("username", "mia"),
+                ("display_name", "Mia"),
+                ("date_format", ""),
+                ("time_format", ""),
+            ],
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::SEE_OTHER, "{}", cleared.body);
+    let mia = p.user("mia").unwrap();
+    assert_eq!(
+        (mia.date_format, mia.time_format),
+        (DateFormat::default(), TimeFormat::default())
+    );
 }
 
 #[tokio::test]

@@ -425,10 +425,11 @@ The link works once, within 72 hours. The user opens it and chooses how to sign 
 **Manage** opens a page with the user's username, id, role, state, and last sign-in, and a form for
 each thing you can change:
 
-- **Details**: the username, display name, and time zone. A new username applies at once, to the
-  user's next password sign-in. Their chats and other data stay, because Doozers keeps them under
-  the user's id and not under the username. Choose the time zone from the list, or leave it empty to
-  use the server's default.
+- **Details**: the username, display name, time zone, and date and time formats. A new username
+  applies at once, to the user's next password sign-in. Their chats and other data stay, because
+  Doozers keeps them under the user's id and not under the username. Choose the time zone from the
+  list, or leave it empty to use the server's default. The formats are the same
+  [choices a user has on their Account page](#date-and-time-formats).
 - **Role**: **Member** or **Admin**. Doozers always keeps one active admin, so it refuses to demote
   the last one. You can demote yourself while another active admin remains, and you lose the admin
   pages at once.
@@ -798,7 +799,7 @@ key to GitHub.
 **Account** in the sidebar is where you manage yourself. It has your profile, the ways you sign in,
 a summary of your channel identities, and your logins.
 
-Your profile is your display name and time zone.
+Your profile is your display name, time zone, and date and time formats.
 
 The display name is what Doozers shows for you, such as at the bottom of the sidebar.
 
@@ -808,6 +809,23 @@ or select **Use this browser's time zone**. Leave it empty to use the server's d
 Doozers refuses a name it doesn't know.
 
 The page also shows your username, which you log in with, and your role. You can't change them here.
+
+### Date and time formats
+
+The date format and time format choose how Doozers writes dates and times of day in the web
+interface. Each option in the list shows an example. The defaults are `24 Nov 26` and `9:05 pm`.
+
+| Date format  | Example      |
+| ------------ | ------------ |
+| `yyyy-mm-dd` | `2026-11-24` |
+| `d mmm yy`   | `24 Nov 26`  |
+| `mm/dd/yyyy` | `11/24/2026` |
+| `dd/mm/yyyy` | `24/11/2026` |
+
+| Time format | Example   |
+| ----------- | --------- |
+| `HH:mm`     | `21:05`   |
+| `h:mm aa`   | `9:05 pm` |
 
 ### Signing in
 
