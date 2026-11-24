@@ -217,6 +217,11 @@ button and Cancel.
   **Delete** buttons once the chat has something stored. Delete opens the confirmation dialog. The
   messages and the compose form sit in a centered column at most 880 px wide. An archived chat has
   an info banner at the top of the column.
+- The page itself never scrolls. `.chats` is as tall as the window (`100dvh`, less the top bar on
+  narrow screens), the list pane scrolls inside itself, and so do the messages. The header, the
+  banners, and the compose form keep their height, so the compose form stays at the foot of the
+  window. On a window too short for all of them, the messages keep a minimum height (`6rem`) and the
+  chat pane scrolls as a whole, so the compose form is still reachable.
 - With no chat open, the chat pane shows a muted "Pick a chat or start one" message ("Pick a chat"
   beside the archived list).
 - On narrow screens only one pane shows. `/` shows the list, and a chat shows the chat with an "All
@@ -490,7 +495,8 @@ whose cells flow into lines by an `m-*` class on each cell. Give every cell one:
   of `.chat-item-title` and `.chat-item-meta`, and the `.archived-link`) and `.chat-pane` (with the
   `.chat-head` and its `.chat-actions`, then a `.chat-column` of `.messages` and the compose form,
   or `.chat-empty`). The container has `.has-chat` when a chat is open, which picks the pane narrow
-  screens show.
+  screens show. `.messages` is the scroll container of the messages: it has `role="region"`,
+  `aria-label="Messages"`, and `tabindex="0"`, so the keyboard can scroll it.
 - `.chat-notice` is a centered muted line among the messages, such as "Older messages aren't shown."
 - `.msg.user`: right aligned, at most 75% wide, accent fill, white text, radius 14 14 4 14.
 - `.msg.assistant`: left aligned, at most 80% wide, surface fill and border, radius 14 14 14 4.

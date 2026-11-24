@@ -252,6 +252,28 @@ mod tests {
     }
 
     #[test]
+    fn chat_panes_scroll_inside_a_fixed_height_page() {
+        // The chats page never scrolls as a whole: the list and the messages scroll in their own
+        // panes, and the compose form stays at the foot of the window.
+        let css = std::str::from_utf8(STYLESHEET_BODY).unwrap();
+        let rule = |selector: &str| {
+            css.split(&format!("\n{selector} {{"))
+                .nth(1)
+                .and_then(|rest| rest.split("\n}").next())
+                .unwrap_or_else(|| panic!("the stylesheet styles {selector}"))
+        };
+        assert!(rule(".chats").contains("height: 100dvh;"));
+        assert!(rule(".chats").contains("overflow: hidden;"));
+        assert!(rule(".chat-list-pane").contains("overflow-y: auto;"));
+        assert!(rule(".messages").contains("overflow-y: auto;"));
+        // On a very short window the pane scrolls as a whole, and the messages keep some height,
+        // so the compose form stays reachable.
+        assert!(rule(".chat-pane").contains("overflow-y: auto;"));
+        assert!(rule(".messages").contains("min-height: 6rem;"));
+        assert!(rule(".compose").contains("flex: none;"));
+    }
+
+    #[test]
     fn placeholders_use_the_faint_text_color() {
         // Browsers' own gray is #757575, 4.3:1 on `--surface-inset` (#f6f8fc). `--text-faint` is
         // #5f6d88 there (4.9:1) and #8e9fc2 on dark (6.8:1), and `opacity: 1` stops Firefox from
