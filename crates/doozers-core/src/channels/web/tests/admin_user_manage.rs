@@ -71,7 +71,11 @@ impl Pages {
 
 /// The token in the link a page shows.
 fn link_token(html: &str) -> String {
-    let at = html.find("/invite/").expect("the page shows a link") + "/invite/".len();
+    let (at, prefix) = ["/invite/", "/recover/"]
+        .iter()
+        .find_map(|prefix| html.find(prefix).map(|at| (at, prefix)))
+        .expect("the page shows a link");
+    let at = at + prefix.len();
     html[at..at + 64].to_owned()
 }
 
@@ -89,6 +93,7 @@ fn role_of(p: &Pages, name: &str) -> UserRole {
     p.user(name).unwrap().role
 }
 
+use doozers_store::InviteKind;
 use doozers_store::Role as UserRole;
 
 #[tokio::test]
@@ -238,7 +243,15 @@ async fn an_invited_user_sets_up_through_the_link_and_the_page_shows_it_once() {
             .collect::<Vec<_>>(),
         [format!("web:{id}")]
     );
-    // The link is on the answer, with a way to copy it; the user's page doesn't show it again.
+    // The link is an invite's, on the answer, with a way to copy it; the user's page doesn't show
+    // it again.
+    assert!(
+        created.body.contains("invite them to Doozers"),
+        "{}",
+        created.body
+    );
+    assert!(created.body.contains("/invite/"), "{}", created.body);
+    assert!(!created.body.contains("/recover/"), "{}", created.body);
     assert!(
         created.body.contains(r#"data-copy-from="link""#),
         "{}",
@@ -254,6 +267,7 @@ async fn an_invited_user_sets_up_through_the_link_and_the_page_shows_it_once() {
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(page.body.contains("<code>newbie</code>"), "{}", page.body);
     assert!(!page.body.contains("/invite/"), "{}", page.body);
+    assert!(!page.body.contains("/recover/"), "{}", page.body);
 
     // The invited user opens the link and lands where they set up how they sign in.
     let token = p.spend(&created.body).await;
@@ -376,6 +390,7 @@ async fn an_invite_that_is_refused_shows_the_form_again_with_what_was_typed() {
             reply.body
         );
         assert!(!reply.body.contains("/invite/"), "{}", reply.body);
+        assert!(!reply.body.contains("/recover/"), "{}", reply.body);
     }
     assert_eq!(
         p.users.list().get().users().len(),
@@ -734,9 +749,15 @@ async fn a_recovery_link_from_the_users_page_signs_the_user_in_once() {
         "{}",
         link.body
     );
+    assert!(link.body.contains("sign in again"), "{}", link.body);
+    assert!(link.body.contains("/recover/"), "{}", link.body);
+    assert!(!link.body.contains("/invite/"), "{}", link.body);
     assert!(
-        link.body
-            .contains(&p.env.channel.invite_url(&link_token(&link.body)))
+        link.body.contains(
+            &p.env
+                .channel
+                .invite_url(&link_token(&link.body), InviteKind::Recovery)
+        )
     );
 
     let token = p.spend(&link.body).await;
@@ -768,6 +789,7 @@ async fn a_disabled_user_gets_no_recovery_link() {
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
     assert!(refused.body.contains("is disabled"), "{}", refused.body);
     assert!(!refused.body.contains("/invite/"), "{}", refused.body);
+    assert!(!refused.body.contains("/recover/"), "{}", refused.body);
     assert_eq!(p.env.store.user_data(&mia).await.unwrap().invites, 0);
     // The page offers none either.
     let page = p.page(&owner, "/admin/users/mia").await;

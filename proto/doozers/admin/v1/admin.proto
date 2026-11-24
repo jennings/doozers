@@ -258,6 +258,18 @@ message CreateLoginLinkResponse {
   string user = 3;
   // That user's username.
   string username = 4;
+  // The kind of link. It picks the path of the URL and the words of its page. UNSPECIFIED, from a
+  // server that predates this field, is a recovery link.
+  LoginLinkKind kind = 5;
+}
+
+// The kind of a login link.
+enum LoginLinkKind {
+  LOGIN_LINK_KIND_UNSPECIFIED = 0;
+  // An invite, for the first admin the call created.
+  LOGIN_LINK_KIND_INVITE = 1;
+  // A recovery link, for a user who existed.
+  LOGIN_LINK_KIND_RECOVERY = 2;
 }
 
 message UsageReportRequest {

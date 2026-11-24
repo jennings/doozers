@@ -53,7 +53,7 @@ token (after the socket answers, so it's the running core's). A missing socket, 
 | `RestartPlugin`   | The request names the `kind` (`InstanceKind`) and the instance: `INVALID_ARGUMENT` for `UNSPECIFIED` or a number the protocol doesn't name, before anything else is looked up. `NOT_FOUND` for an instance of that kind that `ListPlugins` doesn't list (a configured instance, or an instance the control reports, so a failed stored toolset is found; a same-named instance of another kind doesn't count, and a provider never is one); `UNAVAILABLE` without plugin supervision; `FAILED_PRECONDITION` if supervision doesn't know the instance; else `PluginControl::restart(kind, instance)`. For a failed stored toolset that is the manager's: it re-reads `secrets.toml`, validates the stored spec again, and starts it in the background (still failing, it stays `FAILED` with the new reason). |
 | `ListSessions`    | `Store::list_sessions`: newest activity first, optionally one agent's, open ones unless `include_ended`. `INVALID_ARGUMENT` for an invalid agent id. |
 | `ResetSession`    | Ends the session like `/new` (`Store::end_session` at the current time; a running turn finishes, and the conversation's next message opens a new session). `NOT_FOUND`, `FAILED_PRECONDITION` if it already ended, `INVALID_ARGUMENT` for a malformed id. |
-| `CreateLoginLink` | A recovery link: `Users::login_user` picks the user (and creates the first admin on a fresh install), `Users::create_invite(user, Recovery, None, now)` stores the link for 72 hours, and `InviteLinks::invite_url(token)` gives its URL; `UNAVAILABLE` without the web channel, checked first. `NeedUser` maps to `INVALID_ARGUMENT`, `NoSuchUser` to `NOT_FOUND`, and `Disabled` and `WebIdentityTaken` to `FAILED_PRECONDITION`. See [Invite and recovery links](web-channel.md#invite-and-recovery-links). |
+| `CreateLoginLink` | A recovery link, or an invite for the first admin: `Users::login_user` picks the user and the kind (it creates the first admin on a fresh install, who gets `Invite`, and every user that existed gets `Recovery`), `Users::create_invite(user, kind, None, now)` stores the link for 72 hours, and `InviteLinks::invite_url(token, kind)` gives its URL (`/recover/<token>` or `/invite/<token>`); the response's `kind` (`LoginLinkKind`) says which (`INVITE` or `RECOVERY`, and `UNSPECIFIED`, from a server that predates the field, is a recovery link); `UNAVAILABLE` without the web channel, checked first. `NeedUser` maps to `INVALID_ARGUMENT`, `NoSuchUser` to `NOT_FOUND`, and `Disabled` and `WebIdentityTaken` to `FAILED_PRECONDITION`. See [Invite and recovery links](web-channel.md#invite-and-recovery-links). |
 | `UsageReport`     | `Store::usage_by_model(since, until)`: one row per agent, provider instance, and model. |
 | `Backup`          | `backup::create` into `dir` (absolute, existing): `VACUUM INTO` plus a tar of the files; answers the two paths written. See [Backups](backups.md). |
 | `ListToolsets`    | `ToolsetAdmin::list`: every stored toolset and every toolset of `doozers.toml`, ordered by name ignoring case. See [Toolset RPCs](#toolset-rpcs). |
@@ -72,9 +72,10 @@ The multi-user audit ([Whose data is whose](web-channel.md#whose-data-is-whose))
 
 - `ListSessions` and `ResetSession` list and end any user's sessions, by session id. The listing
   doesn't say whose a session is yet.
-- `CreateLoginLink` makes a recovery link that signs in as any active user, and says which user in
-  its request; an empty `user` picks the only user and is refused when there are several. It keeps
-  every way the user can already sign in.
+- `CreateLoginLink` makes a link that signs in as any active user, and says which user in its
+  request; an empty `user` picks the only user and is refused when there are several. It is a
+  recovery link, which keeps every way the user can already sign in, except for the first admin of a
+  fresh install, who gets an invite.
 - `UsageReport` sums usage over every user: its rows have a user, and no RPC groups by it.
 - `Backup` copies every user's data.
 - The remaining RPCs (`Status`, the plugin and toolset RPCs) are about the instance, and have no
@@ -194,7 +195,7 @@ pub struct PluginRuntime {
 }
 
 pub trait InviteLinks: Send + Sync {
-    fn invite_url(&self, token: &str) -> String; // `<link base>/invite/<token>`
+    fn invite_url(&self, token: &str, kind: InviteKind) -> String; // `<link base>/invite/<token>`, or `/recover/<token>` for `Recovery`
 }
 
 pub trait ToolsetAdmin: Send + Sync {          // async, through `async_trait`

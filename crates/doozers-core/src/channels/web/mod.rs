@@ -289,9 +289,14 @@ impl WebChannel {
         }
     }
 
-    /// The URL of the invite or recovery link with `token`: `<public URL>/invite/<token>`.
-    pub fn invite_url(&self, token: &str) -> String {
-        format!("{}/invite/{token}", lock(&self.link_base))
+    /// The URL of the link of `kind` with `token`: `<public URL>/invite/<token>` for an invite and
+    /// `<public URL>/recover/<token>` for a recovery link.
+    pub fn invite_url(&self, token: &str, kind: doozers_store::InviteKind) -> String {
+        format!(
+            "{}{}/{token}",
+            lock(&self.link_base),
+            invite::link_path(kind)
+        )
     }
 
     /// The origin absolute links to the web UI start with: `public_url`, or the listener's.

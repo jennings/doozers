@@ -26,7 +26,7 @@ use crate::paths::DataRoot;
 use crate::sandbox::HostReport;
 use crate::sessions::{ChannelStatusRecord, Clock, Sessions};
 use crate::toolsets::ToolsetManagerError;
-use crate::users::{LoginUserError, Users};
+use crate::users::{LoginTarget, LoginUserError, Users};
 
 /// The latest status each channel reported since startup. Implemented by [`Sessions`], which
 /// records them.
@@ -44,14 +44,14 @@ impl ChannelStatuses for Sessions {
 /// Where the one-time links to the web UI point (PLAN section 3.4). The built-in web channel
 /// implements it; without one, `CreateLoginLink` answers `UNAVAILABLE`.
 pub trait InviteLinks: Send + Sync {
-    /// The URL of the invite or recovery link with `token`.
-    fn invite_url(&self, token: &str) -> String;
+    /// The URL of the link of `kind` with `token`.
+    fn invite_url(&self, token: &str, kind: InviteKind) -> String;
 }
 
 #[cfg(feature = "channel-web")]
 impl InviteLinks for crate::channels::web::WebChannel {
-    fn invite_url(&self, token: &str) -> String {
-        crate::channels::web::WebChannel::invite_url(self, token)
+    fn invite_url(&self, token: &str, kind: InviteKind) -> String {
+        crate::channels::web::WebChannel::invite_url(self, token, kind)
     }
 }
 
@@ -307,15 +307,15 @@ impl AdminRpc for AdminService {
         };
         let now = self.options.clock.now();
         let users = &self.options.users;
-        let user = users
+        let LoginTarget { user, kind } = users
             .login_user(requested.as_ref(), now)
             .await
             .map_err(link_status)?;
         let invite = users
-            .create_invite(&user, InviteKind::Recovery, None, now)
+            .create_invite(&user, kind, None, now)
             .await
             .map_err(link_status)?;
-        info!(%user, "recovery link created through the admin service");
+        info!(%user, kind = kind.as_str(), "login link created through the admin service");
         let username = users
             .list()
             .get()
@@ -323,10 +323,15 @@ impl AdminRpc for AdminService {
             .map(|found| found.username.clone())
             .unwrap_or_default();
         Ok(Response::new(pb::CreateLoginLinkResponse {
-            url: links.invite_url(&invite.token),
+            url: links.invite_url(&invite.token, kind),
             expires_at: Some(timestamp_to_proto(invite.expires_at)),
             user: user.to_string(),
             username,
+            kind: match kind {
+                InviteKind::Invite => pb::LoginLinkKind::Invite,
+                InviteKind::Recovery => pb::LoginLinkKind::Recovery,
+            }
+            .into(),
         }))
     }
 

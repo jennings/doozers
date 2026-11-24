@@ -46,7 +46,8 @@ the live-output hook.
 | `POST /jobs/<id>/enable`       | Switches it back on (CSRF-checked), 303; 409 for a one-shot whose time passed. |
 | `POST /jobs/<id>/delete`       | Deletes the user's job (CSRF-checked), 303 to the list.          |
 | `GET /login`                   | The login page: the ways to sign in ([The login page](#the-login-page)); 303 to `/` when already logged in. |
-| `GET /invite/<token>`          | An invite or recovery link: a page with a button that posts the token and the sign-in nonce ([Invite and recovery links](#invite-and-recovery-links)). |
+| `GET /invite/<token>`          | An invite link: a page with a button that posts the token and the sign-in nonce ([Invite and recovery links](#invite-and-recovery-links)). A recovery link's token is 303 to `/recover/<token>`. |
+| `GET /recover/<token>`         | A recovery link: the same page with recovery wording. An invite's token is 303 to `/invite/<token>`. |
 | `POST /invite`                 | Checks the nonce, spends the link (`token`), sets the session cookie, 303 to `/setup`. |
 | `GET /setup`                   | Where a user lands after a link: every sign-in method they can add; each leads to signing in again when the login needs it. |
 | `POST /login/password`         | Checks the nonce, the limits, and the password (`username`, `password`); sets the session cookie, 303 to `/`. The login page again with the reason otherwise: 401, 429, or 503 ([Passwords](#passwords)). |
@@ -107,14 +108,15 @@ the live-output hook.
 | `POST /admin/routes/<id>/remove` | Removes the route (CSRF-checked), 303 to the list.             |
 | `POST /admin/routes/<id>/move` | Moves it one place, `direction=up` or `down` (CSRF-checked), 303. |
 
-Every route except `GET /invite/<token>`, `POST /invite`, `POST /login/password`, and the
-`POST /login/passkey/...` routes needs a `WebUser` (below); without one it's a 401 page saying how
-to log in. A chat id is 128 random bits as 32 lowercase hex digits (`new_chat_id`), or
-`<agent>.<32 hex digits>` for a chat started with a chosen agent (`new_agent_chat_id`); either is
-the conversation id (PLAN section 10): web chats are created by the user. `is_chat_id` accepts both,
-and any other id in a path is a 404. A chat is `ConversationKind::Direct`, and belongs to the user
-who started it ([Whose data is whose](#whose-data-is-whose)). The chat id helpers are in
-`channels::chat_ids`, outside the feature, because the router reads them.
+Every route except `GET /invite/<token>`, `GET /recover/<token>`, `POST /invite`,
+`POST /login/password`, and the `POST /login/passkey/...` routes needs a `WebUser` (below); without
+one it's a 401 page saying how to log in. A chat id is 128 random bits as 32 lowercase hex digits
+(`new_chat_id`), or `<agent>.<32 hex digits>` for a chat started with a chosen agent
+(`new_agent_chat_id`); either is the conversation id (PLAN section 10): web chats are created by the
+user. `is_chat_id` accepts both, and any other id in a path is a 404. A chat is
+`ConversationKind::Direct`, and belongs to the user who started it
+([Whose data is whose](#whose-data-is-whose)). The chat id helpers are in `channels::chat_ids`,
+outside the feature, because the router reads them.
 
 ### Choosing an agent
 
@@ -243,14 +245,20 @@ the router would drop their messages), and refuses a user whose `web:<id>` belon
 - `kind = recovery` signs in a user who lost every sign-in method. It adds and removes nothing: the
   user's identities, sessions, and other methods stay. `doozers admin login-link` makes one over the
   admin service ([Admin service](admin.md#users-and-the-operator)), after `Users::login_user` has
-  found the user (and created the first admin on a fresh install). The web channel only says where
-  links point: `WebChannel::invite_url(token)` is `<link base>/invite/<token>`.
+  found the user. For the first admin that call creates on a fresh install, who is new and has
+  nothing to recover, the link is an `invite` instead. The two kinds sign in the same way. The web
+  channel only says where links point: `WebChannel::invite_url(token, kind)` is
+  `<link base>/invite/<token>` for an invite and `<link base>/recover/<token>` for a recovery link.
 
-`GET /invite/<token>` doesn't spend the link: if `Store::user_invite(token, now)` finds it unused
-and unexpired, it shows a page with a form that posts `token` and `nonce` to `POST /invite`, so link
-previews (chat apps and mail clients fetch URLs) can't spend it. The page also sets the nonce cookie
-([Sign-in CSRF](#sign-in-csrf)). A token that is malformed, unknown, used, or expired gets the same
-410 page, which also tells the operator about `doozers admin login-link`.
+`GET /invite/<token>` and `GET /recover/<token>` don't spend the link: if
+`Store::user_invite(token, now)` finds it unused and unexpired, they show a page with a form that
+posts `token` and `nonce` to `POST /invite`, so link previews (chat apps and mail clients fetch
+URLs) can't spend it. The page also sets the nonce cookie ([Sign-in CSRF](#sign-in-csrf)). The two
+paths share one handler and one template, and the link's `kind` picks the wording: a welcome for an
+invite, "Recover your account" for a recovery link. A live link opened at the other kind's path is
+303 to its own path, so a recovery link sent when both kinds used `/invite/<token>` still works. A
+token that is malformed, unknown, used, or expired gets the same 410 page at both paths, which also
+tells the operator about `doozers admin login-link`. `POST /invite` takes either kind.
 
 `POST /invite` checks the nonce first, then reads the link without spending it. If its user can no
 longer sign in (disabled, gone, or without `web:<id>`) it answers 403 and leaves the link for when
@@ -1858,11 +1866,11 @@ user id can hide behind a fixed segment.
   fresh random id (`random_hex(16)`; the store forgets a removed user's id, and a random one is
   never one anybody had) and the username and display name trimmed (the checks are `Users`').
   `Users::create_invite(id, Invite, Some(admin), now)` adds the `web:<id>` identity and makes the
-  link, and the answer shows `WebChannel::invite_url(token)`, the same URL
-  `doozers admin login-link` prints, with the expiry and a copy button. The link is on that answer
-  only, because the store keeps its hash. A refused form is the form again with what was typed and
-  nothing created. If the user was created and the link couldn't be made, the answer is a 500 that
-  says so and points to the recovery link on the user's page.
+  link, and the answer shows `WebChannel::invite_url(token, Invite)` (`/invite/<token>`), with the
+  expiry and a copy button. The link is on that answer only, because the store keeps its hash. A
+  refused form is the form again with what was typed and nothing created. If the user was created
+  and the link couldn't be made, the answer is a 500 that says so and points to the recovery link on
+  the user's page.
 - **A user's page.** `GET /admin/users/<id>` shows the username, id, role, state, and last sign-in,
   and one form for each of the details, the role, and the proxy identity, and the buttons for a
   recovery link and **Remove**. The proxy identity is `User::proxy_identity`, the user's `web`
@@ -1897,7 +1905,8 @@ user id can hide behind a fixed segment.
   offers no recovery link to a disabled user.
 - **The recovery link.** `POST /admin/users/<id>/recovery-link` calls
   `Users::create_invite(id, Recovery, Some(admin), now)` and shows the link once, as the invite
-  does. A disabled user can't have one (`LoginUserError::Disabled`, a 409 on the user's page).
+  does, at `/recover/<token>`. A disabled user can't have one (`LoginUserError::Disabled`, a 409 on
+  the user's page).
 - **The confirmation.** `GET /admin/users/<id>/remove` is built from `Forgetter::preview`: one
   sentence per kind of data the user has (chats, group messages, private memories, the profile,
   identities, sign-in methods, jobs, queued messages, approvals, SSH keys and secrets), the
@@ -2150,7 +2159,9 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   with the right cookie flags, a 30-day `web_sessions` row recording `invite`, and `web:<id>` as
   their identity, lands on the setup page, then is 410; a recovery link signs in with `recovery` and
   keeps the user's identities and other sessions; a new session replaces the browser's old cookie
-  session; expired, unknown, and malformed links are 410 on the page and the post; a post without
+  session; a live link opened at the other kind's path is 303 to its own path (`no-store`, no
+  cookie, still unspent), while a dead link is 410 at both paths; expired, unknown, and malformed
+  links are 410 on the page and the post; a post without
   the matching nonce (no cookie, no field, another value, a cookie that isn't a nonce) is 403 and
   leaves the link unspent; a page reuses the browser's nonce; a disabled user's link is refused and
   left unspent; the setup page needs a login; expired, unknown, and orphaned sessions logged out

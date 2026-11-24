@@ -636,7 +636,7 @@ fn link_page(
         id: target.id.to_string(),
         username: &target.username,
         display_name: &target.display_name,
-        url: pages.app.inner.channel.invite_url(&invite.token),
+        url: pages.app.inner.channel.invite_url(&invite.token, kind),
         expires: when(invite.expires_at),
         recovery,
     })

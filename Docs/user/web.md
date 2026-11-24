@@ -23,16 +23,21 @@ lists the ways to log in.
 An invite link sets up a new user. A recovery link signs in a user who has lost every other way to
 sign in, and it keeps every way the user can already sign in. Both work once, within 72 hours.
 
-Run this to make a recovery link:
+Run this to make a link:
 
 ```sh
 doozers admin login-link
 ```
 
-On a fresh install, this creates the first admin. With one user, the link is for that user. With
-several, name the user with `--user <id>`, such as `--user owner` for the owner you imported from
-[`[owner]`](configuration.md#owner). The command prints whose link it is. It works for any active
-user, including one who has never signed in.
+On a fresh install, this creates the first admin and makes an invite link for them. Otherwise the
+link is a recovery link. With one user, it is for that user. With several, name the user with
+`--user <id>`, such as `--user owner` for the owner you imported from
+[`[owner]`](configuration.md#owner). The command prints whether it made an invite or a recovery link
+and whose it is. It works for any active user, including one who has never signed in.
+
+An invite link looks like `https://doozers.example.com/invite/<token>` and its page welcomes the new
+user. A recovery link looks like `https://doozers.example.com/recover/<token>` and its page is
+titled **Recover your account**.
 
 Open the link and press the button on the page to log that browser in for 30 days. A chat app or
 mail client that fetches the link to show a preview doesn't use it up. The next page,
