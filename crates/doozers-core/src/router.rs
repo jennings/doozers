@@ -171,11 +171,7 @@ impl Router {
         instance: &InstanceName,
         conversation: &ConversationRef,
     ) -> Option<AgentId> {
-        self.routes
-            .get()
-            .iter()
-            .find(|route| route.matches(instance, conversation))
-            .map(|route| route.agent.clone())
+        self.routes.route(instance, conversation)
     }
 
     /// Decides what to do with `message`, event `event` from `source`. Checks, in order: the
