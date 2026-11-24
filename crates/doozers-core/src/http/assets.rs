@@ -1,6 +1,6 @@
 //! Static assets compiled into the binary: the vendored `htmx` and its SSE extension, the
-//! stylesheet, and the scripts of the new-agent form, the MCP server form, the SSH keys page, and the
-//! passkey pages.
+//! stylesheet, the favicon, and the scripts of the new-agent form, the MCP server form, the SSH keys
+//! page, and the passkey pages.
 //!
 //! Every asset's path changes whenever its content does (a version for the vendored files, a
 //! content hash for our own), so all of them are served as `immutable` for a year. Pages link them
@@ -19,9 +19,16 @@ use sha2::{Digest, Sha256};
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
 /// `Content-Type` of CSS.
 const CSS: &str = "text/css; charset=utf-8";
+/// `Content-Type` of SVG.
+const SVG: &str = "image/svg+xml";
+/// `Content-Type` of an ICO file.
+const ICO: &str = "image/vnd.microsoft.icon";
 /// `Cache-Control` of every asset: its path changes with its content, so a cached copy never
 /// goes stale.
 pub(crate) const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+/// `Cache-Control` of [`FAVICON_ICO`]: a day, so a new icon shows up soon after an upgrade.
+pub(crate) const FAVICON_ICO_CACHE: &str = "public, max-age=86400";
 
 /// One file served from memory.
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +74,36 @@ pub fn stylesheet() -> Asset {
         body: STYLESHEET_BODY,
     }
 }
+
+const FAVICON_SVG_BODY: &[u8] = include_bytes!("../../assets/favicon.svg");
+
+static FAVICON_SVG_PATH: LazyLock<String> =
+    LazyLock::new(|| hashed_path("favicon", FAVICON_SVG_BODY, "svg"));
+
+/// The URL path of the SVG favicon: `/static/favicon-<hash>.svg`.
+pub fn favicon_svg_path() -> &'static str {
+    FAVICON_SVG_PATH.as_str()
+}
+
+/// The SVG favicon, at [`favicon_svg_path`]: the "D" of the brand mark in the page header.
+pub fn favicon_svg() -> Asset {
+    Asset {
+        path: favicon_svg_path(),
+        content_type: SVG,
+        body: FAVICON_SVG_BODY,
+    }
+}
+
+/// The URL path of the `.ico` favicon, where browsers look for it when a page links nothing.
+pub const FAVICON_ICO_PATH: &str = "/favicon.ico";
+
+/// The `.ico` favicon for browsers without SVG icons: the same "D" at 32 and 16 pixels, as PNGs in
+/// an ICO file. It lives at a fixed path, so unlike the other assets it isn't `immutable`.
+pub const FAVICON_ICO: Asset = Asset {
+    path: FAVICON_ICO_PATH,
+    content_type: ICO,
+    body: include_bytes!("../../assets/favicon.ico"),
+};
 
 const AGENT_FORM_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/agent-form.js");
 
@@ -210,12 +247,13 @@ pub fn passkey_script() -> Asset {
     }
 }
 
-/// Every asset.
-pub fn all() -> [Asset; 10] {
+/// Every asset served at a content-addressed path (so, not [`FAVICON_ICO`]).
+pub fn all() -> [Asset; 11] {
     [
         HTMX,
         HTMX_SSE,
         stylesheet(),
+        favicon_svg(),
         agent_form_script(),
         mcp_server_form_script(),
         oidc_provider_form_script(),
@@ -234,18 +272,27 @@ fn hashed_path(stem: &str, body: &[u8], extension: &str) -> String {
     format!("/static/{stem}-{hash}.{extension}")
 }
 
-/// A `GET` (and `HEAD`) route for every asset.
+/// A `GET` (and `HEAD`) route for every asset, and for `/favicon.ico`.
 pub(super) fn routes() -> Router {
-    all().into_iter().fold(Router::new(), |router, asset| {
-        router.route(asset.path, get(move || async move { response(asset) }))
-    })
+    all()
+        .into_iter()
+        .fold(Router::new(), |router, asset| {
+            router.route(
+                asset.path,
+                get(move || async move { response(asset, IMMUTABLE) }),
+            )
+        })
+        .route(
+            FAVICON_ICO.path,
+            get(|| async { response(FAVICON_ICO, FAVICON_ICO_CACHE) }),
+        )
 }
 
-fn response(asset: Asset) -> Response {
+fn response(asset: Asset, cache_control: &'static str) -> Response {
     (
         [
             (CONTENT_TYPE, asset.content_type),
-            (CACHE_CONTROL, IMMUTABLE),
+            (CACHE_CONTROL, cache_control),
         ],
         asset.body,
     )

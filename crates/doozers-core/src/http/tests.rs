@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
 
-use super::assets::{self, HTMX, HTMX_SSE, IMMUTABLE};
+use super::assets::{self, FAVICON_ICO, FAVICON_ICO_CACHE, HTMX, HTMX_SSE, IMMUTABLE};
 use super::headers::CONTENT_SECURITY_POLICY_VALUE;
 use super::*;
 
@@ -86,6 +86,8 @@ async fn every_response_has_the_security_headers() {
         ),
         (Method::GET, assets::passkey_script_path(), StatusCode::OK),
         (Method::GET, stylesheet, StatusCode::OK),
+        (Method::GET, assets::favicon_svg_path(), StatusCode::OK),
+        (Method::GET, FAVICON_ICO.path, StatusCode::OK),
         (Method::GET, "/no/such/page", StatusCode::NOT_FOUND),
         (
             Method::GET,
@@ -144,6 +146,75 @@ async fn assets_are_served_whole_with_their_type_and_cached_forever() {
     assert_eq!(HTMX.content_type, "text/javascript; charset=utf-8");
     assert_eq!(HTMX_SSE.content_type, "text/javascript; charset=utf-8");
     assert_eq!(assets::stylesheet().content_type, "text/css; charset=utf-8");
+}
+
+#[tokio::test]
+async fn favicon_ico_is_served_at_the_root_as_an_icon_cached_for_a_day() {
+    for method in [Method::GET, Method::HEAD] {
+        let response = request(RouterBuilder::new().build(), method, "/favicon.ico").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "image/vnd.microsoft.icon");
+        assert_eq!(response.headers()[CACHE_CONTROL], FAVICON_ICO_CACHE);
+    }
+    let response = request(RouterBuilder::new().build(), Method::GET, "/favicon.ico").await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, FAVICON_ICO.body);
+}
+
+/// The `.ico` is an ICO file holding PNGs of the sizes the page links (32×32 and 16×16).
+#[test]
+fn favicon_ico_is_an_ico_of_32_and_16_pixel_pngs() {
+    let ico = FAVICON_ICO.body;
+    assert_eq!(&ico[..4], [0, 0, 1, 0], "reserved, type 1 (icon)");
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    assert_eq!(count, 2);
+    let mut sizes = Vec::new();
+    for entry in ico[6..6 + 16 * count].chunks(16) {
+        let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        let image = &ico[offset..offset + size];
+        assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+        let width = u32::from_be_bytes(image[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(image[20..24].try_into().unwrap());
+        assert_eq!((entry[0], entry[1]), (width as u8, height as u8));
+        sizes.push(width);
+    }
+    assert_eq!(sizes, [32, 16]);
+}
+
+#[test]
+fn favicon_svg_is_the_brand_mark() {
+    let svg = std::str::from_utf8(assets::favicon_svg().body).unwrap();
+    let css = include_str!("../../assets/doozers.css");
+    // The accent and the text on it are the brand mark's colors.
+    assert!(css.contains("--accent: #2f63d6;") && svg.contains(r##"fill="#2f63d6""##));
+    assert!(css.contains("--on-accent: #ffffff;") && svg.contains(r##"fill="#fff""##));
+    assert_eq!(assets::favicon_svg().content_type, "image/svg+xml");
+}
+
+#[tokio::test]
+async fn pages_link_the_favicons() {
+    let (_, html) = get_page("/").await;
+    assert!(
+        html.contains(r#"<link rel="icon" href="/favicon.ico" sizes="32x32">"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<link rel="icon" href="{}" type="image/svg+xml">"#,
+            assets::favicon_svg_path()
+        )),
+        "{html}"
+    );
+    // The path the page links is the path that serves the icon.
+    let response = request(
+        RouterBuilder::new().build(),
+        Method::GET,
+        assets::favicon_svg_path(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[CONTENT_TYPE], "image/svg+xml");
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

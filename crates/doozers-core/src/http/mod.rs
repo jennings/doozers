@@ -50,7 +50,7 @@ pub struct RouterBuilder {
 
 impl RouterBuilder {
     /// The core routes: the home page at `/` (a placeholder unless [`home`](Self::home) replaces
-    /// it) and the static assets under `/static/`.
+    /// it), the static assets under `/static/`, and `/favicon.ico`.
     pub fn new() -> Self {
         Self {
             router: Router::new().merge(assets::routes()),

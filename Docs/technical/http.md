@@ -44,7 +44,7 @@ shutdown waits for every open request.
 `http::RouterBuilder` is the one place routes are added:
 
 ```rust
-let app = http::RouterBuilder::new()   // `/static/*`, and a placeholder `/`
+let app = http::RouterBuilder::new()   // `/static/*`, `/favicon.ico`, and a placeholder `/`
     .home(get(chats).with_state(s))    // replaces the placeholder `/` (the web channel's chats)
     .merge(web::routes(web_state))     // chat pages, SSE, `/blobs/<sha256>`, login
     .merge(admin::routes(admin_state)) // 3.8
@@ -57,7 +57,7 @@ Rules for a module's `routes(..) -> axum::Router`:
   routers with different state types merge.
 - Don't overlap existing routes; `axum` panics on a duplicate path at startup. `/` is added by
   `build`: the placeholder home page, or the `MethodRouter` given to `RouterBuilder::home`; never
-  merge a route for `/`. `/static/` belongs to the asset module.
+  merge a route for `/`. `/static/` and `/favicon.ico` belong to the asset module.
 - Don't set a fallback; `build` adds the 404 page.
 - Don't add security headers; `build` adds them to every response, merged routes included. A handler
   may add its own `Content-Security-Policy` (see below), which only tightens the policy.
@@ -111,6 +111,7 @@ The home page (`index.html`) shows the version; it's `/` only when no web channe
 | `/static/htmx-2.0.11.min.js`           | `assets/vendor/htmx-2.0.11/htmx.min.js`       | `text/javascript; charset=utf-8` |
 | `/static/htmx-ext-sse-2.2.4.min.js`    | `assets/vendor/htmx-ext-sse-2.2.4/sse.min.js` | `text/javascript; charset=utf-8` |
 | `/static/doozers-<hash>.css`           | `assets/doozers.css`                          | `text/css; charset=utf-8`        |
+| `/static/favicon-<hash>.svg`           | `assets/favicon.svg`                          | `image/svg+xml`                  |
 | `/static/agent-form-<hash>.js`         | `assets/agent-form.js`                        | `text/javascript; charset=utf-8` |
 | `/static/mcp-server-form-<hash>.js`    | `assets/mcp-server-form.js`                   | `text/javascript; charset=utf-8` |
 | `/static/oidc-provider-form-<hash>.js` | `assets/oidc-provider-form.js`                | `text/javascript; charset=utf-8` |
@@ -123,11 +124,40 @@ Each path changes whenever its content does: the vendored files carry their vers
 files carry the first 16 hex digits of their SHA-256 (`assets::stylesheet_path()`,
 `assets::agent_form_script_path()`, `assets::mcp_server_form_script_path()`,
 `assets::oidc_provider_form_script_path()`, `assets::copy_script_path()`,
-`assets::compose_keys_script_path()`, `assets::chat_scroll_script_path()`, and
-`assets::passkey_script_path()`, computed once). So every
-asset is served with `Cache-Control: public, max-age=31536000, immutable`, and a browser never
-revalidates or keeps a stale copy across an upgrade. `HEAD` works on every asset; any other method
-is a 405, and an unknown path under `/static/` gets the 404 page.
+`assets::compose_keys_script_path()`, `assets::chat_scroll_script_path()`,
+`assets::passkey_script_path()`, and `assets::favicon_svg_path()`, computed once). So every asset is
+served with `Cache-Control: public, max-age=31536000, immutable`, and a browser never revalidates or
+keeps a stale copy across an upgrade. `HEAD` works on every asset; any other method is a 405, and an
+unknown path under `/static/` gets the 404 page.
+
+### Favicon
+
+The layout links the favicon twice: `assets/favicon.svg` (the table above) and `/favicon.ico`. Both
+draw the "D" of the brand mark in the accent color from `doozers.css`. `/favicon.ico`
+(`assets::FAVICON_ICO`, from `assets/favicon.ico`, `image/vnd.microsoft.icon`) is an ICO file of
+32×32 and 16×16 PNGs. Browsers request that exact path when a page links no icon, so it can't carry
+a content hash. It's served with `Cache-Control: public, max-age=86400` instead of `immutable`.
+
+Both files are committed. If the mark changes, edit the SVG and regenerate the `.ico` to match; the
+build doesn't derive one from the other. From the repository root, with
+[uv](https://docs.astral.sh/uv/) installed, this renders the SVG at both sizes and rewrites the
+file:
+
+```sh
+uv run --with resvg_py --with pillow python - <<'PY'
+import io, resvg_py
+from PIL import Image
+
+svg = open("crates/doozers-core/assets/favicon.svg").read()
+
+def render(size):
+    png = resvg_py.svg_to_bytes(svg_string=svg, width=size, height=size)
+    return Image.open(io.BytesIO(bytes(png))).convert("RGBA")
+
+render(32).save("crates/doozers-core/assets/favicon.ico", sizes=[(32, 32), (16, 16)],
+                append_images=[render(16)])
+PY
+```
 
 ### Vendored files
 
