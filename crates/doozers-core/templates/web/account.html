@@ -63,12 +63,12 @@
 <thead><tr><th>Passkey</th><th>Added</th><th>Last used</th><th><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 {%- for passkey in methods.passkeys %}
-<tr>
+<tr id="passkey-{{ passkey.id }}">
 <td data-label="Passkey" class="m-title">{{ passkey.name }}<br><span class="meta">{{ passkey.kind }}</span></td>
 <td data-label="Added" class="secondary m-meta m-label">{{ passkey.added }}</td>
 <td data-label="Last used" class="secondary m-meta m-label">{{ passkey.last_used }}</td>
 <td class="row-actions">
-<form method="post" action="/account/sign-in/passkey/rename"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ passkey.id }}"><input name="name" value="{{ passkey.name }}" maxlength="64" aria-label="Name of {{ passkey.name }}" autocomplete="off"> <button type="submit" class="button-small" aria-label="Rename {{ passkey.name }}">Rename</button></form>
+<a class="button button-small" href="/account/sign-in/passkey/{{ passkey.id }}/rename" aria-label="Rename {{ passkey.name }}">Rename</a>
 <a class="button button-small button-danger" href="/account/sign-in/remove?method=passkey:{{ passkey.id }}" aria-label="Remove {{ passkey.name }}">Remove</a>
 </td>
 </tr>

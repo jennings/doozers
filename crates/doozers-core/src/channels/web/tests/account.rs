@@ -505,13 +505,20 @@ async fn the_page_shows_every_control_to_every_login_and_never_asks_to_confirm()
             html.contains(&format!(r#"href="/setup/oidc/idp?csrf={csrf}""#)),
             "{what}: {html}"
         );
+        // Renaming is a link to its own page, so the row has no form and no text box.
+        let rename = format!(r#"href="/account/sign-in/passkey/{key}/rename""#);
+        assert!(html.contains(&rename), "{what}: {html}");
         assert!(
-            html.contains("/account/sign-in/passkey/rename"),
+            !html.contains(r#"action="/account/sign-in/passkey"#),
+            "{what}: {html}"
+        );
+        assert!(
+            html.contains(&format!(r#"<tr id="passkey-{key}">"#)),
             "{what}: {html}"
         );
         // The buttons of a row name what they act on, and start with their text.
         for expected in [
-            r#"aria-label="Rename Phone">Rename</button>"#,
+            r#"aria-label="Rename Phone">Rename</a>"#,
             r#"aria-label="Remove Phone">Remove</a>"#,
             r#"aria-label="Connect another account to Idp">Connect another account</a>"#,
             r#"aria-label="Disconnect Idp">Disconnect</a>"#,
@@ -1003,16 +1010,23 @@ async fn a_passkey_is_renamed_by_its_user_without_signing_in_again_and_nobody_el
         .id
         .get();
     let stolen = p.password_login("mia").await;
+    let path = |id: &str| format!("/account/sign-in/passkey/{id}/rename");
+
+    // The page is its own, with the current name in the field, and goes back to the passkey's row.
+    let page = p.get(&stolen, &path(&key.to_string())).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    for expected in [
+        "<h1>Rename Phone</h1>",
+        r#"value="Phone""#,
+        &format!(r#"action="{}""#, path(&key.to_string())),
+        &format!(r#"href="/account#passkey-{key}""#),
+    ] {
+        assert!(page.body.contains(expected), "{expected}\n{}", page.body);
+    }
+
     let rename = |id: String, name: &'static str| {
         let (p, stolen) = (&p, &stolen);
-        async move {
-            p.post(
-                stolen,
-                "/account/sign-in/passkey/rename",
-                &[("id", &id), ("name", name)],
-            )
-            .await
-        }
+        async move { p.post(stolen, &path(&id), &[("name", name)]).await }
     };
     let answer = rename(key.to_string(), "  Work\u{7} laptop  ").await;
     assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
@@ -1022,7 +1036,7 @@ async fn a_passkey_is_renamed_by_its_user_without_signing_in_again_and_nobody_el
     let html = p.get(&stolen, "/account?notice=renamed").await.body;
     assert!(html.contains("Renamed the passkey."), "{html}");
 
-    // An empty name changes nothing; another user's passkey, or none, is a 404.
+    // An empty name changes nothing, and the form comes back with why.
     let answer = rename(key.to_string(), "   ").await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     assert!(
@@ -1030,8 +1044,18 @@ async fn a_passkey_is_renamed_by_its_user_without_signing_in_again_and_nobody_el
         "{}",
         answer.body
     );
+    assert!(
+        answer.body.contains("<h1>Rename Work laptop</h1>"),
+        "{}",
+        answer.body
+    );
+    // Another user's passkey, or none, is a 404 on the page and on the post.
     for id_ in [roots.to_string(), "99999".to_owned(), "x".to_owned()] {
+        let answer = p.get(&stolen, &path(&id_)).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{id_}");
         let answer = rename(id_.clone(), "Mine").await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{id_}");
+        let answer = p.post(&stolen, &path(&id_), &[("name", "  ")]).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{id_}");
     }
     let roots_key = &p.env.store.user_passkeys(&id("root")).await.unwrap()[0];
@@ -1045,11 +1069,16 @@ async fn a_passkey_is_renamed_by_its_user_without_signing_in_again_and_nobody_el
         .send(
             Some(&stolen),
             Method::POST,
-            "/account/sign-in/passkey/rename",
-            Some(&format!("id={key}&name=Evil")),
+            &path(&key.to_string()),
+            Some("name=Evil"),
         )
         .await;
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    // And a login is needed to see the page.
+    let answer = p
+        .send(None, Method::GET, &path(&key.to_string()), None)
+        .await;
+    assert_ne!(answer.status, StatusCode::OK);
 }
 
 // --- Sessions ----------------------------------------------------------------------------------

@@ -1,0 +1,23 @@
+{% extends "web/app.html" %}
+
+{% block title %}Rename {{ passkey }} - Account - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="/account#passkey-{{ id }}">Account</a>
+<h1>Rename {{ passkey }}</h1>
+{%- if let Some(error) = error %}
+<p class="banner banner-error" role="alert">{{ error }}</p>
+{%- endif %}
+<form class="card form" method="post" action="/account/sign-in/passkey/{{ id }}/rename">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field">
+<label for="name">Name</label>
+<input id="name" name="name" value="{{ name }}" maxlength="64" autocomplete="off" required>
+<p class="help">Up to 64 characters, such as the device it lives on. Renaming it doesn't change how you sign in.</p>
+</div>
+<div class="form-actions">
+<button type="submit" class="button-primary">Rename</button>
+<a class="button button-quiet" href="/account#passkey-{{ id }}">Cancel</a>
+</div>
+</form>
+{% endblock %}
