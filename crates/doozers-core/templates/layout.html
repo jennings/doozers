@@ -7,6 +7,8 @@
     Content-Security-Policy blocks; doozers.css carries those rules instead. #}
 <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}'>
 <title>{% block title %}Doozers{% endblock %}</title>
+<link rel="icon" href="{{ crate::http::assets::FAVICON_ICO.path }}" sizes="32x32">
+<link rel="icon" href="{{ crate::http::assets::favicon_svg_path() }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ crate::http::assets::stylesheet_path() }}">
 <script src="{{ crate::http::assets::HTMX.path }}" defer></script>
 <script src="{{ crate::http::assets::HTMX_SSE.path }}" defer></script>
