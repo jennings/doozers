@@ -164,6 +164,14 @@ async fn the_form_schedules_a_job_for_the_user_and_tells_the_scheduler() {
     assert!(form.contains(r#"<option value="bunter">bunter</option>"#));
     // Examples are in the help text. A placeholder would look like a value already filled in.
     assert!(!form.contains("placeholder="), "{form}");
+    // The script hides the schedule field the "Runs" choice doesn't use. Without it both show.
+    for expected in [
+        "/static/choice-fields-",
+        r#"<div class="field" data-show-when="repeat=cron">"#,
+        r#"<div class="field" data-show-when="repeat=once">"#,
+    ] {
+        assert!(form.contains(expected), "{expected}\n{form}");
+    }
 
     let response = post(
         &env,
@@ -195,6 +203,46 @@ async fn the_form_schedules_a_job_for_the_user_and_tells_the_scheduler() {
         jobs[1].spec,
         serde_json::json!({"at": "2026-10-22T18:30:00Z", "prompt": "Tea.", "session": "isolated"})
     );
+}
+
+/// The form's script stops submitting the schedule field "Runs" doesn't use, and the server
+/// ignores it anyway; the field it does use is still required.
+#[tokio::test]
+async fn only_the_schedule_field_the_repeat_choice_names_counts() {
+    let env = env().await;
+    // A cron job posted with a time that isn't one, and a one-shot job posted with a bad cron
+    // pattern: the unused field is neither validated nor stored.
+    for form in [
+        "agent=bunter&repeat=cron&cron=0+9+*+*+*&at=not+a+time&prompt=Tea.&session=isolated",
+        "agent=jeeves&repeat=once&cron=0+9&at=2026-10-22T18%3A30%3A00Z&prompt=Tea.&session=isolated",
+    ] {
+        assert_to_list(&post(&env, owner(), "/jobs", form).await);
+    }
+    let jobs = env.store.jobs(None, None).await.unwrap();
+    assert_eq!(
+        jobs[0].spec,
+        serde_json::json!({"cron": "0 9 * * *", "prompt": "Tea.", "session": "isolated"})
+    );
+    assert_eq!(
+        jobs[1].spec,
+        serde_json::json!({"at": "2026-10-22T18:30:00Z", "prompt": "Tea.", "session": "isolated"})
+    );
+    // The field the choice names can't be left out because the other one is filled in.
+    for (form, error) in [
+        (
+            "agent=bunter&repeat=cron&at=2026-10-22T18%3A30%3A00Z&prompt=Tea.",
+            "Write a cron schedule",
+        ),
+        (
+            "agent=bunter&repeat=once&cron=0+9+*+*+*&prompt=Tea.",
+            "Pick the time",
+        ),
+    ] {
+        let response = post(&env, owner(), "/jobs", &format!("{form}&session=isolated")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{form}");
+        assert!(body_text(response).await.contains(error), "{form}");
+    }
+    assert_eq!(env.store.jobs(None, None).await.unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -295,6 +343,7 @@ async fn edit_disable_enable_and_delete_change_only_the_users_own_jobs() {
         .to_string();
     assert!(form.contains(&format!(r#"value="{local}""#)), "{form}");
     assert!(form.contains(">Call the dentist.</textarea>"));
+    assert!(form.contains(r#"data-show-when="repeat=once""#), "{form}");
 
     let mut seen = env.jobs.subscribe();
     let edited = post(

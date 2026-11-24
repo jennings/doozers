@@ -2,6 +2,10 @@
 
 {% block title %}{{ title }} - Scheduled jobs - Doozers{% endblock %}
 
+{% block head %}
+<script src="{{ crate::http::assets::choice_fields_script_path() }}" defer></script>
+{% endblock %}
+
 {% block content %}
 <a class="back" href="/jobs">Scheduled jobs</a>
 <h1>{{ title }}</h1>
@@ -30,17 +34,15 @@
 <option value="once"{% if form.repeat == "once" %} selected{% endif %}>Once</option>
 </select>
 </div>
-<div class="field-row">
-<div class="field">
+<div class="field" data-show-when="repeat=cron">
 <label for="cron">Cron schedule</label>
 <input id="cron" name="cron" class="mono" value="{{ form.cron }}">
 <p class="help">For a job that repeats: minute, hour, day of month, month, and day of week, such as <code>0 9 * * 1-5</code> for 09:00 on weekdays.</p>
 </div>
-<div class="field">
+<div class="field" data-show-when="repeat=once">
 <label for="at">Time</label>
 <input id="at" name="at" type="datetime-local" value="{{ form.at }}">
 <p class="help">For a job that runs once. Times are in {{ zone }}.</p>
-</div>
 </div>
 <div class="field">
 <label for="prompt">Prompt</label>

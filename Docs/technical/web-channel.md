@@ -1121,7 +1121,10 @@ but change only in `agent.toml` ([Scheduler](scheduler.md)).
   `dm`). `JobForm::spec` refuses a blank prompt, an invalid cron pattern or one that never matches
   again, and a time that isn't in the future; past `MAX_RUNTIME_JOBS_PER_USER` (20) jobs with the
   agent it's a 409. The row is a `RuntimeSpec` created by the user, as the `schedule` tool writes
-  it, without a `conversation`, so it delivers to the user's default identity.
+  it, without a `conversation`, so it delivers to the user's default identity. `repeat` decides
+  which of `cron` and `at` is read: the other is ignored, so a post with both stores only the one
+  `repeat` names. `choice-fields.js` hides the field `repeat` doesn't use and disables it, so the
+  browser doesn't submit it (see [Static assets](http.md#static-assets)).
 - **Changing**: every route with a job id loads it with `own_job`, which answers 404 unless the user
   created it, so another user's job is never shown or changed. An edit writes a new spec
   (`Store::job_update_spec`) that keeps the job's agent, `disabled`, and `conversation`, with
@@ -1614,12 +1617,17 @@ for what `ListPlugins` knows (state, last error, and tool count, built by the pl
   ("Allow insecure connections") applies only to a URL that starts with `http:` (ASCII case
   ignored): the page renders it `hidden` for any other URL, `mcp-server-form.js` shows and hides it
   as the owner types, and `ToolsetForm::spec` drops it for any other URL, so a box left ticked
-  behind a changed URL stores nothing. The posted form is read as a map of names to text, and names
-  the form doesn't have are ignored, so a post shaped like a stdio server has no `url` and the
-  manager refuses it at `url`. `ToolsetForm::spec` turns the text into JSON with the keys of a
-  `[toolset.<name>]` table and parses it with `ToolsetSpec::from_json`, so a value of the wrong type
-  comes back with the key, as does everything the manager and `validate_toolset` find. The manager
-  refuses `new` as a toolset's name, because it is the address of the form.
+  behind a changed URL stores nothing. `auth` works the same way: `ToolsetForm::spec` reads the
+  bearer token only for `token` and the OAuth fields only for `oauth`, and ignores the others, so a
+  token typed before the choice changed stores nothing. The token field and the OAuth fields carry
+  `data-show-when="auth=…"`, and `choice-fields.js` hides and disables the ones the choice doesn't
+  use, so the browser doesn't submit them (they all show without the script). The posted form is
+  read as a map of names to text, and names the form doesn't have are ignored, so a post shaped like
+  a stdio server has no `url` and the manager refuses it at `url`. `ToolsetForm::spec` turns the
+  text into JSON with the keys of a `[toolset.<name>]` table and parses it with
+  `ToolsetSpec::from_json`, so a value of the wrong type comes back with the key, as does everything
+  the manager and `validate_toolset` find. The manager refuses `new` as a toolset's name, because it
+  is the address of the form.
 - **Errors** come back on the form with what was typed and `<key>: <reason>` from the manager or the
   form: 400 for a value that isn't valid, 409 for a name that is taken (`Exists`, an instance of
   `doozers.toml`) or a toolset the manager can't start as a whole, and 409 for a stale edit.

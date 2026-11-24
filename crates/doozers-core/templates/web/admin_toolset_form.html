@@ -3,6 +3,7 @@
 {% block title %}{{ title }} - MCP servers - Doozers{% endblock %}
 
 {% block head %}
+<script src="{{ crate::http::assets::choice_fields_script_path() }}" defer></script>
 <script src="{{ crate::http::assets::mcp_server_form_script_path() }}" defer></script>
 {% endblock %}
 
@@ -44,7 +45,6 @@
 <p class="help">The address of the MCP server, such as <code>https://example.com/mcp</code>.</p>
 <label class="check" id="insecure-field"{% if !form.plain_http() %} hidden{% endif %}><input type="checkbox" name="insecure"{% if form.insecure %} checked{% endif %}> Allow insecure connections</label>
 </div>
-<div class="field-row">
 <div class="field">
 <label for="auth">Authentication</label>
 <select id="auth" name="auth">
@@ -53,7 +53,7 @@
 <option value="oauth"{% if form.auth == "oauth" %} selected{% endif %}>OAuth: each user signs in</option>
 </select>
 </div>
-<div class="field">
+<div class="field" data-show-when="auth=token">
 <label for="bearer_token">Bearer token</label>
 <input type="password" id="bearer_token" name="bearer_token" autocomplete="off" {% if form.bearer_stored %}placeholder="stored; leave blank to keep it"{% endif %}>
 {%- if form.bearer_stored %}
@@ -61,8 +61,7 @@
 {%- endif %}
 <p class="help">Only when Authentication is Bearer token. Doozers keeps the token encrypted and never shows it again. To change it, type the new one.</p>
 </div>
-</div>
-<div class="field-row">
+<div class="field-row" data-show-when="auth=oauth">
 <div class="field">
 <label for="oauth_client_id">OAuth client ID</label>
 <input id="oauth_client_id" name="oauth_client_id" value="{{ form.oauth_client_id }}" autocomplete="off" class="mono">
@@ -76,7 +75,7 @@
 <p class="help">Leave it empty if the app has no secret.</p>
 </div>
 </div>
-<div class="field">
+<div class="field" data-show-when="auth=oauth">
 <label for="oauth_scopes">OAuth scopes</label>
 <input id="oauth_scopes" name="oauth_scopes" value="{{ form.oauth_scopes }}" class="mono">
 <p class="help">For OAuth, each user signs in with their own account on the Connections page. Enter the client ID and secret of the OAuth app you registered with the server, or leave them blank if the server registers clients itself. Scopes are optional, separated by spaces, such as <code>repo read:org</code>.</p>

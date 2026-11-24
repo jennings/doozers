@@ -125,6 +125,26 @@ pub fn agent_form_script() -> Asset {
     }
 }
 
+const CHOICE_FIELDS_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/choice-fields.js");
+
+static CHOICE_FIELDS_SCRIPT_PATH: LazyLock<String> =
+    LazyLock::new(|| hashed_path("choice-fields", CHOICE_FIELDS_SCRIPT_BODY, "js"));
+
+/// The URL path of the choice fields script: `/static/choice-fields-<hash>.js`.
+pub fn choice_fields_script_path() -> &'static str {
+    CHOICE_FIELDS_SCRIPT_PATH.as_str()
+}
+
+/// The choice fields script, at [`choice_fields_script_path`]: on the job and MCP server forms it
+/// hides, and stops submitting, the fields the chosen option doesn't use.
+pub fn choice_fields_script() -> Asset {
+    Asset {
+        path: choice_fields_script_path(),
+        content_type: JAVASCRIPT,
+        body: CHOICE_FIELDS_SCRIPT_BODY,
+    }
+}
+
 const MCP_SERVER_FORM_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/mcp-server-form.js");
 
 static MCP_SERVER_FORM_SCRIPT_PATH: LazyLock<String> =
@@ -248,13 +268,14 @@ pub fn passkey_script() -> Asset {
 }
 
 /// Every asset served at a content-addressed path (so, not [`FAVICON_ICO`]).
-pub fn all() -> [Asset; 11] {
+pub fn all() -> [Asset; 12] {
     [
         HTMX,
         HTMX_SSE,
         stylesheet(),
         favicon_svg(),
         agent_form_script(),
+        choice_fields_script(),
         mcp_server_form_script(),
         oidc_provider_form_script(),
         copy_script(),
