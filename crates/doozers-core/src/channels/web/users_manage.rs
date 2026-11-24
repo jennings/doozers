@@ -15,13 +15,16 @@ use askama::Template;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use doozers_store::{InviteKind, NewUser, Role, UserState};
+use doozers_store::{InviteKind, NewUser, Role, UserPreferences, UserState};
 use doozers_types::UserId;
 use serde::Deserialize;
 use tracing::{error, info};
 
 use super::admin::{forbidden, may_administer};
 use super::auth::{WebUser, check_csrf};
+use super::format_choices::{
+    FormatChoice, date_choices, date_value, field, time_choices, time_value,
+};
 use super::pages::error_page;
 use super::random_hex;
 use super::shell::{Nav, Shell};
@@ -47,6 +50,8 @@ struct Fields {
     username: String,
     display_name: String,
     timezone: String,
+    date_format: String,
+    time_format: String,
     role: String,
     proxy_identity: String,
 }
@@ -62,6 +67,8 @@ impl Fields {
                 .and_then(|zone| zone.iana_name())
                 .unwrap_or_default()
                 .to_owned(),
+            date_format: date_value(user.date_format).to_owned(),
+            time_format: time_value(user.time_format).to_owned(),
             role: role_name(user.role).to_owned(),
             proxy_identity: proxy_native_id(user).unwrap_or_default(),
         }
@@ -102,6 +109,8 @@ struct UserPage<'a> {
     state: &'static str,
     last_sign_in: String,
     form: Fields,
+    date_formats: Vec<FormatChoice>,
+    time_formats: Vec<FormatChoice>,
     /// The proxy identity the user has now.
     proxy_identity: Option<String>,
     max_username: usize,
@@ -185,6 +194,7 @@ impl UserPages {
             Ok(text) => text,
             Err(response) => return *response,
         };
+        let form = show.typed.unwrap_or_else(|| Fields::of(target));
         let mut response = http::render(&UserPage {
             shell: Shell::new(admin, Nav::Users),
             csrf: &admin.csrf,
@@ -205,7 +215,9 @@ impl UserPages {
                 UserState::Disabled => "Disabled",
             },
             last_sign_in,
-            form: show.typed.unwrap_or_else(|| Fields::of(target)),
+            date_formats: date_choices(&form.date_format),
+            time_formats: time_choices(&form.time_format),
+            form,
             proxy_identity: proxy_native_id(target).map(|native| format!("web:{native}")),
             max_username: MAX_USERNAME_CHARS,
             max_display_name: MAX_DISPLAY_NAME_CHARS,
@@ -281,11 +293,16 @@ pub(super) struct DetailsForm {
     display_name: String,
     #[serde(default)]
     timezone: String,
+    #[serde(default)]
+    date_format: String,
+    #[serde(default)]
+    time_format: String,
 }
 
-/// `POST /admin/users/<id>/details` (CSRF-checked): sets the username, display name, and time
-/// zone together, then 303 to the page. One that isn't valid, or a username another user has, is
-/// the page again with why (400, 409) and what was typed, and changes nothing.
+/// `POST /admin/users/<id>/details` (CSRF-checked): sets the username, display name, time zone,
+/// and date and time formats together, then 303 to the page. One that isn't valid, or a username
+/// another user has, is the page again with why (400, 409) and what was typed, and changes
+/// nothing.
 pub(super) async fn save_details(
     State(pages): State<UserPages>,
     user: WebUser,
@@ -302,14 +319,18 @@ pub(super) async fn save_details(
         Err(response) => return *response,
     };
     let username = form.username.trim();
-    let timezone = form.timezone.trim();
+    let preferences = UserPreferences {
+        timezone: field(&form.timezone),
+        date_format: field(&form.date_format),
+        time_format: field(&form.time_format),
+    };
     let result = pages
         .users
         .set_details(
             &id,
             username,
             &form.display_name,
-            (!timezone.is_empty()).then_some(timezone),
+            preferences,
             pages.app.inner.clock.now(),
         )
         .await;
@@ -317,6 +338,8 @@ pub(super) async fn save_details(
         username: form.username.clone(),
         display_name: form.display_name.clone(),
         timezone: form.timezone.clone(),
+        date_format: form.date_format.clone(),
+        time_format: form.time_format.clone(),
         ..Fields::of(&target)
     };
     match result {

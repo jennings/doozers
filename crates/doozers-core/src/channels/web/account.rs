@@ -1,9 +1,9 @@
 //! The Account page, `/account`: what a signed-in user manages about themselves. Design:
 //! `Docs/technical/web-channel.md#account-page`.
 //!
-//! The page is the user's profile (display name and time zone), their ways to sign in
-//! ([`account_methods`](super::account_methods)), a summary of their channel identities, which
-//! [`identities`](super::identities) manages, and their logins
+//! The page is the user's profile (display name, time zone, and date and time formats), their ways
+//! to sign in ([`account_methods`](super::account_methods)), a summary of their channel identities,
+//! which [`identities`](super::identities) manages, and their logins
 //! ([`account_sessions`](super::account_sessions)). Like the other pages: behind the
 //! login, every answer `no-store`, every change a CSRF-checked form post, and every form working
 //! without JavaScript. Everything is the signed-in user's own: no path or field names another user.
@@ -17,13 +17,16 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use doozers_store::Role;
+use doozers_store::{Role, UserPreferences};
 use serde::Deserialize;
 use tracing::error;
 
 use super::account_methods::MethodsView;
 use super::account_sessions::SessionRow;
 use super::auth::{WebUser, check_csrf};
+use super::format_choices::{
+    FormatChoice, date_choices, date_value, field, time_choices, time_value,
+};
 use super::pages::{WebApp, error_page, internal_error, no_store};
 use super::shell::{Nav, Shell};
 use crate::http::{self, RouterBuilder};
@@ -85,6 +88,8 @@ struct IdentityRow {
 struct ProfileForm {
     display_name: String,
     timezone: String,
+    date_format: String,
+    time_format: String,
 }
 
 impl ProfileForm {
@@ -97,6 +102,8 @@ impl ProfileForm {
                 .and_then(|zone| zone.iana_name())
                 .unwrap_or_default()
                 .to_owned(),
+            date_format: date_value(user.date_format).to_owned(),
+            time_format: time_value(user.time_format).to_owned(),
         }
     }
 }
@@ -121,6 +128,8 @@ struct AccountPage<'a> {
     role: &'static str,
     display_name: String,
     timezone: String,
+    date_formats: Vec<FormatChoice>,
+    time_formats: Vec<FormatChoice>,
     max_display_name: usize,
     methods: MethodsView,
     sessions: Vec<SessionRow>,
@@ -185,6 +194,8 @@ async fn render(app: &WebApp, user: &WebUser, status: StatusCode, state: PageSta
         },
         display_name: typed.display_name,
         timezone: typed.timezone,
+        date_formats: date_choices(&typed.date_format),
+        time_formats: time_choices(&typed.time_format),
         max_display_name: MAX_DISPLAY_NAME_CHARS,
         methods,
         sessions,
@@ -220,10 +231,15 @@ struct ProfileFields {
     display_name: String,
     #[serde(default)]
     timezone: String,
+    #[serde(default)]
+    date_format: String,
+    #[serde(default)]
+    time_format: String,
 }
 
-/// `POST /account/profile` (CSRF-checked): sets the display name and time zone, then 303 to the
-/// page. A name or time zone that isn't valid is the page again with why (400), and changes nothing.
+/// `POST /account/profile` (CSRF-checked): sets the display name, time zone, and date and time
+/// formats, then 303 to the page. A name, time zone, or format that isn't valid is the page again
+/// with why (400), and changes nothing.
 async fn save_profile(
     State(pages): State<AccountPages>,
     user: WebUser,
@@ -233,13 +249,17 @@ async fn save_profile(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let timezone = form.timezone.trim();
+    let preferences = UserPreferences {
+        timezone: field(&form.timezone),
+        date_format: field(&form.date_format),
+        time_format: field(&form.time_format),
+    };
     let result = pages
         .users
         .set_profile(
             &user.user,
             &form.display_name,
-            (!timezone.is_empty()).then_some(timezone),
+            preferences,
             pages.app.inner.clock.now(),
         )
         .await;
@@ -256,6 +276,8 @@ async fn save_profile(
                     typed: Some(ProfileForm {
                         display_name: form.display_name,
                         timezone: form.timezone,
+                        date_format: form.date_format,
+                        time_format: form.time_format,
                     }),
                     ..PageState::default()
                 },

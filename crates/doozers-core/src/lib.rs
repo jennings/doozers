@@ -37,6 +37,7 @@ pub mod sessions;
 pub mod skills;
 pub mod ssh;
 mod stderr_lines;
+pub mod time_format;
 pub mod toolsets;
 pub mod users;
 pub mod workspaces;

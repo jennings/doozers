@@ -17,6 +17,7 @@ mod auth;
 mod chat_actions;
 mod config;
 mod connections;
+mod format_choices;
 mod hub;
 mod identities;
 mod invite;

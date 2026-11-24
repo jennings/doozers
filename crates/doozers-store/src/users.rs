@@ -185,6 +185,12 @@ pub struct StoredUser {
     pub state: UserState,
     /// The user's IANA time zone name, if set.
     pub timezone: Option<String>,
+    /// How the user wants dates shown, as the stored name of a format, or `None` for the default.
+    /// The store keeps the text; what it may be is the caller's to check.
+    pub date_format: Option<String>,
+    /// How the user wants times of day shown, as the stored name of a format, or `None` for the
+    /// default. The store keeps the text; what it may be is the caller's to check.
+    pub time_format: Option<String>,
     /// The `<namespace>:<native id>` of the identity jobs and proactive messages go to.
     pub default_identity: Option<String>,
     /// When the user was created.
@@ -196,6 +202,18 @@ pub struct StoredUser {
     pub last_sign_in_at: Option<Timestamp>,
     /// The user's identities, oldest first.
     pub identities: Vec<StoredIdentity>,
+}
+
+/// The preferences a user edits on their account page, and an admin on the user's page. `None` is
+/// the default: it clears the stored value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserPreferences<'a> {
+    /// An IANA time zone name; the store doesn't know which names exist.
+    pub timezone: Option<&'a str>,
+    /// The stored name of a date format; the store doesn't know which names exist.
+    pub date_format: Option<&'a str>,
+    /// The stored name of a time format; the store doesn't know which names exist.
+    pub time_format: Option<&'a str>,
 }
 
 /// What [`Store::users_import`] imports: the owner of `doozers.toml`.
@@ -210,7 +228,7 @@ pub struct ImportedUser {
 }
 
 const USER_COLUMNS: &str = "id, username, display_name, role, state, timezone, default_identity, \
-                            created_at, updated_at, last_sign_in_at";
+                            created_at, updated_at, last_sign_in_at, date_format, time_format";
 
 fn user_from_row(row: &Row<'_>) -> Result<StoredUser> {
     Ok(StoredUser {
@@ -224,8 +242,20 @@ fn user_from_row(row: &Row<'_>) -> Result<StoredUser> {
         created_at: get_time(row, 7)?,
         updated_at: get_time(row, 8)?,
         last_sign_in_at: get_opt_time(row, 9)?,
+        date_format: row.get(10)?,
+        time_format: row.get(11)?,
         identities: Vec::new(),
     })
+}
+
+/// The time zone, date format, and time format of `preferences`, owned to move into a write.
+fn owned_preferences(preferences: UserPreferences<'_>) -> [Option<String>; 3] {
+    [
+        preferences.timezone,
+        preferences.date_format,
+        preferences.time_format,
+    ]
+    .map(|value| value.map(str::to_owned))
 }
 
 fn identities_of(conn: &Connection, user: &str) -> Result<Vec<StoredIdentity>> {
@@ -513,9 +543,9 @@ impl Store {
         .await
     }
 
-    /// Sets the display name and time zone of user `id`, which a user edits on their own account
-    /// page, and returns the user. `timezone` is an IANA name, or `None` to clear it; the store
-    /// doesn't know which names exist.
+    /// Sets the display name and preferences of user `id`, which a user edits on their own account
+    /// page, and returns the user. A `None` preference clears it; the store doesn't know which
+    /// time zone, date format, or time format names exist.
     ///
     /// # Errors
     ///
@@ -524,24 +554,29 @@ impl Store {
         &self,
         id: &UserId,
         display_name: &str,
-        timezone: Option<&str>,
+        preferences: UserPreferences<'_>,
         now: Timestamp,
     ) -> Result<StoredUser> {
         if display_name.is_empty() {
             return Err(Error::invalid("a display name can't be empty"));
         }
-        let (id, display_name, timezone) = (
-            id.clone(),
-            display_name.to_owned(),
-            timezone.map(str::to_owned),
-        );
+        let (id, display_name) = (id.clone(), display_name.to_owned());
+        let [timezone, date_format, time_format] = owned_preferences(preferences);
         self.write(move |conn| {
             let changed = conn
                 .prepare_cached(
-                    "UPDATE users SET display_name = ?2, timezone = ?3, updated_at = ?4
+                    "UPDATE users SET display_name = ?2, timezone = ?3, date_format = ?4,
+                                      time_format = ?5, updated_at = ?6
                      WHERE id = ?1",
                 )?
-                .execute(params![id.as_str(), display_name, timezone, to_millis(now)])?;
+                .execute(params![
+                    id.as_str(),
+                    display_name,
+                    timezone,
+                    date_format,
+                    time_format,
+                    to_millis(now)
+                ])?;
             if changed == 0 {
                 return Err(Error::NoSuchUser);
             }
@@ -550,10 +585,10 @@ impl Store {
         .await
     }
 
-    /// Sets the username, display name, and time zone of user `id` in one change, which an admin
+    /// Sets the username, display name, and preferences of user `id` in one change, which an admin
     /// edits on the user's page, and returns the user. Nothing changes if any of them is refused.
-    /// `timezone` is an IANA name, or `None` to clear it; the store doesn't know which names exist,
-    /// or what a username may look like.
+    /// A `None` preference clears it; the store doesn't know which time zone, date format, or time
+    /// format names exist, or what a username may look like.
     ///
     /// # Errors
     ///
@@ -565,7 +600,7 @@ impl Store {
         id: &UserId,
         username: &str,
         display_name: &str,
-        timezone: Option<&str>,
+        preferences: UserPreferences<'_>,
         now: Timestamp,
     ) -> Result<StoredUser> {
         if username.is_empty() {
@@ -574,12 +609,9 @@ impl Store {
         if display_name.is_empty() {
             return Err(Error::invalid("a display name can't be empty"));
         }
-        let (id, username, display_name, timezone) = (
-            id.clone(),
-            username.to_owned(),
-            display_name.to_owned(),
-            timezone.map(str::to_owned),
-        );
+        let (id, username, display_name) =
+            (id.clone(), username.to_owned(), display_name.to_owned());
+        let [timezone, date_format, time_format] = owned_preferences(preferences);
         self.write(move |conn| {
             let taken: bool = conn
                 .prepare_cached(
@@ -592,7 +624,7 @@ impl Store {
             let changed = conn
                 .prepare_cached(
                     "UPDATE users SET username = ?2, display_name = ?3, timezone = ?4,
-                                      updated_at = ?5
+                                      date_format = ?5, time_format = ?6, updated_at = ?7
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -600,6 +632,8 @@ impl Store {
                     username,
                     display_name,
                     timezone,
+                    date_format,
+                    time_format,
                     to_millis(now)
                 ])?;
             if changed == 0 {
@@ -1004,10 +1038,21 @@ mod tests {
             .await
             .unwrap();
         let changed = store
-            .user_profile_set(&id("u1"), "Ann Example", Some("Europe/London"), at(5))
+            .user_profile_set(
+                &id("u1"),
+                "Ann Example",
+                UserPreferences {
+                    timezone: Some("Europe/London"),
+                    date_format: Some("yyyy-mm-dd"),
+                    time_format: Some("HH:mm"),
+                },
+                at(5),
+            )
             .await
             .unwrap();
         assert_eq!(changed.display_name, "Ann Example");
+        assert_eq!(changed.date_format.as_deref(), Some("yyyy-mm-dd"));
+        assert_eq!(changed.time_format.as_deref(), Some("HH:mm"));
         assert_eq!(changed.timezone.as_deref(), Some("Europe/London"));
         assert_eq!(
             (changed.username.as_str(), changed.role),
@@ -1018,20 +1063,25 @@ mod tests {
         let bob = store.user(&id("u2")).await.unwrap().unwrap();
         assert_ne!(bob.display_name, "Ann Example");
         let cleared = store
-            .user_profile_set(&id("u1"), "Ann", None, at(6))
+            .user_profile_set(&id("u1"), "Ann", UserPreferences::default(), at(6))
             .await
             .unwrap();
-        assert_eq!(cleared.timezone, None);
-        let empty = store.user_profile_set(&id("u1"), "", None, at(7)).await;
+        assert_eq!(
+            (cleared.timezone, cleared.date_format, cleared.time_format),
+            (None, None, None)
+        );
+        let empty = store
+            .user_profile_set(&id("u1"), "", UserPreferences::default(), at(7))
+            .await;
         assert!(matches!(empty, Err(Error::InvalidRequest(_))), "{empty:?}");
         let missing = store
-            .user_profile_set(&id("nobody"), "N", None, at(7))
+            .user_profile_set(&id("nobody"), "N", UserPreferences::default(), at(7))
             .await;
         assert!(matches!(missing, Err(Error::NoSuchUser)), "{missing:?}");
     }
 
     #[tokio::test]
-    async fn an_admin_edit_sets_the_username_name_and_time_zone_together_or_not_at_all() {
+    async fn an_admin_edit_sets_the_username_name_and_preferences_together_or_not_at_all() {
         let (_dir, store) = store().await;
         for (user_id, name) in [("u1", "ann"), ("u2", "bob")] {
             store
@@ -1040,7 +1090,17 @@ mod tests {
                 .unwrap();
         }
         let changed = store
-            .user_details_set(&id("u1"), "ann.b", "Ann B", Some("Europe/London"), at(5))
+            .user_details_set(
+                &id("u1"),
+                "ann.b",
+                "Ann B",
+                UserPreferences {
+                    timezone: Some("Europe/London"),
+                    date_format: Some("mm/dd/yyyy"),
+                    time_format: Some("h:mm aa"),
+                },
+                at(5),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1048,27 +1108,57 @@ mod tests {
                 changed.username.as_str(),
                 changed.display_name.as_str(),
                 changed.timezone.as_deref(),
+                changed.date_format.as_deref(),
+                changed.time_format.as_deref(),
                 changed.updated_at
             ),
-            ("ann.b", "Ann B", Some("Europe/London"), at(5))
+            (
+                "ann.b",
+                "Ann B",
+                Some("Europe/London"),
+                Some("mm/dd/yyyy"),
+                Some("h:mm aa"),
+                at(5)
+            )
         );
         // The old username is free, and the user's own can change its case.
         let recased = store
-            .user_details_set(&id("u1"), "ANN.B", "Ann B", None, at(6))
+            .user_details_set(
+                &id("u1"),
+                "ANN.B",
+                "Ann B",
+                UserPreferences::default(),
+                at(6),
+            )
             .await
             .unwrap();
         assert_eq!(
-            (recased.username.as_str(), recased.timezone),
-            ("ANN.B", None)
+            (
+                recased.username.as_str(),
+                recased.timezone,
+                recased.date_format,
+                recased.time_format
+            ),
+            ("ANN.B", None, None, None)
         );
         store
-            .user_details_set(&id("u2"), "ann", "Bob", None, at(7))
+            .user_details_set(&id("u2"), "ann", "Bob", UserPreferences::default(), at(7))
             .await
             .unwrap();
 
         // Another user's username, in any case, is refused and nothing else is written.
         let taken = store
-            .user_details_set(&id("u1"), "ANN", "Changed", Some("Asia/Tokyo"), at(8))
+            .user_details_set(
+                &id("u1"),
+                "ANN",
+                "Changed",
+                UserPreferences {
+                    timezone: Some("Asia/Tokyo"),
+                    date_format: Some("dd/mm/yyyy"),
+                    ..UserPreferences::default()
+                },
+                at(8),
+            )
             .await;
         assert!(matches!(taken, Err(Error::UsernameTaken)), "{taken:?}");
         let ann = store.user(&id("u1")).await.unwrap().unwrap();
@@ -1076,18 +1166,19 @@ mod tests {
             (
                 ann.username.as_str(),
                 ann.display_name.as_str(),
-                ann.timezone
+                ann.timezone,
+                ann.date_format
             ),
-            ("ANN.B", "Ann B", None)
+            ("ANN.B", "Ann B", None, None)
         );
         for (name, display) in [("", "x"), ("x", "")] {
             let empty = store
-                .user_details_set(&id("u1"), name, display, None, at(9))
+                .user_details_set(&id("u1"), name, display, UserPreferences::default(), at(9))
                 .await;
             assert!(matches!(empty, Err(Error::InvalidRequest(_))), "{empty:?}");
         }
         let missing = store
-            .user_details_set(&id("nobody"), "n", "N", None, at(9))
+            .user_details_set(&id("nobody"), "n", "N", UserPreferences::default(), at(9))
             .await;
         assert!(matches!(missing, Err(Error::NoSuchUser)), "{missing:?}");
     }

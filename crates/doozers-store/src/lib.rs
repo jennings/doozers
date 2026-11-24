@@ -89,8 +89,8 @@ pub use user_passkeys::{NewPasskey, PasskeyId, PasskeyKind, StoredPasskey};
 pub use user_passwords::StoredPassword;
 pub use user_sign_in_methods::SignInMethodRef;
 pub use users::{
-    ImportedUser, NewIdentity, NewUser, Role, StoredIdentity, StoredUser, UserState, Verification,
-    canonical_identity,
+    ImportedUser, NewIdentity, NewUser, Role, StoredIdentity, StoredUser, UserPreferences,
+    UserState, Verification, canonical_identity,
 };
 pub use web_sessions::{SignInMethod, WebSession};
 pub use workspaces::{DeleteReason, NewWorkspace, WorkspaceOwner, WorkspaceRecord, WorkspaceState};

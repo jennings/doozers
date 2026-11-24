@@ -1905,7 +1905,7 @@ admin role first, then the CSRF token, then reads the id in the path: an id that
 | `GET /admin/invite-user` | The invite form |
 | `POST /admin/invite-user` | Creates the user and an invite link and shows it (200); the form again with why (400, 409) |
 | `GET /admin/users/<id>` | The user's page, with `?notice=` after a change |
-| `POST /admin/users/<id>/details` | Sets the username, display name, and time zone together, 303; the page again with why (400, 409) |
+| `POST /admin/users/<id>/details` | Sets the username, display name, time zone, and date and time formats together, 303; the page again with why (400, 409) |
 | `POST /admin/users/<id>/role` | Sets the role, 303 (to `/` for an admin who demoted themselves); 409 for the last active admin |
 | `POST /admin/users/<id>/proxy-identity` | Sets or, empty, clears the proxy identity, 303; the page again with why (400, 409) |
 | `POST /admin/users/<id>/disable` | Disables the user and deletes their logins, 303; 409 for the admin's own account and for the last active admin |
@@ -2006,7 +2006,7 @@ JavaScript. `AccountPages` holds the `WebApp` and the `Users`, and converts to t
 | Route                | Does                                                                       |
 | -------------------- | -------------------------------------------------------------------------- |
 | `GET /account`       | The profile form and a summary of the user's channel identities           |
-| `POST /account/profile` | Sets the display name and time zone, then 303                           |
+| `POST /account/profile` | Sets the display name, time zone, and date and time formats, then 303   |
 | `GET /account/sign-in/remove?method=` | Asks before removing a sign-in method; 404 for one the user doesn't have |
 | `POST /account/sign-in/remove` | Removes the method (CSRF-checked, and allowed like adding one), 303; 409 for the only one that can sign the user in |
 | `GET /account/sign-in/passkey/<id>/rename` | The name form for one of the user's passkeys; 404 for another user's |
@@ -2031,6 +2031,15 @@ JavaScript. `AccountPages` holds the `WebApp` and the `Users`, and converts to t
   Without the script, or when the zone isn't on the list, the button stays hidden and the form works
   as before. The datalist's `<option>` lines are built and escaped once
   (`config::timezone_options_html`) and rendered with `|safe`, not looped over on each request.
+- **The date and time formats.** `users.date_format` and `users.time_format` are nullable text.
+  `time_format.rs` models them as the enums `DateFormat` (`yyyy-mm-dd`, `d mmm yy`, `mm/dd/yyyy`,
+  `dd/mm/yyyy`) and `TimeFormat` (`HH:mm`, `h:mm aa`), whose `as_str` is the stored name. `User`
+  carries the resolved values, so a NULL and a name this version doesn't know are both the default
+  (`d mmm yy`, `h:mm aa`) and later code reads `user.date_format` without checking. `set_profile`
+  and `set_details` take a `UserPreferences` (time zone and both formats) and refuse a name that
+  isn't one of the enums' with why. The two fields are `<select>`s built by `format_choices.rs`, the
+  same on the Account page and a user's page. Each option's text is an example, and the default
+  option's value is empty, so choosing it stores NULL and the user keeps following the default.
 - **The display name in the sidebar.** `WebUser::display_name` is read from the snapshot with the
   rest of the user when the request arrives (`login::authenticate`), so a change shows from the next
   request and a proxy login has it too. The footer shows it, and its badge is its first letter.
@@ -2315,9 +2324,10 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   needed; the last use is recorded by the first request and not again within 10 minutes.
 - Account page (`tests/account.rs`, through the real login middleware with a session cookie, over
   stored users): the page needs a login and shows only the user's own profile and identities; the
-  sidebar links it and the footer shows the display name; saving changes the name and time zone the
-  next request shows and leaves other users alone; an invalid name or time zone is refused with why
-  and what was typed; a post needs the CSRF token; what a user wrote is escaped.
+  sidebar links it and the footer shows the display name; saving changes the name, time zone, and
+  date and time formats the next request shows and leaves other users alone; an invalid name, time
+  zone, or format is refused with why and what was typed; a post needs the CSRF token; what a user
+  wrote is escaped.
 - Identities page (`tests/identities.rs`, over stored users, a `Links` with a fixed set of
   namespaces, and the real login middleware's test user): the page needs a login, lists only the
   user's own identities (and offers no remove for the web sign-in), marks Account current in the

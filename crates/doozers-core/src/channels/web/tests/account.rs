@@ -5,6 +5,7 @@
 use super::admin::{session_of, stored_users};
 use super::ssh_keys::url_encode;
 use super::*;
+use crate::time_format::{DateFormat, TimeFormat};
 use crate::users::Users;
 
 pub(super) struct Page {
@@ -273,6 +274,142 @@ async fn saving_the_profile_changes_the_name_and_time_zone_the_next_request_show
         .unwrap()
         .unwrap();
     assert_eq!(root.display_name, "ROOT");
+}
+
+#[tokio::test]
+async fn the_profile_form_offers_each_date_and_time_format_as_an_example() {
+    let p = Page::new().await;
+    let mia = p.login("mia").await;
+    let html = p.get(&mia, "/account").await.body;
+    // The defaults are selected for a user who chose nothing, and their values are empty.
+    for expected in [
+        r#"<select id="date-format" name="date_format">"#,
+        r#"<option value="yyyy-mm-dd">2026-11-24</option>"#,
+        r#"<option value="" selected>24 Nov 26 (default)</option>"#,
+        r#"<option value="mm/dd/yyyy">11/24/2026</option>"#,
+        r#"<option value="dd/mm/yyyy">24/11/2026</option>"#,
+        r#"<select id="time-format" name="time_format">"#,
+        r#"<option value="HH:mm">21:05</option>"#,
+        r#"<option value="" selected>9:05 pm (default)</option>"#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+}
+
+#[tokio::test]
+async fn saving_the_formats_stores_them_and_the_default_stores_nothing() {
+    let p = Page::new().await;
+    let mia = p.login("mia").await;
+    let stored = async || {
+        p.env
+            .store
+            .user(&UserId::new("mia").unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let answer = p
+        .post(
+            &mia,
+            "/account/profile",
+            &[
+                ("display_name", "Mia"),
+                ("timezone", ""),
+                ("date_format", "dd/mm/yyyy"),
+                ("time_format", "HH:mm"),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    let mia_stored = stored().await;
+    assert_eq!(mia_stored.date_format.as_deref(), Some("dd/mm/yyyy"));
+    assert_eq!(mia_stored.time_format.as_deref(), Some("HH:mm"));
+    let user = p
+        .env
+        .channel
+        .users()
+        .get()
+        .user(&UserId::new("mia").unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (user.date_format, user.time_format),
+        (DateFormat::DayFirst, TimeFormat::TwentyFourHour)
+    );
+    let html = p.get(&mia, "/account").await.body;
+    assert!(
+        html.contains(r#"<option value="dd/mm/yyyy" selected>24/11/2026</option>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<option value="HH:mm" selected>21:05</option>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<option value="">24 Nov 26 (default)</option>"#),
+        "{html}"
+    );
+
+    // The default option, and a form that doesn't send the fields, store nothing.
+    let answer = p
+        .post(
+            &mia,
+            "/account/profile",
+            &[
+                ("display_name", "Mia"),
+                ("date_format", ""),
+                ("time_format", "  "),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    let mia_stored = stored().await;
+    assert_eq!(
+        (mia_stored.date_format, mia_stored.time_format),
+        (None, None)
+    );
+}
+
+#[tokio::test]
+async fn a_format_that_is_not_one_of_ours_is_refused_with_why() {
+    let p = Page::new().await;
+    let mia = p.login("mia").await;
+    for (field, value, why) in [
+        ("date_format", "DD.MM.YYYY", "unknown date format"),
+        ("date_format", "HH:mm", "unknown date format"),
+        ("time_format", "h:mm", "unknown time format"),
+        ("time_format", "yyyy-mm-dd", "unknown time format"),
+    ] {
+        let answer = p
+            .post(
+                &mia,
+                "/account/profile",
+                &[("display_name", "Mia"), (field, value)],
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{field} {value}");
+        assert!(answer.body.contains(why), "{}", answer.body);
+        assert!(
+            answer.body.contains("choose one from the list"),
+            "{}",
+            answer.body
+        );
+    }
+    let stored = p
+        .env
+        .store
+        .user(&UserId::new("mia").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            stored.display_name.as_str(),
+            stored.date_format,
+            stored.time_format
+        ),
+        ("MIA", None, None)
+    );
 }
 
 #[tokio::test]
