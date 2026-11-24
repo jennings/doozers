@@ -6,7 +6,8 @@
 //! don't share rows.
 //!
 //! - A channel is named in `sessions.channel`, `inbox.instance`, `outbox.instance`,
-//!   `workspaces.channel` (the owner of a conversation's workspace), `routes.channel`, and the
+//!   `workspaces.channel` (the owner of a conversation's workspace), `routes.channel`,
+//!   `archived_conversations.channel` (the chats their user archived), and the
 //!   `conversation.channel` field of a runtime job's `spec` JSON (the conversation it was
 //!   scheduled in).
 //! - A provider is named in `usage.provider` and in the `provider` field of each assistant
@@ -69,6 +70,8 @@ pub struct RenamedRows {
     pub messages: u64,
     /// Runtime jobs whose `spec` named the channel instance of their conversation.
     pub jobs: u64,
+    /// `archived_conversations` rows of conversations on the channel instance.
+    pub archived_conversations: u64,
     /// `routes` rows whose channel was the instance. Never counted in the conflict check: a route
     /// that already names the new name is a name, not data to merge.
     pub routes: u64,
@@ -85,6 +88,7 @@ impl RenamedRows {
             + self.known_hosts
             + self.messages
             + self.jobs
+            + self.archived_conversations
             + self.routes
     }
 }
@@ -153,7 +157,8 @@ const ENVIRONMENT_COLUMNS: [NameColumn; 2] = [
 ];
 
 /// The columns that count as data for `kind`: where a rename of it looks for rows to refuse a
-/// merge, and what [`Store::instance_rows`] lists. Routes, messages, and jobs aren't among them.
+/// merge, and what [`Store::instance_rows`] lists. Routes, messages, jobs, and archived chats
+/// aren't among them (an archived chat has sessions, which are).
 fn name_columns(kind: Kind) -> &'static [NameColumn] {
     match kind {
         Kind::Channel => &CHANNEL_COLUMNS,
@@ -169,7 +174,8 @@ fn count(conn: &Connection, sql: &str, name: &str) -> Result<u64> {
 }
 
 /// The number of rows that use `name` as an instance of `kind`, by table. Provider messages are
-/// counted by their `meta`, and a channel's runtime jobs by their `spec`.
+/// counted by their `meta`, a channel's runtime jobs by their `spec`, and its archived chats by
+/// their own table.
 fn rows_using(conn: &Connection, kind: Kind, name: &str) -> Result<RenamedRows> {
     let mut counts = InstanceRows::default();
     for NameColumn {
@@ -197,6 +203,11 @@ fn rows_using(conn: &Connection, kind: Kind, name: &str) -> Result<RenamedRows> 
             rows.jobs = count(
                 conn,
                 "SELECT count(*) FROM jobs WHERE spec ->> '$.conversation.channel' = ?1",
+                name,
+            )?;
+            rows.archived_conversations = count(
+                conn,
+                "SELECT count(*) FROM archived_conversations WHERE channel = ?1",
                 name,
             )?;
         }
@@ -288,7 +299,7 @@ impl Store {
             if existing.total() > 0 {
                 return Err(Error::conflict(format!(
                     "{new:?} already has data in the database ({} sessions, {} inbox rows, {} \
-                     outbox rows, {} workspaces, {} usage rows, {} known SSH hosts, {} messages, {} jobs); \
+                     outbox rows, {} workspaces, {} usage rows, {} known SSH hosts, {} messages, {} jobs, {} archived chats); \
                      renaming doesn't merge instances",
                     existing.sessions,
                     existing.inbox,
@@ -298,6 +309,7 @@ impl Store {
                     existing.known_hosts,
                     existing.messages,
                     existing.jobs,
+                    existing.archived_conversations,
                 )));
             }
             let update = |table: &str, column: &str| -> Result<u64> {
@@ -325,6 +337,7 @@ impl Store {
                          WHERE spec ->> '$.conversation.channel' = ?1",
                         params![old, new],
                     )? as u64;
+                    moved.archived_conversations = update("archived_conversations", "channel")?;
                 }
                 Kind::Provider => {
                     // `messages` has no trigger on `meta`, so the search index is untouched.
@@ -595,6 +608,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renaming_a_channel_keeps_its_archived_chats_archived() {
+        let (_dir, store) = store().await;
+        let owner = UserId::new("owner").unwrap();
+        let (a, b, c) = (
+            ConversationId::new("a").unwrap(),
+            ConversationId::new("b").unwrap(),
+            ConversationId::new("c").unwrap(),
+        );
+        for (channel, conversation) in [("libera", "a"), ("libera", "b"), ("oftc", "c")] {
+            session(&store, channel, conversation).await;
+        }
+        for (channel, conversation) in [("libera", &a), ("oftc", &c)] {
+            assert!(
+                store
+                    .archive_conversation(channel, conversation, &owner, at(3))
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let moved = store
+            .rename_instance(Kind::Channel, "libera", "libera-chat", |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            moved,
+            RenamedRows {
+                sessions: 2,
+                archived_conversations: 1,
+                ..Default::default()
+            }
+        );
+        let archived = |channel: &'static str, conversation: &ConversationId| {
+            let (store, conversation) = (store.clone(), conversation.clone());
+            async move {
+                store
+                    .conversation_archived_at(channel, &conversation)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(archived("libera-chat", &a).await, Some(at(3)));
+        assert_eq!(archived("libera", &a).await, None);
+        // Only the archived chat is archived, and the other instance's keeps its own.
+        assert_eq!(archived("libera-chat", &b).await, None);
+        assert_eq!(archived("oftc", &c).await, Some(at(3)));
+        let listed = store
+            .channel_conversations("libera-chat", &owner, true, 10)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].conversation, a);
+    }
+
+    #[tokio::test]
     async fn rename_moves_every_provider_row_and_leaves_other_instances_alone() {
         let (_dir, store) = store().await;
         // The messages live in a session of a channel, which isn't renamed.
@@ -801,6 +869,7 @@ mod tests {
             (Kind::Channel, "inbox"),
             (Kind::Channel, "outbox"),
             (Kind::Channel, "job"),
+            (Kind::Channel, "archived"),
             (Kind::Provider, "usage"),
             (Kind::Provider, "messages"),
         ] {
@@ -976,6 +1045,20 @@ mod tests {
             "outbox" => outbox(&store, "oftc").await,
             "job" => {
                 job(&store, Some("oftc")).await;
+            }
+            "archived" => {
+                // The row of a chat whose sessions are gone, so only this table holds the name.
+                store
+                    .write(|conn| {
+                        conn.execute(
+                            "INSERT INTO archived_conversations (channel, conversation, archived_at)
+                             VALUES ('oftc', 'c3', 0)",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
             }
             "usage" => usage(&store, "oftc").await,
             _ => messages(&store, s, "oftc").await,

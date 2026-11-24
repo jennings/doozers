@@ -496,8 +496,9 @@ transaction, runs `hook` inside it after the updates and before the commit, and 
 of rows moved. Rows of another kind with the same name don't move. For a toolset it updates nothing
 and only runs the hook. It refuses with `Conflict` if any row of that kind already uses `new`, so
 two instances' data are never merged (a runtime job whose conversation is on `new` counts, as
-`RenamedRows::jobs`); routes that already name `new` don't count as data and are kept
-(`RenamedRows::routes` counts the routes moved). A failing hook rolls everything back and comes back
+`RenamedRows::jobs`, and so does an archived chat, as `RenamedRows::archived_conversations`);
+routes that already name `new` don't count as data and are kept (`RenamedRows::routes` counts the
+routes moved). A failing hook rolls everything back and comes back
 as `Error::Hook`; the caller does its filesystem work in the hook, so that work and the rows succeed
 or fail together. The caller still has to undo that work if the commit itself fails. `messages.meta`
 is updated without a trigger on the column, so the search index is untouched.
