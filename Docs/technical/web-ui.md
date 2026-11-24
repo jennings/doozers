@@ -221,7 +221,8 @@ button and Cancel.
   narrow screens), the list pane scrolls inside itself, and so do the messages. The header, the
   banners, and the compose form keep their height, so the compose form stays at the foot of the
   window. On a window too short for all of them, the messages keep a minimum height (`6rem`) and the
-  chat pane scrolls as a whole, so the compose form is still reachable.
+  chat pane scrolls as a whole, so the compose form is still reachable. `chat-scroll.js` scrolls the
+  messages to the newest one when a chat opens, and keeps them at the end while the reader is there.
 - With no chat open, the chat pane shows a muted "Pick a chat or start one" message ("Pick a chat"
   beside the archived list).
 - On narrow screens only one pane shows. `/` shows the list, and a chat shows the chat with an "All

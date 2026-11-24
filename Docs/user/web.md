@@ -255,7 +255,8 @@ you open shows beside the list. On a narrow screen it replaces the list, and **A
 back.
 
 The chat list and the messages scroll on their own, and the message box stays at the bottom of the
-window.
+window. A chat opens at its newest message. New messages keep the view at the bottom while you're
+there, and don't move it while you read older ones. Sending a message takes you back to the bottom.
 
 Messages in a chat you open with **New chat** go to the agent your [routes](#routes) pick. To talk
 to a particular agent instead, pick it under **Chat with** and press **Start**. That chat always

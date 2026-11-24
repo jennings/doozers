@@ -660,6 +660,13 @@ async fn a_chat_page_shows_the_transcript_and_follows_its_events() {
         "the page loads the script that makes Enter send: {html}"
     );
     assert!(
+        html.contains(&format!(
+            r#"<script src="{}" defer></script>"#,
+            crate::http::assets::chat_scroll_script_path()
+        )),
+        "the page loads the script that opens the chat at its newest message: {html}"
+    );
+    assert!(
         html.contains(
             r#"<p id="compose-hint" class="help compose-hint">Enter to send, Shift+Enter for a new line</p>"#
         ),
