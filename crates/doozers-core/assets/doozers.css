@@ -463,6 +463,12 @@ main:focus-visible {
     font-weight: 600;
   }
 
+  /* A page with an <h1> names itself, so the top bar's title would say it twice. A chat's
+     <h1> is in its list, which is hidden while a chat is open, so the top bar still names it. */
+  .app:has(main h1:not(.chats.has-chat h1)) .topbar-title {
+    display: none;
+  }
+
   .page {
     padding: 20px 16px;
   }

@@ -355,6 +355,9 @@ document it here.
 - `app.html` lays out `.app`: the `.sidebar` (with `.brand` and its `.brand-mark`), the `.topbar` of
   narrow screens with its `.icon-button`, and the `.nav-dialog`. `nav.html` holds the `.nav`
   (`.nav-label` and `.nav-list` per group) and the `.account` footer with its `.avatar`.
+- The `.topbar` shows the section's name (`.topbar-title`) only on a page that has no `<h1>` in
+  `main`, so a narrow screen names the page once. An open chat counts as having none: its `<h1>` is
+  in the list, which is hidden.
 - `<main class="page">` is the content column. In it, `.page-head` is the title row, `.actions` a
   row of buttons, `.back` the back link, `.lede` the intro paragraph, and `.section` a titled
   section (a column with a 12 px gap).
