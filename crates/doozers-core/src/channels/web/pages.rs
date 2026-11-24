@@ -178,7 +178,7 @@ impl WebApp {
 
     fn routes(&self) -> Router {
         Router::new()
-            .route("/chats/new", get(new_chat))
+            .route("/chats/new", get(new_chat_moved).post(new_chat))
             .route("/chats/archived", get(archived_chats))
             .route("/chats/{chat}", get(chat_page))
             .route("/chats/{chat}/messages", post(post_message))
@@ -406,6 +406,8 @@ struct ChatList {
     agents: Vec<AgentChoice>,
     /// Whether these are the archived chats.
     archived: bool,
+    /// The page's CSRF token, for the forms that start a chat.
+    csrf: String,
     /// Whether the list is an out-of-band update of an open page ([`ChatListUpdate`]).
     oob: bool,
 }
@@ -433,6 +435,7 @@ impl ChatList {
             chats,
             agents: agent_choices(&config),
             archived,
+            csrf: user.csrf.clone(),
             oob: false,
         })
     }
@@ -485,21 +488,34 @@ async fn chat_list_page(app: &WebApp, user: &WebUser, archived: bool) -> Respons
     }
 }
 
+/// `GET /chats/new`: what the old New chat link and old bookmarks reach. A GET starts nothing (a
+/// prefetch, a link preview, or a reopened tab would), so it goes to the chat list, which has the
+/// buttons that start a chat.
+async fn new_chat_moved(_: WebUser) -> Response {
+    Redirect::to("/").into_response()
+}
+
 #[derive(Debug, Deserialize)]
-struct NewChatQuery {
+struct NewChatForm {
+    #[serde(default)]
+    csrf: Option<String>,
     #[serde(default)]
     agent: Option<String>,
 }
 
-/// `GET /chats/new`: a fresh chat id, routed by the stored routes; with `?agent=<id>`, a chat with
-/// that agent ([`new_agent_chat_id`]), which must be one the user may start a chat with. Nothing
-/// is stored until the first message.
+/// `POST /chats/new` (CSRF-checked): a fresh chat id, routed by the stored routes, then 303 to its
+/// page; with `agent=<id>`, a chat with that agent ([`new_agent_chat_id`]), which must be one the
+/// user may start a chat with. Nothing is stored until the first message.
 async fn new_chat(
     State(app): State<WebApp>,
-    _: WebUser,
-    Query(query): Query<NewChatQuery>,
+    user: WebUser,
+    headers: HeaderMap,
+    Form(form): Form<NewChatForm>,
 ) -> Response {
-    let Some(agent) = query.agent.filter(|a| !a.is_empty()) else {
+    if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
+        return rejected.into_response();
+    }
+    let Some(agent) = form.agent.filter(|a| !a.is_empty()) else {
         return Redirect::to(&format!("/chats/{}", new_chat_id())).into_response();
     };
     let config = app.inner.agents.get();

@@ -188,7 +188,11 @@ async fn the_list_shows_every_agent_with_its_models_and_links() {
         r#"<a href="/admin/agents/jeeves">Jeeves (jeeves)</a>"#,
         r#"<a href="/admin/agents/bunter">bunter</a>"#,
         "<code>fake/test-model</code>",
-        r#"<a class="button button-small" href="/chats/new?agent=jeeves" aria-label="Chat with Jeeves (jeeves)">Chat</a>"#,
+        concat!(
+            r#"<form method="post" action="/chats/new"><input type="hidden" name="csrf" value="csrf-token-for-tests">"#,
+            r#"<input type="hidden" name="agent" value="jeeves">"#,
+            r#"<button type="submit" class="button-small" aria-label="Chat with Jeeves (jeeves)">Chat</button></form>"#
+        ),
         r#"<a href="/admin/agents" aria-current="page">Agents</a>"#,
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
@@ -251,7 +255,10 @@ async fn an_agents_page_shows_its_files_escaped_and_refuses_links() {
         "<code>link.md</code>",
         "<code>linked-dir</code>",
         "a symbolic link: not followed",
-        r#"<a class="button button-primary" href="/chats/new?agent=jeeves">Chat</a>"#,
+        concat!(
+            r#"<form method="post" action="/chats/new"><input type="hidden" name="csrf" value="csrf-token-for-tests">"#,
+            r#"<input type="hidden" name="agent" value="jeeves"><button type="submit" class="button-primary">Chat</button></form>"#
+        ),
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
@@ -402,7 +409,7 @@ async fn creating_an_agent_writes_files_that_load_and_makes_it_usable_at_once() 
         chats.contains(r#"<option value="butler">The Butler (butler)</option>"#),
         "{chats}"
     );
-    let response = env.get("/chats/new?agent=butler").await;
+    let response = env.start_chat(Some("butler")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
 }
 

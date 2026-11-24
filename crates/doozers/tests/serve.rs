@@ -1643,7 +1643,12 @@ fn an_agent_created_on_the_web_answers_in_a_web_chat_without_a_restart() {
         "Be brief."
     );
 
-    let chat = http_request(proxy(), "/chats/new?agent=butler", OWNER);
+    let chat = http_post(
+        proxy(),
+        "/chats/new",
+        OWNER,
+        &format!("csrf={csrf}&agent=butler"),
+    );
     assert!(chat.starts_with("HTTP/1.1 303 "), "{chat}");
     let chat = location(&chat).to_owned();
     let posted = http_post(

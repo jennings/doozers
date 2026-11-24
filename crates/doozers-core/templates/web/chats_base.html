@@ -12,11 +12,12 @@
 {%- else %}
 <div class="page-head">
 <h1>Chats</h1>
-<a class="button button-primary" href="/chats/new">New chat</a>
+<form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{{ list.csrf }}"><button type="submit" class="button-primary">New chat</button></form>
 </div>
 {%- endif %}
 {%- if !list.archived && !list.agents.is_empty() %}
-<form class="agent-picker" method="get" action="/chats/new">
+<form class="agent-picker" method="post" action="/chats/new">
+<input type="hidden" name="csrf" value="{{ list.csrf }}">
 <div class="field">
 <label for="agent">Chat with</label>
 <select id="agent" name="agent">

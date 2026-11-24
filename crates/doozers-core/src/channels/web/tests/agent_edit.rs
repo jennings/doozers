@@ -347,7 +347,7 @@ async fn an_edit_changes_only_what_the_form_manages_and_applies_to_new_chats_at_
         chats.contains(r#"<option value="jeeves">Jeeves II (jeeves)</option>"#),
         "{chats}"
     );
-    let response = env.get("/chats/new?agent=jeeves").await;
+    let response = env.start_chat(Some("jeeves")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
 }
 
