@@ -14,9 +14,9 @@ use doozers_store::{
 use doozers_types::{
     AgentId, Block, BlockKind, CacheRetention, CallContext, Channel, ChannelEvent, ChannelInfo,
     CompletionEvent, CompletionRequest, ConversationId, ConversationKind, ConversationRef, Error,
-    EventId, InboundMessage, MediaRef, Message, MessageId, ModelInfo, NativeId, OutboundMessage,
-    OutputMode, Provider, Result, Role, Skill, SkillSummary, StopReason, Timestamp, ToolCall,
-    ToolCallEvent, ToolCallHandle, ToolSpec, Toolset, Usage, UserId,
+    EventId, InboundMessage, JobRun, MediaRef, Message, MessageId, ModelInfo, NativeId,
+    OutboundMessage, OutputMode, Provider, Result, Role, Skill, SkillSummary, StopReason,
+    Timestamp, ToolCall, ToolCallEvent, ToolCallHandle, ToolSpec, Toolset, Usage, UserId,
 };
 use futures::stream::{self, BoxStream, StreamExt};
 use serde_json::{Value, json};
@@ -1287,7 +1287,17 @@ fn job_turn(
         steering: Steering::detached(),
         reply: None,
         job: Some(crate::sessions::JobTurn {
-            prompt: history::job_message(text, now(), None, &tz),
+            prompt: history::job_message(
+                text,
+                JobRun {
+                    label: "#1".into(),
+                    config: false,
+                    prompt: text.into(),
+                },
+                now(),
+                None,
+                &tz,
+            ),
             model: model.map(|m| m.parse().unwrap()),
             approvals,
         }),

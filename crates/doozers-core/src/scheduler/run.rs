@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use doozers_store::{Entry, OutboxId, Session, SessionKey, StoredMessage};
-use doozers_types::{Block, Message, MessageMeta, Role, UserId};
+use doozers_types::{Block, JobRun, Message, MessageMeta, Role, UserId};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -379,8 +379,14 @@ impl Run<'_> {
             self.job.creator.as_ref(),
             &self.context.registry.config().core,
         );
+        let run = JobRun {
+            label: self.job.plain_label(),
+            config: self.job.is_config(),
+            prompt: self.prompt.trim().to_owned(),
+        };
         job_message(
             &text,
+            run,
             self.context.clock.now(),
             self.job.creator.as_ref(),
             &tz,

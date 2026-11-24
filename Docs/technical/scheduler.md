@@ -104,7 +104,10 @@ and skipped.
    user message: the time prefix,
    `Scheduled job <label>. Your reply is sent to the user; reply exactly NO_REPLY to send nothing.`,
    for `dm_excerpt = N` the text of the DM's last N messages (`**User:**`/`**You:**`, tool blocks
-   left out), then the prompt.
+   left out), then the prompt. The stored message also has `meta.job` (the job's plain label, `#3`
+   or `check-in`, whether it is a config job, and the job's own prompt), so the
+   [web chat](web-channel.md#history) shows the run instead of a message the user typed. The model's
+   request is unchanged.
    - `isolated`: a fresh job session owned by the user (their core memories are in its prompt),
      ended after the run. Its [environment workspace](environments.md#job-runs), if the run made
      one, is deleted when the run ends, before the session ends; a `dm` run's workspace is the DM's

@@ -285,6 +285,9 @@ messages, tool calls, or approval prompts.
 Each tool the agent runs shows in the chat as a box with its name and the first line of its input.
 Click the box to see the whole input and output, and click its name to fold it again.
 
+When a [scheduled job](#scheduled-jobs) runs in a chat, the chat shows "Scheduled job #1 ran" and
+the job's prompt. The agent's reply follows as usual.
+
 If something goes wrong:
 
 - If sending fails with "too many messages are waiting", try again shortly.
