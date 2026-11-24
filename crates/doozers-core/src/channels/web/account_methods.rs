@@ -13,10 +13,11 @@
 //! method of the user's: an admin sets it, and it works only behind a trusted proxy, so it doesn't
 //! make the last method removable.
 //!
-//! Renaming a passkey needs no signing in again: it changes nothing about how anyone signs in.
+//! Renaming a passkey has its own page, `/account/sign-in/passkey/<id>/rename`, so the table row
+//! stays narrow. It needs no signing in again: it changes nothing about how anyone signs in.
 
 use askama::Template;
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use doozers_store::{Error, PasskeyId, SignInMethodRef};
@@ -319,35 +320,116 @@ pub(super) async fn remove(
     }
 }
 
+#[derive(Template)]
+#[template(path = "web/passkey_rename.html")]
+struct RenamePage<'a> {
+    shell: Shell,
+    csrf: &'a str,
+    id: i64,
+    passkey: &'a str,
+    name: &'a str,
+    error: Option<&'a str>,
+}
+
+/// The rename page for the passkey `id`, currently called `passkey`, with `name` in the field:
+/// 200, or 400 with `error` above the form.
+fn render_rename(
+    user: &WebUser,
+    id: PasskeyId,
+    passkey: &str,
+    name: &str,
+    error: Option<&str>,
+) -> Response {
+    let mut response = http::render(&RenamePage {
+        shell: Shell::new(user, Nav::Account),
+        csrf: &user.csrf,
+        id: id.get(),
+        passkey,
+        name,
+        error,
+    });
+    if error.is_some() && response.status().is_success() {
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+    }
+    response
+}
+
+/// The name of the user's passkey `id`, or `None` if they have no such passkey: another user's
+/// passkey id is no passkey at all.
+async fn passkey_name(
+    app: &WebApp,
+    user: &WebUser,
+    id: PasskeyId,
+) -> Result<Option<String>, Error> {
+    Ok(app
+        .inner
+        .store
+        .user_passkeys(&user.user)
+        .await?
+        .into_iter()
+        .find(|passkey| passkey.id == id)
+        .map(|passkey| passkey.name))
+}
+
+/// A passkey id as the path says it.
+fn passkey_id(raw: &str) -> Option<PasskeyId> {
+    raw.parse::<i64>().ok().map(PasskeyId::new)
+}
+
+/// `GET /account/sign-in/passkey/<id>/rename`: the name form. A passkey that isn't the user's is
+/// a 404.
+pub(super) async fn rename_page(
+    State(pages): State<AccountPages>,
+    user: WebUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(id) = passkey_id(&id) else {
+        return no_such_method();
+    };
+    match passkey_name(&pages.app, &user, id).await {
+        Ok(Some(name)) => render_rename(&user, id, &name, &name, None),
+        Ok(None) => no_such_method(),
+        Err(err) => internal_error("cannot look up a passkey", &err),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct RenameForm {
     #[serde(default)]
     csrf: Option<String>,
     #[serde(default)]
-    id: String,
-    #[serde(default)]
     name: String,
 }
 
-/// `POST /account/sign-in/passkey/rename` (CSRF-checked): renames one of the user's passkeys, then
-/// 303 to the account page. An empty name is a 400, and a passkey that isn't the user's is a 404.
+/// `POST /account/sign-in/passkey/<id>/rename` (CSRF-checked): renames one of the user's
+/// passkeys, then 303 to the account page. An empty name is the form again with why (400), and a
+/// passkey that isn't the user's is a 404.
 pub(super) async fn rename_passkey(
     State(pages): State<AccountPages>,
     user: WebUser,
     headers: HeaderMap,
+    Path(id): Path<String>,
     Form(form): Form<RenameForm>,
 ) -> Response {
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let Ok(id) = form.id.parse::<i64>().map(PasskeyId::new) else {
+    let Some(id) = passkey_id(&id) else {
         return no_such_method();
     };
     let name = tidy_name(&form.name);
     if name.is_empty() {
-        return pages
-            .render_error(&user, "Type a name for the passkey.")
-            .await;
+        return match passkey_name(&pages.app, &user, id).await {
+            Ok(Some(current)) => render_rename(
+                &user,
+                id,
+                &current,
+                &form.name,
+                Some("Type a name for the passkey."),
+            ),
+            Ok(None) => no_such_method(),
+            Err(err) => internal_error("cannot look up a passkey", &err),
+        };
     }
     match pages
         .app

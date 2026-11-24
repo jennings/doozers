@@ -36,17 +36,6 @@ pub(super) struct AccountPages {
     users: Arc<Users>,
 }
 
-impl AccountPages {
-    /// The page again with `error` above the forms (400), for a form that was refused.
-    pub(super) async fn render_error(&self, user: &WebUser, error: &str) -> Response {
-        let state = PageState {
-            error: Some(error.to_owned()),
-            ..PageState::default()
-        };
-        render(&self.app, user, StatusCode::BAD_REQUEST, state).await
-    }
-}
-
 impl FromRef<AccountPages> for WebApp {
     fn from_ref(pages: &AccountPages) -> Self {
         pages.app.clone()
@@ -71,8 +60,9 @@ impl WebApp {
                     post(super::account_sessions::revoke),
                 )
                 .route(
-                    "/account/sign-in/passkey/rename",
-                    post(super::account_methods::rename_passkey),
+                    "/account/sign-in/passkey/{id}/rename",
+                    get(super::account_methods::rename_page)
+                        .post(super::account_methods::rename_passkey),
                 )
                 .with_state(AccountPages {
                     app: self.clone(),

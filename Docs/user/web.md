@@ -796,7 +796,7 @@ The page also shows your username, which you log in with, and your role. You can
 
 - **Set a password** or **Change your password** opens the page that sets it.
 - **Add a passkey** opens the page with the two buttons. Each passkey shows when you added it and
-  last used it, and **Rename** changes its name.
+  last used it. **Rename** opens a page to change its name, without signing in again.
 - **Connect** sends you to the provider to log in, and **Connect another account** replaces the
   account you connected.
 - **Remove** and **Disconnect** ask first, then remove that way to sign in.

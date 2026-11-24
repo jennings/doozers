@@ -1944,7 +1944,8 @@ JavaScript. `AccountPages` holds the `WebApp` and the `Users`, and converts to t
 | `POST /account/profile` | Sets the display name and time zone, then 303                           |
 | `GET /account/sign-in/remove?method=` | Asks before removing a sign-in method; 404 for one the user doesn't have |
 | `POST /account/sign-in/remove` | Removes the method (CSRF-checked, and allowed like adding one), 303; 409 for the only one that can sign the user in |
-| `POST /account/sign-in/passkey/rename` | Renames one of the user's passkeys (CSRF-checked), 303; 404 for another user's |
+| `GET /account/sign-in/passkey/<id>/rename` | The name form for one of the user's passkeys; 404 for another user's |
+| `POST /account/sign-in/passkey/<id>/rename` | Renames the passkey (CSRF-checked), 303; an empty name is the form again with why (400); 404 for another user's |
 | `POST /account/sessions/<id>/revoke` | Ends one of the user's logins (CSRF-checked), 303; 404 for another user's id |
 
 - **Profile.** The form has the username and role as read-only facts, and the display name and time
@@ -1957,11 +1958,11 @@ JavaScript. `AccountPages` holds the `WebApp` and the `Users`, and converts to t
   rest of the user when the request arrives (`login::authenticate`), so a change shows from the next
   request and a proxy login has it too. The footer shows it, and its badge is its first letter.
 - **Sign-in methods.** In `account_methods.rs`. The page lists what the user has: the password (when
-  it was set), each passkey (name, kind, added, last used, a rename form, and **Remove**), and each
-  enabled identity provider with whether and when the user connected an account, plus the
-  connections to providers an admin turned off. Adding and changing reuse the existing pages rather
-  than repeat their ceremonies: **Set a password** and **Change your password** open
-  `/setup/password`, **Add a passkey** opens `/setup/passkey`, and **Connect** opens
+  it was set), each passkey (name, kind, added, last used, a **Rename** link to its own page, and
+  **Remove**), and each enabled identity provider with whether and when the user connected an
+  account, plus the connections to providers an admin turned off. Adding and changing reuse the
+  existing pages rather than repeat their ceremonies: **Set a password** and **Change your
+  password** open `/setup/password`, **Add a passkey** opens `/setup/passkey`, and **Connect** opens
   `/setup/oidc/<id>?csrf=`. Those pages lead back to the account page, not the setup page, unless
   the login came from a link (`WebApp::setup_back`). Every login sees every control, a proxy login
   included. A control that needs the permission leads to the page where the user signs in again
@@ -2212,8 +2213,8 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   with a password is sent to sign in again and nothing changes, until it does, and again after 10
   minutes), the CSRF token, and a login; another user's passkey id, an id nobody has, and a
   malformed method are 404s; where passkeys can't be used the password stays as the last way in; a
-  connection to a provider that is off doesn't count; a passkey is renamed without signing in again
-  and nobody else's is.
+  connection to a provider that is off doesn't count; a passkey is renamed on its own page without
+  signing in again and nobody else's is.
 - Logins (also `tests/account.rs`): ending a login ends the chat streams it opened, whether it was
   revoked from another browser or logged out; a proxy login marks no login as its own and ends a
   cookie login without touching any cookie; the page lists only the user's own sessions with how
