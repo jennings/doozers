@@ -33,6 +33,7 @@ mod models;
 pub mod output;
 pub mod prompt;
 mod run;
+pub mod user_section;
 
 #[cfg(test)]
 mod tests;

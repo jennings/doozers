@@ -161,14 +161,17 @@ The request sets both:
 
 - automatic caching: a top-level `cache_control`, so the API puts a breakpoint on the last cacheable
   block and moves it forward as the conversation grows;
-- an explicit breakpoint on the last `system` block, so the tools and system prompt stay cached even
-  when the conversation's breakpoint misses (more than 20 blocks since the last write).
+- an explicit breakpoint on each of the last two `system` blocks (the only one, when there is one),
+  so the tools and system prompt stay cached even when the conversation's breakpoint misses (more
+  than 20 blocks since the last write). The agent loop sends its cached text and then a block that
+  changes with the user's settings ([About the user](agent-loop.md#about-the-user)); the breakpoint
+  on the first keeps its cache entry when only the second changes.
 
 Both use the same TTL: 1 hour for `CacheRetention::Long` (human-paced sessions; `"ttl": "1h"`) and
 the API's 5-minute default for `Short` (job runs). The 1-hour TTL needs no beta header. Using one
 TTL avoids the API's rule that longer TTLs must come before shorter ones, and its 400 error when the
-automatic breakpoint lands on a block that has an explicit `cache_control` with a different TTL. Two
-of the four breakpoint slots are used.
+automatic breakpoint lands on a block that has an explicit `cache_control` with a different TTL. Up
+to three of the four breakpoint slots are used.
 
 ### Stream mapping
 

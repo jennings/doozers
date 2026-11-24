@@ -32,6 +32,9 @@
 //!
 //!    The snapshot is taken when the session's first turn starts and again after compaction.
 //!    Memories written meanwhile show in tool results, not in the prompt.
+//!
+//! What the agent knows about the user is not part of this text: [`super::user_section`] builds it
+//! at the start of every turn and sends it as a block after `system`.
 
 use std::io;
 use std::path::{Path, PathBuf};

@@ -116,7 +116,7 @@ async fn text_completion_request_and_events() {
             "stream": true,
             "cache_control": one_hour,
             "system": [
-                {"type": "text", "text": "You are Jeeves."},
+                {"type": "text", "text": "You are Jeeves.", "cache_control": one_hour},
                 {"type": "text", "text": "Memory: likes tea.", "cache_control": one_hour},
             ],
             "messages": [{"role": "user", "content": [

@@ -32,7 +32,8 @@ pub trait Provider: Send + Sync {
 pub struct CompletionRequest {
     /// The model id, without the provider instance prefix.
     pub model: String,
-    /// The system prompt, assembled at session start.
+    /// The system prompt: the cached text assembled at session start, then the per-turn "About the
+    /// user" section as a second block.
     pub system: Vec<Block>,
     /// The conversation history.
     pub messages: Vec<Message>,
