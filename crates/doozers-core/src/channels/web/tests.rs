@@ -557,7 +557,7 @@ async fn the_chat_list_shows_this_instances_chats_newest_first() {
     );
     // The header clamps a long title, and the element's `title` has the whole of it for a mouse.
     assert!(
-        page.contains(r#"<h2 title="second chat">second chat</h2>"#),
+        page.contains(r#"<h2 id="chat-title" title="second chat">second chat</h2>"#),
         "{page}"
     );
     assert!(
@@ -1413,6 +1413,7 @@ async fn a_posted_message_reaches_the_agent_and_the_reply_reaches_the_page() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(sse.next().await.data.contains("msg user"));
+    assert!(sse.next().await.data.contains("chat-list"));
     let reply = sse.next().await;
     assert!(
         reply.data.contains("You said: <em>ping</em>"),
@@ -2769,6 +2770,7 @@ async fn the_agent_loop_streams_a_reply_live_to_the_page() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(sse.next().await.data.contains("<p>ping</p>"));
+    assert!(sse.next().await.data.contains("chat-list"));
 
     // A live message: started, updated as the deltas arrive, then finished.
     let started = tokio::time::timeout(WAIT, sse.next()).await.unwrap();
@@ -2879,6 +2881,7 @@ async fn the_agent_loop_shows_tool_calls_on_the_page() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(sse.next().await.data.contains("<p>ping</p>"));
+    assert!(sse.next().await.data.contains("chat-list"));
 
     let started = tokio::time::timeout(WAIT, sse.next()).await.unwrap().data;
     assert!(started.starts_with(r#"<article id="t-"#), "{started}");
@@ -3054,4 +3057,282 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
         .request(Some(guest), Method::GET, &chat, &[], None)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_chats_first_message_adds_it_to_the_list_and_titles_the_page() {
+    let env = env().await;
+    let older = ConversationId::new("a".repeat(32)).unwrap();
+    store_chat(
+        &env,
+        &older,
+        INSTANCE,
+        vec![stored(Role::User, vec![text("older chat")])],
+    )
+    .await;
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    let path = format!("/chats/{}/messages", chat());
+    assert_eq!(
+        env.htmx_post(&path, "text=%0A+Plan+%3Cthe%3E+trip%0Amore")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let posted = sse.next().await;
+    assert!(posted.data.contains("Plan"), "{}", posted.data);
+    let update = sse.next().await.data;
+    // The list is replaced as a whole, so a list that was empty works too.
+    assert!(
+        update.starts_with(r#"<ul id="chat-list" class="chat-list" hx-swap-oob="true">"#),
+        "{update}"
+    );
+    let new = update
+        .find(&format!(
+            r#"<li><a href="/chats/{}" aria-current="page"><span class="chat-item-title">Plan &#60;the&#62; trip</span>"#,
+            chat()
+        ))
+        .expect(&update);
+    let old = update
+        .find(&format!(r#"<li><a href="/chats/{older}">"#))
+        .expect(&update);
+    assert!(new < old, "the new chat is first: {update}");
+    assert_eq!(update.matches("aria-current").count(), 1, "{update}");
+    assert!(
+        update.contains(r#"<time datetime=""#) && update.contains(" UTC</time>"),
+        "{update}"
+    );
+    // htmx takes the title element for the document's and swaps the heading by its id. Nothing
+    // sits between the elements, so no text is left behind in the message list.
+    assert!(
+        update.contains("</ul><title>Plan &#60;the&#62; trip - Doozers</title><h2 "),
+        "{update}"
+    );
+    assert!(update.ends_with("</h2>"), "{update}");
+    assert!(
+        update.contains(r#"<h2 id="chat-title" title="Plan &#60;the&#62; trip" hx-swap-oob="true">Plan &#60;the&#62; trip</h2>"#),
+        "{update}"
+    );
+    // The reply's live region isn't touched.
+    assert!(!update.contains("reply-announcer"), "{update}");
+
+    // The page has what the update replaces.
+    let page = body_text(env.get(&format!("/chats/{}", chat())).await).await;
+    assert!(page.contains(r#"<h2 id="chat-title" "#), "{page}");
+    assert!(
+        page.contains(r#"<ul id="chat-list" class="chat-list">"#),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_message_before_the_core_stores_the_first_keeps_the_first_title() {
+    let env = env().await;
+    let path = format!("/chats/{}/messages", chat());
+    env.htmx_post(&path, "text=first+words").await;
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    env.htmx_post(&path, "text=second+words").await;
+    sse.next().await;
+    let update = sse.next().await.data;
+    assert!(
+        update.contains(r#"<span class="chat-item-title">first words</span>"#),
+        "{update}"
+    );
+    assert!(
+        update.contains("<title>first words - Doozers</title>"),
+        "{update}"
+    );
+}
+
+#[tokio::test]
+async fn later_messages_move_the_chat_to_the_top_and_update_its_time() {
+    let env = env().await;
+    let other = ConversationId::new("a".repeat(32)).unwrap();
+    let old = Timestamp::now()
+        .checked_sub(Duration::from_secs(3 * 86400))
+        .unwrap();
+    store_chat(
+        &env,
+        &chat(),
+        INSTANCE,
+        vec![Message {
+            meta: MessageMeta::new(old),
+            ..stored(Role::User, vec![text("the first message")])
+        }],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    store_chat(
+        &env,
+        &other,
+        INSTANCE,
+        vec![stored(Role::User, vec![text("newer chat")])],
+    )
+    .await;
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    env.htmx_post(&format!("/chats/{}/messages", chat()), "text=and+another")
+        .await;
+    sse.next().await;
+    let update = sse.next().await.data;
+    let this = update
+        .find(&format!(
+            r#"<li><a href="/chats/{}" aria-current="page">"#,
+            chat()
+        ))
+        .expect(&update);
+    let newer = update
+        .find(&format!(r#"<li><a href="/chats/{other}">"#))
+        .expect(&update);
+    assert!(this < newer, "{update}");
+    assert!(
+        update.contains(r#"<span class="chat-item-title">the first message</span>"#),
+        "the title stays: {update}"
+    );
+    assert_eq!(update.matches("<li>").count(), 2, "{update}");
+    assert!(
+        !update.contains("<title>") && !update.contains("chat-title"),
+        "the heading doesn't change: {update}"
+    );
+    let day = old.strftime("%Y-%m-%d").to_string();
+    assert!(!update.contains(&day), "the time is now's: {update}");
+}
+
+/// Moves the first message of `chat` from the core's queue into the store's inbox, without saving
+/// it as a message yet, as it is while the agent loop takes it.
+async fn take_into_inbox(env: &Env) {
+    let (id, event) = env
+        .pending()
+        .await
+        .into_iter()
+        .find_map(|event| match &event {
+            ChannelEvent::Message { id, .. } => Some((id.clone(), event)),
+            _ => None,
+        })
+        .unwrap();
+    let (session, _) = env
+        .store
+        .open_session(
+            SessionKey {
+                agent: AgentId::new("jeeves").unwrap(),
+                channel: INSTANCE.into(),
+                conversation: chat(),
+            },
+            SessionKind::Direct,
+            Some(identity::owner()),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    env.store
+        .inbox_insert(NewInboxEvent {
+            instance: INSTANCE.into(),
+            event_id: id.clone(),
+            session: Some(session.id),
+            user: Some(identity::owner()),
+            payload: serde_json::to_value(&event).unwrap(),
+            state: InboxState::Queued,
+            received_at: Timestamp::now(),
+        })
+        .await
+        .unwrap();
+    env.channel.ack(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_message_while_the_first_waits_in_the_inbox_keeps_the_first_title() {
+    let env = env().await;
+    let path = format!("/chats/{}/messages", chat());
+    env.htmx_post(&path, "text=first+words").await;
+    // The store has the chat's session and the first message in its inbox, but no saved message.
+    take_into_inbox(&env).await;
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    env.htmx_post(&path, "text=second+words").await;
+    sse.next().await;
+    let update = sse.next().await.data;
+    assert!(
+        update.contains(r#"<span class="chat-item-title">first words</span>"#),
+        "{update}"
+    );
+    assert!(
+        update.contains("<title>first words - Doozers</title>"),
+        "{update}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_whose_first_message_says_untitled_chat_keeps_its_title_live() {
+    let env = env().await;
+    store_chat(
+        &env,
+        &chat(),
+        INSTANCE,
+        vec![stored(Role::User, vec![text("Untitled chat")])],
+    )
+    .await;
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    env.htmx_post(
+        &format!("/chats/{}/messages", chat()),
+        "text=something+else",
+    )
+    .await;
+    sse.next().await;
+    let update = sse.next().await.data;
+    assert!(
+        update.contains(r#"<span class="chat-item-title">Untitled chat</span>"#),
+        "{update}"
+    );
+    assert!(
+        !update.contains("<title>") && !update.contains("chat-title"),
+        "the saved first message is the title: {update}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_older_than_the_whole_list_moves_to_the_top_of_a_full_list() {
+    let env = env().await;
+    let old = Timestamp::now()
+        .checked_sub(Duration::from_secs(30 * 86400))
+        .unwrap();
+    store_chat(
+        &env,
+        &chat(),
+        INSTANCE,
+        vec![Message {
+            meta: MessageMeta::new(old),
+            ..stored(Role::User, vec![text("long ago")])
+        }],
+    )
+    .await;
+    for n in 0..pages::CHAT_LIST_LIMIT {
+        let id = ConversationId::new(format!("{n:032x}")).unwrap();
+        store_chat(
+            &env,
+            &id,
+            INSTANCE,
+            vec![stored(Role::User, vec![text(&format!("chat {n}"))])],
+        )
+        .await;
+    }
+    let page = body_text(env.get("/").await).await;
+    assert!(!page.contains("long ago"), "the old chat isn't listed");
+
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    env.htmx_post(&format!("/chats/{}/messages", chat()), "text=still+here")
+        .await;
+    sse.next().await;
+    let update = sse.next().await.data;
+    assert!(
+        update.contains(&format!(
+            r#"<ul id="chat-list" class="chat-list" hx-swap-oob="true">
+<li><a href="/chats/{}" aria-current="page"><span class="chat-item-title">long ago</span>"#,
+            chat()
+        )),
+        "{update}"
+    );
+    assert_eq!(
+        update.matches("<li>").count(),
+        pages::CHAT_LIST_LIMIT as usize,
+        "the list keeps its size"
+    );
+    assert!(!update.contains("<title>"), "{update}");
 }

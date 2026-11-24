@@ -257,7 +257,7 @@ async fn deleting_removes_the_chat_and_its_workspace() {
     let page = chats.page(&format!("/chats/{}", chat())).await;
     assert!(!page.contains("kept for later"), "{page}");
     assert!(
-        page.contains(r#"<h2 title="New chat">New chat</h2>"#),
+        page.contains(r#"<h2 id="chat-title" title="New chat">New chat</h2>"#),
         "{page}"
     );
     let deleted = chats

@@ -1,0 +1,9 @@
+{#- What the event stream sends the open pages of a chat after the user posts a message
+    (pages::ChatListUpdate): the chat list with the chat first, and, for the chat's first message,
+    its title in the heading and the page title. htmx swaps each element in by its id, and takes
+    the top-level <title> as the document's. Nothing sits between the elements, so no text is left
+    behind in the message list. #}
+{%- include "web/chat_list_items.html" %}
+{%- if let Some(title) = title -%}
+<title>{{ title }} - Doozers</title><h2 id="chat-title" title="{{ title }}" hx-swap-oob="true">{{ title }}</h2>
+{%- endif %}

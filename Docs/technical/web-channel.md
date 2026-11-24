@@ -873,6 +873,28 @@ after the list. `render::announcement(markdown, media, state)` makes the out-of-
 region's content, so the region itself stays in the page. The fragment is part of the hub event that
 completes the reply, so one SSE event carries both the message and its announcement.
 
+A posted message also updates the chat list and, for an untitled chat, the title. The
+`post_message` handler builds the update before it calls `WebChannel::post`, because the reads are
+asynchronous and the event must follow the post at once, ahead of anything the agent shows. It
+publishes the update as a second hub event once the post succeeds. `chat_list_update` renders
+`chat_list_update.html`: the whole list, `ul#chat-list` (`p#chat-list` when it is empty) with
+`hx-swap-oob="true"`, from `ChatList::load` with the chat moved first, marked current
+(`aria-current`), and dated now. A chat the list doesn't have goes in at the top, the last item
+dropping out of a full list: a new chat, or a saved one older than the list's last item
+(`Store::conversation_activity` reads its title).
+
+A chat is untitled when the store has no first message with text for it (`ChatItem::untitled`, not a
+comparison of the title). The store has a message only once the core has taken the post and a turn
+has saved it, so the title comes from the oldest message still waiting in the store's inbox, then
+the oldest post the core hasn't taken (`WebChannel::unacked`), then the posted text. A chat that
+already has saved messages keeps its title. The update then also carries
+`<title>{title} - Doozers</title>` and `h2#chat-title`, which htmx uses as the document title and
+swaps in by id. The elements follow each other with nothing between them, so no text is left in
+`#messages`. None of it touches `#reply-announcer`, and nothing moves focus. The archived list has
+no `#chat-list`, so the update finds no target there. The stream is per chat, so only the pages of
+the chat that was posted to are updated, which includes other tabs on it. A page of another chat has
+the old list until it loads again.
+
 The announcement is text only, and it doesn't copy the message's HTML. The region is hidden from
 sight but not from the keyboard, so a link or image in it would be a tab stop nobody can see, and
 its headings and links would appear twice in a screen reader's lists. Its paragraphs are, each
@@ -2122,6 +2144,10 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   malformed chat and blob ids are 404s.
 - The chat list: only this instance's chats, newest first, escaped titles. A chat page: transcript
   rendered and sanitized, cursor and CSRF token in place, nothing inline.
+- A first message adds its chat to the list at the top, marked current, and sets the title and
+  heading in the update, also while the first message is still in the store's inbox. A later message
+  moves the chat up with a new time, also one older than a full list, and leaves the heading, also
+  for a chat whose first message says "Untitled chat".
 - Posting: CSRF required (header or field), the event carries the chat, the sender, and
   `sender_authenticated`; blank and oversized texts refused with the text kept; `Busy` at the limit.
 - Acks: pending until acked, redelivered on a new stream, an open stream gets new posts, opening a

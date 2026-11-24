@@ -90,6 +90,31 @@ fn has_conversation(
         .query_row(params![channel, conversation, user], |row| row.get(0))?)
 }
 
+/// `SELECT`s a [`ConversationActivity`] for each conversation among the sessions that the clause
+/// after it keeps (`?1` is the channel instance, `?2` the user), grouped by conversation.
+const ACTIVITY_SELECT: &str = "SELECT s.conversation, min(s.started_at),
+        max(coalesce(
+            (SELECT m.created_at FROM messages m WHERE m.session_id = s.id
+             ORDER BY m.seq DESC LIMIT 1),
+            s.started_at)) AS active,
+        (SELECT json_extract(m.content, '$[0].text')
+         FROM messages m JOIN sessions f ON f.id = m.session_id
+         WHERE f.channel = ?1 AND f.conversation = s.conversation
+           AND m.role = 'user' AND m.tool_use_id IS NULL
+           AND json_extract(m.content, '$[0].type') = 'text'
+         ORDER BY f.id, m.seq LIMIT 1)
+     FROM sessions s
+     WHERE s.channel = ?1 AND s.user_id = ?2";
+
+fn activity(row: &rusqlite::Row<'_>) -> Result<ConversationActivity> {
+    Ok(ConversationActivity {
+        conversation: parse_id(row.get(0)?, ConversationId::new)?,
+        started_at: get_time(row, 1)?,
+        last_active_at: get_time(row, 2)?,
+        first_text: row.get(3)?,
+    })
+}
+
 impl Store {
     /// The conversations on channel instance `channel` whose sessions belong to `user`, archived
     /// ones or the others as `archived` says, most recently active first (ties by conversation
@@ -104,36 +129,39 @@ impl Store {
         let channel = channel.to_owned();
         let user = user.clone();
         self.read(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT s.conversation, min(s.started_at),
-                    max(coalesce(
-                        (SELECT m.created_at FROM messages m WHERE m.session_id = s.id
-                         ORDER BY m.seq DESC LIMIT 1),
-                        s.started_at)) AS active,
-                    (SELECT json_extract(m.content, '$[0].text')
-                     FROM messages m JOIN sessions f ON f.id = m.session_id
-                     WHERE f.channel = ?1 AND f.conversation = s.conversation
-                       AND m.role = 'user' AND m.tool_use_id IS NULL
-                       AND json_extract(m.content, '$[0].type') = 'text'
-                     ORDER BY f.id, m.seq LIMIT 1)
-                 FROM sessions s
-                 WHERE s.channel = ?1 AND s.user_id = ?2
+            let mut stmt = conn.prepare_cached(&format!(
+                "{ACTIVITY_SELECT}
                    AND EXISTS (SELECT 1 FROM archived_conversations a
                                WHERE a.channel = s.channel AND a.conversation = s.conversation)
                        = ?3
                  GROUP BY s.conversation
                  ORDER BY active DESC, s.conversation
-                 LIMIT ?4",
-            )?;
+                 LIMIT ?4"
+            ))?;
             let params = params![channel, user.as_str(), archived, limit];
-            query_all(&mut stmt, params, |row| {
-                Ok(ConversationActivity {
-                    conversation: parse_id(row.get(0)?, ConversationId::new)?,
-                    started_at: get_time(row, 1)?,
-                    last_active_at: get_time(row, 2)?,
-                    first_text: row.get(3)?,
-                })
-            })
+            query_all(&mut stmt, params, activity)
+        })
+        .await
+    }
+
+    /// The conversation `conversation` on channel instance `channel` as
+    /// [`channel_conversations`](Self::channel_conversations) lists it, archived or not, if
+    /// `user` has a session in it.
+    pub async fn conversation_activity(
+        &self,
+        channel: &str,
+        user: &UserId,
+        conversation: &ConversationId,
+    ) -> Result<Option<ConversationActivity>> {
+        let channel = channel.to_owned();
+        let user = user.clone();
+        let conversation = conversation.clone();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "{ACTIVITY_SELECT} AND s.conversation = ?3 GROUP BY s.conversation"
+            ))?;
+            let params = params![channel, user.as_str(), conversation.as_str()];
+            Ok(query_all(&mut stmt, params, activity)?.into_iter().next())
         })
         .await
     }
@@ -413,6 +441,10 @@ mod tests {
         UserId::new("owner").unwrap()
     }
 
+    fn other_user() -> UserId {
+        UserId::new("other").unwrap()
+    }
+
     fn texts(rows: &[ConversationMessage]) -> Vec<String> {
         rows.iter()
             .map(|row| match &row.message.entry {
@@ -481,7 +513,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let other = UserId::new("other").unwrap();
+        let other = other_user();
         store
             .open_session(
                 key("jeeves", "web", "d"),
@@ -519,6 +551,27 @@ mod tests {
             .unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].conversation.as_str(), "a");
+
+        // One conversation by itself is what the list has for it, however far down that is.
+        for listed in listed {
+            let alone = store
+                .conversation_activity("web", &owner(), &listed.conversation)
+                .await
+                .unwrap();
+            assert_eq!(alone, Some(listed));
+        }
+        for (channel, user, id) in [
+            ("web", owner(), "c"),
+            ("irc", owner(), "a"),
+            ("web", other_user(), "a"),
+            ("web", owner(), "missing"),
+        ] {
+            let none = store
+                .conversation_activity(channel, &user, &ConversationId::new(id).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(none, None, "{channel} {user} {id}");
+        }
     }
 
     #[tokio::test]

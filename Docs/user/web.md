@@ -263,6 +263,11 @@ The chat list and the messages scroll on their own, and the message box stays at
 window. A chat opens at its newest message. New messages keep the view at the bottom while you're
 there, and don't move it while you read older ones. Sending a message takes you back to the bottom.
 
+A new chat is called **New chat** until you send its first message. Then its heading, the tab title,
+and the chat list show the message's first line, and the chat moves to the top of the list.
+Every message you send moves its chat to the top. A tab that shows another chat updates when you
+open or reload it.
+
 Messages in a chat you open with **New chat** go to the agent your [routes](#routes) pick. To talk
 to a particular agent instead, pick it under **Chat with** and press **Start**. That chat always
 goes to the agent you picked, and needs no route.
