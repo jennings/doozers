@@ -1846,12 +1846,14 @@ user id can hide behind a fixed segment.
 
 - **The list.** `GET /admin/users` has a row per user, from the live user list (`Users::list`): the
   username (and "(you)" for the admin looking), the display name, the role, the state, when the user
-  last signed in, and **Manage** and **Remove** links. The last sign-in is read from the store
-  (`Store::users`, `StoredUser::last_sign_in_at`), not from the router's snapshot: a session starts
-  without replacing the snapshot, and the column is the time of the newest session any sign-in
-  method started ([Storage](storage.md#web-sessions)). A user who only logs in through the trusted
-  proxy has none, which the page shows as "Never". It shows `?removed=<username>` as "Removed
-  <username>.".
+  last signed in, and **Manage** and **Remove** links. The list has no **Remove** on the admin's own
+  row. Their page says "You can't remove yourself" in place of the button, as it does for
+  **Disable**, and the removal routes below refuse it anyway. The last sign-in is read from the
+  store (`Store::users`, `StoredUser::last_sign_in_at`), not from the router's snapshot: a session
+  starts without replacing the snapshot, and the column is the time of the newest session any
+  sign-in method started ([Storage](storage.md#web-sessions)). A user who only logs in through the
+  trusted proxy has none, which the page shows as "Never". It shows `?removed=<username>` as
+  "Removed <username>.".
 - **Inviting.** The `POST` validates the role (`admin` or `member`), then `Users::create` with a
   fresh random id (`random_hex(16)`; the store forgets a removed user's id, and a random one is
   never one anybody had) and the username and display name trimmed (the checks are `Users`').

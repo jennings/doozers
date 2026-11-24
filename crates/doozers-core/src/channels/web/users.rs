@@ -5,11 +5,11 @@
 //!
 //! The list has a row per user, with the actions a row has beside the username: **Manage**, which
 //! opens the user's page ([`users_manage`](super::users_manage), with **Invite a user**), and
-//! **Remove**. The Remove confirmation, `/admin/users/<id>/remove`, is built
-//! from [`Forgetter::preview`]: a count for each kind of data the removal deletes, the workspaces
-//! it deletes, and what stays. It says why a removal would be refused (it is the admin's own
-//! account, or the last active admin's, or the user has a turn running) and offers the button only
-//! when it wouldn't be. The `POST` calls [`Forgetter::forget`], which decides again.
+//! **Remove** (not on the admin's own row). The Remove confirmation, `/admin/users/<id>/remove`, is
+//! built from [`Forgetter::preview`]: a count for each kind of data the removal deletes, the
+//! workspaces it deletes, and what stays. It says why a removal would be refused (it is the admin's
+//! own account, or the last active admin's, or the user has a turn running) and offers the button
+//! only when it wouldn't be. The `POST` calls [`Forgetter::forget`], which decides again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -113,7 +113,7 @@ struct Notice {
 }
 
 /// `GET /admin/users`: every user, with their username, display name, role, state, and last
-/// sign-in, and **Manage** and **Remove** links.
+/// sign-in, and **Manage** and **Remove** links (no **Remove** on the admin's own row).
 async fn list_page(
     State(pages): State<UserPages>,
     user: WebUser,
