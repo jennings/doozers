@@ -1,0 +1,6 @@
+{#- The time zone field's list of names and its browser button. The page's field has
+    `list="timezone-names"` and an id the button names; the page also loads `timezone-picker.js`
+    in its `head` block, which shows the button. #}
+<datalist id="timezone-names">{{ crate::config::timezone_options_html()|safe }}
+</datalist>
+<button type="button" class="button button-small" data-timezone-field="timezone" hidden>Use this browser's time zone</button>

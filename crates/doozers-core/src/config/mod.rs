@@ -46,8 +46,8 @@ pub use agent::{
     DEFAULT_MAX_ITERATIONS_JOBS, DEFAULT_MEMORY_CAP, Job, JobPrompt, JobSession, parse_cron,
 };
 pub use discovery::{discover_plugin, find_program};
-pub(crate) use doozers::parse_timezone;
 pub use doozers::{CoreConfig, DEFAULT_HTTP_LISTEN, Identity, resolve_secret_key_file};
+pub(crate) use doozers::{parse_timezone, timezone_options_html};
 pub use doozers_types::Kind;
 pub use error::{ConfigError, IgnoredToolsetTable, KeyPath, Position, Segment, UnknownKey};
 pub use hash::ConfigHash;

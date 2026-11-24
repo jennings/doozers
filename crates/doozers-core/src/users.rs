@@ -583,6 +583,16 @@ fn check_display_name(name: &str) -> Result<(), UserError> {
     }
 }
 
+/// Checks a time zone name a web form submitted. The forms offer a list of names, so the message
+/// sends the user back to it; [`parse_timezone`]'s own message is for `doozers.toml`.
+fn check_timezone(name: &str) -> Result<(), UserError> {
+    parse_timezone(name).map(drop).map_err(|_| {
+        UserError::Invalid(format!(
+            "unknown time zone {name:?}: choose one from the list"
+        ))
+    })
+}
+
 /// Checks an identity's parts: together they are a valid [`Identity`].
 fn check_identity(namespace: &str, native_id: &str) -> Result<Identity, UserError> {
     Identity::new(format!("{namespace}:{native_id}")).map_err(UserError::Invalid)
@@ -688,7 +698,7 @@ impl Users {
         check_username(&user.username)?;
         check_display_name(&user.display_name)?;
         if let Some(name) = &user.timezone {
-            parse_timezone(name).map_err(UserError::Invalid)?;
+            check_timezone(name)?;
         }
         for identity in &identities {
             check_identity(&identity.namespace, &identity.native_id)?;
@@ -773,7 +783,7 @@ impl Users {
         let display_name = display_name.trim();
         check_display_name(display_name)?;
         if let Some(name) = timezone {
-            parse_timezone(name).map_err(UserError::Invalid)?;
+            check_timezone(name)?;
         }
         let _changing = self.changing.lock().await;
         let stored = self
@@ -807,7 +817,7 @@ impl Users {
         check_username(username)?;
         check_display_name(display_name)?;
         if let Some(name) = timezone {
-            parse_timezone(name).map_err(UserError::Invalid)?;
+            check_timezone(name)?;
         }
         let _changing = self.changing.lock().await;
         let stored = self

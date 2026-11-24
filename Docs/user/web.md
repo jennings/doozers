@@ -409,7 +409,8 @@ each thing you can change:
 
 - **Details**: the username, display name, and time zone. A new username applies at once, to the
   user's next password sign-in. Their chats and other data stay, because Doozers keeps them under
-  the user's id and not under the username. An empty time zone uses the server's default.
+  the user's id and not under the username. Choose the time zone from the list, or leave it empty to
+  use the server's default.
 - **Role**: **Member** or **Admin**. Doozers always keeps one active admin, so it refuses to demote
   the last one. You can demote yourself while another active admin remains, and you lose the admin
   pages at once.
@@ -784,8 +785,9 @@ Your profile is your display name and time zone.
 The display name is what Doozers shows for you, such as at the bottom of the sidebar.
 
 The time zone sets the times agents see in your messages and when your
-[scheduled jobs](#scheduled-jobs) run. Use an IANA name, such as `America/Los_Angeles`. Leave it
-empty to use the server's default time zone.
+[scheduled jobs](#scheduled-jobs) run. Choose a name from the list, such as `America/Los_Angeles`,
+or select **Use this browser's time zone**. Leave it empty to use the server's default time zone.
+Doozers refuses a name it doesn't know.
 
 The page also shows your username, which you log in with, and your role. You can't change them here.
 

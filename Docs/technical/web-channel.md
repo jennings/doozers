@@ -1954,6 +1954,18 @@ JavaScript. `AccountPages` holds the `WebApp` and the `Users`, and converts to t
   replaces the `UserList` snapshot, so the next request has the new values. An empty time zone
   clears it. A value that isn't valid is the page again with why (400) and what was typed, and
   changes nothing.
+- **The time zone field.** The field is an `<input list>` with a `<datalist>` of the IANA names
+  (`config::timezone_names`, from the same database as `parse_timezone`, so every name offered is
+  accepted), the same on the Account page and a user's page (`timezone_picker.html`). It stays free
+  text because the server decides what is valid, and a datalist filters as the user types, which
+  suits about 600 names better than a `<select>`, which finds a name only by its first letters.
+  `assets/timezone-picker.js` unhides the `button[data-timezone-field]`, adds the zone's name to its
+  label, and, on a click, puts `Intl.DateTimeFormat().resolvedOptions().timeZone` in the field. It
+  does so only when that zone is one of the datalist's options, because a browser can report a
+  legacy name (Chromium's `Asia/Calcutta`) that a host without the legacy tzdata links rejects.
+  Without the script, or when the zone isn't on the list, the button stays hidden and the form works
+  as before. The datalist's `<option>` lines are built and escaped once
+  (`config::timezone_options_html`) and rendered with `|safe`, not looped over on each request.
 - **The display name in the sidebar.** `WebUser::display_name` is read from the snapshot with the
   rest of the user when the request arrives (`login::authenticate`), so a change shows from the next
   request and a proxy login has it too. The footer shows it, and its badge is its first letter.

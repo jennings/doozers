@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use doozers_store::JournalMode;
 use jiff::tz::TimeZone;
@@ -170,6 +171,39 @@ pub(crate) fn parse_timezone(name: &str) -> Result<TimeZone, String> {
     })
 }
 
+/// The IANA time zone names [`parse_timezone`] accepts, sorted: what the web forms offer for a time
+/// zone. They come from the same database as `parse_timezone`'s, minus the files that database
+/// keeps besides names (such as `localtime`, which isn't a place) and `Factory`.
+fn timezone_names() -> &'static [String] {
+    static NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut names: Vec<String> = jiff::tz::db()
+            .available()
+            .map(|name| name.to_string())
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()) && name != "Factory")
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    });
+    &NAMES
+}
+
+/// [`timezone_names`] as the `<option>` lines of a `<datalist>`, each escaped and rendered once
+/// rather than on every page that has a time zone field. It is HTML, for a template's `|safe`.
+pub(crate) fn timezone_options_html() -> &'static str {
+    static OPTIONS: LazyLock<String> = LazyLock::new(|| {
+        use std::fmt::Write as _;
+
+        let mut html = String::new();
+        for name in timezone_names() {
+            let Ok(escaped) = askama::filters::escape(name.as_str(), askama::filters::Html);
+            let _ = write!(html, "\n<option value=\"{escaped}\">");
+        }
+        html
+    });
+    &OPTIONS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +230,29 @@ mod tests {
         assert!(parse_timezone("UTC").is_ok());
         let err = parse_timezone("Mars/Olympus_Mons").unwrap_err();
         assert!(err.contains("unknown time zone"), "{err}");
+    }
+
+    #[test]
+    fn timezone_names_are_sorted_and_all_accepted() {
+        let names = timezone_names();
+        for expected in ["America/Los_Angeles", "Europe/London", "UTC"] {
+            assert!(names.iter().any(|name| name == expected), "{expected}");
+        }
+        assert!(names.len() > 300, "{} names", names.len());
+        assert!(names.is_sorted());
+        assert!(names.iter().all(|name| name != "Factory"));
+        for name in names {
+            assert!(parse_timezone(name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn timezone_options_html_has_an_option_per_name() {
+        let html = timezone_options_html();
+        assert_eq!(html.matches("<option ").count(), timezone_names().len());
+        assert!(
+            html.contains("\n<option value=\"Europe/London\">"),
+            "{html}"
+        );
     }
 }

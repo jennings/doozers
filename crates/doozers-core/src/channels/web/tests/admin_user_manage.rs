@@ -416,6 +416,17 @@ async fn an_admin_edits_a_users_details_and_a_refused_edit_changes_nothing() {
         "{}",
         page.body
     );
+    // The time zone is chosen from a list of IANA names, or from the browser's own.
+    for expected in [
+        r#"name="timezone" value="" list="timezone-names""#,
+        r#"<datalist id="timezone-names">"#,
+        r#"<option value="America/Los_Angeles">"#,
+        r#"<option value="UTC">"#,
+        r#"data-timezone-field="timezone" hidden>Use this browser's time zone</button>"#,
+        crate::http::assets::timezone_picker_script_path(),
+    ] {
+        assert!(page.body.contains(expected), "{expected}\n{}", page.body);
+    }
 
     let saved = p
         .submit(
@@ -483,7 +494,7 @@ async fn an_admin_edits_a_users_details_and_a_refused_edit_changes_nothing() {
             "Changed",
             "Mars/Olympus",
             StatusCode::BAD_REQUEST,
-            "Mars/Olympus",
+            "choose one from the list",
         ),
     ];
     for (username, display, zone, status, why) in cases {

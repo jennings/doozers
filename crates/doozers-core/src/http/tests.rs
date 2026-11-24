@@ -81,6 +81,11 @@ async fn every_response_has_the_security_headers() {
         (Method::GET, assets::copy_script_path(), StatusCode::OK),
         (
             Method::GET,
+            assets::timezone_picker_script_path(),
+            StatusCode::OK,
+        ),
+        (
+            Method::GET,
             assets::compose_keys_script_path(),
             StatusCode::OK,
         ),
@@ -268,6 +273,14 @@ fn compose_keys_script_path_is_its_content_hash() {
     let script = assets::compose_keys_script();
     let hash = &sha256_hex(script.body)[..16];
     assert_eq!(script.path, format!("/static/compose-keys-{hash}.js"));
+    assert_eq!(script.content_type, "text/javascript; charset=utf-8");
+}
+
+#[test]
+fn timezone_picker_script_path_is_its_content_hash() {
+    let script = assets::timezone_picker_script();
+    let hash = &sha256_hex(script.body)[..16];
+    assert_eq!(script.path, format!("/static/timezone-picker-{hash}.js"));
     assert_eq!(script.content_type, "text/javascript; charset=utf-8");
 }
 
