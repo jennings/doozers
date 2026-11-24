@@ -42,7 +42,7 @@ pub use id::{
 pub use jiff::Timestamp;
 pub use kind::Kind;
 pub use message::{
-    Block, BlockKind, MediaRef, Message, MessageMeta, Opaque, Role, StopReason, Usage,
+    Block, BlockKind, JobRun, MediaRef, Message, MessageMeta, Opaque, Role, StopReason, Usage,
 };
 pub use provider::{
     CacheRetention, CompletionEvent, CompletionRequest, GenerationParams, ModelInfo, Provider,

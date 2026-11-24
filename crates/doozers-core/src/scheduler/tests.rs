@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use doozers_store::{JobKey, OutboxId, Session, SessionKey, SessionKind, Store};
 use doozers_types::{
-    AgentId, Block, Channel, ChannelEvent, ChannelInfo, ConversationId, EventId, Message,
+    AgentId, Block, Channel, ChannelEvent, ChannelInfo, ConversationId, EventId, JobRun, Message,
     MessageId, MessageMeta, OutboundMessage, OutputMode, Role, Timestamp, UserId,
 };
 use futures::stream::{self, BoxStream, StreamExt};
@@ -86,6 +86,8 @@ struct Ran {
     session: Session,
     requester: Option<UserId>,
     prompt: String,
+    /// The job marker on the stored prompt message.
+    marker: Option<JobRun>,
     model: Option<String>,
     approvals: Option<ApprovalTarget>,
     at: Timestamp,
@@ -169,6 +171,7 @@ impl TurnRunner for FakeRunner {
                 session: turn.session,
                 requester: turn.requester,
                 prompt: prompt.clone(),
+                marker: job.prompt.meta.job.clone(),
                 model: job.model.map(|m| m.to_string()),
                 approvals: job.approvals,
                 at: self.clock.now(),
@@ -512,6 +515,15 @@ async fn a_cron_job_fires_in_the_owners_time_zone_in_a_session_of_its_own() {
         ran.prompt,
         "[Thu 2026-10-22 08:00 PDT] Scheduled job `morning`. Your reply is sent to the user; reply \
          exactly NO_REPLY to send nothing.\n\nPlan my day."
+    );
+    assert_eq!(
+        ran.marker,
+        Some(JobRun {
+            label: "morning".into(),
+            config: true,
+            prompt: "Plan my day.".into(),
+        }),
+        "the stored prompt is marked with the job's own prompt"
     );
     let delivered = h.delivered(1).await;
     assert_eq!(
@@ -872,6 +884,14 @@ async fn runtime_jobs_run_as_their_creator_and_one_shots_are_deleted() {
     assert_eq!(ran.requester, Some(owner()));
     assert!(ran.prompt.contains("Scheduled job #1."));
     assert!(ran.prompt.ends_with("Tea time."));
+    assert_eq!(
+        ran.marker,
+        Some(JobRun {
+            label: "#1".into(),
+            config: false,
+            prompt: "Tea time.".into(),
+        })
+    );
     h.settle().await;
     assert_eq!(h.store.job(once.id).await.unwrap(), None);
     // The cancelled one never runs.

@@ -20,7 +20,9 @@ pub struct ConversationActivity {
     pub started_at: Timestamp,
     /// When its last message was stored, or its last session started if that has none.
     pub last_active_at: Timestamp,
-    /// The text of its first user message, if that starts with a text block.
+    /// The text of its first user message, if that starts with a text block. For a job run's
+    /// prompt (`MessageMeta::job`) it's the job's own prompt, or `Scheduled job <label>` if that
+    /// is empty, not the instructions the core adds for the model.
     pub first_text: Option<String>,
 }
 
@@ -97,12 +99,18 @@ const ACTIVITY_SELECT: &str = "SELECT s.conversation, min(s.started_at),
             (SELECT m.created_at FROM messages m WHERE m.session_id = s.id
              ORDER BY m.seq DESC LIMIT 1),
             s.started_at)) AS active,
-        (SELECT json_extract(m.content, '$[0].text')
-         FROM messages m JOIN sessions f ON f.id = m.session_id
-         WHERE f.channel = ?1 AND f.conversation = s.conversation
-           AND m.role = 'user' AND m.tool_use_id IS NULL
-           AND json_extract(m.content, '$[0].type') = 'text'
-         ORDER BY f.id, m.seq LIMIT 1)
+        (SELECT CASE WHEN json_extract(m.meta, '$.job') IS NULL
+                THEN json_extract(m.content, '$[0].text')
+                ELSE coalesce(nullif(json_extract(m.meta, '$.job.prompt'), ''),
+                              'Scheduled job ' || json_extract(m.meta, '$.job.label'))
+                END
+         FROM messages m
+         WHERE m.id = (SELECT fm.id
+                       FROM messages fm JOIN sessions f ON f.id = fm.session_id
+                       WHERE f.channel = ?1 AND f.conversation = s.conversation
+                         AND fm.role = 'user' AND fm.tool_use_id IS NULL
+                         AND json_extract(fm.content, '$[0].type') = 'text'
+                       ORDER BY f.id, fm.seq LIMIT 1))
      FROM sessions s
      WHERE s.channel = ?1 AND s.user_id = ?2";
 
@@ -620,6 +628,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listed[0].first_text.as_deref(), Some("real first"));
+    }
+
+    #[tokio::test]
+    async fn a_job_runs_first_text_is_the_jobs_own_prompt() {
+        let (_dir, store) = store().await;
+        let run = |label: &str, prompt: &str, secs: i64| {
+            let mut message = user(
+                &format!(
+                    "[Thu 2026-10-22 08:00 PDT] Scheduled job {label}. Reply NO_REPLY.\n\n{prompt}"
+                ),
+                secs,
+            );
+            message.meta.job = Some(doozers_types::JobRun {
+                label: label.into(),
+                config: false,
+                prompt: prompt.into(),
+            });
+            message
+        };
+        for (conversation, message) in [
+            ("a", run("#1", "Check Todoist.", 1)),
+            ("b", run("#2", "", 2)),
+            ("c", {
+                let mut message = run("check-in", "", 3);
+                message.meta.job.as_mut().unwrap().config = true;
+                message
+            }),
+        ] {
+            let (s, _) = store
+                .open_session(
+                    key("jeeves", "web", conversation),
+                    SessionKind::Direct,
+                    Some(owner()),
+                    at(0),
+                )
+                .await
+                .unwrap();
+            store.append_messages(s.id, vec![message]).await.unwrap();
+        }
+        let listed = store
+            .channel_conversations("web", &owner(), false, 10)
+            .await
+            .unwrap();
+        let first = |conversation: &str| {
+            listed
+                .iter()
+                .find(|c| c.conversation.as_str() == conversation)
+                .and_then(|c| c.first_text.as_deref())
+        };
+        assert_eq!(first("a"), Some("Check Todoist."));
+        assert_eq!(first("b"), Some("Scheduled job #2"));
+        assert_eq!(first("c"), Some("Scheduled job check-in"));
+        // The one-conversation query titles it the same way.
+        for (conversation, expected) in [("a", "Check Todoist."), ("b", "Scheduled job #2")] {
+            let one = store
+                .conversation_activity("web", &owner(), &ConversationId::new(conversation).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(one.first_text.as_deref(), Some(expected));
+        }
     }
 
     #[tokio::test]

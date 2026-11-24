@@ -45,7 +45,10 @@ pub struct MessageMeta {
     pub usage: Option<Usage>,     // assistant messages only
     pub at: Timestamp,
     pub sender: Option<UserId>,   // user messages
+    pub job: Option<JobRun>,      // the user message a scheduled job run stores as its prompt
 }
+
+pub struct JobRun { pub label: String, pub config: bool, pub prompt: String }
 
 pub struct MediaRef {
     pub id: MediaId, pub media_type: String, pub size: u64, pub name: Option<String>,
@@ -56,6 +59,13 @@ pub struct Usage {
 }
 pub enum StopReason { EndTurn, ToolUse, MaxTokens, Refusal }
 ```
+
+`MessageMeta::job` marks the message the scheduler stores as a job run's prompt (§6.11). `label` is
+the job's plain name: `#3` for a runtime job, `check-in` for a config job, whose `config` is true so
+a channel can show it as code. `prompt` is the job's own prompt, without the instructions and DM
+excerpt the core adds. The message text, with those, is what the model reads (the job as `#3` or
+`` `check-in` ``); `job` is for channels that show the transcript. Messages stored before the field
+existed have none and read as ordinary user messages.
 
 There is no system role: the system prompt is assembled at session start and passed separately in
 `CompletionRequest::system`.

@@ -1003,11 +1003,16 @@ stores for the model) is cut with `agent_loop::history::strip_time_prefix`, here
 and a media reference stored right before its media (`[media:<id> <name> <type>]`) is left out,
 since the media itself is shown. A `send_attachment` call whose result isn't an error also shows as
 an assistant message with its caption and the media it sent (looked up by id among the media of the
-loaded rows). A "New session" marker separates sessions (`/new`, idle reset). Messages sent with
-`send` that the agent loop doesn't store (notices) are only on pages that were open at the time. The
-chat list is `Store::channel_conversations(instance, user, archived, 200)`, titled with the first
-line of the first user message (80 characters at most). A chat page lists the archived chats when
-its chat is archived (`Store::conversation_archived_at`), and the others otherwise.
+loaded rows). A message with `meta.job` (a job run's prompt) shows as a `job-run` event, "Scheduled
+job #1 ran" (a config job's id is shown as code: "Scheduled job `check-in` ran"), and the job's own
+prompt as Markdown, without the time prefix or the instructions the core adds (`render::job_run`;
+messages stored before the marker existed show as user bubbles). A "New session" marker separates
+sessions (`/new`, idle reset). Messages sent with `send` that the agent loop doesn't store (notices)
+are only on pages that were open at the time. The chat list is
+`Store::channel_conversations(instance, user, archived, 200)`, titled with the first line of the
+first user message (80 characters at most; a job run's prompt gives the job's own prompt). A chat
+page lists the archived chats when its chat is archived (`Store::conversation_archived_at`), and the
+others otherwise.
 
 The page is assembled so that a message or tool call is shown once, whatever happens while it loads:
 
@@ -2188,9 +2193,10 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   a job past the cap, keeping what was typed. Edit, disable, enable, and delete change only the
   user's own jobs (404 for another's), an edit keeps `disabled` and `conversation`, and a passed
   one-shot can't be enabled. `jobs.rs` unit tests cover the next run inside active hours.
-- History: the time prefix is cut from user messages and chat titles; a post shows once on reload
-  while unacked, queued, started, and stored (`render::waiting` unit tests cover replayed and
-  already-stored posts).
+- History: a job run's prompt shows as an event with the job's own prompt, not a user bubble
+  (`render::history` unit tests, for a runtime job and a config job); the time prefix is cut from
+  user messages and chat titles; a post shows once on reload while unacked, queued, started, and
+  stored (`render::waiting` unit tests cover replayed and already-stored posts).
 - Blobs: media type, `nosniff`, `sandbox`, inline vs. attachment, 404s, a member refused.
 - End to end: a real `Sessions` with the web channel attached and a fake turn runner that stores the
   messages and replies through `Reply::send`: a post becomes a turn, the reply reaches the open

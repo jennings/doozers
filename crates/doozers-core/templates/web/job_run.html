@@ -1,0 +1,6 @@
+<article id="{{ id }}" class="job-run">
+<p class="job-run-title">Scheduled job <strong>{% if config %}<code>{{ label }}</code>{% else %}{{ label }}{% endif %}</strong> ran</p>
+{%- if !body.is_empty() %}
+<div class="job-run-prompt">{{ body|safe }}</div>
+{%- endif %}
+</article>

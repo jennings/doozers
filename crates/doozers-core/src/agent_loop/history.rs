@@ -2,7 +2,7 @@
 //! prefix, PLAN section 6.7) and the request history built from the store.
 
 use doozers_store::{Entry, History};
-use doozers_types::{Block, Message, MessageMeta, Role, Timestamp, UserId};
+use doozers_types::{Block, JobRun, Message, MessageMeta, Role, Timestamp, UserId};
 use jiff::tz::TimeZone;
 
 use crate::config::CoreConfig;
@@ -101,10 +101,19 @@ pub fn user_message(message: &TurnMessage, sender: Option<&UserId>, tz: &TimeZon
 
 /// The stored form of a job run's prompt `text` (PLAN section 6.11), which the scheduler writes:
 /// a `User` message starting with the time the job fired (`at`) like any user message, from
-/// `sender` (a runtime job's creator; `None` for a config job).
-pub fn job_message(text: &str, at: Timestamp, sender: Option<&UserId>, tz: &TimeZone) -> Message {
+/// `sender` (a runtime job's creator; `None` for a config job). `run` marks it in `meta`, so a
+/// channel shows the job run rather than a message the user typed: `text` is what the model
+/// reads, `run.prompt` what a reader of the transcript sees.
+pub fn job_message(
+    text: &str,
+    run: JobRun,
+    at: Timestamp,
+    sender: Option<&UserId>,
+    tz: &TimeZone,
+) -> Message {
     let mut meta = MessageMeta::new(at);
     meta.sender = sender.cloned();
+    meta.job = Some(run);
     Message {
         role: Role::User,
         content: vec![Block::text(format!("{} {text}", time_prefix(at, tz)))],

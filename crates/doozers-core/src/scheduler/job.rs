@@ -103,6 +103,20 @@ impl JobDef {
         }
     }
 
+    /// How the job is named in a transcript, as plain text for a channel to format: `check-in`
+    /// for a config job, `#3` for a runtime job.
+    pub fn plain_label(&self) -> String {
+        match &self.key {
+            JobKey::Config(id) => id.clone(),
+            JobKey::Runtime(id) => format!("#{id}"),
+        }
+    }
+
+    /// Whether the job is defined in an agent's `agent.toml`.
+    pub fn is_config(&self) -> bool {
+        matches!(self.key, JobKey::Config(_))
+    }
+
     /// Whether the job fires once and is then deleted (a runtime job with a time).
     pub fn is_one_shot(&self) -> bool {
         matches!(self.when, When::At(_))

@@ -179,6 +179,23 @@ pub struct MessageMeta {
     /// The user who sent a user message. Rendered as a `[sender]` prefix in group sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<UserId>,
+    /// Set on the user message a scheduled job run stores as its prompt. Channels that show the
+    /// transcript show it as a job run instead of a message the user sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRun>,
+}
+
+/// The job behind a message the scheduler stored as a run's prompt ([`MessageMeta::job`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRun {
+    /// How the job is named, as plain text: `#3` for a runtime job, `check-in` for a config job
+    /// (its id in `agent.toml`).
+    pub label: String,
+    /// Whether the job is from an agent's `agent.toml`, so `label` is an id to show as code.
+    #[serde(default)]
+    pub config: bool,
+    /// The job's own prompt, without the instructions and excerpt the core adds for the model.
+    pub prompt: String,
 }
 
 impl MessageMeta {
@@ -190,6 +207,7 @@ impl MessageMeta {
             usage: None,
             at,
             sender: None,
+            job: None,
         }
     }
 }
@@ -520,6 +538,45 @@ mod tests {
                 "meta": {"at": "2026-10-22T12:00:00Z", "sender": "alice"},
             }),
         );
+    }
+
+    #[test]
+    fn job_run_message_json() {
+        let message = Message {
+            role: Role::User,
+            content: vec![Block::text(
+                "[Thu 2026-10-22 08:00 PDT] Scheduled job #1. Check.",
+            )],
+            meta: MessageMeta {
+                job: Some(JobRun {
+                    label: "#1".into(),
+                    config: false,
+                    prompt: "Check.".into(),
+                }),
+                ..MessageMeta::new("2026-10-22T15:00:00Z".parse().unwrap())
+            },
+        };
+        assert_json(
+            &message,
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "[Thu 2026-10-22 08:00 PDT] Scheduled job #1. Check."},
+                ],
+                "meta": {
+                    "at": "2026-10-22T15:00:00Z",
+                    "job": {"label": "#1", "config": false, "prompt": "Check."},
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn meta_stored_before_job_runs_were_marked_still_reads() {
+        let meta: MessageMeta =
+            serde_json::from_value(json!({"at": "2026-10-22T15:00:00Z", "sender": "alice"}))
+                .unwrap();
+        assert_eq!(meta.job, None);
     }
 
     #[test]

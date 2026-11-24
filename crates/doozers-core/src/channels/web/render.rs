@@ -9,7 +9,9 @@ use std::fmt::Write as _;
 use askama::Template;
 use doozers_plugin_sdk::render::{html, is_local_image, spoken_text};
 use doozers_store::{ConversationMessage, Entry, InboxEntry, SessionId, StoredMessageId};
-use doozers_types::{Block, ChannelEvent, EventId, InboundMessage, MediaRef, Role, Timestamp};
+use doozers_types::{
+    Block, ChannelEvent, EventId, InboundMessage, JobRun, MediaRef, Role, Timestamp,
+};
 use serde_json::Value;
 use tracing::error;
 
@@ -100,6 +102,27 @@ pub(super) fn message(id: &str, who: Who, body: &str, state: State) -> String {
         body,
         live: state == State::Live,
         cut_off: state == State::CutOff,
+    })
+}
+
+#[derive(Template)]
+#[template(path = "web/job_run.html")]
+struct JobRunFragment<'a> {
+    id: &'a str,
+    label: &'a str,
+    /// Whether `label` is the id of a job in `agent.toml`, shown as code.
+    config: bool,
+    body: &'a str,
+}
+
+/// A scheduled job's run, as the transcript shows its prompt message: an event naming the job,
+/// then the job's own prompt (`run.prompt`, not the instructions the core adds for the model).
+fn job_run(id: &str, run: &JobRun) -> String {
+    fragment(&JobRunFragment {
+        id,
+        label: &run.label,
+        config: run.config,
+        body: &markdown(&run.prompt),
     })
 }
 
@@ -546,7 +569,11 @@ pub(super) fn history(rows: &[ConversationMessage], replayed: &[String]) -> Vec<
         let Entry::Message(stored) = &row.message.entry else {
             continue;
         };
-        let shown = visible(row.session, stored.role, &stored.content, &sent);
+        let job = stored.meta.job.as_ref();
+        let shown = match job {
+            Some(_) => None,
+            None => visible(row.session, stored.role, &stored.content, &sent),
+        };
         let calls: Vec<String> = stored
             .content
             .iter()
@@ -569,13 +596,16 @@ pub(super) fn history(rows: &[ConversationMessage], replayed: &[String]) -> Vec<
                 Some(tool_call(&element, name, &tool_input(input), state))
             })
             .collect();
-        if shown.is_none() && calls.is_empty() {
+        if shown.is_none() && job.is_none() && calls.is_empty() {
             continue;
         }
         if session.is_some_and(|s| s != row.session) {
             items.push(r#"<p class="chat-notice">New session</p>"#.to_owned());
         }
         session = Some(row.session);
+        if let Some(run) = job {
+            items.push(job_run(&format!("m-h{}", row.message.id), run));
+        }
         if let Some((text, media)) = shown {
             let who = match stored.role {
                 Role::User => Who::User,
@@ -891,6 +921,77 @@ mod tests {
         // A call the event stream will add is left out.
         let items = history(&rows, &["t-3".into()]);
         assert_eq!(ids(&items), ["m-h1", "m-h4", "t-5", "chat-notice", "m-h6"]);
+    }
+
+    #[test]
+    fn a_job_run_shows_as_an_event_with_the_jobs_own_prompt() {
+        let mut run = row(
+            1,
+            1,
+            Role::User,
+            vec![text(
+                "[Thu 2026-10-22 08:00 PDT] Scheduled job #1. Your reply is sent to the user; \
+                 reply exactly NO_REPLY to send nothing.\n\nCheck my **Todoist** <tasks>.",
+            )],
+        );
+        if let Entry::Message(m) = &mut run.message.entry {
+            m.meta.job = Some(JobRun {
+                label: "#1".into(),
+                config: false,
+                prompt: "Check my **Todoist** <tasks>.".into(),
+            });
+        }
+        let rows = [
+            run,
+            row(1, 2, Role::Assistant, vec![text("Two tasks.")]),
+            row(
+                1,
+                3,
+                Role::User,
+                vec![text("[Thu 2026-10-22 08:05 PDT] thanks")],
+            ),
+        ];
+        let items = history(&rows, &[]);
+        assert_eq!(ids(&items), ["m-h1", "m-h2", "m-h3"]);
+        assert!(
+            items[0].contains(r#"class="job-run""#)
+                && items[0].contains("Scheduled job <strong>#1</strong> ran")
+                && items[0].contains("<strong>Todoist</strong>")
+                && items[0].contains("&lt;tasks&gt;"),
+            "{}",
+            items[0]
+        );
+        assert!(!items[0].contains(r#"class="msg"#), "{}", items[0]);
+        let shown = items[0].as_str();
+        for added in ["NO_REPLY", "Your reply is sent", "[Thu", "PDT"] {
+            assert!(!shown.contains(added), "{added} in {shown}");
+        }
+        // A user's own message is still a bubble.
+        assert!(items[2].contains(r#"class="msg user""#), "{}", items[2]);
+    }
+
+    #[test]
+    fn a_config_job_run_names_the_job_as_code() {
+        let mut run = row(
+            1,
+            1,
+            Role::User,
+            vec![text("Scheduled job `check-in`.\n\nSay hello.")],
+        );
+        if let Entry::Message(m) = &mut run.message.entry {
+            m.meta.job = Some(JobRun {
+                label: "check-in".into(),
+                config: true,
+                prompt: "Say hello.".into(),
+            });
+        }
+        let items = history(&[run], &[]);
+        assert!(
+            items[0].contains("Scheduled job <strong><code>check-in</code></strong> ran"),
+            "{}",
+            items[0]
+        );
+        assert!(!items[0].contains('`'), "{}", items[0]);
     }
 
     #[test]

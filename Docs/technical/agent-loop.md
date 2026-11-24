@@ -18,7 +18,7 @@ model stops asking for tools. The session code that hands it turns is in
 | `output::output_for`          | Picks a turn's sink: `ChannelOutput`, or none for an isolated job  |
 | `ChannelOutput`               | Sends assistant text through `Turn::reply`: `blocks` or `deltas`   |
 | `history::user_message`       | An inbound message's stored form, with its time prefix             |
-| `history::job_message`        | A job run's prompt as a `User` message, with the time it fired      |
+| `history::job_message`        | A job run's prompt as a `User` message with `meta.job`             |
 | `history::request_messages`   | A request's messages from `Store::load_history`                    |
 | `prompt::SessionPrompt`       | A session's `system` blocks, `Arc<SessionTools>`, and `Arc<SkillSet>` |
 | `prompt::SessionTools`        | The registry's tool snapshot filtered by the `tools` allowlist     |
