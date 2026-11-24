@@ -666,10 +666,6 @@ button,
   font-weight: 600;
   overflow-wrap: anywhere;
 
-  &.ok {
-    color: var(--ok-text);
-  }
-
   &.warn {
     color: var(--warn-text);
   }

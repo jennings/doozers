@@ -23,7 +23,7 @@
 {%- endif %}
 <div class="card stat">
 <span class="stat-label">Plugin sandbox</span>
-<span class="stat-value {% if sandbox_ok %}ok{% else %}warn{% endif %}">{{ sandbox }}</span>
+<span class="stat-value{% if !sandbox_ok %} warn{% endif %}">{{ sandbox }}</span>
 </div>
 </div>
 {%- if let Some(error) = config_error %}
