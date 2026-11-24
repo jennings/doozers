@@ -191,6 +191,11 @@ pub struct StoredUser {
     /// How the user wants times of day shown, as the stored name of a format, or `None` for the
     /// default. The store keeps the text; what it may be is the caller's to check.
     pub time_format: Option<String>,
+    /// The language the user wants replies in, as a BCP 47 tag, if set.
+    pub language: Option<String>,
+    /// The locale whose conventions for numbers, currency, and units the user wants, as a BCP 47
+    /// tag, if set.
+    pub locale: Option<String>,
     /// The `<namespace>:<native id>` of the identity jobs and proactive messages go to.
     pub default_identity: Option<String>,
     /// When the user was created.
@@ -214,6 +219,10 @@ pub struct UserPreferences<'a> {
     pub date_format: Option<&'a str>,
     /// The stored name of a time format; the store doesn't know which names exist.
     pub time_format: Option<&'a str>,
+    /// A BCP 47 language tag; the store doesn't check it.
+    pub language: Option<&'a str>,
+    /// A BCP 47 locale tag; the store doesn't check it.
+    pub locale: Option<&'a str>,
 }
 
 /// What [`Store::users_import`] imports: the owner of `doozers.toml`.
@@ -228,7 +237,8 @@ pub struct ImportedUser {
 }
 
 const USER_COLUMNS: &str = "id, username, display_name, role, state, timezone, default_identity, \
-                            created_at, updated_at, last_sign_in_at, date_format, time_format";
+                            created_at, updated_at, last_sign_in_at, date_format, time_format, \
+                            language, locale";
 
 fn user_from_row(row: &Row<'_>) -> Result<StoredUser> {
     Ok(StoredUser {
@@ -244,16 +254,21 @@ fn user_from_row(row: &Row<'_>) -> Result<StoredUser> {
         last_sign_in_at: get_opt_time(row, 9)?,
         date_format: row.get(10)?,
         time_format: row.get(11)?,
+        language: row.get(12)?,
+        locale: row.get(13)?,
         identities: Vec::new(),
     })
 }
 
-/// The time zone, date format, and time format of `preferences`, owned to move into a write.
-fn owned_preferences(preferences: UserPreferences<'_>) -> [Option<String>; 3] {
+/// The time zone, date format, time format, language, and locale of `preferences`, owned to move
+/// into a write.
+fn owned_preferences(preferences: UserPreferences<'_>) -> [Option<String>; 5] {
     [
         preferences.timezone,
         preferences.date_format,
         preferences.time_format,
+        preferences.language,
+        preferences.locale,
     ]
     .map(|value| value.map(str::to_owned))
 }
@@ -545,7 +560,7 @@ impl Store {
 
     /// Sets the display name and preferences of user `id`, which a user edits on their own account
     /// page, and returns the user. A `None` preference clears it; the store doesn't know which
-    /// time zone, date format, or time format names exist.
+    /// time zone, date format, time format, language, or locale values are valid.
     ///
     /// # Errors
     ///
@@ -561,12 +576,13 @@ impl Store {
             return Err(Error::invalid("a display name can't be empty"));
         }
         let (id, display_name) = (id.clone(), display_name.to_owned());
-        let [timezone, date_format, time_format] = owned_preferences(preferences);
+        let [timezone, date_format, time_format, language, locale] = owned_preferences(preferences);
         self.write(move |conn| {
             let changed = conn
                 .prepare_cached(
                     "UPDATE users SET display_name = ?2, timezone = ?3, date_format = ?4,
-                                      time_format = ?5, updated_at = ?6
+                                      time_format = ?5, language = ?6, locale = ?7,
+                                      updated_at = ?8
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -575,6 +591,8 @@ impl Store {
                     timezone,
                     date_format,
                     time_format,
+                    language,
+                    locale,
                     to_millis(now)
                 ])?;
             if changed == 0 {
@@ -587,8 +605,8 @@ impl Store {
 
     /// Sets the username, display name, and preferences of user `id` in one change, which an admin
     /// edits on the user's page, and returns the user. Nothing changes if any of them is refused.
-    /// A `None` preference clears it; the store doesn't know which time zone, date format, or time
-    /// format names exist, or what a username may look like.
+    /// A `None` preference clears it; the store doesn't know which time zone, date format, time
+    /// format, language, or locale values are valid, or what a username may look like.
     ///
     /// # Errors
     ///
@@ -611,7 +629,7 @@ impl Store {
         }
         let (id, username, display_name) =
             (id.clone(), username.to_owned(), display_name.to_owned());
-        let [timezone, date_format, time_format] = owned_preferences(preferences);
+        let [timezone, date_format, time_format, language, locale] = owned_preferences(preferences);
         self.write(move |conn| {
             let taken: bool = conn
                 .prepare_cached(
@@ -624,7 +642,8 @@ impl Store {
             let changed = conn
                 .prepare_cached(
                     "UPDATE users SET username = ?2, display_name = ?3, timezone = ?4,
-                                      date_format = ?5, time_format = ?6, updated_at = ?7
+                                      date_format = ?5, time_format = ?6, language = ?7,
+                                      locale = ?8, updated_at = ?9
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -634,6 +653,8 @@ impl Store {
                     timezone,
                     date_format,
                     time_format,
+                    language,
+                    locale,
                     to_millis(now)
                 ])?;
             if changed == 0 {
@@ -1045,6 +1066,8 @@ mod tests {
                     timezone: Some("Europe/London"),
                     date_format: Some("yyyy-mm-dd"),
                     time_format: Some("HH:mm"),
+                    language: Some("fr"),
+                    locale: Some("pt-BR"),
                 },
                 at(5),
             )
@@ -1053,6 +1076,8 @@ mod tests {
         assert_eq!(changed.display_name, "Ann Example");
         assert_eq!(changed.date_format.as_deref(), Some("yyyy-mm-dd"));
         assert_eq!(changed.time_format.as_deref(), Some("HH:mm"));
+        assert_eq!(changed.language.as_deref(), Some("fr"));
+        assert_eq!(changed.locale.as_deref(), Some("pt-BR"));
         assert_eq!(changed.timezone.as_deref(), Some("Europe/London"));
         assert_eq!(
             (changed.username.as_str(), changed.role),
@@ -1067,8 +1092,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            (cleared.timezone, cleared.date_format, cleared.time_format),
-            (None, None, None)
+            (
+                cleared.timezone,
+                cleared.date_format,
+                cleared.time_format,
+                cleared.language,
+                cleared.locale
+            ),
+            (None, None, None, None, None)
         );
         let empty = store
             .user_profile_set(&id("u1"), "", UserPreferences::default(), at(7))
@@ -1098,6 +1129,8 @@ mod tests {
                     timezone: Some("Europe/London"),
                     date_format: Some("mm/dd/yyyy"),
                     time_format: Some("h:mm aa"),
+                    language: Some("de"),
+                    locale: Some("de-CH"),
                 },
                 at(5),
             )
@@ -1110,6 +1143,8 @@ mod tests {
                 changed.timezone.as_deref(),
                 changed.date_format.as_deref(),
                 changed.time_format.as_deref(),
+                changed.language.as_deref(),
+                changed.locale.as_deref(),
                 changed.updated_at
             ),
             (
@@ -1118,6 +1153,8 @@ mod tests {
                 Some("Europe/London"),
                 Some("mm/dd/yyyy"),
                 Some("h:mm aa"),
+                Some("de"),
+                Some("de-CH"),
                 at(5)
             )
         );

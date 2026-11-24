@@ -436,11 +436,12 @@ The link works once, within 72 hours. The user opens it and chooses how to sign 
 **Manage** opens a page with the user's username, id, role, state, and last sign-in, and a form for
 each thing you can change:
 
-- **Details**: the username, display name, time zone, and date and time formats. A new username
-  applies at once, to the user's next password sign-in. Their chats and other data stay, because
-  Doozers keeps them under the user's id and not under the username. Choose the time zone from the
-  list, or leave it empty to use the server's default. The formats are the same
-  [choices a user has on their Account page](#dates-and-times).
+- **Details**: the username, display name, time zone, date and time formats, language, and locale. A
+  new username applies at once, to the user's next password sign-in. Their chats and other data
+  stay, because Doozers keeps them under the user's id and not under the username. Choose the time
+  zone from the list, or leave it empty to use the server's default. The formats, language, and
+  locale are the same choices a user has on their Account page: see
+  [dates and times](#dates-and-times) and [language and locale](#language-and-locale).
 - **Role**: **Member** or **Admin**. Doozers always keeps one active admin, so it refuses to demote
   the last one. You can demote yourself while another active admin remains, and you lose the admin
   pages at once.
@@ -810,7 +811,7 @@ key to GitHub.
 **Account** in the sidebar is where you manage yourself. It has your profile, the ways you sign in,
 a summary of your channel identities, and your logins.
 
-Your profile is your display name, time zone, and date and time formats.
+Your profile is your display name, time zone, date and time formats, language, and locale.
 
 The display name is what Doozers shows for you, such as at the bottom of the sidebar.
 
@@ -843,6 +844,19 @@ A time within 24 hours of now, past or future, reads relative to now, such as `j
 Hover over a time to see it exactly, with seconds and your time zone's offset, such as
 `2026-11-24 21:05:09 -08:00`. If your time zone is UTC, the tooltip says `UTC` instead of an offset.
 Relative times stay current while a page is open.
+
+### Language and locale
+
+The language is the language you want replies in. The locale is the set of conventions you want for
+numbers, currency, and units, such as `en-GB` for pounds and a decimal point. Both are optional and
+independent: you can ask for replies in `fr` with the conventions of `en-CA`. Leave a field empty to
+not set it.
+
+Type a tag such as `fr`, `pt-BR`, or `en-US`, or pick one from the list, which shows each tag with
+its English name. **Use this browser's language** and **Use this browser's locale** fill the field
+with your browser's language. Doozers writes the tag in its standard capitalization (`pt-br` becomes
+`pt-BR`) and refuses a tag that isn't well formed, such as `en_US` or `english`. It doesn't check
+that the language exists, so `xx-YY` is accepted.
 
 ### Signing in
 

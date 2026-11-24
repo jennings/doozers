@@ -137,7 +137,7 @@ rules apply, and `before_migrate` receives that file's plan.
 - Row ids are opaque newtypes (`SessionId`, ...) over SQLite rowids.
 - Agent, user, channel instance, and conversation ids are stored as their string forms.
 
-## Schema (version 26)
+## Schema (version 27)
 
 The files in `crates/doozers-store/src/migrations/` are the authority. `0001_initial.sql` has every
 table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
@@ -151,8 +151,9 @@ table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 (`0013_workspace_key_user.sql` adds `workspaces.key_user`, `0016_workspace_user.sql` adds
 `workspaces.user_id`, `0018_user_invites.sql` adds `web_sessions.method`,
 `0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`, and `reverified_at`,
-`0024_user_last_sign_in.sql` adds `users.last_sign_in_at`, and `0025_user_date_time_formats.sql`
-adds `users.date_format` and `users.time_format`). This is their outline.
+`0024_user_last_sign_in.sql` adds `users.last_sign_in_at`, `0025_user_date_time_formats.sql` adds
+`users.date_format` and `users.time_format`, and `0027_user_language_locale.sql` adds
+`users.language` and `users.locale`). This is their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
@@ -177,7 +178,7 @@ adds `users.date_format` and `users.time_format`). This is their outline.
 | `conversation_titles` | The titles users gave their conversations: (`channel`, `conversation`) as the primary key, `title` (never empty). No foreign key, like `archived_conversations`. See [Conversations](#conversations). |
 | `ssh_keys`     | The metadata of users' SSH keys: `id` (`AUTOINCREMENT`, never reused), `user_id`, `label`, `algorithm`, `public_key`, `fingerprint`, `created_at`, `last_used_at`. `UNIQUE (user_id, fingerprint)`. The private keys are secrets. See [SSH keys](#ssh-keys). |
 | `ssh_known_hosts` | The SSH host keys workspaces trust, one set per environment instance: `id` (`AUTOINCREMENT`, never reused), `environment`, `host` (lowercased, no brackets or port), `port`, `key_type`, `public_key` (base64 blob), `fingerprint`, `first_seen_at`, `first_workspace`, `first_agent`, `first_user` (null for a pinned key), `added_by` (the admin who pinned it, else null), `last_used_at`. `UNIQUE (environment, host, port, public_key)`. See [Known SSH hosts](#known-ssh-hosts). |
-| `users`        | The users: `id` (opaque, never changes), `username` (unique, `NOCASE`), `display_name`, `role` (`admin`, `member`), `state` (`active`, `disabled`), `timezone` (an IANA name, or null), `date_format` and `time_format` (the stored name of a format, or null for the default; the store keeps the text and the web channel decides what it means), `default_identity` (one of the user's identities, or null), `created_at`, `updated_at`, `last_sign_in_at` (when a web session was last started for the user, or null). See [Users](#users). |
+| `users`        | The users: `id` (opaque, never changes), `username` (unique, `NOCASE`), `display_name`, `role` (`admin`, `member`), `state` (`active`, `disabled`), `timezone` (an IANA name, or null), `date_format` and `time_format` (the stored name of a format, or null for the default; the store keeps the text and the web channel decides what it means), `language` and `locale` (BCP 47 tags, or null for not set; the store keeps the text and `Users` checks it is well formed), `default_identity` (one of the user's identities, or null), `created_at`, `updated_at`, `last_sign_in_at` (when a web session was last started for the user, or null). See [Users](#users). |
 | `user_identities` | The channel identities of users: (`namespace`, `native_id`) as the primary key, `user_id` (cascades), `verified_at`, `verification` (`link`, `admin`, `imported`), and `identity`, the generated joined `<namespace>:<native id>`, which is unique. |
 | `users_imported` | One row, once the `[owner]` of `doozers.toml` was imported: `at`.                  |
 | `user_invites` | The one-time invite and recovery links: `token_hash` (SHA-256 of the token), `user_id` (cascades), `kind` (`invite`, `recovery`), `created_by` (null for the operator, and set null when that admin is removed), `created_at`, `expires_at`, `used_at`. See [User invites](#user-invites). |

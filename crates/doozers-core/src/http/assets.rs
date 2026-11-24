@@ -246,6 +246,26 @@ pub fn relative_time_script() -> Asset {
     }
 }
 
+const LANGUAGE_PICKER_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/language-picker.js");
+
+static LANGUAGE_PICKER_SCRIPT_PATH: LazyLock<String> =
+    LazyLock::new(|| hashed_path("language-picker", LANGUAGE_PICKER_SCRIPT_BODY, "js"));
+
+/// The URL path of the language and locale fields' script: `/static/language-picker-<hash>.js`.
+pub fn language_picker_script_path() -> &'static str {
+    LANGUAGE_PICKER_SCRIPT_PATH.as_str()
+}
+
+/// The language and locale fields' script, at [`language_picker_script_path`]: it shows buttons
+/// that fill the field with the browser's language.
+pub fn language_picker_script() -> Asset {
+    Asset {
+        path: language_picker_script_path(),
+        content_type: JAVASCRIPT,
+        body: LANGUAGE_PICKER_SCRIPT_BODY,
+    }
+}
+
 const COMPOSE_KEYS_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/compose-keys.js");
 
 static COMPOSE_KEYS_SCRIPT_PATH: LazyLock<String> =
@@ -308,7 +328,7 @@ pub fn passkey_script() -> Asset {
 }
 
 /// Every asset served at a content-addressed path (so, not [`FAVICON_ICO`]).
-pub fn all() -> [Asset; 14] {
+pub fn all() -> [Asset; 15] {
     [
         HTMX,
         HTMX_SSE,
@@ -321,6 +341,7 @@ pub fn all() -> [Asset; 14] {
         copy_script(),
         timezone_picker_script(),
         relative_time_script(),
+        language_picker_script(),
         compose_keys_script(),
         chat_scroll_script(),
         passkey_script(),

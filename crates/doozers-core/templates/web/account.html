@@ -4,6 +4,7 @@
 
 {% block head %}
 <script src="{{ crate::http::assets::timezone_picker_script_path() }}" defer></script>
+<script src="{{ crate::http::assets::language_picker_script_path() }}" defer></script>
 {% endblock %}
 
 {% block content %}
@@ -56,6 +57,20 @@
 {%- endfor %}
 </select>
 <p class="help">How times of day are written. Each option shows 9:05 in the evening.</p>
+</div>
+</div>
+<div class="field-row">
+<div class="field">
+<label for="language">Language</label>
+<input id="language" name="language" value="{{ language }}" list="language-tags" autocomplete="off" autocapitalize="none" spellcheck="false">
+{%- include "web/language_picker.html" %}
+<p class="help">The language you want replies in, such as <code>fr</code> or <code>pt-BR</code>. Leave it empty to let each agent choose.</p>
+</div>
+<div class="field">
+<label for="locale">Locale</label>
+<input id="locale" name="locale" value="{{ locale }}" list="locale-tags" autocomplete="off" autocapitalize="none" spellcheck="false">
+{%- include "web/locale_picker.html" %}
+<p class="help">The conventions you want for numbers, currency, and units, such as <code>en-GB</code>. Leave it empty to let each agent choose.</p>
 </div>
 </div>
 <div class="form-actions">

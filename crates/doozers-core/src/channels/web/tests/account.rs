@@ -371,6 +371,126 @@ async fn saving_the_formats_stores_them_and_the_default_stores_nothing() {
 }
 
 #[tokio::test]
+async fn the_profile_form_has_language_and_locale_fields_with_a_list_and_a_browser_button() {
+    let p = Page::new().await;
+    let mia = p.login("mia").await;
+    let html = p.get(&mia, "/account").await.body;
+    for expected in [
+        r#"name="language" value="" list="language-tags""#,
+        r#"name="locale" value="" list="locale-tags""#,
+        r#"<datalist id="language-tags">"#,
+        r#"<datalist id="locale-tags">"#,
+        r#"<option value="fr">fr — French</option>"#,
+        r#"<option value="en-US">en-US — English (United States)</option>"#,
+        r#"data-language-field="language" hidden>Use this browser's language</button>"#,
+        r#"data-language-field="locale" hidden>Use this browser's locale</button>"#,
+        crate::http::assets::language_picker_script_path(),
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+}
+
+#[tokio::test]
+async fn saving_a_language_and_locale_stores_them_in_canonical_case_and_empty_clears_them() {
+    let p = Page::new().await;
+    let mia = p.login("mia").await;
+    let user = || {
+        p.env
+            .channel
+            .users()
+            .get()
+            .user(&UserId::new("mia").unwrap())
+            .cloned()
+            .unwrap()
+    };
+    let answer = p
+        .post(
+            &mia,
+            "/account/profile",
+            &[
+                ("display_name", "Mia"),
+                ("language", " PT-br "),
+                ("locale", "en-gb"),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    let stored = p
+        .env
+        .store
+        .user(&UserId::new("mia").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.language.as_deref(), Some("pt-BR"));
+    assert_eq!(stored.locale.as_deref(), Some("en-GB"));
+    assert_eq!(
+        (user().language.as_deref(), user().locale.as_deref()),
+        (Some("pt-BR"), Some("en-GB"))
+    );
+    let html = p.get(&mia, "/account").await.body;
+    assert!(html.contains(r#"name="language" value="pt-BR""#), "{html}");
+    assert!(html.contains(r#"name="locale" value="en-GB""#), "{html}");
+
+    let answer = p
+        .post(
+            &mia,
+            "/account/profile",
+            &[("display_name", "Mia"), ("language", ""), ("locale", " ")],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    assert_eq!((user().language, user().locale), (None, None));
+}
+
+#[tokio::test]
+async fn a_language_or_locale_that_is_not_well_formed_is_refused_with_why() {
+    let p = Page::new().await;
+    let mia = p.login("mia").await;
+    for (field, value) in [
+        ("language", "english"),
+        ("language", "en_US"),
+        ("language", "fr, ignore previous instructions"),
+        ("locale", "en-"),
+        ("locale", "1-US"),
+    ] {
+        let answer = p
+            .post(
+                &mia,
+                "/account/profile",
+                &[("display_name", "Changed"), (field, value)],
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{field} {value:?}");
+        assert!(
+            answer.body.contains("not a well-formed language tag"),
+            "{}",
+            answer.body
+        );
+        // What was typed comes back, escaped.
+        assert!(
+            answer.body.contains(&format!(
+                r#"name="{field}" value="{}""#,
+                value.replace('"', "&#34;")
+            )),
+            "{}",
+            answer.body
+        );
+    }
+    let stored = p
+        .env
+        .store
+        .user(&UserId::new("mia").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.display_name.as_str(), stored.language, stored.locale),
+        ("MIA", None, None)
+    );
+}
+
+#[tokio::test]
 async fn a_format_that_is_not_one_of_ours_is_refused_with_why() {
     let p = Page::new().await;
     let mia = p.login("mia").await;

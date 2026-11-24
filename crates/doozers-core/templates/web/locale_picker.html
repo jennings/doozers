@@ -1,0 +1,6 @@
+{#- The locale field's list of tags and its browser button. The page's field has
+    `list="locale-tags"` and an id the button names; the page also loads `language-picker.js` in
+    its `head` block, which shows the button. #}
+<datalist id="locale-tags">{{ crate::language_tag::locale_options_html()|safe }}
+</datalist>
+<button type="button" class="button button-small" data-language-field="locale" hidden>Use this browser's locale</button>
