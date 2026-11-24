@@ -206,6 +206,26 @@ pub fn copy_script() -> Asset {
     }
 }
 
+const TIMEZONE_PICKER_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/timezone-picker.js");
+
+static TIMEZONE_PICKER_SCRIPT_PATH: LazyLock<String> =
+    LazyLock::new(|| hashed_path("timezone-picker", TIMEZONE_PICKER_SCRIPT_BODY, "js"));
+
+/// The URL path of the time zone fields' script: `/static/timezone-picker-<hash>.js`.
+pub fn timezone_picker_script_path() -> &'static str {
+    TIMEZONE_PICKER_SCRIPT_PATH.as_str()
+}
+
+/// The time zone fields' script, at [`timezone_picker_script_path`]: it shows a button that fills
+/// the field with the browser's time zone.
+pub fn timezone_picker_script() -> Asset {
+    Asset {
+        path: timezone_picker_script_path(),
+        content_type: JAVASCRIPT,
+        body: TIMEZONE_PICKER_SCRIPT_BODY,
+    }
+}
+
 const COMPOSE_KEYS_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/compose-keys.js");
 
 static COMPOSE_KEYS_SCRIPT_PATH: LazyLock<String> =
@@ -268,7 +288,7 @@ pub fn passkey_script() -> Asset {
 }
 
 /// Every asset served at a content-addressed path (so, not [`FAVICON_ICO`]).
-pub fn all() -> [Asset; 12] {
+pub fn all() -> [Asset; 13] {
     [
         HTMX,
         HTMX_SSE,
@@ -279,6 +299,7 @@ pub fn all() -> [Asset; 12] {
         mcp_server_form_script(),
         oidc_provider_form_script(),
         copy_script(),
+        timezone_picker_script(),
         compose_keys_script(),
         chat_scroll_script(),
         passkey_script(),

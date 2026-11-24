@@ -1246,6 +1246,16 @@ input.mono {
   }
 }
 
+/* A button under a field, such as "Use this browser's time zone": it wraps instead of overflowing
+ * a narrow column. */
+.field > .button {
+  align-self: flex-start;
+  max-width: 100%;
+  padding-block: 6px;
+  white-space: normal;
+  text-align: left;
+}
+
 .help {
   color: var(--text-muted);
   font-size: 0.8125rem;

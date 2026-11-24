@@ -127,6 +127,16 @@ async fn the_page_needs_a_login_and_shows_only_the_users_own_profile_and_identit
         "{html}"
     );
     assert!(html.contains(r#"name="timezone" value="""#), "{html}");
+    // The time zone is chosen from a list of IANA names, or from the browser's own.
+    for expected in [
+        r#"list="timezone-names""#,
+        r#"<datalist id="timezone-names">"#,
+        r#"<option value="Europe/London">"#,
+        r#"data-timezone-field="timezone" hidden>Use this browser's time zone</button>"#,
+        crate::http::assets::timezone_picker_script_path(),
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
     assert!(html.contains("<code>web:mia</code>"), "{html}");
     assert!(
         html.contains(r#"<span class="pill pill-ok">default</span>"#),
@@ -270,7 +280,7 @@ async fn a_profile_that_is_not_valid_is_refused_with_why_and_what_was_typed() {
     let p = Page::new().await;
     let mia = p.login("mia").await;
     for (name, zone, why) in [
-        ("Mia", "Mars/Olympus", "unknown time zone"),
+        ("Mia", "Mars/Olympus", "choose one from the list"),
         ("   ", "", "a display name is 1 to"),
         ("Mi\u{7}a", "", "without control characters"),
     ] {
