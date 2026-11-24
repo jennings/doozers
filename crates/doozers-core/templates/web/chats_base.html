@@ -28,19 +28,7 @@
 <button type="submit">Start</button>
 </form>
 {%- endif %}
-{%- if list.chats.is_empty() %}
-{%- if list.archived %}
-<p class="muted">No archived chats.</p>
-{%- else %}
-<p class="muted">No chats yet. Start one with <a href="/chats/new">New chat</a>.</p>
-{%- endif %}
-{%- else %}
-<ul class="chat-list">
-{%- for chat in list.chats %}
-<li><a href="/chats/{{ chat.id }}"{% if chat.current %} aria-current="page"{% endif %}><span class="chat-item-title">{{ chat.title }}</span><span class="chat-item-meta"><span>{% if let Some(agent) = chat.agent %}{{ agent }}{% endif %}</span><time datetime="{{ chat.active_at }}">{{ chat.active }}</time></span></a></li>
-{%- endfor %}
-</ul>
-{%- endif %}
+{%- include "web/chat_list_items.html" %}
 {%- if !list.archived %}
 <a class="archived-link" href="/chats/archived">Archived chats</a>
 {%- endif %}

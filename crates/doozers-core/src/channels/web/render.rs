@@ -38,7 +38,7 @@ pub(super) fn is_inline_image(media_type: &str) -> bool {
 
 /// Renders a fragment template; a failure (which askama templates without fallible filters
 /// don't have) is logged and renders as nothing.
-fn fragment<T: Template>(template: &T) -> String {
+pub(super) fn fragment<T: Template>(template: &T) -> String {
     match template.render() {
         Ok(html) => html.trim().to_owned(),
         Err(err) => {

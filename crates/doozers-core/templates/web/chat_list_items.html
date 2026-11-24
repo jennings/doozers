@@ -1,0 +1,16 @@
+{#- The chats in the list (chats_base.html), or the same list as an out-of-band update of an open
+    page (chat_list_update.html). The including struct has a `list` (`pages::ChatList`). The archived
+    list never changes live, so it has no id for an update to find. #}
+{%- if list.chats.is_empty() %}
+{%- if list.archived %}
+<p class="muted">No archived chats.</p>
+{%- else %}
+<p id="chat-list" class="muted"{% if list.oob %} hx-swap-oob="true"{% endif %}>No chats yet. Start one with <a href="/chats/new">New chat</a>.</p>
+{%- endif %}
+{%- else %}
+<ul{% if !list.archived %} id="chat-list"{% endif %} class="chat-list"{% if list.oob %} hx-swap-oob="true"{% endif %}>
+{%- for chat in list.chats %}
+<li><a href="/chats/{{ chat.id }}"{% if chat.current %} aria-current="page"{% endif %}><span class="chat-item-title">{{ chat.title }}</span><span class="chat-item-meta"><span>{% if let Some(agent) = chat.agent %}{{ agent }}{% endif %}</span><time datetime="{{ chat.active_at }}">{{ chat.active }}</time></span></a></li>
+{%- endfor %}
+</ul>
+{%- endif -%}

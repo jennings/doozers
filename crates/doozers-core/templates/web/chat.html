@@ -17,7 +17,7 @@
 {%- else %}
 <a class="all-chats" href="/">All chats</a>
 {%- endif %}
-<h2 title="{{ title }}">{{ title }}</h2>
+<h2 id="chat-title" title="{{ title }}">{{ title }}</h2>
 {%- if let Some(agent) = agent %}
 <span class="muted">with {{ agent }}</span>
 {%- endif %}

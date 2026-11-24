@@ -18,8 +18,8 @@ use axum::middleware::from_fn_with_state;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use doozers_store::{BlobStore, ConversationAccess, Store};
-use doozers_types::{AgentId, ConversationId, MediaId};
+use doozers_store::{BlobStore, ConversationAccess, ConversationActivity, Store};
+use doozers_types::{AgentId, ChannelEvent, ConversationId, MediaId, Timestamp};
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -318,21 +318,25 @@ fn is_htmx(headers: &HeaderMap) -> bool {
     headers.get("hx-request").is_some_and(|v| v == "true")
 }
 
+/// What a chat is called when its first message has no text.
+const UNTITLED_CHAT: &str = "Untitled chat";
+
 /// The first line of a chat's first message (without the agent loop's time prefix), cut to 80
-/// characters.
-fn chat_title(first_text: Option<&str>) -> String {
+/// characters. `None` if there is no such line.
+fn title_line(first_text: Option<&str>) -> Option<String> {
     const MAX: usize = 80;
     let line = first_text
         .map(history::strip_time_prefix)
-        .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
-        .unwrap_or_default();
-    if line.is_empty() {
-        return "Untitled chat".to_owned();
-    }
-    match line.char_indices().nth(MAX) {
+        .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))?;
+    Some(match line.char_indices().nth(MAX) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
         None => line.to_owned(),
-    }
+    })
+}
+
+/// [`title_line`], or [`UNTITLED_CHAT`].
+fn chat_title(first_text: Option<&str>) -> String {
+    title_line(first_text).unwrap_or_else(|| UNTITLED_CHAT.to_owned())
 }
 
 /// How pages name an agent: `Name (id)`, or just the id when `agent.toml` sets no name.
@@ -371,6 +375,28 @@ struct ChatItem {
     active_at: String,
     /// The chat the page shows.
     current: bool,
+    /// Whether the store has no first message with text for the chat, so `title` is
+    /// [`UNTITLED_CHAT`] for want of one, not because the message says so.
+    untitled: bool,
+}
+
+impl ChatItem {
+    /// The list's item for a chat as the store has it.
+    fn new(chat: ConversationActivity, open: Option<&ConversationId>, config: &Config) -> Self {
+        let line = title_line(chat.first_text.as_deref());
+        Self {
+            current: open == Some(&chat.conversation),
+            id: chat.conversation.to_string(),
+            untitled: line.is_none(),
+            title: line.unwrap_or_else(|| UNTITLED_CHAT.to_owned()),
+            agent: chat_agent(chat.conversation.as_str()).map(|agent| agent_label(config, &agent)),
+            active: chat
+                .last_active_at
+                .strftime("%Y-%m-%d %H:%M UTC")
+                .to_string(),
+            active_at: chat.last_active_at.to_string(),
+        }
+    }
 }
 
 /// The chat list beside every chat page: the user's chats or their archived chats, most recently
@@ -380,6 +406,8 @@ struct ChatList {
     agents: Vec<AgentChoice>,
     /// Whether these are the archived chats.
     archived: bool,
+    /// Whether the list is an out-of-band update of an open page ([`ChatListUpdate`]).
+    oob: bool,
 }
 
 impl ChatList {
@@ -399,20 +427,13 @@ impl ChatList {
         let chats = listed
             .into_iter()
             .filter(|c| is_chat_id(c.conversation.as_str()))
-            .map(|c| ChatItem {
-                current: open == Some(&c.conversation),
-                id: c.conversation.to_string(),
-                title: chat_title(c.first_text.as_deref()),
-                agent: chat_agent(c.conversation.as_str())
-                    .map(|agent| agent_label(&config, &agent)),
-                active: c.last_active_at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
-                active_at: c.last_active_at.to_string(),
-            })
+            .map(|c| ChatItem::new(c, open, &config))
             .collect();
         Ok(Self {
             chats,
             agents: agent_choices(&config),
             archived,
+            oob: false,
         })
     }
 
@@ -425,6 +446,16 @@ impl ChatList {
             None => "Chat".to_owned(),
         }
     }
+}
+
+/// What the event stream sends the open pages of a chat after the user posts a message.
+#[derive(Template)]
+#[template(path = "web/chat_list_update.html")]
+struct ChatListUpdate {
+    /// The user's chats with the posted-to chat first and current.
+    list: ChatList,
+    /// The chat's title, for its first message: the heading and the page title change to it.
+    title: Option<String>,
 }
 
 #[derive(Template)]
@@ -625,6 +656,93 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
     })
 }
 
+/// The update that brings the open pages of `chat` up to date once the user posts `text` at `now`:
+/// the chat list with the chat first (new, or moved up with `now` as its time) and marked current.
+/// A chat the store has no first message for yet is untitled: its heading and page title get
+/// the title too, from that message. The store has a message only once the core has taken it and
+/// a turn saved it, so the first message is the oldest one waiting in the inbox, then the oldest
+/// the core hasn't taken, then `text`. A chat that already has saved messages keeps its title.
+/// A chat the list doesn't have (new, or older than the list's last item) goes in at the top,
+/// and the last item drops out of a full list. `None` if the store can't be read (logged).
+async fn chat_list_update(
+    app: &WebApp,
+    user: &WebUser,
+    chat: &ConversationId,
+    text: &str,
+    now: Timestamp,
+) -> Option<String> {
+    let channel = &app.inner.channel;
+    let instance = channel.instance().as_str();
+    let store = &app.inner.store;
+    let failed = |what: &str, err: doozers_store::Error| {
+        error!(error = %err, "{what}");
+        None
+    };
+    let mut list = match ChatList::load(app, user, Some(chat), false).await {
+        Ok(list) => list,
+        Err(err) => return failed("cannot list the web chats", err),
+    };
+    let mut item = match list.chats.iter().position(|c| c.current) {
+        Some(at) => list.chats.remove(at),
+        None => {
+            let config = app.inner.agents.get();
+            match store
+                .conversation_activity(instance, &user.user, chat)
+                .await
+            {
+                Ok(Some(stored)) => ChatItem::new(stored, Some(chat), &config),
+                Ok(None) => ChatItem::new(
+                    ConversationActivity {
+                        conversation: chat.clone(),
+                        started_at: now,
+                        last_active_at: now,
+                        first_text: None,
+                    },
+                    Some(chat),
+                    &config,
+                ),
+                Err(err) => return failed("cannot read a web chat", err),
+            }
+        }
+    };
+    let mut title = None;
+    if item.untitled {
+        match store
+            .conversation_transcript(instance, chat, &user.user, 1)
+            .await
+        {
+            Ok(transcript) if transcript.messages.is_empty() => {
+                let queued =
+                    transcript.waiting.iter().find_map(|entry| {
+                        match serde_json::from_value(entry.payload.clone()) {
+                            Ok(ChannelEvent::Message { message, .. }) => Some(message.text),
+                            _ => None,
+                        }
+                    });
+                let first = queued
+                    .or_else(|| {
+                        channel
+                            .unacked(chat)
+                            .into_iter()
+                            .next()
+                            .map(|(_, message)| message.text)
+                    })
+                    .unwrap_or_else(|| text.to_owned());
+                item.title = chat_title(Some(&first));
+                title = Some(item.title.clone());
+            }
+            Ok(_) => {}
+            Err(err) => return failed("cannot read a web chat", err),
+        }
+    }
+    item.active = now.strftime("%Y-%m-%d %H:%M UTC").to_string();
+    item.active_at = now.to_string();
+    list.chats.insert(0, item);
+    list.chats.truncate(CHAT_LIST_LIMIT as usize);
+    list.oob = true;
+    Some(render::fragment(&ChatListUpdate { list, title }))
+}
+
 #[derive(Debug, Deserialize)]
 struct ComposeForm {
     #[serde(default)]
@@ -689,8 +807,13 @@ async fn post_message(
         return internal_error("cannot unarchive a web chat", &err);
     }
     let now = app.inner.clock.now();
+    // Built first, so the update follows the post at once, ahead of anything the agent shows.
+    let update = chat_list_update(&app, &user, &chat, &form.text, now).await;
     if let Err(Busy) = app.inner.channel.post(&user, &chat, &form.text, now) {
         return failed(StatusCode::SERVICE_UNAVAILABLE, &Busy.to_string());
+    }
+    if let Some(update) = update {
+        app.inner.channel.hub(&chat).append(update);
     }
     if htmx {
         Html(render::compose(chat.as_str(), &user.csrf, "", None, true)).into_response()
