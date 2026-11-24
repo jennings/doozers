@@ -123,6 +123,7 @@ impl Env {
             self.store.clone(),
             self.blobs.clone(),
             registry.live_config().clone(),
+            self.route_list.clone(),
             crate::scheduler::JobChanges::default(),
             self.shutdown.clone(),
         );

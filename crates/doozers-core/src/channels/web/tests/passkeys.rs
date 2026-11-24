@@ -1167,6 +1167,7 @@ async fn the_username_step_answers_alike_for_a_real_user_and_for_names_that_have
         env.store.clone(),
         env.blobs.clone(),
         env.registry.live_config().clone(),
+        env.route_list.clone(),
         env.jobs.clone(),
         env.shutdown.clone(),
     );

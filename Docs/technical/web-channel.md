@@ -132,6 +132,20 @@ needs no route. A chat's page shows its agent ("with Jeeves (jeeves)"), and so d
 If the agent isn't configured (any more), `POST /chats/new` with that `agent`, the chat page, and
 both POSTs answer 404 "No such agent" (and the router would drop the message anyway).
 
+Every chat page also names who answers it, in the message box and in an empty chat's pane. The
+answering agent is the chosen one, or else the agent `RouteList::route` picks for
+`(web instance, Direct, chat id)` from the routes at render time (`pages::answering_agent`;
+`WebApp` holds the `RouteList` the router reads, and `Router::route` calls the same method), as an
+`agent_label`. The compose form (`render::compose`, also what a post answers with) gets it as
+`aria-label="Message <agent>"` and the same text as `placeholder`, so the visible placeholder is in
+the accessible name. An empty chat with an answering agent shows `.chat-intro`, "Send a message to
+start chatting with <agent>." If no route matches, the router would drop the message (`NoRoute`):
+the chat column shows a `banner banner-warn` saying so, empty chat or not, so it stays after a
+send. It links to `/admin/routes` for admins and tells other users to ask an admin. The message box
+then keeps the plain name "Message" and has no placeholder. `.chat-intro` sits alone in `#messages`,
+and CSS hides it (`:not(:only-child)`) once anything else arrives there over the event stream. The
+header's "with <agent>" still shows only for a chat started with an agent.
+
 ## Who is asking
 
 `channels::web::WebUser { user: UserId, sender: NativeId, csrf: String, .. }` is an axum extractor

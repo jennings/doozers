@@ -219,7 +219,11 @@ button and Cancel.
   title wraps inside its own space and stops at three lines. The chat list and the tab title show it
   in full, and its `title` attribute shows it to a mouse. When one pane shows, "All chats" takes a
   line of its own and links only its own words. The messages and the compose form sit in a centered
-  column at most 880 px wide. An archived chat has an info banner at the top of the column.
+  column at most 880 px wide. An archived chat has an info banner at the top of the column. In an
+  empty chat the message list holds one muted, centered line (`.chat-intro`) saying who answers. It
+  hides when the first message arrives. A chat no route matches has a warning banner at the top of
+  the column instead. The message box's placeholder is "Message <agent>", which is also its
+  `aria-label`.
 - The page itself never scrolls. `.chats` is as tall as the window (`100dvh`, less the top bar on
   narrow screens), the list pane scrolls inside itself, and so do the messages. The header, the
   banners, and the compose form keep their height, so the compose form stays at the foot of the
@@ -396,8 +400,9 @@ view, except the chat page's approvals. Inside a table, every action is a `butto
   surface, and the text color. Textareas resize vertically. A disabled control uses the disabled
   surface and faint text.
 - A field's example goes in its help text ("such as `google`"), not in a placeholder, because a
-  placeholder reads as a value that is already filled in. The only placeholder is the one on a
-  stored secret ("stored; leave blank to keep it"), which has no other sign that it is set.
+  placeholder reads as a value that is already filled in. The only placeholders are the one on a
+  stored secret ("stored; leave blank to keep it"), which has no other sign that it is set, and the
+  chat message box's "Message <agent>", which names who answers and is never mistaken for text.
   Placeholders use `--text-faint`, which is 4.9:1 on the light field surface and 6.8:1 on the dark
   one, and `opacity: 1`, because the browsers' own gray is 4.3:1 and Firefox fades it further.
 - On touch screens (`pointer: coarse`), every text field, select, and textarea uses at least 16 px

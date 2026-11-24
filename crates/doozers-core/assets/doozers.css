@@ -1715,6 +1715,20 @@ details.card[open] > summary {
   font-size: 0.8125rem;
 }
 
+/* What an empty chat says: who answers. It sits alone in the message list and
+   goes as soon as anything else arrives there. */
+.chat-intro {
+  align-self: center;
+  margin: auto 0;
+  max-width: 40ch;
+  color: var(--text-muted);
+  text-align: center;
+
+  &:not(:only-child) {
+    display: none;
+  }
+}
+
 /* A scheduled job's run: an event in the transcript, not a bubble. The title says what happened;
    the job's own prompt follows, quieter, under a rule. */
 .job-run {

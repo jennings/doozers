@@ -199,17 +199,20 @@ pub(super) fn approval_answered(code: &str, prompt: &str, answer: &str) -> Strin
 struct ComposeFragment<'a> {
     chat: &'a str,
     csrf: &'a str,
+    agent: Option<&'a str>,
     text: &'a str,
     error: Option<&'a str>,
     focus: bool,
 }
 
-/// The message form of chat `chat`, with `text` kept and an error shown after a failed post.
+/// The message form of chat `chat`, with `text` kept and an error shown after a failed post. The
+/// message box is named for `agent`, the label of the agent that answers, if one does.
 /// `focus` puts the cursor in the message box (htmx does it when it swaps the form in): set it for
 /// the answer to a post, not for the chat page.
 pub(super) fn compose(
     chat: &str,
     csrf: &str,
+    agent: Option<&str>,
     text: &str,
     error: Option<&str>,
     focus: bool,
@@ -217,6 +220,7 @@ pub(super) fn compose(
     fragment(&ComposeFragment {
         chat,
         csrf,
+        agent,
         text,
         error,
         focus,
