@@ -47,6 +47,13 @@
 {%- endif %}
 <div class="chat-column">
 <p id="chat-notice" class="banner banner-warn" hidden></p>
+{%- if answering.is_none() %}
+{%- if admin %}
+<p class="banner banner-warn" role="status">No agent answers this chat, so a message here is dropped. <a href="/admin/routes">Add a route</a> that sends chats to an agent.</p>
+{%- else %}
+<p class="banner banner-warn" role="status">No agent answers this chat, so a message here is dropped. Ask an admin to add a route that sends chats to an agent.</p>
+{%- endif %}
+{%- endif %}
 {%- if archived %}
 <p class="banner banner-info" role="status">This chat is archived. Sending a message moves it back to your chats.</p>
 {%- endif %}
@@ -57,6 +64,11 @@
 {%- for item in items %}
 {{ item|safe }}
 {%- endfor %}
+{%- if items.is_empty() && !truncated %}
+{%- if let Some(agent) = answering %}
+<p class="chat-intro">Send a message to start chatting with {{ agent }}.</p>
+{%- endif %}
+{%- endif %}
 </div>
 <div id="reply-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 {{ compose|safe }}

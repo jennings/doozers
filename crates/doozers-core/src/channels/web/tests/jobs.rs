@@ -30,6 +30,7 @@ async fn send(
         env.store.clone(),
         env.blobs.clone(),
         env.registry.live_config().clone(),
+        env.route_list.clone(),
         env.jobs.clone(),
         Arc::new(FixedClock),
         env.shutdown.clone(),

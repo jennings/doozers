@@ -83,6 +83,9 @@ struct Env {
     registry: Arc<crate::registry::Registry>,
     /// The routes the agent manager checks before it removes an agent, opened when first needed.
     routes: tokio::sync::OnceCell<Arc<crate::routes::Routes>>,
+    /// The routes the chat pages read to name the agent that answers a chat: every chat goes to
+    /// `jeeves` until a test sets another list.
+    route_list: RouteList,
     /// What the agent manager is told about agents being busy.
     activity: Arc<crate::agents::remove::FakeActivity>,
     /// What the agent manager and the jobs page tell the scheduler about runtime jobs.
@@ -174,11 +177,18 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
     let config = Arc::new(load_config(dir.path(), identities, extra));
     let registry = Arc::new(crate::registry::Registry::new(root, config));
     let jobs = crate::scheduler::JobChanges::default();
+    let route_list = RouteList::new(vec![Route {
+        channel: None,
+        kind: None,
+        conversation: None,
+        agent: AgentId::new("jeeves").unwrap(),
+    }]);
     let app = WebApp::new(
         channel.clone(),
         store.clone(),
         blobs.clone(),
         registry.live_config().clone(),
+        route_list.clone(),
         jobs.clone(),
         shutdown.clone(),
     );
@@ -193,6 +203,7 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
         channel,
         registry,
         routes: tokio::sync::OnceCell::new(),
+        route_list,
         activity: Arc::default(),
         jobs,
         app,
@@ -731,7 +742,9 @@ async fn a_chat_page_shows_the_transcript_and_follows_its_events() {
         "{list_tag}"
     );
     assert!(
-        html.contains(r#"aria-label="Message">"#),
+        html.contains(
+            r#"aria-label="Message Jeeves (jeeves)" placeholder="Message Jeeves (jeeves)">"#
+        ),
         "opening a chat doesn't focus the message box: {html}"
     );
     assert!(
@@ -760,6 +773,208 @@ async fn a_chat_page_shows_the_transcript_and_follows_its_events() {
         html.matches("<script src=").count()
     );
     assert!(!html.contains(" style="), "{html}");
+}
+
+const SEND_FIRST: &str = "Send a message to start chatting with";
+const NO_AGENT: &str = "No agent answers this chat";
+
+/// The route that sends every conversation to `agent`.
+fn route_to(agent: &str) -> Route {
+    Route {
+        channel: None,
+        kind: None,
+        conversation: None,
+        agent: AgentId::new(agent).unwrap(),
+    }
+}
+
+async fn chat_page_as(env: &Env, user: WebUser, chat: &str) -> String {
+    let response = env
+        .request(
+            Some(user),
+            Method::GET,
+            &format!("/chats/{chat}"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body_text(response).await
+}
+
+#[tokio::test]
+async fn an_empty_routed_chat_names_the_agent_the_routes_pick() {
+    let env = env().await;
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(page.contains(">New chat</h2>"), "{page}");
+    assert!(
+        page.contains(&format!(
+            r#"<p class="chat-intro">{SEND_FIRST} Jeeves (jeeves).</p>"#
+        )),
+        "{page}"
+    );
+    // The message box is named for the agent, and the placeholder says the same.
+    assert!(
+        page.contains(
+            r#"aria-label="Message Jeeves (jeeves)" placeholder="Message Jeeves (jeeves)""#
+        ),
+        "{page}"
+    );
+    assert!(!page.contains(NO_AGENT), "{page}");
+    // Showing the agent in the header of a routed chat is a separate decision.
+    assert!(!page.contains(r#"<span class="muted">with"#), "{page}");
+
+    // The next page follows the routes as they are then.
+    env.route_list.set(vec![route_to("bunter")]);
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(
+        page.contains(&format!(r#"{SEND_FIRST} bunter.</p>"#)),
+        "{page}"
+    );
+    assert!(page.contains(r#"placeholder="Message bunter""#), "{page}");
+
+    // The first matching route wins, the way the router picks it.
+    env.route_list.set(vec![
+        Route {
+            conversation: Some(chat().to_string()),
+            ..route_to("jeeves")
+        },
+        route_to("bunter"),
+    ]);
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(
+        page.contains(r#"placeholder="Message Jeeves (jeeves)""#),
+        "{page}"
+    );
+    let other = "fedcba9876543210fedcba9876543210";
+    let page = chat_page_as(&env, owner(), other).await;
+    assert!(page.contains(r#"placeholder="Message bunter""#), "{page}");
+
+    // A route for another channel or for groups doesn't answer a web chat.
+    env.route_list.set(vec![
+        Route {
+            channel: Some(InstanceName::new("other").unwrap()),
+            ..route_to("jeeves")
+        },
+        Route {
+            kind: Some(ConversationKind::Group),
+            ..route_to("jeeves")
+        },
+        route_to("bunter"),
+    ]);
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(page.contains(r#"placeholder="Message bunter""#), "{page}");
+}
+
+#[tokio::test]
+async fn an_empty_chat_started_with_an_agent_names_that_agent() {
+    let env = env().await;
+    let id = format!("bunter.{}", chat());
+    // The routes point elsewhere: the chosen agent goes first.
+    let page = chat_page_as(&env, owner(), &id).await;
+    assert!(
+        page.contains(&format!(
+            r#"<p class="chat-intro">{SEND_FIRST} bunter.</p>"#
+        )),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"aria-label="Message bunter" placeholder="Message bunter""#),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"<span class="muted">with bunter</span>"#),
+        "{page}"
+    );
+
+    // It doesn't need a route.
+    env.route_list.set(Vec::new());
+    let page = chat_page_as(&env, owner(), &id).await;
+    assert!(page.contains(&format!("{SEND_FIRST} bunter.")), "{page}");
+    assert!(!page.contains(NO_AGENT), "{page}");
+}
+
+#[tokio::test]
+async fn a_chat_no_route_matches_says_nobody_answers() {
+    let env = env().await;
+    env.route_list.set(Vec::new());
+
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(
+        page.contains(&format!(
+            r#"<p class="banner banner-warn" role="status">{NO_AGENT}, so a message here is dropped. <a href="/admin/routes">Add a route</a>"#
+        )),
+        "an admin is pointed at the routes: {page}"
+    );
+    assert!(!page.contains(SEND_FIRST), "{page}");
+    // Nobody to name: the message box keeps its plain name and has no placeholder.
+    assert!(page.contains(r#"aria-label="Message"><"#), "{page}");
+    assert!(!page.contains("placeholder="), "{page}");
+
+    let page = chat_page_as(&env, agents::guest(), chat().as_str()).await;
+    assert!(
+        page.contains(&format!(
+            "{NO_AGENT}, so a message here is dropped. Ask an admin to add a route"
+        )),
+        "{page}"
+    );
+    assert!(!page.contains("/admin/routes"), "{page}");
+    assert!(!page.contains(SEND_FIRST), "{page}");
+}
+
+#[tokio::test]
+async fn a_chat_with_messages_names_the_agent_in_the_message_box_only() {
+    let env = env().await;
+    store_chat(
+        &env,
+        &chat(),
+        INSTANCE,
+        vec![stored(Role::User, vec![text("hello")])],
+    )
+    .await;
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(
+        page.contains(r#"placeholder="Message Jeeves (jeeves)""#),
+        "{page}"
+    );
+    assert!(!page.contains("chat-intro"), "{page}");
+
+    assert!(!page.contains(NO_AGENT), "{page}");
+
+    // The warning isn't only for an empty chat: it stays once there are messages.
+    env.route_list.set(Vec::new());
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(!page.contains("chat-intro"), "{page}");
+    assert!(
+        page.contains(r#"<p class="banner banner-warn" role="status">No agent answers"#),
+        "{page}"
+    );
+    assert!(!page.contains("placeholder="), "{page}");
+}
+
+#[tokio::test]
+async fn the_form_after_a_post_keeps_naming_the_agent() {
+    let env = env().await;
+    let path = format!("/chats/{}/messages", chat());
+    let sent = body_text(env.htmx_post(&path, "text=hi").await).await;
+    assert!(
+        sent.contains(
+            r#"aria-label="Message Jeeves (jeeves)" placeholder="Message Jeeves (jeeves)""#
+        ),
+        "{sent}"
+    );
+    // A rejected post keeps the text and the name.
+    let rejected = body_text(env.htmx_post(&path, "text=+").await).await;
+    assert!(rejected.contains("Write a message first."), "{rejected}");
+    assert!(
+        rejected.contains(r#"placeholder="Message Jeeves (jeeves)""#),
+        "{rejected}"
+    );
+
+    env.route_list.set(Vec::new());
+    let sent = body_text(env.htmx_post(&path, "text=hi").await).await;
+    assert!(sent.contains(r#"aria-label="Message""#), "{sent}");
+    assert!(!sent.contains("placeholder="), "{sent}");
 }
 
 #[tokio::test]
@@ -2829,6 +3044,7 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
         channel: runtime.registry.web_channel().unwrap(),
         registry: runtime.registry.clone(),
         routes: tokio::sync::OnceCell::from(runtime.routes.clone()),
+        route_list: runtime.routes.list(),
         activity: Arc::default(),
         jobs: runtime.jobs.clone(),
         app: WebApp::from_runtime(&runtime, shutdown.clone()).unwrap(),

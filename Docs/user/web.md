@@ -272,6 +272,11 @@ Messages in a chat you open with **New chat** go to the agent your [routes](#rou
 to a particular agent instead, pick it under **Chat with** and press **Start**. That chat always
 goes to the agent you picked, and needs no route.
 
+An empty chat names the agent that answers it. The message box reads "Message Jeeves (jeeves)", and
+the pane invites you to send a first message. If no route matches, nothing answers the chat and a
+message you send is dropped. A warning above the messages says so, and admins get a link to the
+[routes](#routes) to add one.
+
 Press Enter in the message box to send the message, or press Shift+Enter to add a new line. On a
 phone or tablet, Enter always adds a new line and you press **Send**. After you send a message, the
 cursor stays in the message box so you can write the next one.

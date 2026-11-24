@@ -19,7 +19,9 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use doozers_store::{BlobStore, ConversationAccess, ConversationActivity, Store};
-use doozers_types::{AgentId, ChannelEvent, ConversationId, MediaId, Timestamp};
+use doozers_types::{
+    AgentId, ChannelEvent, ConversationId, ConversationKind, ConversationRef, MediaId, Timestamp,
+};
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -41,6 +43,7 @@ use super::{
 use crate::agent_loop::history;
 use crate::config::{Config, LiveConfig};
 use crate::http::{self, RouterBuilder};
+use crate::routes::RouteList;
 use crate::runtime::Runtime;
 use crate::scheduler::JobChanges;
 use crate::sessions::{Clock, SystemClock};
@@ -69,6 +72,8 @@ pub(super) struct Inner {
     pub(super) blobs: BlobStore,
     /// The running configuration: the agents a chat can be started with.
     pub(super) agents: LiveConfig,
+    /// The routes the router reads: which agent answers a chat that wasn't started with one.
+    pub(super) routes: RouteList,
     pub(super) clock: Arc<dyn Clock>,
     /// Tells the scheduler when the jobs page changes a runtime job.
     pub(super) jobs: JobChanges,
@@ -93,13 +98,15 @@ impl fmt::Debug for WebApp {
 
 impl WebApp {
     /// The pages of `channel`, reading history from `store`, attachments from `blobs`, and the
-    /// agents a chat can be started with from `agents`; the jobs page tells the scheduler about
+    /// agents a chat can be started with from `agents`; chat pages name the agent a chat is routed
+    /// to from `routes` (the list the router reads); the jobs page tells the scheduler about
     /// its changes through `jobs`. Event streams end when `shutdown` is cancelled.
     pub fn new(
         channel: Arc<WebChannel>,
         store: Store,
         blobs: BlobStore,
         agents: LiveConfig,
+        routes: RouteList,
         jobs: JobChanges,
         shutdown: CancellationToken,
     ) -> Self {
@@ -108,6 +115,7 @@ impl WebApp {
             store,
             blobs,
             agents,
+            routes,
             jobs,
             Arc::new(SystemClock),
             shutdown,
@@ -115,11 +123,13 @@ impl WebApp {
     }
 
     /// [`new`](Self::new) with another time source.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_clock(
         channel: Arc<WebChannel>,
         store: Store,
         blobs: BlobStore,
         agents: LiveConfig,
+        routes: RouteList,
         jobs: JobChanges,
         clock: Arc<dyn Clock>,
         shutdown: CancellationToken,
@@ -131,6 +141,7 @@ impl WebApp {
                 store,
                 blobs,
                 agents,
+                routes,
                 clock,
                 jobs,
                 passwords: Passwords::default(),
@@ -155,6 +166,7 @@ impl WebApp {
             runtime.store.clone(),
             runtime.blobs.clone(),
             runtime.registry.live_config().clone(),
+            runtime.routes.list(),
             runtime.jobs.clone(),
             shutdown,
         );
@@ -552,6 +564,25 @@ fn chosen_agent(app: &WebApp, chat: &ConversationId) -> Result<Option<String>, A
         .ok_or(agent)
 }
 
+/// The agent that answers a message posted to `chat`, as a label, or `None` if nothing does: the
+/// agent the chat was started with (`chosen`, from [`chosen_agent`]), or else the one the router
+/// picks for it from the routes now, the way it routes a message posted here.
+fn answering_agent(app: &WebApp, chat: &ConversationId, chosen: Option<&str>) -> Option<String> {
+    if let Some(chosen) = chosen {
+        return Some(chosen.to_owned());
+    }
+    let conversation = ConversationRef {
+        id: chat.clone(),
+        kind: ConversationKind::Direct,
+        title: None,
+    };
+    let agent = app
+        .inner
+        .routes
+        .route(app.inner.channel.instance(), &conversation)?;
+    Some(agent_label(&app.inner.agents.get(), &agent))
+}
+
 #[derive(Template)]
 #[template(path = "web/chat.html")]
 struct ChatPage<'a> {
@@ -560,6 +591,11 @@ struct ChatPage<'a> {
     title: String,
     /// The agent the chat was started with, if one was chosen.
     agent: Option<String>,
+    /// The agent that answers a message posted to the chat, chosen or routed; none if no route
+    /// matches, and the message would be dropped.
+    answering: Option<String>,
+    /// Whether the user may open the route pages, to say where a missing route is added.
+    admin: bool,
     /// Whether the chat is archived.
     archived: bool,
     /// Whether the chat has anything stored, so it can be archived and deleted.
@@ -594,6 +630,7 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
         Ok(agent) => agent,
         Err(agent) => return no_such_agent(agent.as_str()),
     };
+    let answering = answering_agent(&app, &chat, agent.as_deref());
     let channel = &app.inner.channel;
     let hub = channel.hub(&chat);
     let snapshot = hub.snapshot();
@@ -661,6 +698,8 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
         title: list.title(rows.is_empty() && items.is_empty()),
         list,
         agent,
+        admin: super::admin::may_administer(&user),
+        answering: answering.clone(),
         archived,
         stored,
         chat: chat.as_str(),
@@ -668,7 +707,14 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
         cursor: channel.hubs.cursor(snapshot.seq),
         truncated: rows.len() >= HISTORY_LIMIT as usize,
         items,
-        compose: render::compose(chat.as_str(), &user.csrf, "", None, false),
+        compose: render::compose(
+            chat.as_str(),
+            &user.csrf,
+            answering.as_deref(),
+            "",
+            None,
+            false,
+        ),
     })
 }
 
@@ -782,12 +828,14 @@ async fn post_message(
     if let Err(response) = own_chat(&app, &user, &chat).await {
         return *response;
     }
-    if let Err(agent) = chosen_agent(&app, &chat) {
-        return no_such_agent(agent.as_str());
-    }
+    let chosen = match chosen_agent(&app, &chat) {
+        Ok(chosen) => chosen,
+        Err(agent) => return no_such_agent(agent.as_str()),
+    };
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
+    let answering = answering_agent(&app, &chat, chosen.as_deref());
     let htmx = is_htmx(&headers);
     let failed = |status: StatusCode, message: &str| {
         if htmx {
@@ -795,6 +843,7 @@ async fn post_message(
             Html(render::compose(
                 chat.as_str(),
                 &user.csrf,
+                answering.as_deref(),
                 &form.text,
                 Some(message),
                 true,
@@ -832,7 +881,15 @@ async fn post_message(
         app.inner.channel.hub(&chat).append(update);
     }
     if htmx {
-        Html(render::compose(chat.as_str(), &user.csrf, "", None, true)).into_response()
+        Html(render::compose(
+            chat.as_str(),
+            &user.csrf,
+            answering.as_deref(),
+            "",
+            None,
+            true,
+        ))
+        .into_response()
     } else {
         Redirect::to(&format!("/chats/{chat}")).into_response()
     }
