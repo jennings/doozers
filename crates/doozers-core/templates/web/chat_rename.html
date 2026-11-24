@@ -1,0 +1,23 @@
+{% extends "web/app.html" %}
+
+{% block title %}{% if let Some(current) = current %}Rename “{{ current }}”{% else %}Rename chat{% endif %} - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="/chats/{{ chat }}">Chat</a>
+<h1>{% if let Some(current) = current %}Rename “{{ current }}”{% else %}Rename chat{% endif %}</h1>
+{%- if let Some(error) = error %}
+<p class="banner banner-error" role="alert">{{ error }}</p>
+{%- endif %}
+<form class="card form" method="post" action="/chats/{{ chat }}/rename">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field">
+<label for="title">Name</label>
+<input id="title" name="title" value="{{ title }}" maxlength="{{ max }}" autocomplete="off">
+<p class="help">Up to {{ max }} characters. The name shows in the chat list and above the chat. Leave it empty to go back to the first message as the name.</p>
+</div>
+<div class="form-actions">
+<button type="submit" class="button-primary">Rename</button>
+<a class="button button-quiet" href="/chats/{{ chat }}">Cancel</a>
+</div>
+</form>
+{% endblock %}

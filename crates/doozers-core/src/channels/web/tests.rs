@@ -469,6 +469,8 @@ async fn every_page_needs_a_login() {
         (Method::POST, "/chats/new".to_owned()),
         (Method::GET, format!("/chats/{chat}")),
         (Method::GET, format!("/chats/{chat}/events")),
+        (Method::GET, format!("/chats/{chat}/rename")),
+        (Method::POST, format!("/chats/{chat}/rename")),
         (Method::POST, format!("/chats/{chat}/messages")),
         (Method::POST, format!("/chats/{chat}/approvals")),
         (Method::GET, format!("/blobs/{blob}")),
@@ -3877,6 +3879,80 @@ async fn a_chat_whose_first_message_says_untitled_chat_keeps_its_title_live() {
     assert!(
         !update.contains("<title>") && !update.contains("chat-title"),
         "the saved first message is the title: {update}"
+    );
+}
+
+#[tokio::test]
+async fn a_later_message_keeps_the_name_the_user_gave_the_chat() {
+    let env = env().await;
+    store_chat(
+        &env,
+        &chat(),
+        INSTANCE,
+        vec![stored(Role::User, vec![text("the first message")])],
+    )
+    .await;
+    let response = env
+        .request(
+            Some(owner()),
+            Method::POST,
+            &format!("/chats/{}/rename", chat()),
+            &[],
+            Some(&format!("csrf={CSRF}&title=My+name")),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    env.htmx_post(&format!("/chats/{}/messages", chat()), "text=and+another")
+        .await;
+    sse.next().await;
+    let update = sse.next().await.data;
+    assert!(
+        update.contains(r#"<span class="chat-item-title">My name</span>"#),
+        "{update}"
+    );
+    assert!(!update.contains("the first message"), "{update}");
+    assert!(
+        !update.contains("<title>") && !update.contains("chat-title"),
+        "the heading doesn't change: {update}"
+    );
+    // The agent is named only by a chat's first message, which this one isn't.
+    assert!(!update.contains("chat-agent"), "{update}");
+}
+
+#[tokio::test]
+async fn a_name_stands_when_the_first_message_isnt_stored_yet() {
+    let env = env().await;
+    let path = format!("/chats/{}/messages", chat());
+    env.htmx_post(&path, "text=first+words").await;
+    // The store has the chat's session and the first message in its inbox, but no saved message.
+    take_into_inbox(&env).await;
+    let response = env
+        .request(
+            Some(owner()),
+            Method::POST,
+            &format!("/chats/{}/rename", chat()),
+            &[],
+            Some(&format!("csrf={CSRF}&title=Named+early")),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let page = body_text(env.get(&format!("/chats/{}", chat())).await).await;
+    assert!(
+        page.contains(r#"<h2 id="chat-title" title="Named early">Named early</h2>"#),
+        "{page}"
+    );
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    env.htmx_post(&path, "text=second+words").await;
+    sse.next().await;
+    let update = sse.next().await.data;
+    assert!(
+        update.contains(r#"<span class="chat-item-title">Named early</span>"#),
+        "{update}"
+    );
+    assert!(
+        !update.contains("<title>") && !update.contains("chat-title"),
+        "the name isn't replaced by a message's title: {update}"
     );
 }
 

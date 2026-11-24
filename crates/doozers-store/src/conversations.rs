@@ -24,6 +24,9 @@ pub struct ConversationActivity {
     /// prompt (`MessageMeta::job`) it's the job's own prompt, or `Scheduled job <label>` if that
     /// is empty, not the instructions the core adds for the model.
     pub first_text: Option<String>,
+    /// The title its user gave it ([`Store::set_conversation_title`]), which a chat list shows
+    /// instead of `first_text`.
+    pub title: Option<String>,
 }
 
 /// A transcript row with the session it belongs to.
@@ -110,7 +113,9 @@ const ACTIVITY_SELECT: &str = "SELECT s.conversation, min(s.started_at),
                        WHERE f.channel = ?1 AND f.conversation = s.conversation
                          AND fm.role = 'user' AND fm.tool_use_id IS NULL
                          AND json_extract(fm.content, '$[0].type') = 'text'
-                       ORDER BY f.id, fm.seq LIMIT 1))
+                       ORDER BY f.id, fm.seq LIMIT 1)),
+        (SELECT t.title FROM conversation_titles t
+         WHERE t.channel = ?1 AND t.conversation = s.conversation)
      FROM sessions s
      WHERE s.channel = ?1 AND s.user_id = ?2";
 
@@ -120,6 +125,7 @@ fn activity(row: &rusqlite::Row<'_>) -> Result<ConversationActivity> {
         started_at: get_time(row, 1)?,
         last_active_at: get_time(row, 2)?,
         first_text: row.get(3)?,
+        title: row.get(4)?,
     })
 }
 
@@ -362,12 +368,56 @@ impl Store {
         .await
     }
 
+    /// Gives `user`'s conversation `conversation` on channel instance `channel` the title
+    /// `title`, or takes its title away if that is `None`, so it is titled by its first message
+    /// again. The caller trims and limits the title; it mustn't be empty. Returns `false`,
+    /// changing nothing, if the user has no session in the conversation.
+    pub async fn set_conversation_title(
+        &self,
+        channel: &str,
+        conversation: &ConversationId,
+        user: &UserId,
+        title: Option<&str>,
+    ) -> Result<bool> {
+        if title.is_some_and(str::is_empty) {
+            return Err(crate::Error::invalid("a conversation title is empty"));
+        }
+        let (channel, conversation, user) = (
+            channel.to_owned(),
+            conversation.to_string(),
+            user.to_string(),
+        );
+        let title = title.map(str::to_owned);
+        self.write(move |conn| {
+            if !has_conversation(conn, &channel, &conversation, &user)? {
+                return Ok(false);
+            }
+            match title {
+                Some(title) => conn
+                    .prepare_cached(
+                        "INSERT INTO conversation_titles (channel, conversation, title)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT DO UPDATE SET title = excluded.title",
+                    )?
+                    .execute(params![channel, conversation, title])?,
+                None => conn
+                    .prepare_cached(
+                        "DELETE FROM conversation_titles
+                         WHERE channel = ?1 AND conversation = ?2",
+                    )?
+                    .execute(params![channel, conversation])?,
+            };
+            Ok(true)
+        })
+        .await
+    }
+
     /// Deletes `user`'s conversation `conversation` on channel instance `channel`, in one
     /// transaction: the user's sessions in it with their messages and summaries, the inbox rows
     /// routed to them (their text and dedupe keys), the outbox rows waiting to go into it, and
-    /// its archive row. Usage rows stay, without their session. Refused while an inbound message
-    /// of those sessions is `queued` or `started`. Workspaces are the core's: it deletes them
-    /// through their plugins, by the keys this returns.
+    /// its archive row and title. Usage rows stay, without their session. Refused while an
+    /// inbound message of those sessions is `queued` or `started`. Workspaces are the core's: it
+    /// deletes them through their plugins, by the keys this returns.
     pub async fn delete_conversation(
         &self,
         channel: &str,
@@ -420,6 +470,10 @@ impl Store {
                 )?
                 .execute(params![channel, conversation])?
                 > 0;
+            conn.prepare_cached(
+                "DELETE FROM conversation_titles WHERE channel = ?1 AND conversation = ?2",
+            )?
+            .execute(params![channel, conversation])?;
             Ok(ConversationDeletion::Deleted { agents, archived })
         })
         .await
@@ -544,12 +598,14 @@ mod tests {
                     started_at: at(0),
                     last_active_at: at(50),
                     first_text: Some("first in a".into()),
+                    title: None,
                 },
                 ConversationActivity {
                     conversation: ConversationId::new("b").unwrap(),
                     started_at: at(10),
                     last_active_at: at(10),
                     first_text: None,
+                    title: None,
                 },
             ]
         );
@@ -945,6 +1001,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_title_replaces_the_first_text_until_it_is_cleared() {
+        let (_dir, store) = store().await;
+        let (s, _) = store
+            .open_session(
+                key("jeeves", "web", "a"),
+                SessionKind::Direct,
+                Some(owner()),
+                at(0),
+            )
+            .await
+            .unwrap();
+        store
+            .append_messages(s.id, vec![user("first words", 1)])
+            .await
+            .unwrap();
+        let a = ConversationId::new("a").unwrap();
+        let title = |store: &Store| {
+            let store = store.clone();
+            let a = a.clone();
+            async move {
+                let one = store
+                    .conversation_activity("web", &owner(), &a)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let listed = store
+                    .channel_conversations("web", &owner(), false, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0], one, "the list and the one agree");
+                (one.title, one.first_text)
+            }
+        };
+        assert_eq!(title(&store).await, (None, Some("first words".into())));
+
+        assert!(
+            store
+                .set_conversation_title("web", &a, &owner(), Some("Trip to Lisbon"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            title(&store).await,
+            (Some("Trip to Lisbon".into()), Some("first words".into()))
+        );
+        // Setting it again replaces it, and a later message leaves it alone.
+        store
+            .set_conversation_title("web", &a, &owner(), Some("Lisbon"))
+            .await
+            .unwrap();
+        store
+            .append_messages(s.id, vec![user("later", 2)])
+            .await
+            .unwrap();
+        assert_eq!(
+            title(&store).await,
+            (Some("Lisbon".into()), Some("first words".into()))
+        );
+        // It stays through archive and unarchive, and is listed with the archived chats.
+        store
+            .archive_conversation("web", &a, &owner(), at(5))
+            .await
+            .unwrap();
+        let archived = store
+            .channel_conversations("web", &owner(), true, 10)
+            .await
+            .unwrap();
+        assert_eq!(archived[0].title.as_deref(), Some("Lisbon"));
+        store
+            .unarchive_conversation("web", &a, &owner())
+            .await
+            .unwrap();
+        assert_eq!(title(&store).await.0.as_deref(), Some("Lisbon"));
+
+        // Clearing it brings the first message back; clearing again is fine.
+        for _ in 0..2 {
+            assert!(
+                store
+                    .set_conversation_title("web", &a, &owner(), None)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(title(&store).await, (None, Some("first words".into())));
+        }
+        assert!(
+            store
+                .set_conversation_title("web", &a, &owner(), Some(""))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_users_own_conversations_can_be_titled() {
+        let (_dir, store) = store().await;
+        store
+            .open_session(
+                key("jeeves", "web", "a"),
+                SessionKind::Direct,
+                Some(owner()),
+                at(0),
+            )
+            .await
+            .unwrap();
+        let a = ConversationId::new("a").unwrap();
+        let none = ConversationId::new("none").unwrap();
+        for (channel, id, user) in [
+            ("web", &a, other_user()),
+            ("irc", &a, owner()),
+            ("web", &none, owner()),
+        ] {
+            assert!(
+                !store
+                    .set_conversation_title(channel, id, &user, Some("mine"))
+                    .await
+                    .unwrap(),
+                "{channel} {id} {user}"
+            );
+        }
+        let one = store
+            .conversation_activity("web", &owner(), &a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.title, None);
+        // Nobody else clears it either.
+        store
+            .set_conversation_title("web", &a, &owner(), Some("mine"))
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .set_conversation_title("web", &a, &other_user(), None)
+                .await
+                .unwrap()
+        );
+        let one = store
+            .conversation_activity("web", &owner(), &a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.title.as_deref(), Some("mine"));
+    }
+
+    #[tokio::test]
     async fn only_the_users_own_conversations_can_be_archived() {
         let (_dir, store) = store().await;
         store
@@ -1085,6 +1287,12 @@ mod tests {
             .archive_conversation("web", &a, &owner(), at(10))
             .await
             .unwrap();
+        for conversation in [&a, &ConversationId::new("b").unwrap()] {
+            store
+                .set_conversation_title("web", conversation, &owner(), Some("named"))
+                .await
+                .unwrap();
+        }
 
         // Someone else's, or none at all.
         let other = UserId::new("other").unwrap();
@@ -1127,6 +1335,18 @@ mod tests {
             store.conversation_archived_at("web", &a).await.unwrap(),
             None
         );
+        // Its title went with it, and the other conversation kept its own.
+        let titles: Vec<String> = store
+            .read(|conn| {
+                query_all(
+                    &mut conn.prepare("SELECT conversation FROM conversation_titles")?,
+                    [],
+                    |row| Ok(row.get(0)?),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(titles, ["b"]);
         assert_eq!(store.inbox_entry(done).await.unwrap(), None);
         assert!(store.inbox_entry(kept_row).await.unwrap().is_some());
         let due: Vec<_> = store

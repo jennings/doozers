@@ -417,12 +417,23 @@ mod tests {
         };
         let head = rule(".chat-head");
         assert!(head.contains("flex-wrap: wrap;"));
-        assert!(head.contains("flex: 1 1 8rem;"));
+        // The title can shrink to 4 rem, so Rename, Archive or Unarchive, and Delete fit beside it
+        // down to a 320 px screen.
+        assert!(head.contains("flex: 1 1 4rem;"));
         assert!(head.contains("min-width: 0;"));
         assert!(head.contains("line-clamp: 3;"));
         assert!(head.contains("flex: 0 0 100%;"));
         assert!(!head.contains("max-width"));
         assert!(rule(".chat-actions").contains("flex: none;"));
+        // Rename is a word, and a pencil on the narrowest screens.
+        assert!(rule(".chat-rename svg").contains("display: none;"));
+        let pencil = css
+            .split("@media (width < 400px) {\n  .chat-rename {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the stylesheet shows the pencil on narrow screens");
+        assert!(pencil.contains("width: 34px;"));
+        assert!(pencil.contains("& .chat-rename-label {"));
         // Narrow screens put "All chats" on its own line without widening its link: it keeps the
         // size of its text, and a pseudo-element breaks the line.
         let narrow = css

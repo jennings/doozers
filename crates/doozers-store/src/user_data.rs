@@ -10,7 +10,7 @@
 //!   `inbox` rows and the sessions' (queued text and dedupe keys); their `outbox` rows and those
 //!   addressed to one of their identities; their runtime jobs (with the last-run times); their web
 //!   sessions, link codes, invites, password, passkeys, and OpenID Connect connections; their SSH
-//!   key rows; the archive rows of conversations nothing else is in.
+//!   key rows; the archive and title rows of conversations nothing else is in.
 //! - **Group sessions** keep their rows. A user message the user sent there becomes a tombstone
 //!   ([`TOMBSTONE`], no sender), and every summary whose range covers one is deleted, so the
 //!   compaction that runs when the session next needs one writes it again from the tombstoned
@@ -281,6 +281,11 @@ impl Store {
                      AND NOT EXISTS (SELECT 1 FROM sessions WHERE channel = ?1 AND conversation = ?2)",
                 )?
                 .execute(params![channel, conversation.as_str()])?;
+                conn.prepare_cached(
+                    "DELETE FROM conversation_titles WHERE channel = ?1 AND conversation = ?2
+                     AND NOT EXISTS (SELECT 1 FROM sessions WHERE channel = ?1 AND conversation = ?2)",
+                )?
+                .execute(params![channel, conversation.as_str()])?;
             }
 
             // Kept, with the user gone.
@@ -404,6 +409,15 @@ mod tests {
             )
             .await
             .unwrap();
+        store
+            .set_conversation_title(
+                "whatsapp",
+                &ConversationId::new("a").unwrap(),
+                &id("ann"),
+                Some("annmarker title"),
+            )
+            .await
+            .unwrap();
 
         let before = store.user_data(&id("ann")).await.unwrap();
         assert_eq!(
@@ -453,6 +467,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // The title is gone from the file too.
+        assert!(!has("annmarker title"));
 
         // A second time finds nothing.
         let UserDataDeletion::Done { data, .. } = store.user_data_forget(&id("ann")).await.unwrap()

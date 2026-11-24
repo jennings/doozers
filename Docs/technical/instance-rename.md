@@ -31,6 +31,7 @@ rename must move each of them.
 | `usage.provider`                             | The provider instance of a request             | Updates in the transaction (providers)     |
 | `messages.meta` `$.provider`                 | The provider that wrote an assistant message   | Updates in the transaction (providers)     |
 | `archived_conversations.channel`             | The channel of a chat its user archived        | Updates in the transaction (channels) |
+| `conversation_titles.channel`                | The channel of a chat its user named           | Updates in the transaction (channels) |
 | `jobs.spec` `$.conversation.channel`         | The channel of the conversation a runtime job was scheduled in | Updates in the transaction (channels) |
 | `data/<kind>/<name>/`                        | The plugin's only writable directory           | Moves (`rename(2)`)            |
 | `agents/<agent>/groups/<name>/`              | Per-group `MEMORY.md` files of the old memory design | Moves (channels)        |

@@ -264,7 +264,8 @@ window. A chat opens at its newest message. New messages keep the view at the bo
 there, and don't move it while you read older ones. Sending a message takes you back to the bottom.
 
 A new chat is called **New chat** until you send its first message. Then its heading, the tab title,
-and the chat list show the message's first line, and the chat moves to the top of the list.
+and the chat list show the message's first line, and the chat moves to the top of the list. You
+can [rename a chat](#rename-a-chat) to tell similar chats apart.
 Every message you send moves its chat to the top. A tab that shows another chat updates when you
 open or reload it.
 
@@ -303,6 +304,16 @@ If something goes wrong:
 - If sending fails with "too many messages are waiting", try again shortly.
 - A message longer than 32 KiB is refused.
 - If the page says "Some messages may be missing", reload it.
+
+## Rename a chat
+
+A chat is called by its first message until you rename it. Open the chat and press **Rename**, type
+a name of up to 80 characters, and press **Rename** again. The name shows in the chat list, above
+the chat, and in the tab title, and later messages don't change it. It stays when you archive and
+unarchive the chat.
+
+To go back to the first message as the name, rename the chat and leave the name empty. A chat you
+haven't sent a message to has no **Rename** button. Deleting a chat deletes its name.
 
 ## Archive and delete chats
 

@@ -137,22 +137,22 @@ rules apply, and `before_migrate` receives that file's plan.
 - Row ids are opaque newtypes (`SessionId`, ...) over SQLite rowids.
 - Agent, user, channel instance, and conversation ids are stored as their string forms.
 
-## Schema (version 25)
+## Schema (version 26)
 
 The files in `crates/doozers-store/src/migrations/` are the authority. `0001_initial.sql` has every
 table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 `archived_conversations`, `ssh_keys`, `ssh_known_hosts`, `users`, `user_identities`,
 `users_imported`, `user_invites`, `user_passwords`, `user_passkeys`, `passkey_fake_key`,
-`oidc_providers`, `user_oidc_connections`, and `user_link_codes`, which `0002_blobs.sql`,
-`0003_routes.sql`, `0004_toolsets.sql`, `0005_workspaces.sql`, `0007_secrets.sql`,
+`oidc_providers`, `user_oidc_connections`, `user_link_codes`, and `conversation_titles`, which
+`0002_blobs.sql`, `0003_routes.sql`, `0004_toolsets.sql`, `0005_workspaces.sql`, `0007_secrets.sql`,
 `0009_archived_conversations.sql`, `0012_ssh_keys.sql`, `0014_ssh_known_hosts.sql`,
 `0015_users.sql`, `0018_user_invites.sql`, `0019_user_passwords.sql`, `0020_user_passkeys.sql`,
-`0021_oidc.sql`, and `0022_user_link_codes.sql` add (`0013_workspace_key_user.sql` adds
-`workspaces.key_user`, `0016_workspace_user.sql` adds `workspaces.user_id`, `0018_user_invites.sql`
-adds `web_sessions.method`, `0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`,
-and `reverified_at`, `0024_user_last_sign_in.sql` adds `users.last_sign_in_at`, and
-`0025_user_date_time_formats.sql` adds `users.date_format` and `users.time_format`). This is their
-outline.
+`0021_oidc.sql`, `0022_user_link_codes.sql`, and `0026_conversation_titles.sql` add
+(`0013_workspace_key_user.sql` adds `workspaces.key_user`, `0016_workspace_user.sql` adds
+`workspaces.user_id`, `0018_user_invites.sql` adds `web_sessions.method`,
+`0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`, and `reverified_at`,
+`0024_user_last_sign_in.sql` adds `users.last_sign_in_at`, and `0025_user_date_time_formats.sql`
+adds `users.date_format` and `users.time_format`). This is their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
@@ -174,6 +174,7 @@ outline.
 | `secrets`      | The local secret store: `path` (primary key), `description`, `algorithm`, `nonce`, `ciphertext` (the sealed value), `created_at`, `created_by`, `updated_at`, `updated_by` (user ids, null when no user did it). See [Secrets](#secrets). |
 | `secret_key`   | One row, once the secret store has a data key: `source` (the key source that wrapped it), `algorithm`, `nonce`, `wrapped`, `created_at`. |
 | `archived_conversations` | The conversations their user archived: (`channel`, `conversation`) as the primary key, `archived_at`. No foreign key, since a conversation is a set of sessions. See [Conversations](#conversations). |
+| `conversation_titles` | The titles users gave their conversations: (`channel`, `conversation`) as the primary key, `title` (never empty). No foreign key, like `archived_conversations`. See [Conversations](#conversations). |
 | `ssh_keys`     | The metadata of users' SSH keys: `id` (`AUTOINCREMENT`, never reused), `user_id`, `label`, `algorithm`, `public_key`, `fingerprint`, `created_at`, `last_used_at`. `UNIQUE (user_id, fingerprint)`. The private keys are secrets. See [SSH keys](#ssh-keys). |
 | `ssh_known_hosts` | The SSH host keys workspaces trust, one set per environment instance: `id` (`AUTOINCREMENT`, never reused), `environment`, `host` (lowercased, no brackets or port), `port`, `key_type`, `public_key` (base64 blob), `fingerprint`, `first_seen_at`, `first_workspace`, `first_agent`, `first_user` (null for a pinned key), `added_by` (the admin who pinned it, else null), `last_used_at`. `UNIQUE (environment, host, port, public_key)`. See [Known SSH hosts](#known-ssh-hosts). |
 | `users`        | The users: `id` (opaque, never changes), `username` (unique, `NOCASE`), `display_name`, `role` (`admin`, `member`), `state` (`active`, `disabled`), `timezone` (an IANA name, or null), `date_format` and `time_format` (the stored name of a format, or null for the default; the store keeps the text and the web channel decides what it means), `default_identity` (one of the user's identities, or null), `created_at`, `updated_at`, `last_sign_in_at` (when a web session was last started for the user, or null). See [Users](#users). |
@@ -249,14 +250,15 @@ is keyed like the conversation, so it covers sessions that `/new` or an idle res
 
 | Method                  | Contract                                                            |
 | ----------------------- | ------------------------------------------------------------------- |
-| `channel_conversations` | A user's conversations on one instance, archived ones or the others, most recently active first (last message, else last session start), with when the first session started and the text of the first user message if it starts with a text block (filled slots skipped; a job run's prompt gives the job's own prompt, from `meta.job`, not the text the model reads). |
+| `channel_conversations` | A user's conversations on one instance, archived ones or the others, most recently active first (last message, else last session start), with when the first session started, the text of the first user message if it starts with a text block (filled slots skipped; a job run's prompt gives the job's own prompt, from `meta.job`, not the text the model reads), and the title its user gave it, if any. |
 | `conversation_transcript` | In one read transaction: the last N transcript rows of a conversation's sessions that belong to the user, oldest first, each with its session (sessions in id order, then by `seq`; summarized messages included, as a transcript to show, not a prompt; empty slots as `Entry::EmptySlot`), and the `waiting` inbox rows routed to those sessions that are `queued` or `started`, oldest first. Another user's conversation reads as empty. A started row's message may be in the transcript already (its turn stores it). |
 | `conversation_archived_at` | When a conversation was archived, or `None`.                     |
 | `conversation_access`   | How a user stands to a conversation: `Unstarted` (no session), `Own` (every session, ended ones included, is the user's), or `Foreign` (any session is someone else's, or has no user). The web pages and the pump's check for web chats use it. |
 | `open_conversation_access` | The same, counting only open sessions: a conversation is free once the sessions in it have ended. The pump's check for other channels, whose conversation ids can pass from one user to another. |
 | `archive_conversation`  | Archives a user's conversation at `now`, keeping the first time if it's archived already; `false` if the user has no session in it. |
 | `unarchive_conversation` | Removes the archive row of a user's conversation; whether there was one. `false`, changing nothing, if the user has no session in it. |
-| `delete_conversation`   | In one transaction: refuses (`Busy`) while an inbox row of the user's sessions in the conversation is `queued` or `started`; otherwise deletes those sessions (with their messages and summaries), their inbox rows, the outbox rows going into the conversation, and its archive row. Usage rows stay without their session. Returns the agents the sessions were with, which name the conversation's workspaces, and whether it was archived; `NotFound` if the user has no session in it. |
+| `set_conversation_title` | Gives a user's conversation a title, replacing one it has, or clears it with `None`; `false`, changing nothing, if the user has no session in it. An empty title is an error: the caller trims and limits it. Archiving doesn't touch it. |
+| `delete_conversation`   | In one transaction: refuses (`Busy`) while an inbox row of the user's sessions in the conversation is `queued` or `started`; otherwise deletes those sessions (with their messages and summaries), their inbox rows, the outbox rows going into the conversation, and its archive row and title. Usage rows stay without their session. Returns the agents the sessions were with, which name the conversation's workspaces, and whether it was archived; `NotFound` if the user has no session in it. |
 
 None has an index of its own: they scan `sessions` (small: one row per conversation and reset).
 
@@ -496,12 +498,13 @@ transaction, runs `hook` inside it after the updates and before the commit, and 
 of rows moved. Rows of another kind with the same name don't move. For a toolset it updates nothing
 and only runs the hook. It refuses with `Conflict` if any row of that kind already uses `new`, so
 two instances' data are never merged (a runtime job whose conversation is on `new` counts, as
-`RenamedRows::jobs`, and so does an archived chat, as `RenamedRows::archived_conversations`);
-routes that already name `new` don't count as data and are kept (`RenamedRows::routes` counts the
-routes moved). A failing hook rolls everything back and comes back
-as `Error::Hook`; the caller does its filesystem work in the hook, so that work and the rows succeed
-or fail together. The caller still has to undo that work if the commit itself fails. `messages.meta`
-is updated without a trigger on the column, so the search index is untouched.
+`RenamedRows::jobs`, and so do an archived chat and a chat title, as
+`RenamedRows::archived_conversations` and `RenamedRows::titles`); routes that already name `new`
+don't count as data and are kept (`RenamedRows::routes` counts the routes moved). A failing hook
+rolls everything back and comes back as `Error::Hook`; the caller does its filesystem work in the
+hook, so that work and the rows succeed or fail together. The caller still has to undo that work if
+the commit itself fails. `messages.meta` is updated without a trigger on the column, so the search
+index is untouched.
 
 ## Web sessions
 
@@ -783,8 +786,8 @@ methods, which the core calls in an order that a failed removal can be finished 
   measured against the summaries just deleted, and compaction's estimate would trust it.
 - **Deletes their sessions.** Every session of the user that isn't a group's (direct sessions, and
   the sessions of the runs of their jobs) goes, and messages and summaries cascade. A group session
-  that names the user as its user loses only the name. The archive row of a conversation that has no
-  session left is deleted.
+  that names the user as its user loses only the name. The archive and title rows of a conversation
+  that has no session left are deleted.
 - **Clears the rest.** `usage.user_id` becomes null, so the token counts stay; the SSH key rows are
   deleted; `ssh_known_hosts.first_user` and `added_by`, and `secrets.created_by` and `updated_by`,
   become null.

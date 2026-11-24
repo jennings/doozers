@@ -215,17 +215,19 @@ button and Cancel.
 - The chat pane has a header with a bottom border (18 px 28 px): the chat title as an `h2` at 20 px,
   then "with Jeeves (jeeves)" muted (for a chat with no message yet, the agent picker in its place:
   the label "Agent", a select, and a small **Switch agent** button; the select shrinks to keep the
-  button on its line on a phone), then, pushed to the end, small **Archive** (or **Unarchive**) and
-  **Delete** buttons once the chat has something stored. Delete opens the confirmation dialog. The
+  button on its line on a phone), then, pushed to the end, small **Rename** (a link to its page),
+  **Archive** (or **Unarchive**) and **Delete** buttons once the chat has something stored. Delete
+  opens the confirmation dialog. Rename is a pencil icon with the label "Rename chat" on screens
+  narrower than 400 px, so the title and the three buttons still share the first line there. The
   title and the buttons share the first line, and the agent goes under them at every width. A long
-  title wraps inside its own space and stops at three lines. The chat list and the tab title show it
-  in full, and its `title` attribute shows it to a mouse. When one pane shows, "All chats" takes a
-  line of its own and links only its own words. The messages and the compose form sit in a centered
-  column at most 880 px wide. An archived chat has an info banner at the top of the column. In an
-  empty chat the message list holds one muted, centered line (`.chat-intro`) saying who answers. It
-  hides when the first message arrives. A chat no route matches has a warning banner at the top of
-  the column instead. The message box's placeholder is "Message <agent>", which is also its
-  `aria-label`.
+  title wraps inside its own space, which can shrink to 4 rem, and stops at three lines. The chat
+  list and the tab title show it in full, and its `title` attribute shows it to a mouse. When one
+  pane shows, "All chats" takes a line of its own and links only its own words. The messages and the
+  compose form sit in a centered column at most 880 px wide. An archived chat has an info banner at
+  the top of the column. In an empty chat the message list holds one muted, centered line
+  (`.chat-intro`) saying who answers. It hides when the first message arrives. A chat no route
+  matches has a warning banner at the top of the column instead. The message box's placeholder is
+  "Message <agent>", which is also its `aria-label`.
 - The page itself never scrolls. `.chats` is as tall as the window (`100dvh`, less the top bar on
   narrow screens), the list pane scrolls inside itself, and so do the messages. The header, the
   banners, and the compose form keep their height, so the compose form stays at the foot of the

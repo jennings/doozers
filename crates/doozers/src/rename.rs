@@ -107,7 +107,7 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
             let _ = writeln!(
                 text,
                 "  database: {} sessions, {} inbox rows, {} outbox rows, {} workspaces, \
-                 {} usage rows, {} messages, {} jobs, {} archived chats, {} routes",
+                 {} usage rows, {} messages, {} jobs, {} archived chats, {} chat titles, {} routes",
                 rows.sessions,
                 rows.inbox,
                 rows.outbox,
@@ -116,6 +116,7 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
                 rows.messages,
                 rows.jobs,
                 rows.archived_conversations,
+                rows.titles,
                 rows.routes
             );
         }
@@ -191,6 +192,7 @@ mod tests {
                 messages: 0,
                 jobs: 1,
                 archived_conversations: 2,
+                titles: 3,
                 routes: 4,
             },
             config_table: true,
@@ -206,7 +208,7 @@ mod tests {
         let text = format_report(&root(), "libera", "libera-chat", &report);
         let expected = [
             "Renamed channel instance \"libera\" to \"libera-chat\".",
-            "  database: 3 sessions, 10 inbox rows, 0 outbox rows, 2 workspaces, 0 usage rows, 0 messages, 1 jobs, 2 archived chats, 4 routes",
+            "  database: 3 sessions, 10 inbox rows, 0 outbox rows, 2 workspaces, 0 usage rows, 0 messages, 1 jobs, 2 archived chats, 3 chat titles, 4 routes",
             "  doozers.toml: [channel.libera] -> [channel.libera-chat]",
             "  doozers.toml: 2 [[routes]] rule(s) updated (Doozers no longer reads them once they are imported)",
             "memory.db: 5 group memories moved to \"libera-chat\"",
