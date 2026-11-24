@@ -21,16 +21,16 @@ use super::account::AccountPages;
 use super::auth::{Login, TrustedProxy, WebUser, check_csrf, clear_session_cookie};
 use super::login::is_https;
 use super::pages::{WebApp, error_page, internal_error};
-use super::toolsets::when;
+use super::times::TimeView;
 
 /// A session on the page.
 pub(super) struct SessionRow {
     pub(super) id: String,
     /// How it signed in, in words.
     pub(super) how: &'static str,
-    pub(super) started: String,
-    pub(super) last_seen: String,
-    pub(super) expires: String,
+    pub(super) started: TimeView,
+    pub(super) last_seen: Option<TimeView>,
+    pub(super) expires: TimeView,
     /// Whether it is the session the page was asked for in.
     pub(super) current: bool,
 }
@@ -53,6 +53,7 @@ impl WebApp {
         user: &WebUser,
     ) -> doozers_store::Result<Vec<SessionRow>> {
         let now = self.inner.clock.now();
+        let times = self.times(&user.user);
         let current = self.current_session_id(user).await?;
         Ok(self
             .inner
@@ -62,11 +63,9 @@ impl WebApp {
             .into_iter()
             .map(|session| SessionRow {
                 how: how(session.method),
-                started: when(session.created_at),
-                last_seen: session
-                    .last_seen_at
-                    .map_or_else(|| "not since it began".to_owned(), when),
-                expires: when(session.expires_at),
+                started: times.show(session.created_at),
+                last_seen: session.last_seen_at.map(|at| times.show(at)),
+                expires: times.show(session.expires_at),
                 current: current.as_deref() == Some(session.id.as_str()),
                 id: session.id,
             })

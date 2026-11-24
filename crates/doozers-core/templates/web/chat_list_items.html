@@ -10,7 +10,7 @@
 {%- else %}
 <ul{% if !list.archived %} id="chat-list"{% endif %} class="chat-list"{% if list.oob %} hx-swap-oob="true"{% endif %}>
 {%- for chat in list.chats %}
-<li><a href="/chats/{{ chat.id }}"{% if chat.current %} aria-current="page"{% endif %}><span class="chat-item-title">{{ chat.title }}</span><span class="chat-item-meta"><span>{% if let Some(agent) = chat.agent %}{{ agent }}{% endif %}</span><time datetime="{{ chat.active_at }}">{{ chat.active }}</time></span></a></li>
+<li><a href="/chats/{{ chat.id }}"{% if chat.current %} aria-current="page"{% endif %}><span class="chat-item-title">{{ chat.title }}</span><span class="chat-item-meta"><span>{% if let Some(agent) = chat.agent %}{{ agent }}{% endif %}</span>{{ chat.active }}</span></a></li>
 {%- endfor %}
 </ul>
 {%- endif -%}

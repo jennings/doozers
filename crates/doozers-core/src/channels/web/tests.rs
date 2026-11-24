@@ -71,6 +71,20 @@ const INSTANCE: &str = "web";
 const CSRF: &str = "csrf-token-for-tests";
 const WAIT: Duration = Duration::from_secs(10);
 
+/// `html` without its `data-now` attributes, which hold the time the page was written, so a test
+/// can match a whole `<time>` element on a page that reads the system clock.
+fn without_now(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find(" data-now=\"") {
+        out.push_str(&rest[..start]);
+        let value = &rest[start + " data-now=\"".len()..];
+        rest = &value[value.find('"').map_or(0, |end| end + 1)..];
+    }
+    out.push_str(rest);
+    out
+}
+
 struct Env {
     _dir: TempDir,
     store: Store,
@@ -128,6 +142,7 @@ fn load_config(dir: &std::path::Path, identities: &[&str], extra: &str) -> crate
         root.config_file(),
         format!(
             "[owner]\nidentities = [{identities}]\ndefault = {default}\n\
+             [core]\ntimezone = \"UTC\"\n\
              [provider.fake]\ncomponent = \"openai\"\n\
              config = {{ base_url = \"http://127.0.0.1:9/v1\" }}\n\
              [channel.web]\n\
@@ -3666,7 +3681,9 @@ async fn a_chats_first_message_adds_it_to_the_list_and_titles_the_page() {
     assert!(new < old, "the new chat is first: {update}");
     assert_eq!(update.matches("aria-current").count(), 1, "{update}");
     assert!(
-        update.contains(r#"<time datetime=""#) && update.contains(" UTC</time>"),
+        update.contains(r#"<time datetime=""#)
+            && update.contains(r#"data-absolute=""#)
+            && update.contains(">just now</time>"),
         "{update}"
     );
     // htmx takes the title element for the document's and swaps the heading by its id. Nothing

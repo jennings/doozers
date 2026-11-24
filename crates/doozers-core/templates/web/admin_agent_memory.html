@@ -82,7 +82,7 @@
 <div class="card item memory-item" id="memory-{{ memory.id }}">
 <h3>#{{ memory.id }} <span class="subtitle">{{ memory.flags }}</span></h3>
 <pre>{{ memory.content }}</pre>
-<p class="meta">{{ memory.chars }} characters. Added <time datetime="{{ memory.created_iso }}">{{ memory.created }}</time>, changed <time datetime="{{ memory.updated_iso }}">{{ memory.updated }}</time>.</p>
+<p class="meta">{{ memory.chars }} characters. Added {{ memory.created }}, changed {{ memory.updated }}.</p>
 {%- if memory.writable %}
 <div class="actions">
 <details>

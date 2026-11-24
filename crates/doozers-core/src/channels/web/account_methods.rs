@@ -30,7 +30,7 @@ use super::passkey_pages::{kind_label, tidy_name};
 use super::reverify::Target;
 use super::shell::{Nav, Shell};
 use super::signin::sign_in_again;
-use super::toolsets::when;
+use super::times::TimeView;
 use crate::http;
 
 /// A passkey on the page.
@@ -38,8 +38,8 @@ pub(super) struct PasskeyRow {
     pub(super) id: i64,
     pub(super) name: String,
     pub(super) kind: &'static str,
-    pub(super) added: String,
-    pub(super) last_used: String,
+    pub(super) added: TimeView,
+    pub(super) last_used: Option<TimeView>,
 }
 
 /// An identity provider on the page.
@@ -47,7 +47,7 @@ pub(super) struct ProviderRow {
     pub(super) id: String,
     pub(super) name: String,
     /// When the user connected an account, if they did.
-    pub(super) connected: Option<String>,
+    pub(super) connected: Option<TimeView>,
     /// Whether the provider is enabled, so the page can connect and sign in with it.
     pub(super) enabled: bool,
     /// Whether the connection can sign the user in: the provider is enabled and still has the
@@ -60,7 +60,7 @@ pub(super) struct ProviderRow {
 /// What the page shows of the user's sign-in methods.
 pub(super) struct MethodsView {
     /// When the user set their password, if they have one.
-    pub(super) password: Option<String>,
+    pub(super) password: Option<TimeView>,
     pub(super) passkeys: Vec<PasskeyRow>,
     /// Why passkeys can't be added or used, if they can't.
     pub(super) passkeys_unavailable: Option<&'static str>,
@@ -73,6 +73,7 @@ impl WebApp {
     /// The user's sign-in methods as the account page shows them.
     pub(super) async fn methods_view(&self, user: &WebUser) -> doozers_store::Result<MethodsView> {
         let store = &self.inner.store;
+        let times = self.times(&user.user);
         let password = store.user_password(&user.user).await?;
         let passkeys = store.user_passkeys(&user.user).await?;
         let connections = store.user_oidc_connections(&user.user).await?;
@@ -94,7 +95,7 @@ impl WebApp {
                 Some(ProviderRow {
                     id: provider.id.clone(),
                     name: provider.display_name.clone(),
-                    connected: connection.map(|c| when(c.connected_at)),
+                    connected: connection.map(|c| times.show(c.connected_at)),
                     enabled: provider.enabled,
                     works: provider.enabled
                         && connection.is_some_and(|c| c.issuer == provider.issuer),
@@ -104,15 +105,15 @@ impl WebApp {
             .collect();
 
         Ok(MethodsView {
-            password: password.map(|stored| when(stored.changed_at)),
+            password: password.map(|stored| times.show(stored.changed_at)),
             passkeys: passkeys
                 .into_iter()
                 .map(|passkey| PasskeyRow {
                     id: passkey.id.get(),
                     name: passkey.name,
                     kind: kind_label(passkey.kind),
-                    added: when(passkey.created_at),
-                    last_used: passkey.last_used_at.map_or("never".to_owned(), when),
+                    added: times.show(passkey.created_at),
+                    last_used: passkey.last_used_at.map(|at| times.show(at)),
                 })
                 .collect(),
             passkeys_unavailable: relying_party.as_ref().err().map(|why| why.explain()),

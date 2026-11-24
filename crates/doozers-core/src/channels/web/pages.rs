@@ -36,6 +36,7 @@ use super::limits::LoginLimits;
 use super::passkey::Passkeys;
 use super::password::Passwords;
 use super::shell::{Nav, Shell};
+use super::times::{TimeView, Times};
 use super::{
     ApprovalAnswer, Busy, WebChannel, chat_agent, is_approval_code, is_chat_id, new_agent_chat_id,
     new_chat_id, render,
@@ -384,8 +385,8 @@ struct ChatItem {
     /// The agent that answers the chat's next message, as a label ([`item_agent`]); none if no
     /// route matches.
     agent: Option<String>,
-    active: String,
-    active_at: String,
+    /// When the chat was last active.
+    active: TimeView,
     /// The chat the page shows.
     current: bool,
     /// Whether the store has no first message with text for the chat, so `title` is
@@ -395,13 +396,19 @@ struct ChatItem {
 
 impl ChatItem {
     /// The list's item for a chat as the store has it.
-    fn stored(app: &WebApp, chat: ConversationActivity, open: Option<&ConversationId>) -> Self {
+    fn stored(
+        app: &WebApp,
+        chat: ConversationActivity,
+        open: Option<&ConversationId>,
+        times: &Times,
+    ) -> Self {
         Self::new(
             app,
             &chat.conversation,
             chat.first_text.as_deref(),
             chat.last_active_at,
             open,
+            times,
         )
     }
 
@@ -412,6 +419,7 @@ impl ChatItem {
         first_text: Option<&str>,
         active: Timestamp,
         open: Option<&ConversationId>,
+        times: &Times,
     ) -> Self {
         let line = title_line(first_text);
         Self {
@@ -420,8 +428,7 @@ impl ChatItem {
             untitled: line.is_none(),
             title: line.unwrap_or_else(|| UNTITLED_CHAT.to_owned()),
             agent: item_agent(app, chat),
-            active: active.strftime("%Y-%m-%d %H:%M UTC").to_string(),
-            active_at: active.to_string(),
+            active: times.show(active),
         }
     }
 }
@@ -451,10 +458,11 @@ impl ChatList {
             .store
             .channel_conversations(channel, &user.user, archived, CHAT_LIST_LIMIT)
             .await?;
+        let times = app.times(&user.user);
         let chats = listed
             .into_iter()
             .filter(|c| is_chat_id(c.conversation.as_str()))
-            .map(|c| ChatItem::stored(app, c, open))
+            .map(|c| ChatItem::stored(app, c, open, &times))
             .collect();
         Ok(Self {
             chats,
@@ -811,6 +819,7 @@ async fn chat_list_update(
         Ok(list) => list,
         Err(err) => return failed("cannot list the web chats", err),
     };
+    let times = app.times(&user.user);
     let mut item = match list.chats.iter().position(|c| c.current) {
         Some(at) => list.chats.remove(at),
         None => {
@@ -818,9 +827,9 @@ async fn chat_list_update(
                 .conversation_activity(instance, &user.user, chat)
                 .await
             {
-                Ok(Some(stored)) => ChatItem::stored(app, stored, Some(chat)),
+                Ok(Some(stored)) => ChatItem::stored(app, stored, Some(chat), &times),
                 // Nothing is stored yet.
-                Ok(None) => ChatItem::new(app, chat, None, now, Some(chat)),
+                Ok(None) => ChatItem::new(app, chat, None, now, Some(chat), &times),
                 Err(err) => return failed("cannot read a web chat", err),
             }
         }
@@ -856,8 +865,7 @@ async fn chat_list_update(
             Err(err) => return failed("cannot read a web chat", err),
         }
     }
-    item.active = now.strftime("%Y-%m-%d %H:%M UTC").to_string();
-    item.active_at = now.to_string();
+    item.active = times.show(now);
     list.chats.insert(0, item);
     list.chats.truncate(CHAT_LIST_LIMIT as usize);
     list.oob = true;

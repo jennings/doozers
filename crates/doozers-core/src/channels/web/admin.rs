@@ -33,6 +33,7 @@ use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
 use super::qr;
 use super::shell::{Nav, Shell};
+use super::times::{Sentence, TimeView, Times};
 use crate::http::{self, RouterBuilder};
 
 /// How often the status page reloads itself while a channel needs linking, in seconds, so it
@@ -43,6 +44,7 @@ pub const ADMIN_REFRESH_SECS: u32 = 5;
 #[derive(Clone)]
 struct AdminPages {
     admin: Arc<dyn AdminRpc>,
+    app: WebApp,
 }
 
 impl WebApp {
@@ -59,7 +61,10 @@ impl WebApp {
                 .route("/admin", get(status_page))
                 .route("/admin/plugins", get(plugins_page))
                 .route("/admin/plugins/{kind}/{instance}/restart", post(restart))
-                .with_state(AdminPages { admin })
+                .with_state(AdminPages {
+                    admin,
+                    app: self.clone(),
+                })
                 .route_layer(auth)
                 .route_layer(map_response(async |response: Response| no_store(response))),
         )
@@ -101,20 +106,10 @@ pub(super) fn call_failed(rpc: &str, title: &str, status: &tonic::Status) -> Res
     error_page(code, title, status.message())
 }
 
-/// A time on the pages: shown in UTC, with the RFC 3339 form for `<time datetime>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Time {
-    text: String,
-    iso: String,
-}
-
 /// `at` for the pages; `None` if unset or out of range.
-fn time(at: Option<prost_types::Timestamp>) -> Option<Time> {
+fn time(times: &Times, at: Option<prost_types::Timestamp>) -> Option<TimeView> {
     let at = timestamp_from_proto(at?).ok()?;
-    Some(Time {
-        text: at.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
-        iso: at.to_string(),
-    })
+    Some(times.show(at))
 }
 
 /// How to link a channel that reported `NeedsAuth`.
@@ -131,7 +126,7 @@ struct Linking {
     /// The URL again if it's `http` or `https`, so the page can link it.
     url_href: Option<String>,
     /// When the challenge stops working.
-    expires: Option<Time>,
+    expires: Option<TimeView>,
 }
 
 /// A channel's last status: a short text, the same as a word for its pill and the details, a CSS
@@ -145,7 +140,7 @@ struct StatusView {
     linking: Option<Linking>,
 }
 
-fn status_view(status: Option<&ChannelStatus>) -> StatusView {
+fn status_view(status: Option<&ChannelStatus>, times: &Times) -> StatusView {
     let view = |text: &str, word, class| StatusView {
         text: text.to_owned(),
         word,
@@ -170,7 +165,7 @@ fn status_view(status: Option<&ChannelStatus>) -> StatusView {
                 pair_code: None,
                 url: None,
                 url_href: None,
-                expires: time(*expires_at),
+                expires: time(times, *expires_at),
             };
             let text = match challenge {
                 Some(Challenge::QrCode(payload)) => {
@@ -221,10 +216,10 @@ struct ChannelRow {
     component: String,
     runtime: &'static str,
     status: StatusView,
-    since: Option<Time>,
+    since: Option<TimeView>,
 }
 
-fn channel_row(channel: &pb::ChannelInstance) -> ChannelRow {
+fn channel_row(channel: &pb::ChannelInstance, times: &Times) -> ChannelRow {
     let runtime = match channel.runtime() {
         pb::ChannelRuntime::BuiltIn => "built in",
         pb::ChannelRuntime::Plugin => "plugin",
@@ -235,8 +230,8 @@ fn channel_row(channel: &pb::ChannelInstance) -> ChannelRow {
         instance: channel.instance.clone(),
         component: channel.component.clone(),
         runtime,
-        status: status_view(channel.status.as_ref()),
-        since: time(channel.status_at),
+        status: status_view(channel.status.as_ref(), times),
+        since: time(times, channel.status_at),
     }
 }
 
@@ -250,7 +245,7 @@ pub(super) struct PluginRow {
     pub(super) state_word: &'static str,
     /// What the page adds after the state word, which it shows in parentheses: pid, start time,
     /// retry time, restarts. Empty when there is nothing to add.
-    pub(super) detail: String,
+    pub(super) detail: Sentence,
     pub(super) class: &'static str,
     pub(super) error: Option<String>,
     /// A channel plugin's last status.
@@ -284,7 +279,7 @@ fn route_kind(kind: pb::InstanceKind) -> &'static str {
         .map_or("", |(name, _)| name)
 }
 
-pub(super) fn plugin_row(plugin: &pb::PluginInstance) -> PluginRow {
+pub(super) fn plugin_row(plugin: &pb::PluginInstance, times: &Times) -> PluginRow {
     let kind = match plugin.kind() {
         pb::InstanceKind::Provider => "provider",
         pb::InstanceKind::Channel => "channel",
@@ -296,50 +291,56 @@ pub(super) fn plugin_row(plugin: &pb::PluginInstance) -> PluginRow {
         pb::PluginState::Unspecified => (
             "unknown",
             "unknown",
-            "plugin supervision doesn't report it".to_owned(),
+            Sentence::new().text("plugin supervision doesn't report it"),
         ),
-        pb::PluginState::Starting => ("starting", "warn", String::new()),
+        pb::PluginState::Starting => ("starting", "warn", Sentence::new()),
         pb::PluginState::Running => {
-            let mut parts = Vec::new();
+            let mut detail = Sentence::new();
             if let Some(pid) = plugin.pid {
-                parts.push(format!("pid {pid}"));
+                detail = detail.text(&format!("pid {pid}"));
             }
-            if let Some(since) = time(plugin.started_at) {
-                parts.push(format!("since {}", since.text));
+            if let Some(since) = time(times, plugin.started_at) {
+                if !detail.is_empty() {
+                    detail = detail.text(", ");
+                }
+                detail = detail.text("started ").time(&since);
             }
-            ("running", "ok", parts.join(", "))
+            ("running", "ok", detail)
         }
-        pb::PluginState::Idle => ("idle", "ok", "starts on the next call".to_owned()),
+        pb::PluginState::Idle => (
+            "idle",
+            "ok",
+            Sentence::new().text("starts on the next call"),
+        ),
         pb::PluginState::Backoff => (
             "down",
             "bad",
-            match time(plugin.retry_at) {
-                Some(at) => format!("retrying at {}", at.text),
-                None => "retrying".to_owned(),
+            match time(times, plugin.retry_at) {
+                Some(at) => Sentence::new().text("retrying ").time(&at),
+                None => Sentence::new().text("retrying"),
             },
         ),
         pb::PluginState::Failed => (
             "failed",
             "bad",
-            if plugin.kind() == pb::InstanceKind::Toolset {
+            Sentence::new().text(if plugin.kind() == pb::InstanceKind::Toolset {
                 "not retried until it's restarted"
             } else {
                 "not retried until its binary changes or it's restarted"
-            }
-            .to_owned(),
+            }),
         ),
-        pb::PluginState::Stopped => ("stopped", "unknown", String::new()),
+        pb::PluginState::Stopped => ("stopped", "unknown", Sentence::new()),
     };
     if plugin.restarts > 0 {
         if !detail.is_empty() {
-            detail.push_str("; ");
+            detail = detail.text("; ");
         }
         let s = if plugin.restarts == 1 { "" } else { "s" };
-        detail.push_str(&format!("{} restart{s}", plugin.restarts));
+        detail = detail.text(&format!("{} restart{s}", plugin.restarts));
     }
     let route_kind = route_kind(plugin.kind());
     let channel = (plugin.kind() == pb::InstanceKind::Channel)
-        .then(|| status_view(plugin.channel_status.as_ref()).text);
+        .then(|| status_view(plugin.channel_status.as_ref(), times).text);
     let mut lacking = Vec::new();
     let sandbox = match &plugin.sandbox {
         None => "none (remote)".to_owned(),
@@ -397,7 +398,7 @@ fn requested_grants(grants: &SandboxGrants) -> String {
 struct StatusPage {
     shell: Shell,
     version: String,
-    started: Option<Time>,
+    started: Option<TimeView>,
     sandbox: String,
     sandbox_ok: bool,
     config_error: Option<String>,
@@ -409,8 +410,12 @@ struct StatusPage {
 }
 
 impl StatusPage {
-    fn new(shell: Shell, status: &pb::StatusResponse) -> Self {
-        let channels: Vec<ChannelRow> = status.channels.iter().map(channel_row).collect();
+    fn new(shell: Shell, status: &pb::StatusResponse, times: &Times) -> Self {
+        let channels: Vec<ChannelRow> = status
+            .channels
+            .iter()
+            .map(|channel| channel_row(channel, times))
+            .collect();
         let (sandbox_ok, sandbox) = match &status.sandbox_host {
             Some(host) if host.available => (true, host.description.clone()),
             Some(host) => (false, format!("unavailable: {}", host.description)),
@@ -419,13 +424,17 @@ impl StatusPage {
         Self {
             shell,
             version: status.version.clone(),
-            started: time(status.started_at),
+            started: time(times, status.started_at),
             sandbox,
             sandbox_ok,
             config_error: status.config_error.clone(),
             refresh: channels.iter().any(|c| c.status.linking.is_some()),
             channels,
-            plugins: status.plugins.iter().map(plugin_row).collect(),
+            plugins: status
+                .plugins
+                .iter()
+                .map(|plugin| plugin_row(plugin, times))
+                .collect(),
             refresh_secs: ADMIN_REFRESH_SECS,
         }
     }
@@ -441,6 +450,7 @@ async fn status_page(State(pages): State<AdminPages>, user: WebUser) -> Response
         Ok(status) => http::render(&StatusPage::new(
             Shell::new(&user, Nav::Status),
             status.get_ref(),
+            &pages.app.times(&user.user),
         )),
         Err(status) => call_failed("Status", "Status unavailable", &status),
     }
@@ -467,7 +477,15 @@ async fn plugins_page(State(pages): State<AdminPages>, user: WebUser) -> Respons
     {
         Ok(listed) => http::render(&PluginsPage {
             shell: Shell::new(&user, Nav::Plugins),
-            plugins: listed.get_ref().plugins.iter().map(plugin_row).collect(),
+            plugins: {
+                let times = pages.app.times(&user.user);
+                listed
+                    .get_ref()
+                    .plugins
+                    .iter()
+                    .map(|plugin| plugin_row(plugin, &times))
+                    .collect()
+            },
             csrf: user.csrf,
         }),
         Err(status) => call_failed("ListPlugins", "Plugins unavailable", &status),
@@ -519,6 +537,19 @@ mod tests {
     use doozers_proto::channel::v1::Connected;
 
     use super::*;
+    use crate::time_format::{DateFormat, TimeFormat, TimeStyle};
+
+    /// Times in UTC, 21 hours before the expiry [`needs_auth`] sets.
+    fn times() -> Times {
+        Times::new(
+            TimeStyle::new(
+                jiff::tz::TimeZone::UTC,
+                DateFormat::default(),
+                TimeFormat::default(),
+            ),
+            "2026-10-20T03:00:00Z".parse().unwrap(),
+        )
+    }
 
     fn needs_auth(challenge: Challenge) -> ChannelStatus {
         ChannelStatus {
@@ -534,27 +565,40 @@ mod tests {
 
     #[test]
     fn statuses_in_words() {
-        assert_eq!(status_view(None).text, "no status yet");
+        assert_eq!(status_view(None, &times()).text, "no status yet");
         let connected = ChannelStatus {
             state: Some(ChannelState::Connected(Connected {})),
         };
-        assert_eq!(status_view(Some(&connected)).class, "ok");
-        assert_eq!(status_view(Some(&connected)).linking, None);
+        assert_eq!(status_view(Some(&connected), &times()).class, "ok");
+        assert_eq!(status_view(Some(&connected), &times()).linking, None);
         let error = ChannelStatus {
             state: Some(ChannelState::Error("bad password".into())),
         };
-        assert_eq!(status_view(Some(&error)).text, "error: bad password");
+        assert_eq!(
+            status_view(Some(&error), &times()).text,
+            "error: bad password"
+        );
     }
 
     #[test]
     fn a_qr_challenge_becomes_a_code_with_its_expiry() {
-        let view = status_view(Some(&needs_auth(Challenge::QrCode("2@abc,def".into()))));
+        let view = status_view(
+            Some(&needs_auth(Challenge::QrCode("2@abc,def".into()))),
+            &times(),
+        );
         assert_eq!(view.text, "needs linking");
         let linking = view.linking.unwrap();
         assert!(linking.qr.unwrap().starts_with("<svg"));
-        assert_eq!(linking.expires.unwrap().text, "2026-10-21 00:00:00 UTC");
+        assert_eq!(
+            linking.expires.unwrap().to_string(),
+            "<time datetime=\"2026-10-21T00:00:00Z\" title=\"2026-10-21 00:00:00 UTC\" \
+             data-absolute=\"21 Oct 26 12:00 am\" data-now=\"2026-10-20T03:00:00Z\">in 21 hours</time>"
+        );
 
-        let view = status_view(Some(&needs_auth(Challenge::QrCode("x".repeat(4000)))));
+        let view = status_view(
+            Some(&needs_auth(Challenge::QrCode("x".repeat(4000)))),
+            &times(),
+        );
         let linking = view.linking.unwrap();
         assert_eq!(linking.qr, None);
         assert!(linking.qr_error.unwrap().contains("doozers status"));
@@ -569,7 +613,7 @@ mod tests {
             ("data:text/html,<b>x</b>", false),
             ("not a url", false),
         ] {
-            let linking = status_view(Some(&needs_auth(Challenge::Url(url.into()))))
+            let linking = status_view(Some(&needs_auth(Challenge::Url(url.into()))), &times())
                 .linking
                 .unwrap();
             assert_eq!(linking.url.as_deref(), Some(url));
@@ -597,9 +641,9 @@ mod tests {
             }),
             ..pb::PluginInstance::default()
         };
-        let row = plugin_row(&plugin);
+        let row = plugin_row(&plugin, &times());
         assert_eq!(row.state_word, "running");
-        assert_eq!(row.detail, "pid 42; 2 restarts");
+        assert_eq!(row.detail.as_html(), "pid 42; 2 restarts");
         assert_eq!(row.channel.as_deref(), Some("no status yet"));
         assert_eq!(row.sandbox, "on, Landlock ABI 6");
         assert_eq!(row.lacking, ["no TCP port restrictions"]);
@@ -609,7 +653,7 @@ mod tests {
         plugin.kind = pb::InstanceKind::Toolset.into();
         plugin.state = pb::PluginState::Unspecified.into();
         plugin.sandbox = None;
-        let row = plugin_row(&plugin);
+        let row = plugin_row(&plugin, &times());
         assert_eq!(row.channel, None);
         assert_eq!(row.sandbox, "none (remote)");
         assert!(!row.restartable);
@@ -617,25 +661,28 @@ mod tests {
         // A supervised toolset: its state, the tools it offers, and a restart for a failed one.
         plugin.state = pb::PluginState::Failed.into();
         plugin.tool_count = Some(0);
-        let row = plugin_row(&plugin);
-        assert_eq!(row.detail, "not retried until it's restarted; 2 restarts");
+        let row = plugin_row(&plugin, &times());
+        assert_eq!(
+            row.detail.as_html(),
+            "not retried until it&#39;s restarted; 2 restarts"
+        );
         assert_eq!(row.tools, Some(0));
         assert!(row.restartable);
         plugin.kind = pb::InstanceKind::Channel.into();
         assert_eq!(
-            plugin_row(&plugin).detail,
-            "not retried until its binary changes or it's restarted; 2 restarts"
+            plugin_row(&plugin, &times()).detail.as_html(),
+            "not retried until its binary changes or it&#39;s restarted; 2 restarts"
         );
 
         // With no note of its own the detail is the restarts alone, without a leading "; ".
         plugin.state = pb::PluginState::Starting.into();
-        assert_eq!(plugin_row(&plugin).detail, "2 restarts");
+        assert_eq!(plugin_row(&plugin, &times()).detail.as_html(), "2 restarts");
         plugin.restarts = 1;
-        assert_eq!(plugin_row(&plugin).detail, "1 restart");
+        assert_eq!(plugin_row(&plugin, &times()).detail.as_html(), "1 restart");
         // A stopped plugin that never restarted has no detail.
         plugin.state = pb::PluginState::Stopped.into();
         plugin.restarts = 0;
-        assert_eq!(plugin_row(&plugin).detail, "");
+        assert!(plugin_row(&plugin, &times()).detail.is_empty());
     }
 
     #[test]
@@ -659,6 +706,7 @@ mod tests {
                     sandbox_host: host,
                     ..pb::StatusResponse::default()
                 },
+                &times(),
             )
             .render()
             .unwrap()

@@ -27,6 +27,7 @@ use super::auth::{
 use super::login::{is_https, start_session};
 use super::pages::{WebApp, error_page, internal_error, no_store};
 use super::signin::SetupOption;
+use super::times::TimeView;
 use crate::http;
 use crate::users::is_invite_token;
 
@@ -66,7 +67,7 @@ struct InvitePage<'a> {
     nonce: &'a str,
     name: &'a str,
     recovery: bool,
-    expires: String,
+    expires: TimeView,
 }
 
 /// `GET /invite/<token>`: [`link_page`] for an invite.
@@ -126,7 +127,8 @@ async fn link_page(
         nonce: &nonce,
         name: &name,
         recovery: invite.kind == InviteKind::Recovery,
-        expires: invite.expires_at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+        // The link works for anyone who holds it, so the time is the invited user's.
+        expires: app.times(&invite.user).show(invite.expires_at),
     });
     let https = is_https(&app.inner.channel, &headers, trusted.is_some());
     response

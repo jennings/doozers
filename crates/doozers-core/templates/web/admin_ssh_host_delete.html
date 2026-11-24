@@ -16,7 +16,7 @@
 <dt>First seen</dt>
 <dd>{{ key.first_seen }}, {{ key.origin }}</dd>
 <dt>Last used</dt>
-<dd>{{ key.last_used }}</dd>
+<dd>{% if let Some(at) = key.last_used %}{{ at }}{% else %}never{% endif %}</dd>
 </dl>
 <ul>
 <li>Once the host has no key left, the next connection from a workspace in <code>{{ environment }}</code> trusts whatever key the host presents then, and Doozers records it. Delete a key only if the server's key changed on purpose, or you don't trust the key any more.</li>

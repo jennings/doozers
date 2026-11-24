@@ -336,6 +336,7 @@ async fn the_owner_sees_their_own_and_the_shared_memories_but_not_other_users_pr
         .await;
 
     let html = env.memory_get(&manager, MEMORY).await;
+    let html = without_now(&html);
     assert!(!html.contains("Guest secret."), "{html}");
     assert!(
         html.contains("Shared core memories: <code>[0% — 8/2,200]</code>"),
@@ -357,7 +358,7 @@ async fn the_owner_sees_their_own_and_the_shared_memories_but_not_other_users_pr
         "<h3>#1 <span class=\"subtitle\">core</span></h3>",
         "<pre>Likes tea.</pre>",
         "10 characters.",
-        r#"<time datetime="2026-03-04T05:06:07Z">2026-03-04 05:06 UTC</time>"#,
+        r#"<time datetime="2026-03-04T05:06:07Z" title="2026-03-04 05:06:07 UTC" data-absolute="4 Mar 26 5:06 am">4 Mar 26 5:06 am</time>"#,
         format!(
             r#"<input type="hidden" name="updated" value="{}">"#,
             mine.updated_at.as_millisecond()

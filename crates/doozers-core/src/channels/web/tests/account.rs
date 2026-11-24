@@ -1770,3 +1770,53 @@ async fn a_login_that_no_longer_logs_its_user_in_ends_its_live_streams() {
     );
     assert!(ended(by_proxy).await, "a removed user's proxy stream ends");
 }
+
+#[tokio::test]
+async fn the_login_sessions_show_times_in_the_users_zone_and_formats() {
+    use crate::time_format::TimeStyle;
+
+    let p = Page::new().await;
+    let mia = p.login("mia").await;
+    let answer = p
+        .post(
+            &mia,
+            "/account/profile",
+            &[
+                ("display_name", "Mia"),
+                ("timezone", "America/Los_Angeles"),
+                ("date_format", "dd/mm/yyyy"),
+                ("time_format", "HH:mm"),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+
+    let sessions = p
+        .env
+        .store
+        .web_sessions_of(&UserId::new("mia").unwrap(), Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    let style = TimeStyle::new(
+        jiff::tz::TimeZone::get("America/Los_Angeles").unwrap(),
+        DateFormat::DayFirst,
+        TimeFormat::TwentyFourHour,
+    );
+    let html = without_now(&p.get(&mia, "/account").await.body);
+    // The login began a moment ago, and ends in 30 days: a date, in the user's zone and formats,
+    // with the exact time and the zone's offset on hover.
+    let ends = sessions[0].expires_at;
+    let absolute = style.absolute(ends);
+    let expected = format!(
+        r#"<time datetime="{ends}" title="{}" data-absolute="{absolute}">{absolute}</time>"#,
+        style.tooltip(ends),
+    );
+    assert!(html.contains(&expected), "{expected}\n{html}");
+    assert!(
+        style.tooltip(ends).ends_with("-07:00") || style.tooltip(ends).ends_with("-08:00"),
+        "{}",
+        style.tooltip(ends)
+    );
+    assert!(html.contains(">just now</time>"), "{html}");
+}

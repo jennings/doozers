@@ -33,7 +33,7 @@
 <dt>Created</dt>
 <dd>{{ key.created }}</dd>
 <dt>Last used</dt>
-<dd>{{ key.last_used }}</dd>
+<dd>{% if let Some(at) = key.last_used %}{{ at }}{% else %}never{% endif %}</dd>
 </dl>
 <div class="field">
 <label for="public-key-{{ key.id }}">Public key</label>

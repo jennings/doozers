@@ -1,6 +1,6 @@
 //! Static assets compiled into the binary: the vendored `htmx` and its SSE extension, the
 //! stylesheet, the favicon, and the scripts of the new-agent form, the MCP server form, the SSH keys
-//! page, and the passkey pages.
+//! page, the passkey pages, and the times of every page.
 //!
 //! Every asset's path changes whenever its content does (a version for the vendored files, a
 //! content hash for our own), so all of them are served as `immutable` for a year. Pages link them
@@ -226,6 +226,26 @@ pub fn timezone_picker_script() -> Asset {
     }
 }
 
+const RELATIVE_TIME_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/relative-time.js");
+
+static RELATIVE_TIME_SCRIPT_PATH: LazyLock<String> =
+    LazyLock::new(|| hashed_path("relative-time", RELATIVE_TIME_SCRIPT_BODY, "js"));
+
+/// The URL path of the times' script: `/static/relative-time-<hash>.js`.
+pub fn relative_time_script_path() -> &'static str {
+    RELATIVE_TIME_SCRIPT_PATH.as_str()
+}
+
+/// The times' script, at [`relative_time_script_path`]: it keeps the text of every `<time>` element
+/// relative ("5 minutes ago") within 24 hours of now and absolute beyond, as the page stays open.
+pub fn relative_time_script() -> Asset {
+    Asset {
+        path: relative_time_script_path(),
+        content_type: JAVASCRIPT,
+        body: RELATIVE_TIME_SCRIPT_BODY,
+    }
+}
+
 const COMPOSE_KEYS_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/compose-keys.js");
 
 static COMPOSE_KEYS_SCRIPT_PATH: LazyLock<String> =
@@ -288,7 +308,7 @@ pub fn passkey_script() -> Asset {
 }
 
 /// Every asset served at a content-addressed path (so, not [`FAVICON_ICO`]).
-pub fn all() -> [Asset; 13] {
+pub fn all() -> [Asset; 14] {
     [
         HTMX,
         HTMX_SSE,
@@ -300,6 +320,7 @@ pub fn all() -> [Asset; 13] {
         oidc_provider_form_script(),
         copy_script(),
         timezone_picker_script(),
+        relative_time_script(),
         compose_keys_script(),
         chat_scroll_script(),
         passkey_script(),

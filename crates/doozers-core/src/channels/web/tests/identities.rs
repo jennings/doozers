@@ -223,13 +223,16 @@ async fn a_code_is_shown_once_and_adding_an_identity_with_it_puts_it_on_the_page
     );
     assert_eq!(code.len(), 8);
     assert!(answer.body.contains("Send this from your whatsapp account"));
-    assert!(answer.body.contains(" UTC"), "the page says when it stops");
+    assert!(
+        answer.body.contains(r#"<time datetime=""#),
+        "the page says when it stops"
+    );
     // The list says a code is pending, without the code, and the code is shown nowhere again.
     let again = p.get(&mia, PAGE).await;
     assert!(!again.body.contains(code), "{}", again.body);
     assert!(again.body.contains("<h2>Codes</h2>"));
     assert!(again.body.contains("Pending"));
-    assert!(again.body.contains("works until"));
+    assert!(again.body.contains("works once, expires"));
 
     // Sending the message from a phone adds the identity, as a link, and the page lists it.
     let reply = p.send_link("whatsapp", "+15551234567", code).await;
@@ -358,7 +361,7 @@ async fn expired_and_cancelled_codes_are_shown_as_such() {
     }
     let answer = p.get(&mia, PAGE).await;
     assert!(answer.body.contains("Expired"), "{}", answer.body);
-    assert!(answer.body.contains("ran out at"));
+    assert!(answer.body.contains("expired <time"));
     assert!(answer.body.contains("Cancelled"));
     assert!(answer.body.contains("too many wrong codes were sent"));
     assert!(!answer.body.contains("ABCD2345"));

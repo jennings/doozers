@@ -28,7 +28,7 @@ use super::format_choices::{
 use super::pages::error_page;
 use super::random_hex;
 use super::shell::{Nav, Shell};
-use super::toolsets::when;
+use super::times::{TimeView, Times};
 use super::users::{CsrfForm, UserPages, no_such_user, user_id};
 use crate::http;
 use crate::users::{LoginUserError, MAX_DISPLAY_NAME_CHARS, MAX_USERNAME_CHARS, User, UserError};
@@ -107,7 +107,7 @@ struct UserPage<'a> {
     role: &'static str,
     active: bool,
     state: &'static str,
-    last_sign_in: String,
+    last_sign_in: Option<TimeView>,
     form: Fields,
     date_formats: Vec<FormatChoice>,
     time_formats: Vec<FormatChoice>,
@@ -171,9 +171,13 @@ impl UserPages {
 
     /// When `id` last signed in, as the page says it. The router's list doesn't have it: the
     /// store does, as a session starting writes it there.
-    pub(super) async fn last_sign_in(&self, id: &UserId) -> Result<String, Box<Response>> {
+    pub(super) async fn last_sign_in(
+        &self,
+        id: &UserId,
+        times: &Times,
+    ) -> Result<Option<TimeView>, Box<Response>> {
         match self.app.inner.store.user(id).await {
-            Ok(Some(stored)) => Ok(sign_in_text(stored.last_sign_in_at)),
+            Ok(Some(stored)) => Ok(stored.last_sign_in_at.map(|at| times.show(at))),
             Ok(None) => Err(Box::new(no_such_user())),
             Err(err) => Err(Box::new(super::pages::internal_error(
                 "cannot read a user",
@@ -190,8 +194,9 @@ impl UserPages {
         status: StatusCode,
         show: Show,
     ) -> Response {
-        let last_sign_in = match self.last_sign_in(&target.id).await {
-            Ok(text) => text,
+        let times = self.app.times(&admin.user);
+        let last_sign_in = match self.last_sign_in(&target.id, &times).await {
+            Ok(time) => time,
             Err(response) => return *response,
         };
         let form = show.typed.unwrap_or_else(|| Fields::of(target));
@@ -244,11 +249,6 @@ impl UserPages {
         };
         self.show(admin, target, status, show).await
     }
-}
-
-/// When a user last signed in, or **Never**.
-pub(super) fn sign_in_text(at: Option<doozers_types::Timestamp>) -> String {
-    at.map_or_else(|| "Never".to_owned(), when)
 }
 
 /// The page for a change that failed for a reason that isn't the admin's to fix.
@@ -636,7 +636,7 @@ struct LinkPage<'a> {
     username: &'a str,
     display_name: &'a str,
     url: String,
-    expires: String,
+    expires: TimeView,
     recovery: bool,
 }
 
@@ -660,7 +660,7 @@ fn link_page(
         username: &target.username,
         display_name: &target.display_name,
         url: pages.app.inner.channel.invite_url(&invite.token, kind),
-        expires: when(invite.expires_at),
+        expires: pages.app.times(&admin.user).show(invite.expires_at),
         recovery,
     })
 }

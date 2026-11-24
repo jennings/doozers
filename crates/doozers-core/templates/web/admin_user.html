@@ -25,7 +25,7 @@
 <dt>State</dt>
 <dd>{% if active %}<span class="pill pill-ok">{{ state }}</span>{% else %}<span class="pill pill-warn">{{ state }}</span>{% endif %}</dd>
 <dt>Last sign-in</dt>
-<dd>{{ last_sign_in }}</dd>
+<dd>{% if let Some(at) = last_sign_in %}{{ at }}{% else %}Never{% endif %}</dd>
 </dl>
 
 <h2 id="details">Details</h2>

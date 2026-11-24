@@ -40,6 +40,7 @@ use super::pages::{WebApp, internal_error, no_store};
 use super::passkey::{Ceremony, registration_binding, user_handle};
 use super::reverify::Target;
 use super::signin::{SetupOption, sign_in_again, sign_in_again_json};
+use super::times::TimeView;
 use crate::http;
 
 /// The longest name a passkey is given, in characters.
@@ -162,8 +163,8 @@ impl WebApp {
 struct PasskeyRow {
     name: String,
     kind: &'static str,
-    added: String,
-    last_used: String,
+    added: TimeView,
+    last_used: Option<TimeView>,
 }
 
 #[derive(Template)]
@@ -200,14 +201,14 @@ async fn setup_page(
         Ok(stored) => stored,
         Err(err) => return internal_error("cannot read passkeys", &err),
     };
-    let time = |at: jiff::Timestamp| at.strftime("%Y-%m-%d %H:%M UTC").to_string();
+    let times = app.times(&user.user);
     let passkeys = stored
         .into_iter()
         .map(|passkey| PasskeyRow {
             name: passkey.name,
             kind: kind_label(passkey.kind),
-            added: time(passkey.created_at),
-            last_used: passkey.last_used_at.map_or("never".to_owned(), time),
+            added: times.show(passkey.created_at),
+            last_used: passkey.last_used_at.map(|at| times.show(at)),
         })
         .collect();
     let (back_href, back_label) = match app.setup_back(&user).await {

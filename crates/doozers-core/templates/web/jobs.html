@@ -9,7 +9,7 @@
 <a class="button button-primary" href="/jobs/new">New job</a>
 {%- endif %}
 </div>
-<p class="lede">Prompts an agent runs on a schedule. Times are in the time zone each job runs in.</p>
+<p class="lede">Prompts an agent runs on a schedule. Times are in your time zone and formats.</p>
 {%- if jobs.is_empty() %}
 <p>No scheduled jobs.{% if can_create %} Schedule one with <a href="/jobs/new">New job</a>, or ask an agent, such as "remind me at 5".{% endif %}</p>
 {%- else %}
@@ -22,8 +22,8 @@
 <td data-label="Agent" class="m-meta">{{ job.agent }}</td>
 <td data-label="Job" class="m-title">{% if job.from_config %}<code>{{ job.job }}</code> <span class="meta">agent.toml</span>{% else %}{{ job.job }}{% endif %}</td>
 <td data-label="Schedule" class="m-meta">{% if let Some(cron) = job.cron %}<code>{{ cron }}</code>{% else %}Once{% endif %}{% if let Some(hours) = job.active_hours %} <span class="meta">{{ hours }} only</span>{% endif %}</td>
-<td data-label="Next run" class="m-aside">{% if let Some(problem) = job.problem %}<span class="warn-text">{{ problem }}</span>{% else if job.disabled %}<span class="warn-text">Disabled</span>{% else if let Some(next) = job.next %}<time datetime="{{ next.iso }}">{{ next.text }}</time>{% else %}<span class="muted">None</span>{% endif %}</td>
-<td data-label="Last run" class="secondary m-foot m-label">{% if let Some(last) = job.last %}<time datetime="{{ last.iso }}">{{ last.text }}</time>{% else %}Never{% endif %}</td>
+<td data-label="Next run" class="m-aside">{% if let Some(problem) = job.problem %}<span class="warn-text">{{ problem }}</span>{% else if job.disabled %}<span class="warn-text">Disabled</span>{% else if let Some(next) = job.next %}{{ next }}{% else %}<span class="muted">None</span>{% endif %}</td>
+<td data-label="Last run" class="secondary m-foot m-label">{% if let Some(last) = job.last %}{{ last }}{% else %}Never{% endif %}</td>
 <td data-label="Runs in" class="secondary m-foot">{{ job.session }}</td>
 <td data-label="Prompt" class="secondary long m-body">{% if let Some(file) = job.prompt_file %}From <code>{{ file }}</code>{% else %}{{ job.prompt }}{% endif %}</td>
 <td class="row-actions">

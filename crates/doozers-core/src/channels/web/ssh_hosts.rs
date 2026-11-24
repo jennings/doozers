@@ -23,7 +23,7 @@ use super::admin::{forbidden, may_administer};
 use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
 use super::shell::{Nav, Shell};
-use super::toolsets::when;
+use super::times::{TimeView, Times};
 use crate::http::{self, RouterBuilder};
 use crate::ssh::{KnownHost, KnownHosts, KnownHostsError};
 
@@ -75,15 +75,15 @@ struct HostRow {
     host: String,
     key_type: String,
     fingerprint: String,
-    first_seen: String,
+    first_seen: TimeView,
     /// Who or what recorded the key: `pinned by <admin>`, or `by workspace W, agent A, user U`
     /// with the parts it has.
     origin: String,
-    last_used: String,
+    last_used: Option<TimeView>,
 }
 
-impl From<KnownHost> for HostRow {
-    fn from(key: KnownHost) -> Self {
+impl HostRow {
+    fn new(key: KnownHost, times: &Times) -> Self {
         let origin = match &key.added_by {
             Some(admin) => format!("pinned by {admin}"),
             None => {
@@ -107,9 +107,9 @@ impl From<KnownHost> for HostRow {
             host: host_label(&key.host, key.port),
             key_type: key.key_type,
             fingerprint: key.fingerprint,
-            first_seen: when(key.first_seen_at),
+            first_seen: times.show(key.first_seen_at),
             origin,
-            last_used: key.last_used_at.map_or_else(|| "never".to_owned(), when),
+            last_used: key.last_used_at.map(|at| times.show(at)),
         }
     }
 }
@@ -229,6 +229,7 @@ async fn render_list(
         Ok(keys) => keys,
         Err(err) => return failed(&err),
     };
+    let times = pages.app.times(&user.user);
     let mut groups: Vec<Group> = Vec::new();
     for key in keys {
         if groups
@@ -241,7 +242,7 @@ async fn render_list(
             });
         }
         if let Some(group) = groups.last_mut() {
-            group.keys.push(key.into());
+            group.keys.push(HostRow::new(key, &times));
         }
     }
     let environments = environment_names(pages);
@@ -384,7 +385,7 @@ async fn delete_page(
             http::render(&DeletePage {
                 shell: Shell::new(&user, Nav::AdminSshHosts),
                 csrf: &user.csrf,
-                key: key.into(),
+                key: HostRow::new(key, &pages.app.times(&user.user)),
                 environment,
             })
         }
