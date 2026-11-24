@@ -18,7 +18,7 @@
 {%- if let Some(started) = started %}
 <div class="card stat">
 <span class="stat-label">Running since</span>
-<span class="stat-value"><time datetime="{{ started.iso }}">{{ started.text }}</time></span>
+<span class="stat-value">{{ started }}</span>
 </div>
 {%- endif %}
 <div class="card stat">
@@ -43,7 +43,7 @@
 <section class="card{% if channel.status.linking.is_some() %} highlight{% endif %}" id="channel-{{ channel.instance }}">
 <h3>{{ channel.instance }} <span class="subtitle">{{ channel.component }}, {{ channel.runtime }}</span></h3>
 <p><span class="pill pill-{{ channel.status.class }}">{{ channel.status.word }}</span>
-{%- if let Some(since) = channel.since %} <span class="muted">since <time datetime="{{ since.iso }}">{{ since.text }}</time></span>{% endif -%}
+{%- if let Some(since) = channel.since %} <span class="muted">updated {{ since }}</span>{% endif -%}
 </p>
 {%- if let Some(detail) = channel.status.detail %}
 <p class="warn-text">{{ detail }}</p>
@@ -77,7 +77,7 @@
 </p>
 {%- endif %}
 {%- if let Some(expires) = linking.expires %}
-<p class="muted">Valid until <time datetime="{{ expires.iso }}">{{ expires.text }}</time>.</p>
+<p class="muted">Expires {{ expires }}.</p>
 {%- endif %}
 </div>
 </div>

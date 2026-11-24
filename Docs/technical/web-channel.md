@@ -1178,12 +1178,12 @@ but change only in `agent.toml` ([Scheduler](scheduler.md)).
   `JobDef` (`from_config`, `from_runtime`), so the page reads them the way the scheduler does. A
   stored spec `from_runtime` refuses, and a runtime job of an agent that isn't configured, show a
   "Doesn't run" note and no next run.
-- **Times**: in the zone the job runs in (`message_timezone`), formatted like the `schedule` tool's
-  `list` (`core_tools::schedule::show_time`; prompts are cut with its `short`). The next run is
-  `next_run`: a one-shot job's time (it's in the table until it has run, so it's shown even once it
-  has passed), or the next cron time inside the job's active hours, trying at most a week of
-  every-minute times (`ACTIVE_HOURS_SEARCH`) before it says there is none. The last run is the job's
-  `job_runs` row (`Store::job_last_run`, one read per job).
+- **Times**: the table's times are the signed-in user's ([Times](#times)); the form's time is read
+  and shown in the zone the job runs in (`message_timezone`). Prompts are cut with the `schedule`
+  tool's `short`. The next run is `next_run`: a one-shot job's time (it's in the table until it has
+  run, so it's shown even once it has passed), or the next cron time inside the job's active hours,
+  trying at most a week of every-minute times (`ACTIVE_HOURS_SEARCH`) before it says there is none.
+  The last run is the job's `job_runs` row (`Store::job_last_run`, one read per job).
 - **Order**: soonest next run first, then by agent id; jobs without a next run (disabled ones too)
   come last.
 - **Creating**: `POST /jobs` takes `agent` (one of `agent_choices`, the agents the user may chat
@@ -1245,8 +1245,8 @@ implementation of the trait.
   anything else is logged and a generic 500.
 - Every answer on the admin routes (pages, error pages, the 401 login page, redirects) is
   `Cache-Control: no-store`: a `map_response` route layer outside the authentication middleware
-  applies `pages::no_store`, the helper the login routes use too. Times are UTC (`<time datetime>`
-  carries RFC 3339).
+  applies `pages::no_store`, the helper the login routes use too. Times are the signed-in user's
+  ([Times](#times)).
 
 A channel whose status is `NeedsAuth` gets a linking box under it: a QR code, a pair code, or a URL
 (an `<a>` only for `http`/`https`, with `rel="noreferrer noopener"`; anything else, such as
@@ -2129,8 +2129,54 @@ or field names another user: the user is always the login's.
   code is gone, and its identity is in the list. An expired code is kept a day so the row can say
   so.
 
-Times are shown in UTC, as on the other pages. Everything an identity says is escaped by the
+Times are the signed-in user's, as on the other pages. Everything an identity says is escaped by the
 templates.
+
+## Times
+
+Every timestamp on a page is a `<time>` element that one helper writes, so no page formats a time
+itself and the reader's time zone, date format, and time format apply everywhere.
+
+- **Formatting.** `time_format::TimeStyle` (a zone, a `DateFormat`, and a `TimeFormat`) writes a
+  time with jiff and no strftime locale, so the output doesn't depend on the host. `absolute` is
+  `<date> <time>`, such as `24 Nov 26 9:05 pm`, and never has seconds. `relative` is `None` for a
+  time 24 hours or more from now and otherwise counts whole minutes and hours, rounded down:
+  `just now` under a minute, `1 minute ago`, `5 minutes ago`, `1 hour ago`, and for the future
+  `in less than a minute`, `in 1 minute`, `in 2 hours`. `tooltip` is always
+  `yyyy-mm-dd HH:mm:ss <offset>` in the user's zone with the offset at that time (`-07:00`), and
+  `UTC` instead of an offset when the zone is UTC itself.
+- **Whose zone.** `WebApp::times(user)` (`times.rs`) builds the request's `Times`: the user's time
+  zone, else `core.timezone`, else the system's (`message_timezone`, so it is the zone agents see in
+  their messages), the user's formats from the `UserList` snapshot, and the app's clock for now. A
+  handler calls it once and passes `&Times` to the code that builds the page's rows, which turn each
+  stored time with `Times::show`. The page that has no signed-in user, the invite page, uses the
+  invited user's.
+- **The markup.** `Times::show` returns a `TimeView`, whose `Display` is
+  `<time datetime="<RFC 3339 UTC>" title="<tooltip>" data-absolute="<absolute text>">` around the
+  relative or absolute text, with every value escaped. `data-now` is the server's time when the
+  element was written. `TimeView` implements askama's `HtmlSafe`, so a template writes
+  `{{ row.created }}` with no `|safe`. A time inside a sentence is a `Sentence`, which escapes the
+  text as it is added and takes `TimeView`s. Sentences are worded so that a relative time reads
+  correctly in them ("expires in 5 hours", "expired 5 minutes ago" and not "until in 5 hours"). A
+  time that is optional is an `Option<TimeView>` and the template says what its absence reads as
+  (`never`). A `TimeView` is markup, so it never goes inside an attribute: where a plain string is
+  needed, such as an `aria-label`, `TimeView::absolute` is the text.
+- **Keeping it current.** `layout.html` loads `assets/relative-time.js` on every page. On load,
+  every minute, and for nodes added later (a `MutationObserver`, so an `htmx` swap or the chat list
+  update that arrives on the event stream is covered), it sets the text of every
+  `time[data-absolute]` from its `datetime`: the same relative text as `TimeStyle::relative` inside
+  24 hours, and `data-absolute` outside. A time that leaves the window turns into its date, and one
+  that enters it, such as a job's next run, turns relative. The script counts from the browser's
+  clock moved by the difference to `data-now` of the newest element it saw, so a browser with a
+  wrong clock agrees with the server, and it needs neither the zone nor the formats. Without it the
+  server's text stays, which was right when the page was written.
+- **The chat list.** `ChatItem` holds a `TimeView`, and the update the compose post answers with
+  renders it through the same helper, so a live item reads the same as one on a loaded page.
+
+Tests: `time_format.rs` (every format, the 12-hour edge cases at midnight and noon, the relative
+boundaries at 59 seconds, 59 minutes, 23 hours 59 minutes, and 24 hours, before and after now, the
+tooltip's offset and `UTC`, a daylight saving change), `times.rs` (the element and the sentence),
+and pages in the user's zone (the Account page's login sessions and the jobs table).
 
 ## Templates and styles
 
@@ -2183,7 +2229,8 @@ list grows or the window resizes) scroll to the end again while `pinned`. A read
 isn't moved. Posting a message (a `submit` on `#compose`) sets `pinned` and scrolls to the end, so
 the reader sees their own message and the reply. The script never animates the scroll, so
 `prefers-reduced-motion` needs no case, and it doesn't touch focus or the `#reply-announcer` live
-region. Every form also works as a plain form post. Styles are classes in `assets/doozers.css`.
+region. `layout.html` also loads `assets/relative-time.js` ([Times](#times)). Every form also works
+as a plain form post. Styles are classes in `assets/doozers.css`.
 
 ## Tests
 

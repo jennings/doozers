@@ -272,7 +272,10 @@ async fn the_page_lists_recorded_and_pinned_keys_by_environment_with_every_colum
         "{page}"
     );
     assert!(page.contains("pinned by owner"), "{page}");
-    assert!(page.contains("UTC"), "the first-seen time: {page}");
+    assert!(
+        page.contains(r#"<time datetime=""#),
+        "the first-seen time: {page}"
+    );
     // Used once, never used twice.
     assert_eq!(page.matches(">never<").count(), 2, "{page}");
     assert!(page.contains(&format!("href=\"/admin/ssh-hosts/{id}/delete\"")));

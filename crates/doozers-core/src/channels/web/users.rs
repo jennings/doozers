@@ -30,9 +30,10 @@ use super::admin::{forbidden, may_administer};
 use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, internal_error, no_store};
 use super::shell::{Nav, Shell};
+use super::times::TimeView;
 use super::users_manage::{
     disable, enable, invite, invite_page, recovery_link, save_details, save_proxy_identity,
-    save_role, sign_in_text, user_page,
+    save_role, user_page,
 };
 use crate::forget::{ForgetError, ForgetPreview, Forgetter};
 use crate::http::{self, RouterBuilder};
@@ -91,8 +92,8 @@ struct UserRow {
     admin: bool,
     state: &'static str,
     active: bool,
-    /// When they last signed in, or "Never".
-    last_sign_in: String,
+    /// When they last signed in, if they ever did.
+    last_sign_in: Option<TimeView>,
     /// The user looking at the page.
     you: bool,
 }
@@ -130,6 +131,7 @@ async fn list_page(
             .collect(),
         Err(err) => return internal_error("cannot read the users", &err),
     };
+    let times = pages.app.times(&user.user);
     let directory = pages.users.list().get();
     let users = directory
         .users()
@@ -148,7 +150,11 @@ async fn list_page(
                 UserState::Disabled => "Disabled",
             },
             active: listed.state == UserState::Active,
-            last_sign_in: sign_in_text(signed_in.get(&listed.id).copied().flatten()),
+            last_sign_in: signed_in
+                .get(&listed.id)
+                .copied()
+                .flatten()
+                .map(|at| times.show(at)),
             you: listed.id == user.user,
         })
         .collect();

@@ -42,6 +42,7 @@ use super::auth::{WebUser, check_csrf};
 use super::connections::callback_path;
 use super::pages::{WebApp, agent_label, error_page, no_store};
 use super::shell::{Nav, Shell};
+use super::times::{TimeView, Times};
 use crate::config::{
     Config, InstanceName, KeyPath, LiveConfig, ToolsetError, ToolsetInstance, ToolsetSpec,
     ToolsetTransport,
@@ -57,6 +58,7 @@ use crate::toolsets::{
 /// The toolset pages' state.
 #[derive(Clone)]
 struct ToolsetPages {
+    app: WebApp,
     manager: Arc<ToolsetManager>,
     admin: Arc<dyn AdminRpc>,
     registry: Arc<Registry>,
@@ -66,7 +68,7 @@ struct ToolsetPages {
 
 impl ToolsetPages {
     /// The toolsets the admin service reports, by instance name.
-    async fn plugins(&self) -> Result<HashMap<String, PluginRow>, Box<Response>> {
+    async fn plugins(&self, times: &Times) -> Result<HashMap<String, PluginRow>, Box<Response>> {
         match self
             .admin
             .list_plugins(Request::new(pb::ListPluginsRequest {}))
@@ -77,7 +79,7 @@ impl ToolsetPages {
                 .plugins
                 .iter()
                 .filter(|plugin| plugin.kind() == pb::InstanceKind::Toolset)
-                .map(|plugin| (plugin.instance.clone(), plugin_row(plugin)))
+                .map(|plugin| (plugin.instance.clone(), plugin_row(plugin, times)))
                 .collect()),
             Err(status) => Err(Box::new(call_failed(
                 "ListPlugins",
@@ -104,6 +106,7 @@ impl WebApp {
     ) -> RouterBuilder {
         let auth = from_fn_with_state(self.clone(), super::login::authenticate);
         let pages = ToolsetPages {
+            app: self.clone(),
             manager,
             admin,
             registry,
@@ -154,11 +157,6 @@ fn failed(err: &ToolsetManagerError, title: &str) -> Response {
             )
         }
     }
-}
-
-/// A time on the pages, in UTC.
-pub(super) fn when(at: Timestamp) -> String {
-    at.strftime("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
 
 /// How a toolset runs, as the list says it, and where.
@@ -223,7 +221,8 @@ async fn list_page(State(pages): State<ToolsetPages>, user: WebUser) -> Response
         Ok(views) => views,
         Err(err) => return failed(&err, "MCP servers unavailable"),
     };
-    let mut plugins = match pages.plugins().await {
+    let times = pages.app.times(&user.user);
+    let mut plugins = match pages.plugins(&times).await {
         Ok(plugins) => plugins,
         Err(response) => return *response,
     };
@@ -297,8 +296,8 @@ struct ToolsetPage<'a> {
     name: String,
     /// Stored in Doozers, so it can be edited and removed.
     stored: bool,
-    created: Option<String>,
-    updated: Option<String>,
+    created: Option<TimeView>,
+    updated: Option<TimeView>,
     transport: &'static str,
     plugin: Option<PluginRow>,
     error: Option<String>,
@@ -323,7 +322,8 @@ async fn detail_page(
         Ok(view) => view,
         Err(err) => return failed(&err, "MCP server unavailable"),
     };
-    let mut plugins = match pages.plugins().await {
+    let times = pages.app.times(&user.user);
+    let mut plugins = match pages.plugins(&times).await {
         Ok(plugins) => plugins,
         Err(response) => return *response,
     };
@@ -333,7 +333,11 @@ async fn detail_page(
         ToolsetSource::Stored {
             created_at,
             updated_at,
-        } => (true, Some(when(created_at)), Some(when(updated_at))),
+        } => (
+            true,
+            Some(times.show(created_at)),
+            Some(times.show(updated_at)),
+        ),
         ToolsetSource::File => (false, None, None),
     };
     let form = view

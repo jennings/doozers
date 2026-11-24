@@ -478,6 +478,7 @@ async fn the_status_page_shows_the_admin_state_with_plugin_strings_escaped() {
         ..FakeAdmin::default()
     });
     let (status, html) = env.admin_page(&admin, "/admin").await;
+    let html = without_now(&html);
     assert_eq!(status, StatusCode::OK);
     for expected in [
         "doozers 1.2.3",
@@ -487,7 +488,8 @@ async fn the_status_page_shows_the_admin_state_with_plugin_strings_escaped() {
         "web, built in",
         r#"<span class="pill pill-bad">Error</span>"#,
         r#"<p class="warn-text">nick in use &#60;script&#62;alert(1)&#60;/script&#62;</p>"#,
-        "since <time datetime=\"2026-10-21T00:00:00Z\">2026-10-21 00:00:00 UTC</time>",
+        "updated <time datetime=\"2026-10-21T00:00:00Z\" title=\"2026-10-21 00:00:00 UTC\" \
+         data-absolute=\"21 Oct 26 12:00 am\">21 Oct 26 12:00 am</time>",
         r##"<a href="/admin/plugins#plugin-channel-libera">libera</a>"##,
         r#"<td data-label="State" class="m-aside"><span class="pill pill-bad">down</span></td>"#,
         r#"<td data-label="State" class="m-aside"><span class="pill pill-unknown">unknown</span></td>"#,
@@ -526,7 +528,10 @@ async fn a_channel_that_needs_linking_shows_its_qr_code_until_it_connects() {
         section.contains(r#"aria-label="Show QR code for whatsapp">Show QR code</summary>"#),
         "{section}"
     );
-    assert!(section.contains("2026-10-21 00:00:20 UTC"), "{section}");
+    assert!(
+        section.contains(r#"title="2026-10-21 00:00:20 UTC""#),
+        "{section}"
+    );
     // The payload is drawn, never printed.
     assert!(!html.contains("QRPAYLOAD"), "{html}");
     assert_eq!(html.matches(r#"<svg class="qr""#).count(), 1);
@@ -587,11 +592,12 @@ async fn the_plugins_page_shows_each_plugin_and_restart_buttons_for_supervised_o
         ..FakeAdmin::default()
     });
     let (status, html) = env.admin_page(&admin, "/admin/plugins").await;
+    let html = without_now(&html);
     assert_eq!(status, StatusCode::OK);
     let (libera, search) = html.split_once(r#"id="plugin-toolset-search""#).unwrap();
     for expected in [
         r#"id="plugin-channel-libera""#,
-        r#"<span class="pill pill-bad">down</span> <span class="muted">(retrying at 2026-10-21 00:01:00 UTC; 3 restarts)</span>"#,
+        r#"<span class="pill pill-bad">down</span> <span class="muted">(retrying <time datetime="2026-10-21T00:01:00Z" title="2026-10-21 00:01:00 UTC" data-absolute="21 Oct 26 12:01 am">21 Oct 26 12:01 am</time>; 3 restarts)</span>"#,
         "connection refused &#60;script&#62;",
         "0.1.0 &#60;script&#62;",
         "/opt/doozers/plugins/doozers-channel-irc",
@@ -616,6 +622,7 @@ async fn the_plugins_page_shows_a_toolsets_state_and_a_restart_form() {
         ..FakeAdmin::default()
     });
     let (status, html) = env.admin_page(&admin, "/admin/plugins").await;
+    let html = without_now(&html);
     assert_eq!(status, StatusCode::OK);
     let (_, rest) = html.split_once(r#"id="plugin-toolset-files""#).unwrap();
     let (files, rest) = rest.split_once(r#"id="plugin-toolset-broken""#).unwrap();
@@ -625,7 +632,7 @@ async fn the_plugins_page_shows_a_toolsets_state_and_a_restart_form() {
     // offers, and no pid (stdio servers run under the sandbox trampoline).
     for expected in [
         "MCP server",
-        r#"<span class="pill pill-ok">running</span> <span class="muted">(since 2026-10-21 00:01:40 UTC; 1 restart)</span>"#,
+        r#"<span class="pill pill-ok">running</span> <span class="muted">(started <time datetime="2026-10-21T00:01:40Z" title="2026-10-21 00:01:40 UTC" data-absolute="21 Oct 26 12:01 am">21 Oct 26 12:01 am</time>; 1 restart)</span>"#,
         "/usr/local/bin/mcp-files",
         "<dd>2.1.0</dd>",
         "<dt>Tools</dt>",

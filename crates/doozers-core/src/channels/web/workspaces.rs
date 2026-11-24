@@ -29,7 +29,7 @@ use super::auth::{WebUser, check_csrf};
 use super::is_chat_id;
 use super::pages::{WebApp, agent_label, error_page, no_store};
 use super::shell::{Nav, Shell};
-use super::toolsets::when;
+use super::times::{TimeView, Times};
 use crate::config::Config;
 use crate::http::{self, RouterBuilder};
 use crate::workspaces::{Live, ManageError, WorkspaceState, WorkspaceView, Workspaces};
@@ -140,8 +140,8 @@ struct WorkspaceRow {
     id: String,
     environment: String,
     owner: OwnerCell,
-    created: String,
-    last_used: String,
+    created: TimeView,
+    last_used: TimeView,
     in_use: bool,
     state: &'static str,
     state_class: &'static str,
@@ -157,7 +157,12 @@ struct WorkspaceRow {
     can_act: bool,
 }
 
-fn workspace_row(view: WorkspaceView, config: &Config, web_instance: &str) -> WorkspaceRow {
+fn workspace_row(
+    view: WorkspaceView,
+    config: &Config,
+    web_instance: &str,
+    times: &Times,
+) -> WorkspaceRow {
     let record = view.record;
     let (state, state_class) = match (&record.state, &view.live) {
         (WorkspaceState::Creating, _) => ("being created", "warn"),
@@ -197,8 +202,8 @@ fn workspace_row(view: WorkspaceView, config: &Config, web_instance: &str) -> Wo
         id: record.id.to_string(),
         environment: record.environment.clone(),
         owner: OwnerCell::new(&record.owner, config, web_instance),
-        created: when(record.created_at),
-        last_used: when(record.last_used_at),
+        created: times.show(record.created_at),
+        last_used: times.show(record.last_used_at),
         in_use: view.in_use,
         state,
         state_class,
@@ -264,6 +269,7 @@ async fn list_page(State(pages): State<WorkspacePages>, user: WebUser) -> Respon
     };
     let config = pages.app.inner.agents.get();
     let web = pages.app.inner.channel.instance().as_str();
+    let times = pages.app.times(&user.user);
     http::render(&WorkspacesPage {
         shell: Shell::new(&user, Nav::Workspaces),
         csrf: &user.csrf,
@@ -279,7 +285,7 @@ async fn list_page(State(pages): State<WorkspacePages>, user: WebUser) -> Respon
         workspaces: overview
             .workspaces
             .into_iter()
-            .map(|view| workspace_row(view, &config, web))
+            .map(|view| workspace_row(view, &config, web, &times))
             .collect(),
     })
 }

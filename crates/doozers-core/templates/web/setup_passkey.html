@@ -20,7 +20,7 @@
 <h2>Your passkeys</h2>
 <ul>
 {%- for passkey in passkeys %}
-<li>{{ passkey.name }}: {{ passkey.kind }}, added {{ passkey.added }}, last used {{ passkey.last_used }}</li>
+<li>{{ passkey.name }}: {{ passkey.kind }}, added {{ passkey.added }}, last used {% if let Some(at) = passkey.last_used %}{{ at }}{% else %}never{% endif %}</li>
 {%- endfor %}
 </ul>
 {%- endif %}

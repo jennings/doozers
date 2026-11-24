@@ -44,6 +44,7 @@ mod shell;
 mod signin;
 mod ssh_hosts;
 mod ssh_keys;
+mod times;
 mod toolsets;
 mod users;
 mod users_manage;

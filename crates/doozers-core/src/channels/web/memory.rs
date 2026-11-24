@@ -44,6 +44,7 @@ use super::agents::AgentPages;
 use super::auth::{WebUser, check_csrf};
 use super::pages::{agent_label, error_page};
 use super::shell::{Nav, Shell};
+use super::times::{TimeView, Times};
 use crate::config::AgentConfig;
 use crate::http;
 use crate::memory::{flags, usage_header};
@@ -130,10 +131,8 @@ struct MemoryView {
     shared: bool,
     flags: String,
     chars: usize,
-    created: String,
-    created_iso: String,
-    updated: String,
-    updated_iso: String,
+    created: TimeView,
+    updated: TimeView,
     /// The memory's `updated_at` in Unix milliseconds: what its edit form must send back.
     updated_ms: i64,
     /// Whether the user may change or forget it.
@@ -141,15 +140,7 @@ struct MemoryView {
 }
 
 impl MemoryView {
-    fn new(memory: &Memory, can_write_shared: bool) -> Self {
-        let when = |at: Timestamp| {
-            (
-                at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
-                at.to_string(),
-            )
-        };
-        let (created, created_iso) = when(memory.created_at);
-        let (updated, updated_iso) = when(memory.updated_at);
+    fn new(memory: &Memory, can_write_shared: bool, times: &Times) -> Self {
         Self {
             id: memory.id.get(),
             content: memory.content.clone(),
@@ -157,10 +148,8 @@ impl MemoryView {
             shared: memory.shared,
             flags: flags(memory),
             chars: memory.chars(),
-            created,
-            created_iso,
-            updated,
-            updated_iso,
+            created: times.show(memory.created_at),
+            updated: times.show(memory.updated_at),
             updated_ms: memory.updated_at.as_millisecond(),
             writable: !memory.shared || can_write_shared,
         }
@@ -365,6 +354,7 @@ async fn build(
     view: View,
 ) -> doozers_store::Result<MemoryPage> {
     let cap = agent.memory_cap as usize;
+    let times = pages.app.times(&user.user);
     let viewer = user_viewer(user);
     let query = view.query.trim().to_owned();
     let searching = !query.is_empty();
@@ -401,7 +391,7 @@ async fn build(
         ],
         memories: found
             .iter()
-            .map(|memory| MemoryView::new(memory, viewer.can_write_shared))
+            .map(|memory| MemoryView::new(memory, viewer.can_write_shared, &times))
             .collect(),
     }];
 
@@ -441,7 +431,7 @@ async fn build(
                 }],
                 memories: memories
                     .iter()
-                    .map(|memory| MemoryView::new(memory, true))
+                    .map(|memory| MemoryView::new(memory, true, &times))
                     .collect(),
             });
         }

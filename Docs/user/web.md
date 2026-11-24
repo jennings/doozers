@@ -341,8 +341,8 @@ you scheduled here and the ones an agent scheduled when you asked it. The user `
 [`[[jobs]]`](configuration.md#jobs) of every agent, marked `agent.toml`.
 
 Each row shows the agent, the job, its schedule, and its next and last run, soonest next run first.
-Times are in the time zone the job runs in. The next run skips times outside the job's
-`active_hours`.
+Times follow [your time zone and formats](#dates-and-times). The next run skips times outside the
+job's `active_hours`.
 
 ### Scheduling a job
 
@@ -429,7 +429,7 @@ each thing you can change:
   applies at once, to the user's next password sign-in. Their chats and other data stay, because
   Doozers keeps them under the user's id and not under the username. Choose the time zone from the
   list, or leave it empty to use the server's default. The formats are the same
-  [choices a user has on their Account page](#date-and-time-formats).
+  [choices a user has on their Account page](#dates-and-times).
 - **Role**: **Member** or **Admin**. Doozers always keeps one active admin, so it refuses to demote
   the last one. You can demote yourself while another active admin remains, and you lose the admin
   pages at once.
@@ -808,12 +808,10 @@ The time zone sets the times agents see in your messages and when your
 or select **Use this browser's time zone**. Leave it empty to use the server's default time zone.
 Doozers refuses a name it doesn't know.
 
-The page also shows your username, which you log in with, and your role. You can't change them here.
+### Dates and times
 
-### Date and time formats
-
-The date format and time format choose how Doozers writes dates and times of day in the web
-interface. Each option in the list shows an example. The defaults are `24 Nov 26` and `9:05 pm`.
+Every time in the web interface appears in your time zone, written in your date format and time
+format. The defaults are `24 Nov 26` and `9:05 pm`. Each option in the lists shows an example.
 
 | Date format  | Example      |
 | ------------ | ------------ |
@@ -826,6 +824,14 @@ interface. Each option in the list shows an example. The defaults are `24 Nov 26
 | ----------- | --------- |
 | `HH:mm`     | `21:05`   |
 | `h:mm aa`   | `9:05 pm` |
+
+A time within 24 hours of now, past or future, reads relative to now, such as `just now`,
+`5 minutes ago`, `1 hour ago`, or `in 2 hours`. Any other time reads as a date and a time, such as
+`24 Nov 26 9:05 pm`. The text never shows seconds.
+
+Hover over a time to see it exactly, with seconds and your time zone's offset, such as
+`2026-11-24 21:05:09 -08:00`. If your time zone is UTC, the tooltip says `UTC` instead of an offset.
+Relative times stay current while a page is open.
 
 ### Signing in
 

@@ -30,6 +30,7 @@ use super::pages::{WebApp, error_page, internal_error, no_store};
 use super::password::{self, MAX_CHARS, MIN_CHARS};
 use super::reverify::Target;
 use super::signin::{SetupOption, sign_in_again};
+use super::times::TimeView;
 use crate::http::{self, PeerAddr};
 
 /// The password routes: `POST /login/password`, `GET /setup/password`, and `POST /setup/password`.
@@ -257,7 +258,7 @@ struct SetupPasswordPage<'a> {
     username: &'a str,
     csrf: &'a str,
     /// When they last set it, if they have a password.
-    changed: Option<String>,
+    changed: Option<TimeView>,
     saved: bool,
     plain_http: bool,
     error: Option<&'a str>,
@@ -302,7 +303,7 @@ async fn render_setup(
     let mut response = http::render(&SetupPasswordPage {
         username: &username,
         csrf: &user.csrf,
-        changed: stored.map(|stored| stored.changed_at.strftime("%Y-%m-%d %H:%M UTC").to_string()),
+        changed: stored.map(|stored| app.times(&user.user).show(stored.changed_at)),
         saved,
         plain_http: app.plain_http(headers, trusted),
         error,

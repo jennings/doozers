@@ -29,6 +29,7 @@ use super::WebChannel;
 use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
 use super::shell::{Nav, Shell};
+use super::times::{TimeView, Times};
 use crate::http::{self, RouterBuilder};
 use crate::toolsets::{SignInView, ToolsetManager, ToolsetManagerError};
 
@@ -40,6 +41,7 @@ pub(super) fn callback_path(name: &str) -> String {
 
 #[derive(Clone)]
 struct ConnectionPages {
+    app: WebApp,
     manager: Arc<ToolsetManager>,
     channel: Arc<WebChannel>,
 }
@@ -63,6 +65,7 @@ impl WebApp {
     ) -> RouterBuilder {
         let auth = from_fn_with_state(self.clone(), super::login::authenticate);
         let pages = ConnectionPages {
+            app: self.clone(),
             manager,
             channel: self.inner.channel.clone(),
         };
@@ -92,15 +95,15 @@ struct ListPage<'a> {
 struct ServerRow {
     name: String,
     /// When the user's tokens were last stored, if they're signed in.
-    signed_in: Option<String>,
+    signed_in: Option<TimeView>,
     failure: Option<String>,
 }
 
-impl From<SignInView> for ServerRow {
-    fn from(view: SignInView) -> Self {
+impl ServerRow {
+    fn new(view: SignInView, times: &Times) -> Self {
         Self {
             name: view.name,
-            signed_in: view.signed_in.map(super::toolsets::when),
+            signed_in: view.signed_in.map(|at| times.show(at)),
             failure: view.failure,
         }
     }
@@ -119,7 +122,13 @@ async fn list_page(
     Query(notice): Query<Notice>,
 ) -> Response {
     let servers = match pages.manager.sign_ins(&user.user).await {
-        Ok(servers) => servers.into_iter().map(ServerRow::from).collect(),
+        Ok(servers) => {
+            let times = pages.app.times(&user.user);
+            servers
+                .into_iter()
+                .map(|view| ServerRow::new(view, &times))
+                .collect()
+        }
         Err(err) => return failed(&err),
     };
     let notice = match (notice.signed_in, notice.signed_out) {

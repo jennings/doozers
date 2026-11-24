@@ -188,7 +188,10 @@ async fn the_list_and_the_page_show_when_a_user_last_signed_in() {
     let _mia = session_of(&p.env, "mia").await;
     let html = p.page(&owner, "/admin/users/mia").await.body;
     assert!(!html.contains("<dd>Never</dd>"), "{html}");
-    assert!(html.contains(" UTC</dd>"), "{html}");
+    assert!(
+        html.contains(r#"<dd><time datetime=""#) && html.contains(">just now</time></dd>"),
+        "{html}"
+    );
     let list = p.page(&owner, "/admin/users").await.body;
     assert!(list.contains(r#"href="/admin/users/mia""#), "{list}");
     let row = |name: &str| {
@@ -196,7 +199,7 @@ async fn the_list_and_the_page_show_when_a_user_last_signed_in() {
         let end = start + list[start..].find("</tr>").unwrap();
         list[start..end].to_owned()
     };
-    assert!(row("mia").contains(" UTC</td>"), "{list}");
+    assert!(row("mia").contains(">just now</time></td>"), "{list}");
     assert!(row("root").contains(">Never</td>"), "{list}");
 }
 

@@ -215,7 +215,10 @@ async fn the_page_lists_a_workspace_with_what_its_environment_says_now() {
         page.contains(&format!(r#"href="/chats/{}""#, chat())),
         "{page}"
     );
-    assert!(page.contains("2026-11-10 12:00:00 UTC"), "{page}");
+    assert!(
+        page.contains(r#"title="2026-11-10 12:00:00 UTC""#),
+        "{page}"
+    );
     assert!(page.contains("1.5 KiB"), "{page}");
     assert!(page.contains("fake box"), "{page}");
     assert!(

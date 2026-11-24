@@ -28,7 +28,7 @@ use tracing::error;
 use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
 use super::shell::{Nav, Shell};
-use super::toolsets::when;
+use super::times::{Sentence, TimeView, Times};
 use crate::config::Identity;
 use crate::http::{self, RouterBuilder};
 use crate::links::{CodeState, LinkCodeInfo, LinkError, Links, NewLinkCode, is_web_identity};
@@ -36,6 +36,7 @@ use crate::users::{User, UserError};
 
 #[derive(Clone)]
 struct IdentityPages {
+    app: WebApp,
     links: Arc<Links>,
 }
 
@@ -50,7 +51,10 @@ impl WebApp {
                 .route("/account/identities/link", post(start_link))
                 .route("/account/identities/default", post(set_default))
                 .route("/account/identities/remove", get(remove_page).post(remove))
-                .with_state(IdentityPages { links })
+                .with_state(IdentityPages {
+                    app: self.clone(),
+                    links,
+                })
                 .route_layer(auth)
                 .route_layer(map_response(async |response: Response| no_store(response))),
         )
@@ -63,13 +67,13 @@ struct IdentityRow {
     /// `text` as a query value, for the link to the page that asks before removing it.
     query: String,
     how: &'static str,
-    added: String,
+    added: TimeView,
     is_default: bool,
     removable: bool,
 }
 
 impl IdentityRow {
-    fn of(user: &User, identity: &crate::users::UserIdentity) -> Self {
+    fn of(user: &User, identity: &crate::users::UserIdentity, times: &Times) -> Self {
         let text = identity.identity.as_str().to_owned();
         let web = is_web_identity(&text);
         let how = match identity.verification {
@@ -84,7 +88,7 @@ impl IdentityRow {
         Self {
             query: url::form_urlencoded::byte_serialize(text.as_bytes()).collect(),
             how,
-            added: when(identity.verified_at),
+            added: times.show(identity.verified_at),
             is_default: user.default_identity.as_ref() == Some(&identity.identity),
             removable: !web,
             text,
@@ -97,26 +101,30 @@ struct CodeRow {
     namespace: String,
     state: &'static str,
     pill: &'static str,
-    detail: String,
+    detail: Sentence,
 }
 
-impl From<LinkCodeInfo> for CodeRow {
-    fn from(code: LinkCodeInfo) -> Self {
+impl CodeRow {
+    fn new(code: LinkCodeInfo, times: &Times) -> Self {
         let (state, pill, detail) = match code.state {
             CodeState::Pending => (
                 "Pending",
                 "pill-ok",
-                format!("works until {}, once", when(code.expires_at)),
+                Sentence::new()
+                    .text("works once, expires ")
+                    .time(&times.show(code.expires_at)),
             ),
             CodeState::Expired => (
                 "Expired",
                 "pill-neutral",
-                format!("ran out at {}", when(code.expires_at)),
+                Sentence::new()
+                    .text("expired ")
+                    .time(&times.show(code.expires_at)),
             ),
             CodeState::Cancelled => (
                 "Cancelled",
                 "pill-warn",
-                "too many wrong codes were sent, so it stopped working".to_owned(),
+                Sentence::new().text("too many wrong codes were sent, so it stopped working"),
             ),
         };
         Self {
@@ -132,14 +140,14 @@ impl From<LinkCodeInfo> for CodeRow {
 struct NewCodeView {
     namespace: String,
     command: String,
-    expires: String,
+    expires: TimeView,
 }
 
-impl From<NewLinkCode> for NewCodeView {
-    fn from(code: NewLinkCode) -> Self {
+impl NewCodeView {
+    fn new(code: NewLinkCode, times: &Times) -> Self {
         Self {
             command: code.command(),
-            expires: when(code.expires_at),
+            expires: times.show(code.expires_at),
             namespace: code.namespace,
         }
     }
@@ -150,7 +158,7 @@ impl From<NewLinkCode> for NewCodeView {
 struct PageState {
     notice: Option<String>,
     error: Option<String>,
-    new_code: Option<NewCodeView>,
+    new_code: Option<NewLinkCode>,
     /// The channel the form has selected.
     selected: String,
 }
@@ -233,20 +241,24 @@ async fn render(
     } else {
         namespaces.first().cloned().unwrap_or_default()
     };
+    let times = pages.app.times(&user.user);
     let mut response = http::render(&ListPage {
         shell: Shell::new(user, Nav::Account),
         csrf: &user.csrf,
         identities: account
             .identities
             .iter()
-            .map(|identity| IdentityRow::of(&account, identity))
+            .map(|identity| IdentityRow::of(&account, identity, &times))
             .collect(),
-        codes: codes.into_iter().map(CodeRow::from).collect(),
+        codes: codes
+            .into_iter()
+            .map(|code| CodeRow::new(code, &times))
+            .collect(),
         namespaces,
         selected,
         notice: state.notice,
         error: state.error,
-        new_code: state.new_code,
+        new_code: state.new_code.map(|code| NewCodeView::new(code, &times)),
     });
     if response.status().is_success() {
         *response.status_mut() = status;
@@ -290,7 +302,7 @@ async fn start_link(
         Ok(code) => {
             let state = PageState {
                 selected: code.namespace.clone(),
-                new_code: Some(code.into()),
+                new_code: Some(code),
                 ..PageState::default()
             };
             render(&pages, &user, StatusCode::OK, state).await

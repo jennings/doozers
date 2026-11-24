@@ -19,7 +19,7 @@
 <td data-label="Display name" class="m-body">{{ user.display_name }}</td>
 <td data-label="Role" class="m-aside">{% if user.admin %}<span class="pill pill-ok">{{ user.role }}</span>{% else %}<span class="pill pill-neutral">{{ user.role }}</span>{% endif %}</td>
 <td data-label="State" class="m-aside">{% if user.active %}<span class="pill pill-ok">{{ user.state }}</span>{% else %}<span class="pill pill-warn">{{ user.state }}</span>{% endif %}</td>
-<td data-label="Last sign-in" class="secondary m-meta m-label">{{ user.last_sign_in }}</td>
+<td data-label="Last sign-in" class="secondary m-meta m-label">{% if let Some(at) = user.last_sign_in %}{{ at }}{% else %}Never{% endif %}</td>
 <td class="row-actions">
 <a class="button button-small" href="/admin/users/{{ user.id }}" aria-label="Manage {{ user.username }}">Manage</a>
 {%- if !user.you %}

@@ -119,6 +119,7 @@ async fn the_owner_sees_every_agents_jobs_in_one_list_soonest_first() {
         .unwrap();
 
     let (status, page) = jobs_page(&env, owner()).await;
+    let page = without_now(&page);
 
     assert_eq!(status, StatusCode::OK);
     // One table, with the agent of each job, soonest next run first: the one-shot in a second,
@@ -134,10 +135,57 @@ async fn the_owner_sees_every_agents_jobs_in_one_list_soonest_first() {
             .contains(r#"<td data-label="Agent" class="m-meta">Jeeves (jeeves)</td>"#)
     );
     assert!(page.contains("From <code>morning.md</code>"));
-    assert!(page.contains(r#"<time datetime="2026-10-22T08:00:00Z">"#));
+    // The last run is within a day of the page's clock, so it reads relative with its tooltip; the
+    // one-shot job is a second away, and the yearly job's next run is a date.
+    assert!(page.contains(
+        r#"<time datetime="2026-10-22T08:00:00Z" title="2026-10-22 08:00:00 UTC" data-absolute="22 Oct 26 8:00 am">4 hours ago</time>"#
+    ));
+    assert!(page.contains(r#"<time datetime="2026-10-22T12:00:01Z" title="2026-10-22 12:00:01 UTC" data-absolute="22 Oct 26 12:00 pm">in less than a minute</time>"#));
+    assert!(page.contains(r#"data-absolute="1 Jan 27 12:00 am">1 Jan 27 12:00 am</time>"#));
     let orphaned_row = &page[page[..orphaned].rfind("<tr>").unwrap()..orphaned];
     assert!(orphaned_row.contains(r#"<span class="warn-text">"#));
     assert!(!page.contains("Guest reminder"));
+}
+
+#[tokio::test]
+async fn the_tables_times_are_in_the_users_zone_and_formats_with_exact_tooltips() {
+    use crate::time_format::{DateFormat, TimeFormat};
+    use crate::users::User;
+
+    let env = env().await;
+    let mut owner_user = User::admin("owner", &["web:owner"]);
+    owner_user.timezone = Some(jiff::tz::TimeZone::get("America/Los_Angeles").unwrap());
+    owner_user.date_format = DateFormat::Iso;
+    owner_user.time_format = TimeFormat::TwentyFourHour;
+    env.channel.users().set(vec![owner_user]);
+    // The page's clock is 2026-10-22 12:00 UTC (05:00 in Los Angeles, on daylight time, -07:00).
+    // Three hours ahead, a day and more ahead in standard time after the clocks go back, and a
+    // last run more than a day ago.
+    create(&env, "bunter", "owner", "2026-10-22T15:00:00Z", "Soon").await;
+    create(&env, "bunter", "owner", "2026-11-05T20:00:00Z", "Winter").await;
+    env.store
+        .job_set_last_run(
+            AgentId::new("jeeves").unwrap(),
+            doozers_store::JobKey::Config("morning".into()),
+            "2026-10-20T04:05:09Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let (status, page) = jobs_page(&env, owner()).await;
+    let page = without_now(&page);
+
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        // Relative inside 24 hours, with the exact time in the zone and its offset.
+        r#"<time datetime="2026-10-22T15:00:00Z" title="2026-10-22 08:00:00 -07:00" data-absolute="2026-10-22 08:00">in 3 hours</time>"#,
+        // Standard time after the change on 1 November.
+        r#"<time datetime="2026-11-05T20:00:00Z" title="2026-11-05 12:00:00 -08:00" data-absolute="2026-11-05 12:00">2026-11-05 12:00</time>"#,
+        // Never seconds in the text, and the previous day in the user's zone.
+        r#"<time datetime="2026-10-20T04:05:09Z" title="2026-10-19 21:05:09 -07:00" data-absolute="2026-10-19 21:05">2026-10-19 21:05</time>"#,
+    ] {
+        assert!(page.contains(expected), "{expected}\n{page}");
+    }
 }
 
 #[tokio::test]
@@ -336,13 +384,8 @@ async fn edit_disable_enable_and_delete_change_only_the_users_own_jobs() {
 
     // The edit form is filled in from the job, its time in the job's zone.
     let form = body_text(send(&env, owner(), Method::GET, &path(mine, "edit"), None).await).await;
-    let local = "2026-10-23T09:00:00Z"
-        .parse::<Timestamp>()
-        .unwrap()
-        .to_zoned(jiff::tz::TimeZone::system())
-        .strftime("%Y-%m-%dT%H:%M")
-        .to_string();
-    assert!(form.contains(&format!(r#"value="{local}""#)), "{form}");
+    // The test configuration's time zone is UTC.
+    assert!(form.contains(r#"value="2026-10-23T09:00""#), "{form}");
     assert!(form.contains(">Call the dentist.</textarea>"));
     assert!(form.contains(r#"data-show-when="repeat=once""#), "{form}");
 

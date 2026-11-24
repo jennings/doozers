@@ -27,7 +27,7 @@ use super::admin::{forbidden, may_administer};
 use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
 use super::shell::{Nav, Shell};
-use super::toolsets::when;
+use super::times::{TimeView, Times};
 use crate::http::{self, RouterBuilder};
 use crate::ssh::{KeyType, MAX_UPLOAD_BYTES, SshKey, SshKeys, SshKeysError};
 
@@ -38,6 +38,7 @@ const UPLOAD_BODY_LIMIT: usize = MAX_UPLOAD_BYTES * 2 + 16 * 1024;
 #[derive(Clone)]
 struct SshKeyPages {
     keys: SshKeys,
+    app: WebApp,
 }
 
 impl WebApp {
@@ -60,7 +61,10 @@ impl WebApp {
                     "/admin/ssh-keys/{id}/delete",
                     get(admin_delete_page).post(admin_delete),
                 )
-                .with_state(SshKeyPages { keys })
+                .with_state(SshKeyPages {
+                    keys,
+                    app: self.clone(),
+                })
                 .route_layer(auth)
                 .route_layer(map_response(async |response: Response| no_store(response))),
         )
@@ -76,17 +80,17 @@ struct KeyRow {
     fingerprint: String,
     /// `<algorithm> <base64> <label>`.
     authorized_key: String,
-    created: String,
-    last_used: String,
+    created: TimeView,
+    last_used: Option<TimeView>,
 }
 
-impl From<SshKey> for KeyRow {
-    fn from(key: SshKey) -> Self {
+impl KeyRow {
+    fn new(key: SshKey, times: &Times) -> Self {
         Self {
             id: key.id.get(),
             authorized_key: key.authorized_key(),
-            created: when(key.created_at),
-            last_used: key.last_used_at.map_or_else(|| "never".to_owned(), when),
+            created: times.show(key.created_at),
+            last_used: key.last_used_at.map(|at| times.show(at)),
             user: key.user.to_string(),
             label: key.label,
             type_label: key.type_label,
@@ -187,10 +191,14 @@ async fn render_list(
         Ok(keys) => keys,
         Err(err) => return failed(&err),
     };
+    let times = pages.app.times(&user.user);
     let mut response = http::render(&ListPage {
         shell: Shell::new(user, Nav::SshKeys),
         csrf: &user.csrf,
-        keys: keys.into_iter().map(KeyRow::from).collect(),
+        keys: keys
+            .into_iter()
+            .map(|key| KeyRow::new(key, &times))
+            .collect(),
         kinds: KeyType::ALL
             .into_iter()
             .map(|kind| KindOption {
@@ -381,7 +389,13 @@ struct RenamePage<'a> {
     error: Option<String>,
 }
 
-fn render_rename(user: &WebUser, key: SshKey, label: String, error: Option<String>) -> Response {
+fn render_rename(
+    user: &WebUser,
+    times: &Times,
+    key: SshKey,
+    label: String,
+    error: Option<String>,
+) -> Response {
     let status = if error.is_some() {
         StatusCode::BAD_REQUEST
     } else {
@@ -390,7 +404,7 @@ fn render_rename(user: &WebUser, key: SshKey, label: String, error: Option<Strin
     let mut response = http::render(&RenamePage {
         shell: Shell::new(user, Nav::SshKeys),
         csrf: &user.csrf,
-        key: key.into(),
+        key: KeyRow::new(key, times),
         label,
         error,
     });
@@ -412,7 +426,7 @@ async fn rename_page(
     match pages.keys.get(&user.user, id).await {
         Ok(key) => {
             let label = key.label.clone();
-            render_rename(&user, key, label, None)
+            render_rename(&user, &pages.app.times(&user.user), key, label, None)
         }
         Err(err) => failed(&err),
     }
@@ -443,7 +457,13 @@ async fn rename(
     match pages.keys.rename(&user.user, id, &form.label).await {
         Ok(_) => Redirect::to("/ssh-keys?notice=renamed").into_response(),
         Err(err @ SshKeysError::InvalidLabel(_)) => match pages.keys.get(&user.user, id).await {
-            Ok(key) => render_rename(&user, key, form.label, Some(err.to_string())),
+            Ok(key) => render_rename(
+                &user,
+                &pages.app.times(&user.user),
+                key,
+                form.label,
+                Some(err.to_string()),
+            ),
             Err(err) => failed(&err),
         },
         Err(err) => failed(&err),
@@ -464,7 +484,7 @@ struct DeletePage<'a> {
     back: String,
 }
 
-fn render_delete(user: &WebUser, key: SshKey, admin: bool) -> Response {
+fn render_delete(user: &WebUser, times: &Times, key: SshKey, admin: bool) -> Response {
     let (action, back, nav) = if admin {
         (
             format!("/admin/ssh-keys/{}/delete", key.id),
@@ -481,7 +501,7 @@ fn render_delete(user: &WebUser, key: SshKey, admin: bool) -> Response {
     http::render(&DeletePage {
         shell: Shell::new(user, nav),
         csrf: &user.csrf,
-        key: key.into(),
+        key: KeyRow::new(key, times),
         admin,
         action,
         back,
@@ -498,7 +518,7 @@ async fn delete_page(
         return no_such_key();
     };
     match pages.keys.get(&user.user, id).await {
-        Ok(key) => render_delete(&user, key, false),
+        Ok(key) => render_delete(&user, &pages.app.times(&user.user), key, false),
         Err(err) => failed(&err),
     }
 }
@@ -547,10 +567,14 @@ async fn admin_page(
     if !may_administer(&user) {
         return forbidden();
     }
+    let times = pages.app.times(&user.user);
     match pages.keys.all_keys(&user.user).await {
         Ok(keys) => http::render(&AdminPage {
             shell: Shell::new(&user, Nav::AdminSshKeys),
-            keys: keys.into_iter().map(KeyRow::from).collect(),
+            keys: keys
+                .into_iter()
+                .map(|key| KeyRow::new(key, &times))
+                .collect(),
             notice: notice_text(notice.notice.as_deref()),
         }),
         Err(err) => failed(&err),
@@ -579,7 +603,7 @@ async fn admin_delete_page(
         return admin_no_such_key();
     };
     match pages.keys.any_key(&user.user, id).await {
-        Ok(key) => render_delete(&user, key, true),
+        Ok(key) => render_delete(&user, &pages.app.times(&user.user), key, true),
         Err(SshKeysError::NotFound) => admin_no_such_key(),
         Err(err) => failed(&err),
     }

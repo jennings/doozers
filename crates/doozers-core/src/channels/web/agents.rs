@@ -39,6 +39,7 @@ use crate::http::{self, RouterBuilder};
 #[derive(Clone)]
 pub(super) struct AgentPages {
     pub(super) manager: Arc<AgentManager>,
+    pub(super) app: WebApp,
 }
 
 /// A tool checkbox's name in a posted form is this, then the entry it stands for
@@ -194,7 +195,10 @@ impl WebApp {
                 )
                 .route("/admin/agents/{agent}/memory/edit", post(memory::edit))
                 .route("/admin/agents/{agent}/memory/forget", post(memory::forget))
-                .with_state(AgentPages { manager })
+                .with_state(AgentPages {
+                    manager,
+                    app: self.clone(),
+                })
                 .route_layer(auth)
                 .route_layer(map_response(async |response: Response| no_store(response))),
         )

@@ -28,7 +28,8 @@
 //!
 //! # Times
 //!
-//! Times are shown, and read from the form, in the zone the job runs in ([`message_timezone`]).
+//! Times in the table are the signed-in user's, like every time on the pages. The times in the form
+//! are read, and shown, in the zone the job runs in ([`message_timezone`]).
 //! The next run is the next time of the job's schedule inside its active hours ([`next_run`]), as
 //! the scheduler would fire it; a one-shot job still in the table hasn't finished, so its time is
 //! shown even when it has passed. The last run is the job's `job_runs` row.
@@ -50,10 +51,11 @@ use super::pages::{
     AgentChoice, WebApp, agent_choices, agent_label, error_page, internal_error, no_store,
 };
 use super::shell::{Nav, Shell};
+use super::times::{TimeView, Times};
 use crate::agent_loop::history::message_timezone;
 use crate::config::{ActiveHours, Config, JobPrompt, JobSession, parse_cron};
 use crate::core_tools::MAX_RUNTIME_JOBS_PER_USER;
-use crate::core_tools::schedule::{parse_at, short, show_time};
+use crate::core_tools::schedule::{parse_at, short};
 use crate::http;
 use crate::identity;
 use crate::scheduler::{JobDef, RuntimeSpec, When, in_active_hours};
@@ -76,21 +78,6 @@ pub(super) fn routes() -> Router<WebApp> {
         .route("/jobs/{id}/enable", post(enable))
         .route("/jobs/{id}/delete", post(delete))
         .route_layer(map_response(async |response: Response| no_store(response)))
-}
-
-/// A time on the page: in the job's zone, with the RFC 3339 form for `<time datetime>`.
-struct TimeView {
-    text: String,
-    iso: String,
-}
-
-impl TimeView {
-    fn new(at: Timestamp, tz: &TimeZone) -> Self {
-        Self {
-            text: show_time(at, tz),
-            iso: at.to_string(),
-        }
-    }
 }
 
 /// One job in the table.
@@ -184,6 +171,7 @@ fn row(
     job: &JobDef,
     last: Option<Timestamp>,
     now: Timestamp,
+    times: &Times,
 ) -> JobRow {
     let tz = zone(app, job.creator.as_ref(), config);
     let configured = config.agents.contains_key(&job.agent);
@@ -217,8 +205,8 @@ fn row(
             When::At(_) => None,
         },
         active_hours: job.active_hours.as_ref().map(hours),
-        next: next_at.map(|at| TimeView::new(at, &tz)),
-        last: last.map(|at| TimeView::new(at, &tz)),
+        next: next_at.map(|at| times.show(at)),
+        last: last.map(|at| times.show(at)),
         session: session_name(job.session),
         prompt,
         prompt_file,
@@ -258,6 +246,7 @@ async fn jobs_page(State(app): State<WebApp>, user: WebUser) -> Response {
     };
     let config = app.inner.agents.get();
     let now = app.inner.clock.now();
+    let times = app.times(&user.user);
     let mut defs = Vec::new();
     let mut rows = Vec::new();
     // Config jobs are the user `owner`'s: they run as them and deliver to them.
@@ -282,7 +271,7 @@ async fn jobs_page(State(app): State<WebApp>, user: WebUser) -> Response {
             Ok(last) => last,
             Err(err) => return internal_error("cannot read a job's last run", &err),
         };
-        rows.push(row(&app, &config, def, last, now));
+        rows.push(row(&app, &config, def, last, now, &times));
     }
     // Stable: jobs with the same next run (or none) keep the order above.
     rows.sort_by(|a, b| match (a.next_at, b.next_at) {
