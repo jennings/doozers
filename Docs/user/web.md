@@ -328,8 +328,9 @@ Times are in the time zone the job runs in. The next run skips times outside the
 - **Agent**: the agent that runs the job.
 - **Runs**: on a cron schedule, or once.
 - **Cron schedule**: for a job that repeats, five fields, such as `0 9 * * 1-5` for 09:00 on
-  weekdays.
-- **Time**: for a job that runs once. The form says which time zone it's in.
+  weekdays. It shows when **Runs** is on a cron schedule.
+- **Time**: for a job that runs once. It shows when **Runs** is once. The form says which time zone
+  it's in.
 - **Prompt**: what the agent does when the job runs. Its reply is sent to your default identity.
 - **Runs in**: its own session, or your DM with the agent on your default identity.
 
@@ -662,7 +663,8 @@ A remote server is one you reach over the network. Doozers doesn't run or sandbo
 1. Open **New MCP server** and enter a **Name**, such as `github`. Its tools are named
    `github__<tool>`.
 2. Enter the **URL**, such as `https://api.githubcopilot.com/mcp/`.
-3. For **Authentication**, choose **Bearer token** and paste the token.
+3. For **Authentication**, choose **Bearer token**, then paste the token. The token field shows once
+   you choose it.
 4. Select **Add**.
 
 The server's page opens and shows its state and its tools. If Doozers can't connect, the page shows
@@ -686,8 +688,8 @@ the sign-in of the person who asked.
    `http://127.0.0.1:8080/connections/github/callback`. Renaming the server changes it.
 2. Open **New MCP server**, and enter the **Name** and **URL**.
 3. For **Authentication**, choose **OAuth: each user signs in**.
-4. Enter the app's **OAuth client ID** and **OAuth client secret**. Leave both blank if the server
-   registers clients itself.
+4. Enter the app's **OAuth client ID** and **OAuth client secret**, which show once you choose
+   OAuth. Leave both blank if the server registers clients itself.
 5. Optionally, enter **OAuth scopes**, separated by spaces.
 6. Select **Add**, then sign in on **Connections**.
 

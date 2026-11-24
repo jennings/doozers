@@ -65,6 +65,11 @@ async fn every_response_has_the_security_headers() {
         ),
         (
             Method::GET,
+            assets::choice_fields_script_path(),
+            StatusCode::OK,
+        ),
+        (
+            Method::GET,
             assets::mcp_server_form_script_path(),
             StatusCode::OK,
         ),
@@ -271,6 +276,14 @@ fn chat_scroll_script_path_is_its_content_hash() {
     let script = assets::chat_scroll_script();
     let hash = &sha256_hex(script.body)[..16];
     assert_eq!(script.path, format!("/static/chat-scroll-{hash}.js"));
+    assert_eq!(script.content_type, "text/javascript; charset=utf-8");
+}
+
+#[test]
+fn choice_fields_script_path_is_its_content_hash() {
+    let script = assets::choice_fields_script();
+    let hash = &sha256_hex(script.body)[..16];
+    assert_eq!(script.path, format!("/static/choice-fields-{hash}.js"));
     assert_eq!(script.content_type, "text/javascript; charset=utf-8");
 }
 

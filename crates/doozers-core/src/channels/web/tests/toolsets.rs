@@ -489,6 +489,12 @@ async fn creating_a_toolset_stores_it_starts_it_and_gives_agents_a_box_for_it() 
         r#"name="parallel""#,
         r#"name="skills""#,
         "/static/mcp-server-form-",
+        // The script hides the fields the authentication choice doesn't use. Without it they all
+        // show, and nothing is hidden by the server.
+        "/static/choice-fields-",
+        r#"<div class="field" data-show-when="auth=token">"#,
+        r#"<div class="field-row" data-show-when="auth=oauth">"#,
+        r#"<div class="field" data-show-when="auth=oauth">"#,
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
@@ -562,6 +568,82 @@ async fn creating_a_toolset_stores_it_starts_it_and_gives_agents_a_box_for_it() 
         spec(r#"{ "url": "https://mcp.example.com/mcp" }"#)
     );
     assert_eq!(t.token("remote").await, None);
+}
+
+/// The form's script stops submitting the fields the authentication choice doesn't use, and the
+/// server ignores them anyway, so a post from a browser without the script (or a stale form) can't
+/// store a credential the chosen method doesn't use.
+#[tokio::test]
+async fn credentials_the_chosen_authentication_does_not_use_are_ignored() {
+    let env = env().await;
+    let t = env.toolsets("").await;
+    let oauth_fields = [
+        ("oauth_client_id", "client-1"),
+        ("oauth_client_secret", "client-secret"),
+        ("oauth_scopes", "repo"),
+    ];
+    for (name, auth, extra, expected) in [
+        (
+            "bearer",
+            "token",
+            [("bearer_token", "tok-1")]
+                .into_iter()
+                .chain(oauth_fields)
+                .collect::<Vec<_>>(),
+            r#"{ "url": "https://mcp.example.com/mcp",
+                 "auth": { "bearer": { "secret": "toolsets/bearer/bearer-token" } } }"#,
+        ),
+        (
+            "oauth",
+            "oauth",
+            [("bearer_token", "tok-2")]
+                .into_iter()
+                .chain(oauth_fields)
+                .collect(),
+            r#"{ "url": "https://mcp.example.com/mcp",
+                 "auth": { "oauth": { "client_id": "client-1",
+                   "client_secret": { "secret": "toolsets/oauth/oauth-client-secret" },
+                   "scopes": ["repo"] } } }"#,
+        ),
+        (
+            "none",
+            "none",
+            [("bearer_token", "tok-3")]
+                .into_iter()
+                .chain(oauth_fields)
+                .collect(),
+            r#"{ "url": "https://mcp.example.com/mcp" }"#,
+        ),
+    ] {
+        let mut form = vec![
+            ("name", name),
+            ("url", "https://mcp.example.com/mcp"),
+            ("auth", auth),
+        ];
+        form.extend(extra);
+        let (status, html, _) = t.post("/admin/mcp-servers", &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{name}: {html}");
+        assert_eq!(stored_spec(&env, name).await, spec(expected), "{name}");
+    }
+    // Only the credential of the chosen method is stored.
+    assert_eq!(t.token("bearer").await.as_deref(), Some("tok-1"));
+    assert_eq!(t.token("oauth").await, None);
+    assert_eq!(t.token("none").await, None);
+
+    // Choosing a method and leaving out what it needs is refused: a hidden field isn't a default.
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[
+                ("name", "empty"),
+                ("url", "https://mcp.example.com/mcp"),
+                ("auth", "token"),
+                ("oauth_client_id", "client-1"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("auth.bearer: enter the token"), "{html}");
 }
 
 #[tokio::test]
@@ -710,6 +792,9 @@ async fn editing_replaces_the_settings_and_a_stale_edit_is_refused() {
         r#"<code class="field-value">box</code>"#,
         // The URL is plain http, so the box shows.
         r#"<label class="check" id="insecure-field"><input type="checkbox" name="insecure">"#,
+        "/static/choice-fields-",
+        r#"data-show-when="auth=token""#,
+        r#"data-show-when="auth=oauth""#,
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
