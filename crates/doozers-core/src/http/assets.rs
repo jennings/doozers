@@ -169,6 +169,26 @@ pub fn compose_keys_script() -> Asset {
     }
 }
 
+const CHAT_SCROLL_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/chat-scroll.js");
+
+static CHAT_SCROLL_SCRIPT_PATH: LazyLock<String> =
+    LazyLock::new(|| hashed_path("chat-scroll", CHAT_SCROLL_SCRIPT_BODY, "js"));
+
+/// The URL path of the chat page's scrolling script: `/static/chat-scroll-<hash>.js`.
+pub fn chat_scroll_script_path() -> &'static str {
+    CHAT_SCROLL_SCRIPT_PATH.as_str()
+}
+
+/// The chat page's scrolling script, at [`chat_scroll_script_path`]: it opens a chat at its newest
+/// message and keeps the view at the bottom while the reader is there.
+pub fn chat_scroll_script() -> Asset {
+    Asset {
+        path: chat_scroll_script_path(),
+        content_type: JAVASCRIPT,
+        body: CHAT_SCROLL_SCRIPT_BODY,
+    }
+}
+
 const PASSKEY_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/passkey.js");
 
 static PASSKEY_SCRIPT_PATH: LazyLock<String> =
@@ -191,7 +211,7 @@ pub fn passkey_script() -> Asset {
 }
 
 /// Every asset.
-pub fn all() -> [Asset; 9] {
+pub fn all() -> [Asset; 10] {
     [
         HTMX,
         HTMX_SSE,
@@ -201,6 +221,7 @@ pub fn all() -> [Asset; 9] {
         oidc_provider_form_script(),
         copy_script(),
         compose_keys_script(),
+        chat_scroll_script(),
         passkey_script(),
     ]
 }

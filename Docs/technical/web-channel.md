@@ -2063,9 +2063,21 @@ finger. The script also adds `enter-sends` to `<html>` while that query doesn't 
 button, is visible only then. In the same cases the script sets `aria-describedby` on the textarea
 to the hint's id, `compose-hint`, and removes it otherwise, so a screen reader announces the
 shortcut where the user types, and never announces it where Enter doesn't send. It does this on load
-and on `htmx:load`, which covers the form that replaces itself. The chat page loads the script
+and on `htmx:load`, which covers the form that replaces itself. The chat page loads that script
 without `defer`, so `enter-sends` is set before the first paint and the hint doesn't shift the
-layout. Every form also works as a plain form post. Styles are classes in `assets/doozers.css`.
+layout. `assets/chat-scroll.js`, which the chat page also loads (with `defer`), scrolls `#messages`
+(the scroll container: see [Web interface design](web-ui.md)) to its end when the page loads, so a
+chat opens at its newest message with the compose form in view. It keeps a `pinned` flag that only
+the reader's own scrolling changes: true while `#messages` is within 32 px of its end and the last
+scroll didn't go up. Any scroll up unpins, however small, because a reply that is still being
+written scrolls the list down again every 50 ms, before a slow scroll gets as far as 32 px. A
+`MutationObserver` on `#messages` (children, subtree, and text, so a reply that is still being
+written counts), a capturing `load` listener (images), and a `ResizeObserver` (the form under the
+list grows or the window resizes) scroll to the end again while `pinned`. A reader who scrolled up
+isn't moved. Posting a message (a `submit` on `#compose`) sets `pinned` and scrolls to the end, so
+the reader sees their own message and the reply. The script never animates the scroll, so
+`prefers-reduced-motion` needs no case, and it doesn't touch focus or the `#reply-announcer` live
+region. Every form also works as a plain form post. Styles are classes in `assets/doozers.css`.
 
 ## Tests
 
