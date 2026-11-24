@@ -591,7 +591,7 @@ async fn the_plugins_page_shows_each_plugin_and_restart_buttons_for_supervised_o
     let (libera, search) = html.split_once(r#"id="plugin-toolset-search""#).unwrap();
     for expected in [
         r#"id="plugin-channel-libera""#,
-        "down, retrying at 2026-10-21 00:01:00 UTC; 3 restarts",
+        r#"<span class="pill pill-bad">down</span> <span class="muted">(retrying at 2026-10-21 00:01:00 UTC; 3 restarts)</span>"#,
         "connection refused &#60;script&#62;",
         "0.1.0 &#60;script&#62;",
         "/opt/doozers/plugins/doozers-channel-irc",
@@ -625,7 +625,7 @@ async fn the_plugins_page_shows_a_toolsets_state_and_a_restart_form() {
     // offers, and no pid (stdio servers run under the sandbox trampoline).
     for expected in [
         "MCP server",
-        "running, since 2026-10-21 00:01:40 UTC; 1 restarts",
+        r#"<span class="pill pill-ok">running</span> <span class="muted">(since 2026-10-21 00:01:40 UTC; 1 restart)</span>"#,
         "/usr/local/bin/mcp-files",
         "<dd>2.1.0</dd>",
         "<dt>Tools</dt>",
@@ -640,7 +640,7 @@ async fn the_plugins_page_shows_a_toolsets_state_and_a_restart_form() {
 
     // A failed one: why, that only a restart retries it, and the same restart form.
     for expected in [
-        "failed (not retried until it",
+        "(not retried until it",
         "HTTP 401 &#60;script&#62;",
         r#"<form method="post" action="/admin/plugins/toolset/broken/restart">"#,
         r#"aria-label="Restart MCP server broken">Restart</button>"#,

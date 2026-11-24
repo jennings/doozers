@@ -206,6 +206,8 @@ async fn an_invited_user_sets_up_through_the_link_and_the_page_shows_it_once() {
     let form = p.page(&owner, "/admin/invite-user").await;
     assert_eq!(form.status, StatusCode::OK, "{}", form.body);
     assert!(form.body.contains(r#"name="username""#), "{}", form.body);
+    // A new user's names can be changed later, which the form says.
+    assert!(form.body.contains("Can be changed later."), "{}", form.body);
 
     let created = p
         .submit(
@@ -406,6 +408,8 @@ async fn an_admin_edits_a_users_details_and_a_refused_edit_changes_nothing() {
     let page = p.page(&owner, "/admin/users/mia").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(page.body.contains("<h1>MIA</h1>"), "{}", page.body);
+    // The form that changes the username doesn't say it can be changed.
+    assert!(!page.body.contains("Can be changed later"), "{}", page.body);
     assert!(
         page.body.contains(r#"name="username" value="mia""#),
         "{}",
@@ -655,12 +659,10 @@ async fn an_admin_sets_shows_and_clears_a_proxy_identity() {
             .map(|i| i.identity.as_str().to_owned())
             .collect()
     };
-    assert!(
-        p.page(&owner, "/admin/users/mia")
-            .await
-            .body
-            .contains("Leave empty to disable this. None</p>")
-    );
+    // With no proxy identity the help text just ends.
+    let html = p.page(&owner, "/admin/users/mia").await.body;
+    assert!(html.contains("Leave empty to disable this.</p>"), "{html}");
+    assert!(!html.contains("None"), "{html}");
 
     let saved = set("mia", " mia@corp.example ").await;
     assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
@@ -675,7 +677,7 @@ async fn an_admin_sets_shows_and_clears_a_proxy_identity() {
         "{html}"
     );
     assert!(
-        html.contains("<code>web:mia@corp.example</code> now."),
+        html.contains("disable this. They have <code>web:mia@corp.example</code> now."),
         "{html}"
     );
     // The admin verified it: no link code was involved.

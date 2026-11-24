@@ -1544,6 +1544,12 @@ async fn the_connections_page_signs_the_user_in_and_out() {
         html.contains(r#"<span class="pill pill-ok m-aside">Signed in</span>"#),
         "{html}"
     );
+    // When the tokens changed is a sentence of its own, not a lowercase run-on of the state.
+    assert!(
+        html.contains(r#"<span class="muted m-meta">Tokens updated "#),
+        "{html}"
+    );
+    assert!(!html.contains("tokens updated"), "{html}");
     assert!(
         html.contains(r#"action="/connections/notes/sign-out""#),
         "{html}"

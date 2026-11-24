@@ -474,7 +474,8 @@ whose cells flow into lines by an `m-*` class on each cell. Give every cell one:
 
 - `.m-label` puts "`data-label`: " before the value, such as "Last run: Never".
 - `.m-split` hands a cell's parts to different lines: the cell disappears and its children take
-  `m-*` classes, such as a sign-in cell's pill (`.m-aside`) and its detail (`.m-meta`).
+  `m-*` classes, such as a sign-in cell's pill (`.m-aside`) and its detail (`.m-meta`). On wide
+  screens a split cell's `.m-meta` goes on a line of its own under the rest of the cell.
 - `.m-hide` leaves a cell out on narrow screens. Empty cells are always left out.
 - A cell with no `m-*` class gets a body line of its own, so nothing is lost.
 - `.secondary` cells use the secondary text color, and `.num` cells (a route's position) the faint

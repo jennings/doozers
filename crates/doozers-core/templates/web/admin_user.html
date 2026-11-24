@@ -35,7 +35,7 @@
 <div class="field">
 <label for="username">Username</label>
 <input id="username" name="username" value="{{ form.username }}" required maxlength="{{ max_username }}" pattern="[A-Za-z0-9._\-]+" autocomplete="off" autocapitalize="none" spellcheck="false">
-<p class="help">Letters, digits, <code>.</code>, <code>_</code>, and <code>-</code>. Can be changed later.</p>
+<p class="help">Letters, digits, <code>.</code>, <code>_</code>, and <code>-</code>.</p>
 </div>
 <div class="field">
 <label for="display-name">Display name</label>
@@ -77,7 +77,7 @@
 <div class="field">
 <label for="proxy-identity-input">Identity</label>
 <input id="proxy-identity-input" name="proxy_identity" value="{{ form.proxy_identity }}" class="mono" autocomplete="off" autocapitalize="none" spellcheck="false">
-<p class="help">Allows a trusted reverse proxy to automatically sign the user in. This is the value the proxy puts in its identity header, such as <code>alice@example.com</code>. Leave empty to disable this. {% if let Some(current) = proxy_identity %}They have <code>{{ current }}</code> now.{% else %}None{% endif %}</p>
+<p class="help">Allows a trusted reverse proxy to automatically sign the user in. This is the value the proxy puts in its identity header, such as <code>alice@example.com</code>. Leave empty to disable this.{% if let Some(current) = proxy_identity %} They have <code>{{ current }}</code> now.{% endif %}</p>
 </div>
 <div class="form-actions">
 <button type="submit" class="button-primary">Save proxy identity</button>

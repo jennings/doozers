@@ -21,7 +21,7 @@
 </div>
 <dl class="facts">
 <dt>State</dt>
-<dd><span class="pill pill-{{ plugin.class }}">{{ plugin.state_word }}</span>{% if plugin.state != plugin.state_word %} <span class="muted">{{ plugin.state }}</span>{% endif %}</dd>
+<dd><span class="pill pill-{{ plugin.class }}">{{ plugin.state_word }}</span>{% if !plugin.detail.is_empty() %} <span class="muted">({{ plugin.detail }})</span>{% endif %}</dd>
 {%- if let Some(error) = plugin.error %}
 <dt>Last error</dt>
 <dd class="warn-text">{{ error }}</dd>

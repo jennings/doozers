@@ -248,8 +248,9 @@ pub(super) struct PluginRow {
     pub(super) component: String,
     /// One word for the summary table.
     pub(super) state_word: &'static str,
-    /// The state with its details (pid, since, retry time, restarts).
-    pub(super) state: String,
+    /// What the page adds after the state word, which it shows in parentheses: pid, start time,
+    /// retry time, restarts. Empty when there is nothing to add.
+    pub(super) detail: String,
     pub(super) class: &'static str,
     pub(super) error: Option<String>,
     /// A channel plugin's last status.
@@ -291,46 +292,50 @@ pub(super) fn plugin_row(plugin: &pb::PluginInstance) -> PluginRow {
         pb::InstanceKind::Environment => "environment",
         pb::InstanceKind::Unspecified => "unknown kind",
     };
-    let (state_word, class, mut state) = match plugin.state() {
+    let (state_word, class, mut detail) = match plugin.state() {
         pb::PluginState::Unspecified => (
             "unknown",
             "unknown",
-            "unknown (plugin supervision doesn't report it)".to_owned(),
+            "plugin supervision doesn't report it".to_owned(),
         ),
-        pb::PluginState::Starting => ("starting", "warn", "starting".to_owned()),
+        pb::PluginState::Starting => ("starting", "warn", String::new()),
         pb::PluginState::Running => {
-            let mut s = "running".to_owned();
+            let mut parts = Vec::new();
             if let Some(pid) = plugin.pid {
-                s.push_str(&format!(", pid {pid}"));
+                parts.push(format!("pid {pid}"));
             }
             if let Some(since) = time(plugin.started_at) {
-                s.push_str(&format!(", since {}", since.text));
+                parts.push(format!("since {}", since.text));
             }
-            ("running", "ok", s)
+            ("running", "ok", parts.join(", "))
         }
-        pb::PluginState::Idle => ("idle", "ok", "idle (starts on the next call)".to_owned()),
+        pb::PluginState::Idle => ("idle", "ok", "starts on the next call".to_owned()),
         pb::PluginState::Backoff => (
             "down",
             "bad",
             match time(plugin.retry_at) {
-                Some(at) => format!("down, retrying at {}", at.text),
-                None => "down, retrying".to_owned(),
+                Some(at) => format!("retrying at {}", at.text),
+                None => "retrying".to_owned(),
             },
         ),
         pb::PluginState::Failed => (
             "failed",
             "bad",
             if plugin.kind() == pb::InstanceKind::Toolset {
-                "failed (not retried until it's restarted)"
+                "not retried until it's restarted"
             } else {
-                "failed (not retried until its binary changes or it's restarted)"
+                "not retried until its binary changes or it's restarted"
             }
             .to_owned(),
         ),
-        pb::PluginState::Stopped => ("stopped", "unknown", "stopped".to_owned()),
+        pb::PluginState::Stopped => ("stopped", "unknown", String::new()),
     };
     if plugin.restarts > 0 {
-        state.push_str(&format!("; {} restarts", plugin.restarts));
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        let s = if plugin.restarts == 1 { "" } else { "s" };
+        detail.push_str(&format!("{} restart{s}", plugin.restarts));
     }
     let route_kind = route_kind(plugin.kind());
     let channel = (plugin.kind() == pb::InstanceKind::Channel)
@@ -352,7 +357,7 @@ pub(super) fn plugin_row(plugin: &pb::PluginInstance) -> PluginRow {
         kind,
         component: plugin.component.clone(),
         state_word,
-        state,
+        detail,
         class,
         error: plugin.last_error.clone(),
         channel,
@@ -593,7 +598,8 @@ mod tests {
             ..pb::PluginInstance::default()
         };
         let row = plugin_row(&plugin);
-        assert_eq!(row.state, "running, pid 42; 2 restarts");
+        assert_eq!(row.state_word, "running");
+        assert_eq!(row.detail, "pid 42; 2 restarts");
         assert_eq!(row.channel.as_deref(), Some("no status yet"));
         assert_eq!(row.sandbox, "on, Landlock ABI 6");
         assert_eq!(row.lacking, ["no TCP port restrictions"]);
@@ -612,17 +618,24 @@ mod tests {
         plugin.state = pb::PluginState::Failed.into();
         plugin.tool_count = Some(0);
         let row = plugin_row(&plugin);
-        assert_eq!(
-            row.state,
-            "failed (not retried until it's restarted); 2 restarts"
-        );
+        assert_eq!(row.detail, "not retried until it's restarted; 2 restarts");
         assert_eq!(row.tools, Some(0));
         assert!(row.restartable);
         plugin.kind = pb::InstanceKind::Channel.into();
         assert_eq!(
-            plugin_row(&plugin).state,
-            "failed (not retried until its binary changes or it's restarted); 2 restarts"
+            plugin_row(&plugin).detail,
+            "not retried until its binary changes or it's restarted; 2 restarts"
         );
+
+        // With no note of its own the detail is the restarts alone, without a leading "; ".
+        plugin.state = pb::PluginState::Starting.into();
+        assert_eq!(plugin_row(&plugin).detail, "2 restarts");
+        plugin.restarts = 1;
+        assert_eq!(plugin_row(&plugin).detail, "1 restart");
+        // A stopped plugin that never restarted has no detail.
+        plugin.state = pb::PluginState::Stopped.into();
+        plugin.restarts = 0;
+        assert_eq!(plugin_row(&plugin).detail, "");
     }
 
     #[test]
