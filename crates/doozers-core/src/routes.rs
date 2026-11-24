@@ -100,6 +100,19 @@ impl RouteList {
             .clone()
     }
 
+    /// The agent for a conversation on `instance`: the first route whose every set key (`channel`,
+    /// `kind`, `conversation`) matches. Conversation ids compare exactly.
+    pub fn route(
+        &self,
+        instance: &InstanceName,
+        conversation: &ConversationRef,
+    ) -> Option<AgentId> {
+        self.get()
+            .iter()
+            .find(|route| route.matches(instance, conversation))
+            .map(|route| route.agent.clone())
+    }
+
     /// Replaces the routes; messages routed after this returns use them.
     pub fn set(&self, routes: Vec<Route>) {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = routes.into();
