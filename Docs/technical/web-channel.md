@@ -28,7 +28,8 @@ the live-output hook.
 | ------------------------------ | ---------------------------------------------------------------- |
 | `GET /`                        | The user's chats on this instance that aren't archived, most recently active first, and the agent picker. |
 | `GET /chats/archived`          | The user's archived chats, most recently active first.           |
-| `GET /chats/new`               | 303 to `/chats/<new id>`; nothing is stored until a message. `?agent=<id>`: a chat with that agent. |
+| `POST /chats/new`              | CSRF-checked: 303 to `/chats/<new id>`; nothing is stored until a message. `agent=<id>`: a chat with that agent. |
+| `GET /chats/new`               | Starts nothing: 303 to `/`, so an old bookmark, a prefetch, or a link preview is harmless. |
 | `GET /chats/<id>`              | The chat list it is in, then the chat: transcript, live messages, pending prompts, and the form. Its title is its first message's, from the list. Every `/chats/<id>` route is the chat's user's only: 404 for anyone else. |
 | `POST /chats/<id>/messages`    | Unarchives the chat, then posts `text` as the user (CSRF-checked). |
 | `POST /chats/<id>/archive`     | Archives the user's chat (CSRF-checked), 303 to `/` ([Archiving and deleting chats](#archiving-and-deleting-chats)). |
@@ -120,16 +121,16 @@ outside the feature, because the router reads them.
 
 ### Choosing an agent
 
-A plain chat goes to whichever agent the stored routes pick. The chat list also has a picker, a
-`GET` form to `/chats/new?agent=<id>`, listing the agents the user may start a chat with
-(`agent_choices`, read from the running configuration, `WebApp`'s `LiveConfig`, so an agent added
-while Doozers runs is offered at once). Every user, admin or member, may use every agent; with
-per-user allowlists, that function is where they apply. The jobs page offers the same agents. The
-chat it opens has the id `<agent>.<hex>`, and the router sends its messages to that agent ahead of
-every route ([Identity and Routing](identity-and-routing.md#routing)), so a new agent needs no
-route. A chat's page shows its agent ("with Jeeves (jeeves)"), and so does the chat list. If the
-agent isn't configured (any more), `/chats/new?agent=`, the chat page, and both POSTs answer 404 "No
-such agent" (and the router would drop the message anyway).
+A plain chat goes to whichever agent the stored routes pick. The chat list also has a picker, a form
+that posts to `/chats/new` with `agent=<id>` and the CSRF token, listing the agents the user may
+start a chat with (`agent_choices`, read from the running configuration, `WebApp`'s `LiveConfig`, so
+an agent added while Doozers runs is offered at once). Every user, admin or member, may use every
+agent; with per-user allowlists, that function is where they apply. The jobs page offers the same
+agents. The chat it opens has the id `<agent>.<hex>`, and the router sends its messages to that
+agent ahead of every route ([Identity and Routing](identity-and-routing.md#routing)), so a new agent
+needs no route. A chat's page shows its agent ("with Jeeves (jeeves)"), and so does the chat list.
+If the agent isn't configured (any more), `POST /chats/new` with that `agent`, the chat page, and
+both POSTs answer 404 "No such agent" (and the router would drop the message anyway).
 
 ## Who is asking
 
@@ -182,8 +183,8 @@ exception: they are about the instance, not about an object of someone's, and an
 | Blob | Not owned: stored once per content | `BlobStore::reference_of`: a message of the user's refers to it ([Blobs](#blobs)) | 404, an admin included |
 | Usage | Recorded with the requester | No page shows it per user; the admin report sums it by agent and model | Admins' only |
 
-A web chat is claimed, not assigned. `/chats/new` mints a random id and stores nothing until the
-first message. A chat with a session is its user's: `Store::conversation_access` says `Own`,
+A web chat is claimed, not assigned. `POST /chats/new` mints a random id and stores nothing until
+the first message. A chat with a session is its user's: `Store::conversation_access` says `Own`,
 `Unstarted`, or `Foreign` (any session, ended ones and other agents' included, with another user or
 none), and `own_chat` answers 404 for `Foreign`. A chat with no session yet is the user's unless a
 message from another user is waiting in it for the core (`WebChannel::posted_by_other`): the first
@@ -1236,8 +1237,9 @@ In `agents.rs`: `web.install_agents(builder, Arc<agents::AgentManager>)`, which 
 `check_csrf` on the POST. Unlike them, they call the core directly (`doozers_core::agents`) rather
 than the admin service: there are no agent RPCs yet (PLAN section 8.7).
 
-- The list reads the running configuration: id, label (`Name (id)`), models, and links to the page
-  and to `/chats/new?agent=<id>` ([Choosing an agent](#choosing-an-agent)).
+- The list reads the running configuration: id, label (`Name (id)`), models, a link to the page, and
+  a Chat button, a form that posts to `/chats/new` with the agent
+  ([Choosing an agent](#choosing-an-agent)).
 - An agent's page looks the id up in the running configuration (anything else, `..` included, is a
   404) and lists its directory with `agents::list_files(&agent, &viewer)` on a blocking thread. The
   walk never follows a link: entries come from `read_dir` with `file_type()` (a link is listed
@@ -1447,15 +1449,15 @@ the module docs; in short, under the manager's lock:
    `job_task` stops for an agent that isn't configured.
 
 Everything that looks agents up reads the running configuration, so the agent leaves the list, the
-chat chooser, `/chats/new?agent=`, the pages (404), the router (`AgentPolicies::policy` is `None`,
-so a chat started with that agent is dropped as `UnknownAgent`), the core tools, and the agent loop
-together. A chat of the removed agent stays in the chat list (labelled by the id) and its page is a
-404. Sessions, messages, summaries, usage, and inbox rows are not touched; the id is free (creation
-checks the live configuration and the directory, neither of which has it), and creating it again
-gives it a new incarnation, so the old sessions' cached prompts are not reused
-([Agent loop](agent-loop.md)). Whether to refuse creating an id that has history was decided
-against: reattaching the old chats is what the owner who recreates an agent most likely wants, and
-the page says so.
+chat chooser, `POST /chats/new` with that agent, the pages (404), the router
+(`AgentPolicies::policy` is `None`, so a chat started with that agent is dropped as `UnknownAgent`),
+the core tools, and the agent loop together. A chat of the removed agent stays in the chat list
+(labelled by the id) and its page is a 404. Sessions, messages, summaries, usage, and inbox rows are
+not touched; the id is free (creation checks the live configuration and the directory, neither of
+which has it), and creating it again gives it a new incarnation, so the old sessions' cached prompts
+are not reused ([Agent loop](agent-loop.md)). Whether to refuse creating an id that has history was
+decided against: reattaching the old chats is what the owner who recreates an agent most likely
+wants, and the page says so.
 
 `trash/` is outside `agents/`, so config loading, the agent list, and the instance-rename walks
 (`agents/*/agent.toml`, `agents/*/groups/*`) never see it, and the backup archive, whose list of
@@ -2148,6 +2150,9 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   heading in the update, also while the first message is still in the store's inbox. A later message
   moves the chat up with a new time, also one older than a full list, and leaves the heading, also
   for a chat whose first message says "Untitled chat".
+- Starting a chat: New chat, the picker, and the agents' Chat buttons are POST forms with the CSRF
+  token; the post needs the token and answers 303 to a fresh id (an agent's, or 404 for one that
+  isn't configured); a GET of `/chats/new` redirects to `/` and stores and queues nothing.
 - Posting: CSRF required (header or field), the event carries the chat, the sender, and
   `sender_authenticated`; blank and oversized texts refused with the text kept; `Busy` at the limit.
 - Acks: pending until acked, redelivered on a new stream, an open stream gets new posts, opening a

@@ -366,7 +366,7 @@ async fn removing_moves_the_files_aside_and_takes_the_agent_out_of_service() {
     assert!(!chats.contains(r#"<option value="jeeves">"#), "{chats}");
     assert!(chats.contains(r#"<option value="bunter">"#), "{chats}");
     assert_eq!(
-        env.get("/chats/new?agent=jeeves").await.status(),
+        env.start_chat(Some("jeeves")).await.status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(

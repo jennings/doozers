@@ -847,7 +847,7 @@ async fn a_member_starts_a_chat_with_any_agent_and_posts_as_themselves() {
         );
     }
     let response = mia
-        .send(env.main_app(), Method::GET, "/chats/new?agent=bunter", "")
+        .send(env.main_app(), Method::POST, "/chats/new", "agent=bunter")
         .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let chat = response.headers()[LOCATION].to_str().unwrap().to_owned();

@@ -285,6 +285,16 @@ impl Env {
         .await
     }
 
+    /// Posts the New chat form (with `agent`, the picker's) as the owner.
+    async fn start_chat(&self, agent: Option<&str>) -> Response {
+        let form = match agent {
+            Some(agent) => format!("csrf={CSRF}&agent={agent}"),
+            None => format!("csrf={CSRF}"),
+        };
+        self.request(Some(owner()), Method::POST, "/chats/new", &[], Some(&form))
+            .await
+    }
+
     /// The pending events, as a fresh stream sees them (and the stream).
     async fn pending(&self) -> Vec<ChannelEvent> {
         let mut events = self.channel.events().await.unwrap();
@@ -430,6 +440,7 @@ async fn every_page_needs_a_login() {
     let cases = [
         (Method::GET, "/".to_owned()),
         (Method::GET, "/chats/new".to_owned()),
+        (Method::POST, "/chats/new".to_owned()),
         (Method::GET, format!("/chats/{chat}")),
         (Method::GET, format!("/chats/{chat}/events")),
         (Method::POST, format!("/chats/{chat}/messages")),
@@ -542,7 +553,14 @@ async fn the_chat_list_shows_this_instances_chats_newest_first() {
         .expect(&html);
     assert!(second < first, "{html}");
     assert!(!html.contains("irc chat"), "{html}");
-    assert!(html.contains(r#"href="/chats/new""#));
+    // Starting a chat is a POST, so nothing can start one by following a link.
+    assert!(
+        html.contains(&format!(
+            r#"<form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{CSRF}"><button type="submit" class="button-primary">New chat</button></form>"#
+        )),
+        "{html}"
+    );
+    assert!(!html.contains(r#"href="/chats/new""#), "{html}");
     assert!(html.contains("Pick a chat or start one."), "{html}");
     assert!(!html.contains("aria-current=\"page\"><span"), "{html}");
 
@@ -569,15 +587,75 @@ async fn the_chat_list_shows_this_instances_chats_newest_first() {
 }
 
 #[tokio::test]
-async fn new_chat_redirects_to_a_fresh_chat_id() {
+async fn posting_new_chat_redirects_to_a_fresh_chat_id() {
     let env = env().await;
-    let response = env.get("/chats/new").await;
+    let response = env.start_chat(None).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[LOCATION].to_str().unwrap().to_owned();
     let id = location.strip_prefix("/chats/").unwrap();
     assert!(is_chat_id(id), "{location}");
-    let again = env.get("/chats/new").await;
+    let again = env.start_chat(None).await;
     assert_ne!(again.headers()[LOCATION], location.as_str());
+}
+
+#[tokio::test]
+async fn posting_new_chat_needs_the_csrf_token() {
+    let env = env().await;
+    for (headers, form) in [
+        (vec![], ""),
+        (vec![], "csrf=wrong"),
+        (vec![("x-csrf-token", "wrong")], "agent=jeeves"),
+    ] {
+        let response = env
+            .request(
+                Some(owner()),
+                Method::POST,
+                "/chats/new",
+                &headers,
+                Some(form),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{form}");
+    }
+    // The header works too, as for every other post.
+    let response = env
+        .request(
+            Some(owner()),
+            Method::POST,
+            "/chats/new",
+            &[("x-csrf-token", CSRF)],
+            Some(""),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
+/// Following a link to `/chats/new` (a bookmark, a prefetch, a link preview) starts nothing and
+/// lands on the chat list.
+#[tokio::test]
+async fn getting_new_chat_starts_nothing_and_goes_to_the_chat_list() {
+    let env = env().await;
+    for path in [
+        "/chats/new",
+        "/chats/new?agent=jeeves",
+        "/chats/new?agent=gone",
+    ] {
+        let response = env.get(path).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(response.headers()[LOCATION], "/", "{path}");
+    }
+    assert!(
+        env.pending()
+            .await
+            .iter()
+            .all(|event| !matches!(event, ChannelEvent::Message { .. }))
+    );
+    let chats = env
+        .store
+        .channel_conversations(INSTANCE, &identity::owner(), false, 10)
+        .await
+        .unwrap();
+    assert!(chats.is_empty());
 }
 
 #[tokio::test]
@@ -2965,6 +3043,14 @@ async fn a_tool_call_dropped_without_its_result_shows_as_stopped() {
 async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
     let env = env().await;
     let list = body_text(env.get("/").await).await;
+    // The picker posts, like New chat: choosing an agent is not a link anything can follow.
+    assert!(
+        list.contains(&format!(
+            r#"<form class="agent-picker" method="post" action="/chats/new">
+<input type="hidden" name="csrf" value="{CSRF}">"#
+        )),
+        "{list}"
+    );
     for option in [
         r#"<option value="bunter">bunter</option>"#,
         r#"<option value="jeeves">Jeeves (jeeves)</option>"#,
@@ -2972,7 +3058,7 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
         assert!(list.contains(option), "{option}\n{list}");
     }
 
-    let response = env.get("/chats/new?agent=jeeves").await;
+    let response = env.start_chat(Some("jeeves")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[LOCATION].to_str().unwrap().to_owned();
     let id = location.strip_prefix("/chats/").unwrap();
@@ -2993,8 +3079,8 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
     assert_eq!(message.conversation.id.as_str(), id);
 
     // Without an agent (or with an empty choice) the chat is routed as before.
-    for path in ["/chats/new", "/chats/new?agent="] {
-        let response = env.get(path).await;
+    for agent in [None, Some("")] {
+        let response = env.start_chat(agent).await;
         let location = response.headers()[LOCATION].to_str().unwrap();
         let plain = location.strip_prefix("/chats/").unwrap();
         assert!(
@@ -3005,14 +3091,11 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
 
     // An agent that isn't configured: nothing to start, open, or post to.
     let gone = format!("/chats/gone.{}", chat());
-    for path in [
-        "/chats/new?agent=gone",
-        "/chats/new?agent=Jeeves",
-        gone.as_str(),
-    ] {
-        let response = env.get(path).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    for agent in ["gone", "Jeeves"] {
+        let response = env.start_chat(Some(agent)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{agent}");
     }
+    assert_eq!(env.get(&gone).await.status(), StatusCode::NOT_FOUND);
     let response = env
         .htmx_post(&format!("{gone}/messages"), "text=hello")
         .await;
@@ -3044,10 +3127,10 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
     let response = env
         .request(
             Some(guest.clone()),
-            Method::GET,
-            "/chats/new?agent=jeeves",
+            Method::POST,
+            "/chats/new",
             &[],
-            None,
+            Some(&format!("csrf={CSRF}&agent=jeeves")),
         )
         .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);

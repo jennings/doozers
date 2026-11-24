@@ -7,7 +7,7 @@
 <div class="page-head">
 <h1>{{ label }}</h1>
 <div class="actions">
-<a class="button button-primary" href="/chats/new?agent={{ id }}">Chat</a>
+<form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent" value="{{ id }}"><button type="submit" class="button-primary">Chat</button></form>
 <a class="button" href="/admin/agents/{{ id }}/memory">Memory</a>
 <a class="button" href="/admin/agents/{{ id }}/edit">Edit</a>
 <a class="button button-danger" href="/admin/agents/{{ id }}/remove">Remove</a>

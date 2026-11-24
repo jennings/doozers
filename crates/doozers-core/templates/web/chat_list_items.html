@@ -5,7 +5,7 @@
 {%- if list.archived %}
 <p class="muted">No archived chats.</p>
 {%- else %}
-<p id="chat-list" class="muted"{% if list.oob %} hx-swap-oob="true"{% endif %}>No chats yet. Start one with <a href="/chats/new">New chat</a>.</p>
+<p id="chat-list" class="muted"{% if list.oob %} hx-swap-oob="true"{% endif %}>No chats yet. Start one with <strong>New chat</strong>.</p>
 {%- endif %}
 {%- else %}
 <ul{% if !list.archived %} id="chat-list"{% endif %} class="chat-list"{% if list.oob %} hx-swap-oob="true"{% endif %}>

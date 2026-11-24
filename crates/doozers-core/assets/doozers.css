@@ -558,6 +558,7 @@ button,
 
 /* The one main action of a page, and a form's submit: 44 px tall. */
 .page-head > .button-primary,
+.page-head > form > .button-primary,
 .form-actions > button,
 .form-actions > .button {
   min-height: 44px;
@@ -1465,7 +1466,8 @@ details.card[open] > summary {
     font-size: 1.375rem;
   }
 
-  & .page-head > .button-primary {
+  & .page-head > .button-primary,
+  & .page-head > form > .button-primary {
     min-height: 40px;
     padding: 0 14px;
   }

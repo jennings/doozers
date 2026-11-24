@@ -212,10 +212,11 @@ struct AgentRow {
 #[template(path = "web/admin_agents.html")]
 struct AgentsPage {
     shell: Shell,
+    csrf: String,
     agents: Vec<AgentRow>,
 }
 
-/// `GET /admin/agents`: every agent with its models, a link to its page, and one to chat with it.
+/// `GET /admin/agents`: every agent with its models, a link to its page, and a button to chat with it.
 async fn agents_page(State(pages): State<AgentPages>, user: WebUser) -> Response {
     if !may_administer(&user) {
         return forbidden();
@@ -232,6 +233,7 @@ async fn agents_page(State(pages): State<AgentPages>, user: WebUser) -> Response
         .collect();
     http::render(&AgentsPage {
         shell: Shell::new(&user, Nav::Agents),
+        csrf: user.csrf.clone(),
         agents,
     })
 }
@@ -306,6 +308,7 @@ fn bytes(size: u64) -> String {
 #[template(path = "web/admin_agent.html")]
 struct AgentPage {
     shell: Shell,
+    csrf: String,
     id: String,
     label: String,
     models: String,
@@ -366,6 +369,7 @@ async fn agent_page(
     };
     http::render(&AgentPage {
         shell: Shell::new(&user, Nav::Agents),
+        csrf: user.csrf.clone(),
         id: agent.id.to_string(),
         label: agent_label(&config, &agent.id),
         models: models(&agent),

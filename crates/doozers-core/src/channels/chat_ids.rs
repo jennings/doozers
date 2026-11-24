@@ -22,7 +22,7 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 }
 
 /// A new chat id routed by the stored routes: 32 random lowercase hex digits. Web chats are created
-/// by the user (`/chats/new`), and the chat id is the conversation id.
+/// by the user (`POST /chats/new`), and the chat id is the conversation id.
 pub fn new_chat_id() -> ConversationId {
     ConversationId::new(random_hex(16)).expect("hex is a valid id")
 }

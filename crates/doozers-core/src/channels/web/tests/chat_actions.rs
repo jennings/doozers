@@ -166,7 +166,7 @@ async fn archiving_moves_a_chat_to_the_archived_list_until_unarchived() {
     assert!(archived.contains("<h1>Archived chats</h1>"), "{archived}");
     assert!(archived.contains("kept for later"), "{archived}");
     assert!(!archived.contains("still going"), "{archived}");
-    assert!(!archived.contains(r#"href="/chats/new""#), "{archived}");
+    assert!(!archived.contains(r#"action="/chats/new""#), "{archived}");
 
     // Its page is beside the archived list, says so, and offers Unarchive instead.
     let page = chats.page(&format!("/chats/{}", chat())).await;
