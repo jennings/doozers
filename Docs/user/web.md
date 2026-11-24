@@ -264,10 +264,9 @@ window. A chat opens at its newest message. New messages keep the view at the bo
 there, and don't move it while you read older ones. Sending a message takes you back to the bottom.
 
 A new chat is called **New chat** until you send its first message. Then its heading, the tab title,
-and the chat list show the message's first line, and the chat moves to the top of the list. You
-can [rename a chat](#rename-a-chat) to tell similar chats apart.
-Every message you send moves its chat to the top. A tab that shows another chat updates when you
-open or reload it.
+and the chat list show the message's first line, and the chat moves to the top of the list. You can
+[rename a chat](#rename-a-chat) to tell similar chats apart. Every message you send moves its chat
+to the top. A tab that shows another chat updates when you open or reload it.
 
 Messages in a chat you open with **New chat** go to the agent your [routes](#routes) pick. Every
 chat names the agent that answers it, in the chat list and under the chat's title, as "Jeeves

@@ -219,10 +219,9 @@ Channels also drop messages that must never start a turn: echoes of the agent's 
 - Bootstrap: `doozers admin login-link [--user <id>]` prints a link, for the first login before any
   other method exists: a recovery link for a user who exists, and an invite for the first admin it
   creates. On a fresh install, with no users, it creates the first admin, whose id is `owner` and
-  username `admin`. With exactly one user the link is that user's, so a
-  single-user install runs it with no arguments; with several it needs `--user`. It prints whose
-  link it is, and gives that user the identity `web:<id>`, the one a link sign-in sends as, if they
-  lack it.
+  username `admin`. With exactly one user the link is that user's, so a single-user install runs it
+  with no arguments; with several it needs `--user`. It prints whose link it is, and gives that user
+  the identity `web:<id>`, the one a link sign-in sends as, if they lack it.
 - Passkeys (WebAuthn, `webauthn-rs`): offered when the page is on a secure origin (HTTPS, or
   `localhost`) and the web channel has a `public_url`, whose host is the relying party id. A user
   adds one on the page an invite or recovery link leads to, with "Add a passkey" (discoverable, so

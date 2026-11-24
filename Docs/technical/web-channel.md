@@ -922,10 +922,10 @@ the list doesn't have goes in at the top, the last item dropping out of a full l
 a saved one older than the list's last item (`Store::conversation_activity` reads its title).
 
 A chat is untitled when the store has no first message with text for it and no name
-(`ChatItem::untitled`, not a comparison of the title). The store has a message only once the core has taken the post and a turn
-has saved it, so the title comes from the oldest message still waiting in the store's inbox, then
-the oldest post the core hasn't taken (`WebChannel::unacked`), then the posted text. A chat that
-already has saved messages keeps its title. The update then also carries
+(`ChatItem::untitled`, not a comparison of the title). The store has a message only once the core
+has taken the post and a turn has saved it, so the title comes from the oldest message still waiting
+in the store's inbox, then the oldest post the core hasn't taken (`WebChannel::unacked`), then the
+posted text. A chat that already has saved messages keeps its title. The update then also carries
 `<title>{title} - Doozers</title>`, `h2#chat-title`, and `span#chat-agent`, which htmx uses as the
 document title and swaps in by id. The list and the span name the agent the same way the page does
 (`item_agent`), also for a chat the store has no session for yet. The elements follow each other
@@ -2098,13 +2098,13 @@ JavaScript. `AccountPages` holds the `WebApp` and the `Users`, and converts to t
   it was set), each passkey (name, kind, added, last used, a **Rename** link to its own page, and
   **Remove**), and each enabled identity provider with whether and when the user connected an
   account, plus the connections to providers an admin turned off. Adding and changing reuse the
-  existing pages rather than repeat their ceremonies: **Set a password** and **Change your
-  password** open `/setup/password`, **Add a passkey** opens `/setup/passkey`, and **Connect** opens
-  `/setup/oidc/<id>?csrf=`. Those pages lead back to the account page, not the setup page, unless
-  the login came from a link (`WebApp::setup_back`). Every login sees every control, a proxy login
-  included. A control that needs the permission leads to the page where the user signs in again
-  ([Step-up re-verification](#step-up-re-verification)); the handlers check `WebApp::sign_in_change`
-  on every `GET` and `POST`, so showing a button is never the permission.
+  existing pages rather than repeat their ceremonies: **Set a password** and
+  **Change your password** open `/setup/password`, **Add a passkey** opens `/setup/passkey`, and
+  **Connect** opens `/setup/oidc/<id>?csrf=`. Those pages lead back to the account page, not the
+  setup page, unless the login came from a link (`WebApp::setup_back`). Every login sees every
+  control, a proxy login included. A control that needs the permission leads to the page where the
+  user signs in again ([Step-up re-verification](#step-up-re-verification)); the handlers check
+  `WebApp::sign_in_change` on every `GET` and `POST`, so showing a button is never the permission.
 - **Removing.** The confirmation page names the method (`password`, `passkey:<id>`, or
   `oidc:<provider>`; anything else, and a method the user doesn't have, is a 404, as is another
   user's passkey id). The `POST` calls
@@ -2367,13 +2367,13 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   keeps the user's identities and other sessions; a new session replaces the browser's old cookie
   session; a live link opened at the other kind's path is 303 to its own path (`no-store`, no
   cookie, still unspent), while a dead link is 410 at both paths; expired, unknown, and malformed
-  links are 410 on the page and the post; a post without
-  the matching nonce (no cookie, no field, another value, a cookie that isn't a nonce) is 403 and
-  leaves the link unspent; a page reuses the browser's nonce; a disabled user's link is refused and
-  left unspent; the setup page needs a login; expired, unknown, and orphaned sessions logged out
-  with the cookie deleted; the login page says how to get a link, offers no link method, and sends a
-  logged-in browser to `/`; the hourly cleanup; logout with CSRF; a cookie login's CSRF token;
-  `public_url` and `X-Forwarded-Proto` making cookies `Secure` (the latter only through the proxy).
+  links are 410 on the page and the post; a post without the matching nonce (no cookie, no field,
+  another value, a cookie that isn't a nonce) is 403 and leaves the link unspent; a page reuses the
+  browser's nonce; a disabled user's link is refused and left unspent; the setup page needs a login;
+  expired, unknown, and orphaned sessions logged out with the cookie deleted; the login page says
+  how to get a link, offers no link method, and sends a logged-in browser to `/`; the hourly
+  cleanup; logout with CSRF; a cookie login's CSRF token; `public_url` and `X-Forwarded-Proto`
+  making cookies `Secure` (the latter only through the proxy).
 - Passkeys (`tests/passkeys.rs`, with a software authenticator from 1Password's `passkey-rs`, the
   `passkey-client` and `passkey-authenticator` crates, behind the real handlers): both buttons add a
   passkey through an invite and the setup page lists them; the options of the first button carry
