@@ -811,7 +811,9 @@ key to GitHub.
 **Account** in the sidebar is where you manage yourself. It has your profile, the ways you sign in,
 a summary of your channel identities, and your logins.
 
-Your profile is your display name, time zone, date and time formats, language, and locale.
+Your profile is your display name, time zone, date and time formats, language, and locale. Agents
+see all of it. [What the agent knows about you](skills-and-memory.md#what-the-agent-knows-about-you)
+lists everything they see.
 
 The display name is what Doozers shows for you, such as at the bottom of the sidebar.
 

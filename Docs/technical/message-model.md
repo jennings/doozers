@@ -67,8 +67,9 @@ excerpt the core adds. The message text, with those, is what the model reads (th
 `` `check-in` ``); `job` is for channels that show the transcript. Messages stored before the field
 existed have none and read as ordinary user messages.
 
-There is no system role: the system prompt is assembled at session start and passed separately in
-`CompletionRequest::system`.
+There is no system role: the system prompt is passed separately in `CompletionRequest::system`. Its
+cached text is assembled at session start, and the per-turn "About the user" section follows it as a
+second `system` block.
 
 `Opaque` holds provider data the core keeps but never interprets, such as Anthropic thinking
 signatures (inside `Reasoning`) and server-side tool blocks (as `Block::Opaque`). Its `api` names

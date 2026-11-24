@@ -26,6 +26,22 @@ Compaction also refreshes the memories.
 Each of your messages reaches the agent with the time you sent it, in your time zone, else the
 server's default time zone.
 
+### What the agent knows about you
+
+Every turn also starts with a short "About the user" section built from your
+[Account settings](web.md#account). It changes the moment you save a setting, so the agent's next
+reply uses it, also in a conversation that is already going. The agent sees:
+
+- Your display name and your role (admin or member).
+- Your time zone, or the server's default time zone, marked as the server's.
+- Your date format and time format, with an example of each.
+- Your language and your locale, if you set them. The agent writes its replies in your language and
+  follows your locale for numbers, currency, and units.
+
+The agent doesn't see your username, your email address, or how you sign in. Jobs you own get your
+settings. In a group conversation the agent gets none of them, because it can't tell whose they
+would be.
+
 ## Skills
 
 A skill is a directory holding a `SKILL.md` file and any files it refers to. Skills use the

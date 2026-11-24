@@ -77,8 +77,12 @@ fn cache_control(retention: CacheRetention) -> Value {
     }
 }
 
-/// The system text blocks with a cache breakpoint on the last one, or `None` if there is no
-/// text. Only text is allowed in `system`.
+/// The system text blocks with a cache breakpoint on the last two, or on the only one, or `None`
+/// if there is no text. Only text is allowed in `system`.
+///
+/// The agent loop sends its cached `system` and then, as a block of its own, the part that is
+/// rebuilt every turn. A breakpoint on each lets a change in the last block still hit the cache
+/// for everything before it: the tools and the earlier block.
 fn system_json(system: Vec<Block>, cache_control: Value) -> Result<Option<Value>> {
     let mut blocks = Vec::with_capacity(system.len());
     for block in system {
@@ -93,10 +97,14 @@ fn system_json(system: Vec<Block>, cache_control: Value) -> Result<Option<Value>
             }
         }
     }
-    let Some(Value::Object(last)) = blocks.last_mut() else {
+    if blocks.is_empty() {
         return Ok(None);
-    };
-    last.insert("cache_control".into(), cache_control);
+    }
+    for block in blocks.iter_mut().rev().take(2) {
+        if let Value::Object(block) = block {
+            block.insert("cache_control".into(), cache_control.clone());
+        }
+    }
     Ok(Some(Value::Array(blocks)))
 }
 
@@ -356,7 +364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn system_breakpoint_and_automatic_caching_share_the_ttl() {
+    async fn system_breakpoints_and_automatic_caching_share_the_ttl() {
         let mut req = request("claude-sonnet-4-6", hi());
         req.system = vec![Block::text("soul"), Block::text(""), Block::text("memory")];
         req.params.cache_retention = CacheRetention::Long;
@@ -366,8 +374,23 @@ mod tests {
         assert_eq!(
             body["system"],
             json!([
-                {"type": "text", "text": "soul"},
+                {"type": "text", "text": "soul", "cache_control": one_hour},
                 {"type": "text", "text": "memory", "cache_control": one_hour},
+            ])
+        );
+
+        // Only the last two blocks get one, so the request stays within the API's four
+        // breakpoints with the automatic one.
+        let mut req = request("claude-sonnet-4-6", hi());
+        req.system = vec![Block::text("a"), Block::text("b"), Block::text("c")];
+        let body = build(req).await;
+        let five_minutes = json!({"type": "ephemeral"});
+        assert_eq!(
+            body["system"],
+            json!([
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b", "cache_control": five_minutes},
+                {"type": "text", "text": "c", "cache_control": five_minutes},
             ])
         );
 

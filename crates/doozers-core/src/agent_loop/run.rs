@@ -9,6 +9,7 @@ use doozers_types::{
     Usage,
 };
 use futures::StreamExt;
+use jiff::tz::TimeZone;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
@@ -17,6 +18,7 @@ use super::dispatch::{ToolBatch, ToolRequest};
 use super::history::{self, request_messages, user_message};
 use super::output::OutputSink;
 use super::prompt::{PromptError, SessionPrompt};
+use super::user_section;
 use super::{
     AgentLoop, CANCELLED_RESULT, ITERATION_LIMIT_RESULT, NOTICE_TIMEOUT, SKIPPED_RESULT,
     TRUNCATED_RESULT,
@@ -177,6 +179,18 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         .await?;
 
     let mut prompt = agent_loop.session_prompt(session, agent).await?;
+    // The user's settings as they are now, for every request of this turn: a change reaches the
+    // next turn, and the section's bytes stay the same within one so the cache still hits.
+    let about_user = user_section::render(
+        session,
+        &agent_loop.registry.users().get(),
+        &config
+            .core
+            .timezone
+            .clone()
+            .unwrap_or_else(TimeZone::system),
+        agent_loop.clock.now(),
+    );
     let model = match turn.job.as_ref().and_then(|job| job.model.as_ref()) {
         Some(model) => agent_loop.registry.resolve_model(model)?,
         None => agent_loop.registry.agent_model(agent)?,
@@ -243,7 +257,7 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         }
         let request = CompletionRequest {
             model: model.model.clone(),
-            system: prompt.system.clone(),
+            system: user_section::append(&prompt.system, about_user.as_deref()),
             messages,
             tools: if last {
                 Vec::new()

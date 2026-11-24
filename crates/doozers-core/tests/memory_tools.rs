@@ -14,8 +14,9 @@ use turns::{Daemon, calls, text};
 
 fn system(request: &CompletionRequest) -> &str {
     match request.system.as_slice() {
-        [Block::Text { text }] => text,
-        other => panic!("system is not one text block: {other:?}"),
+        // The cached text, then the user section.
+        [Block::Text { text }, Block::Text { .. }] => text,
+        other => panic!("system is not a text block and the user section: {other:?}"),
     }
 }
 
