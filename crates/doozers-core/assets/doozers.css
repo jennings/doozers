@@ -1965,6 +1965,15 @@ details.card[open] > summary {
   }
 }
 
+/* A state and its detail in one table cell, such as "Signed in" and when: the detail goes on its own
+   line. On a narrow screen the cell's parts already flow into lines by their m-* classes. */
+@media (width >= 760px) {
+  .table .m-split > .m-meta {
+    display: block;
+    margin-top: 4px;
+  }
+}
+
 .pair-code {
   color: var(--text);
   font-family: var(--font-mono);
