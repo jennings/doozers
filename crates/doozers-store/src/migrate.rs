@@ -126,6 +126,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0026_conversation_titles",
         sql: include_str!("migrations/0026_conversation_titles.sql"),
     },
+    Migration {
+        name: "0027_user_language_locale",
+        sql: include_str!("migrations/0027_user_language_locale.sql"),
+    },
 ];
 
 /// The schema version this binary writes.
@@ -483,6 +487,34 @@ mod tests {
         .unwrap();
         let empty = conn.execute("UPDATE users SET date_format = ''", []);
         assert!(empty.is_err(), "an empty name is not a format");
+    }
+
+    #[test]
+    fn the_language_locale_migration_leaves_existing_users_unset() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let before = MIGRATIONS
+            .iter()
+            .position(|m| m.name == "0027_user_language_locale")
+            .unwrap();
+        migrate(&mut conn, &MIGRATIONS[..before], None).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, username, display_name, role, state, created_at, updated_at)
+             VALUES ('ann', 'ann', 'Ann', 'member', 'active', 1, 1);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS, None).unwrap();
+        let tags: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT language, locale FROM users WHERE id = 'ann'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(tags, (None, None));
+        conn.execute("UPDATE users SET language = 'fr', locale = 'pt-BR'", [])
+            .unwrap();
+        let empty = conn.execute("UPDATE users SET locale = ''", []);
+        assert!(empty.is_err(), "an empty tag is not a locale");
     }
 
     #[test]

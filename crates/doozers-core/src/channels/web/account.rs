@@ -90,6 +90,8 @@ struct ProfileForm {
     timezone: String,
     date_format: String,
     time_format: String,
+    language: String,
+    locale: String,
 }
 
 impl ProfileForm {
@@ -104,6 +106,8 @@ impl ProfileForm {
                 .to_owned(),
             date_format: date_value(user.date_format).to_owned(),
             time_format: time_value(user.time_format).to_owned(),
+            language: user.language.clone().unwrap_or_default(),
+            locale: user.locale.clone().unwrap_or_default(),
         }
     }
 }
@@ -130,6 +134,8 @@ struct AccountPage<'a> {
     timezone: String,
     date_formats: Vec<FormatChoice>,
     time_formats: Vec<FormatChoice>,
+    language: String,
+    locale: String,
     max_display_name: usize,
     methods: MethodsView,
     sessions: Vec<SessionRow>,
@@ -196,6 +202,8 @@ async fn render(app: &WebApp, user: &WebUser, status: StatusCode, state: PageSta
         timezone: typed.timezone,
         date_formats: date_choices(&typed.date_format),
         time_formats: time_choices(&typed.time_format),
+        language: typed.language,
+        locale: typed.locale,
         max_display_name: MAX_DISPLAY_NAME_CHARS,
         methods,
         sessions,
@@ -235,6 +243,10 @@ struct ProfileFields {
     date_format: String,
     #[serde(default)]
     time_format: String,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    locale: String,
 }
 
 /// `POST /account/profile` (CSRF-checked): sets the display name, time zone, and date and time
@@ -253,6 +265,8 @@ async fn save_profile(
         timezone: field(&form.timezone),
         date_format: field(&form.date_format),
         time_format: field(&form.time_format),
+        language: field(&form.language),
+        locale: field(&form.locale),
     };
     let result = pages
         .users
@@ -278,6 +292,8 @@ async fn save_profile(
                         timezone: form.timezone,
                         date_format: form.date_format,
                         time_format: form.time_format,
+                        language: form.language,
+                        locale: form.locale,
                     }),
                     ..PageState::default()
                 },

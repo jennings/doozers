@@ -666,6 +666,94 @@ async fn an_admin_sets_a_users_date_and_time_formats_like_the_time_zone() {
 }
 
 #[tokio::test]
+async fn an_admin_sets_a_users_language_and_locale() {
+    let p = Pages::new().await;
+    let owner = session_of(&p.env, "owner").await;
+    let page = p.page(&owner, "/admin/users/mia").await;
+    for expected in [
+        r#"name="language" value="" list="language-tags""#,
+        r#"name="locale" value="" list="locale-tags""#,
+        r#"<datalist id="language-tags">"#,
+        r#"<datalist id="locale-tags">"#,
+        r#"<option value="fr">fr — French</option>"#,
+        r#"<option value="pt-BR">pt-BR — Portuguese (Brazil)</option>"#,
+        r#"data-language-field="language" hidden>Use this browser's language</button>"#,
+        r#"data-language-field="locale" hidden>Use this browser's locale</button>"#,
+        crate::http::assets::language_picker_script_path(),
+    ] {
+        assert!(page.body.contains(expected), "{expected}\n{}", page.body);
+    }
+
+    // Tags are stored in canonical case.
+    let saved = p
+        .submit(
+            &owner,
+            "/admin/users/mia/details",
+            &[
+                ("username", "mia"),
+                ("display_name", "Mia"),
+                ("language", " FR "),
+                ("locale", "pt-br"),
+            ],
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    let mia = p.user("mia").unwrap();
+    assert_eq!(
+        (mia.language.as_deref(), mia.locale.as_deref()),
+        (Some("fr"), Some("pt-BR"))
+    );
+    let html = p.page(&owner, "/admin/users/mia").await.body;
+    assert!(html.contains(r#"name="language" value="fr""#), "{html}");
+    assert!(html.contains(r#"name="locale" value="pt-BR""#), "{html}");
+
+    // A tag that isn't well formed shows the page with why and what was typed, and writes nothing.
+    let refused = p
+        .submit(
+            &owner,
+            "/admin/users/mia/details",
+            &[
+                ("username", "mia"),
+                ("display_name", "Changed"),
+                ("language", "de"),
+                ("locale", "en_US"),
+            ],
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert!(
+        refused.body.contains("not a well-formed language tag"),
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body.contains(r#"name="locale" value="en_US""#),
+        "{}",
+        refused.body
+    );
+    let mia = p.user("mia").unwrap();
+    assert_eq!(mia.display_name, "Mia");
+    assert_eq!(mia.language.as_deref(), Some("fr"));
+
+    // Empty is not set.
+    let cleared = p
+        .submit(
+            &owner,
+            "/admin/users/mia/details",
+            &[
+                ("username", "mia"),
+                ("display_name", "Mia"),
+                ("language", ""),
+                ("locale", "  "),
+            ],
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::SEE_OTHER, "{}", cleared.body);
+    let mia = p.user("mia").unwrap();
+    assert_eq!((mia.language, mia.locale), (None, None));
+}
+
+#[tokio::test]
 async fn an_admin_promotes_and_demotes_and_the_last_active_admin_stays() {
     let p = Pages::new().await;
     let owner = session_of(&p.env, "owner").await;

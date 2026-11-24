@@ -14,6 +14,7 @@ pub mod forget;
 mod front_matter;
 pub mod http;
 pub mod identity;
+pub mod language_tag;
 pub mod links;
 pub mod mcp;
 pub mod media;

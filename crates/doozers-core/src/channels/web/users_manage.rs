@@ -52,6 +52,8 @@ struct Fields {
     timezone: String,
     date_format: String,
     time_format: String,
+    language: String,
+    locale: String,
     role: String,
     proxy_identity: String,
 }
@@ -69,6 +71,8 @@ impl Fields {
                 .to_owned(),
             date_format: date_value(user.date_format).to_owned(),
             time_format: time_value(user.time_format).to_owned(),
+            language: user.language.clone().unwrap_or_default(),
+            locale: user.locale.clone().unwrap_or_default(),
             role: role_name(user.role).to_owned(),
             proxy_identity: proxy_native_id(user).unwrap_or_default(),
         }
@@ -297,6 +301,10 @@ pub(super) struct DetailsForm {
     date_format: String,
     #[serde(default)]
     time_format: String,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    locale: String,
 }
 
 /// `POST /admin/users/<id>/details` (CSRF-checked): sets the username, display name, time zone,
@@ -323,6 +331,8 @@ pub(super) async fn save_details(
         timezone: field(&form.timezone),
         date_format: field(&form.date_format),
         time_format: field(&form.time_format),
+        language: field(&form.language),
+        locale: field(&form.locale),
     };
     let result = pages
         .users
@@ -340,6 +350,8 @@ pub(super) async fn save_details(
         timezone: form.timezone.clone(),
         date_format: form.date_format.clone(),
         time_format: form.time_format.clone(),
+        language: form.language.clone(),
+        locale: form.locale.clone(),
         ..Fields::of(&target)
     };
     match result {

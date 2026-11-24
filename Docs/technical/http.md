@@ -119,6 +119,7 @@ The home page (`index.html`) shows the version; it's `/` only when no web channe
 | `/static/copy-button-<hash>.js`        | `assets/copy-button.js`                       | `text/javascript; charset=utf-8` |
 | `/static/timezone-picker-<hash>.js`    | `assets/timezone-picker.js`                   | `text/javascript; charset=utf-8` |
 | `/static/relative-time-<hash>.js`      | `assets/relative-time.js`                     | `text/javascript; charset=utf-8` |
+| `/static/language-picker-<hash>.js`    | `assets/language-picker.js`                   | `text/javascript; charset=utf-8` |
 | `/static/compose-keys-<hash>.js`       | `assets/compose-keys.js`                      | `text/javascript; charset=utf-8` |
 | `/static/chat-scroll-<hash>.js`        | `assets/chat-scroll.js`                       | `text/javascript; charset=utf-8` |
 | `/static/passkey-<hash>.js`            | `assets/passkey.js`                           | `text/javascript; charset=utf-8` |
@@ -128,12 +129,12 @@ files carry the first 16 hex digits of their SHA-256 (`assets::stylesheet_path()
 `assets::agent_form_script_path()`, `assets::choice_fields_script_path()`,
 `assets::mcp_server_form_script_path()`, `assets::oidc_provider_form_script_path()`,
 `assets::copy_script_path()`, `assets::timezone_picker_script_path()`,
-`assets::relative_time_script_path()`, `assets::compose_keys_script_path()`,
-`assets::chat_scroll_script_path()`, `assets::passkey_script_path()`, and
-`assets::favicon_svg_path()`, computed once). So every asset is served with
-`Cache-Control: public, max-age=31536000, immutable`, and a browser never revalidates or keeps a
-stale copy across an upgrade. `HEAD` works on every asset; any other method is a 405, and an unknown
-path under `/static/` gets the 404 page.
+`assets::relative_time_script_path()`, `assets::language_picker_script_path()`,
+`assets::compose_keys_script_path()`, `assets::chat_scroll_script_path()`,
+`assets::passkey_script_path()`, and `assets::favicon_svg_path()`, computed once). So every asset is
+served with `Cache-Control: public, max-age=31536000, immutable`, and a browser never revalidates or
+keeps a stale copy across an upgrade. `HEAD` works on every asset; any other method is a 405, and an
+unknown path under `/static/` gets the 404 page.
 
 ### Favicon
 
@@ -223,17 +224,17 @@ Why each part:
   `choice-fields.js` (only the job and MCP server forms load it), `mcp-server-form.js` (only the MCP
   server form loads it), `oidc-provider-form.js` (only the new identity provider form loads it),
   `copy-button.js` (only the SSH keys page, the identity provider forms, the Identities page, and
-  the admin page that shows an invite or recovery link load it), `timezone-picker.js` (only the
-  Account page and a user's page under Users load it), `relative-time.js` (every page loads it),
-  `compose-keys.js` and `chat-scroll.js` (only the chat page loads them), and `passkey.js` (only the
-  login page, when passkeys are offered, and the passkey setup page load it), each through the
-  layout's `head` block, and the only stylesheet is `doozers.css`. Passkeys needed no change to the
-  policy: `script-src 'self'` serves `passkey.js`, `connect-src 'self'` allows its requests, and
-  WebAuthn itself is outside the policy. Any injected `<script>`, `on*=` handler, or `javascript:`
-  URL is inert even if it got past the renderer. This also blocks inline `style="..."` attributes,
-  so pages style with classes. Note for 2.22: `pulldown-cmark` writes table column alignment as
-  `style="text-align: ..."`, which browsers drop (and log as a violation) under this policy; tables
-  still render, unaligned.
+  the admin page that shows an invite or recovery link load it), `timezone-picker.js` and
+  `language-picker.js` (only the Account page and a user's page under Users load them),
+  `relative-time.js` (every page loads it), `compose-keys.js` and `chat-scroll.js` (only the chat
+  page loads them), and `passkey.js` (only the login page, when passkeys are offered, and the
+  passkey setup page load it), each through the layout's `head` block, and the only stylesheet is
+  `doozers.css`. Passkeys needed no change to the policy: `script-src 'self'` serves `passkey.js`,
+  `connect-src 'self'` allows its requests, and WebAuthn itself is outside the policy. Any injected
+  `<script>`, `on*=` handler, or `javascript:` URL is inert even if it got past the renderer. This
+  also blocks inline `style="..."` attributes, so pages style with classes. Note for 2.22:
+  `pulldown-cmark` writes table column alignment as `style="text-align: ..."`, which browsers drop
+  (and log as a violation) under this policy; tables still render, unaligned.
 - `connect-src 'self'`: `htmx` requests and the SSE `EventSource` go to this origin only. Already
   implied by `default-src`, but stated because the SSE extension depends on it.
 - `default-src 'self'`: everything not named (fonts, media for audio attachments, manifests,

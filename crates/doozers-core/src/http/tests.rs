@@ -91,6 +91,11 @@ async fn every_response_has_the_security_headers() {
         ),
         (
             Method::GET,
+            assets::language_picker_script_path(),
+            StatusCode::OK,
+        ),
+        (
+            Method::GET,
             assets::compose_keys_script_path(),
             StatusCode::OK,
         ),
@@ -294,6 +299,14 @@ fn relative_time_script_path_is_its_content_hash() {
     let script = assets::relative_time_script();
     let hash = &sha256_hex(script.body)[..16];
     assert_eq!(script.path, format!("/static/relative-time-{hash}.js"));
+    assert_eq!(script.content_type, "text/javascript; charset=utf-8");
+}
+
+#[test]
+fn language_picker_script_path_is_its_content_hash() {
+    let script = assets::language_picker_script();
+    let hash = &sha256_hex(script.body)[..16];
+    assert_eq!(script.path, format!("/static/language-picker-{hash}.js"));
     assert_eq!(script.content_type, "text/javascript; charset=utf-8");
 }
 
