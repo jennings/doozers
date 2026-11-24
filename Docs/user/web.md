@@ -254,6 +254,9 @@ The home page lists your chats. Each chat is a separate conversation with its ow
 you open shows beside the list. On a narrow screen it replaces the list, and **All chats** goes
 back.
 
+The chat list and the messages scroll on their own, and the message box stays at the bottom of the
+window.
+
 Messages in a chat you open with **New chat** go to the agent your [routes](#routes) pick. To talk
 to a particular agent instead, pick it under **Chat with** and press **Start**. That chat always
 goes to the agent you picked, and needs no route.

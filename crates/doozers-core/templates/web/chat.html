@@ -49,7 +49,7 @@
 {%- if archived %}
 <p class="banner banner-info" role="status">This chat is archived. Sending a message moves it back to your chats.</p>
 {%- endif %}
-<div id="messages" class="messages" sse-swap="message" hx-swap="beforeend">
+<div id="messages" class="messages" role="region" aria-label="Messages" tabindex="0" sse-swap="message" hx-swap="beforeend">
 {%- if truncated %}
 <p class="chat-notice">Older messages aren't shown.</p>
 {%- endif %}

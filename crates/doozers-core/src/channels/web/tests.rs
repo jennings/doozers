@@ -625,8 +625,8 @@ async fn a_chat_page_shows_the_transcript_and_follows_its_events() {
     );
     assert!(html.contains(r#"name="csrf" value="csrf-token-for-tests""#));
     // Screen readers hear agent replies through a separate live region, which comes after the
-    // message list: the list itself has no live role, so tool calls and approval prompts that
-    // land in it stay silent.
+    // message list: the list itself is a labeled, focusable region for scrolling, not a live
+    // region, so tool calls and approval prompts that land in it stay silent.
     assert!(
         html.contains(concat!(
             r#"<div id="reply-announcer" class="sr-only" role="status" "#,
@@ -640,7 +640,12 @@ async fn a_chat_page_shows_the_transcript_and_follows_its_events() {
     let list_tag = &html[html[..messages].rfind('<').unwrap()..];
     let list_tag = &list_tag[..list_tag.find('>').unwrap()];
     assert!(
-        !list_tag.contains("aria-live") && !list_tag.contains("role="),
+        !list_tag.contains("aria-live") && !list_tag.contains("role=\"status\""),
+        "{list_tag}"
+    );
+    // It scrolls on its own, so the keyboard can reach it.
+    assert!(
+        list_tag.contains(r#"role="region" aria-label="Messages" tabindex="0""#),
         "{list_tag}"
     );
     assert!(

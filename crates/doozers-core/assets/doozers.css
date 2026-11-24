@@ -1429,17 +1429,23 @@ details.card[open] > summary {
 
 /* Chats: the list beside the chat --------------------------------------------------------------- */
 
+/* The page never scrolls. The list and the messages each scroll inside their own pane, and the
+   compose form stays at the foot of the window. */
 .chats {
   display: grid;
   grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
-  min-height: 100dvh;
+  grid-template-rows: minmax(0, 1fr);
+  height: 100dvh;
+  overflow: hidden;
 }
 
 .chat-list-pane {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-height: 0;
   padding: 24px 16px;
+  overflow-y: auto;
   border-right: 1px solid var(--border);
   background: var(--bg-pane);
 
@@ -1512,11 +1518,13 @@ details.card[open] > summary {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  min-height: 100dvh;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .chat-head {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px 10px;
@@ -1559,23 +1567,33 @@ details.card[open] > summary {
 
 .chat-column {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
   width: 100%;
+  min-height: 0;
   max-width: 880px;
   margin: 0 auto;
 
   & > .banner {
+    flex: none;
     margin: 16px 28px 0;
   }
 }
 
+/* The messages scroll here. A scroll container takes the keyboard focus, so the arrow keys and Page
+   Down scroll it, and its ring stays inside the pane. */
 .messages {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
   gap: 16px;
+  min-height: 6rem;
   padding: 24px 28px;
+  overflow-y: auto;
+
+  &:focus-visible {
+    outline-offset: -2px;
+  }
 }
 
 .msg {
@@ -1805,6 +1823,7 @@ details.card[open] > summary {
 
 .compose {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 10px;
@@ -1859,9 +1878,14 @@ details.card[open] > summary {
 }
 
 @media (width < 760px) {
-  .chats,
-  .chat-pane {
-    min-height: calc(100dvh - 64px);
+  /* The top bar takes its own height, and the chats fill what is left of the window. */
+  .app:has(> .chats) {
+    grid-template-rows: auto minmax(0, 1fr);
+    height: 100dvh;
+  }
+
+  .chats {
+    height: auto;
   }
 
   .chat-head,
