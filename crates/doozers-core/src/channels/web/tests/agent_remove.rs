@@ -301,8 +301,8 @@ async fn removing_moves_the_files_aside_and_takes_the_agent_out_of_service() {
         .await
         .unwrap()
         .0;
-    let chats_before = body_text(env.get("/").await).await;
-    assert!(chats_before.contains(r#"<option value="jeeves">Jeeves (jeeves)</option>"#));
+    let chats_before = body_text(env.get("/chats/fedcba9876543210fedcba9876543210").await).await;
+    assert!(chats_before.contains(r#"<option value="jeeves" selected>Jeeves (jeeves)</option>"#));
 
     let (status, html) = env.remove_post(&manager, "jeeves").await;
     assert_eq!(status, StatusCode::OK, "{html}");
@@ -362,9 +362,9 @@ async fn removing_moves_the_files_aside_and_takes_the_agent_out_of_service() {
         .await;
     assert!(!list.contains("jeeves"), "{list}");
     assert!(list.contains("bunter"));
-    let chats = body_text(env.get("/").await).await;
-    assert!(!chats.contains(r#"<option value="jeeves">"#), "{chats}");
-    assert!(chats.contains(r#"<option value="bunter">"#), "{chats}");
+    let chats = body_text(env.get("/chats/fedcba9876543210fedcba9876543210").await).await;
+    assert!(!chats.contains(r#"<option value="jeeves""#), "{chats}");
+    assert!(chats.contains(r#"<option value="bunter""#), "{chats}");
     assert_eq!(
         env.start_chat(Some("jeeves")).await.status(),
         StatusCode::NOT_FOUND
@@ -594,9 +594,9 @@ async fn the_id_is_free_again_and_the_old_files_stay_in_the_trash() {
     );
     // The old chat of that id belongs to the new agent, which has a new incarnation.
     assert!(env.store.session(old_chat.id).await.unwrap().is_some());
-    let chats = body_text(env.get("/").await).await;
+    let chats = body_text(env.get("/chats/fedcba9876543210fedcba9876543210").await).await;
     assert!(
-        chats.contains(r#"<option value="jeeves">jeeves</option>"#),
+        chats.contains(r#"<option value="jeeves" selected>jeeves</option>"#),
         "{chats}"
     );
 
@@ -709,10 +709,12 @@ async fn the_chat_list_still_renders_with_a_chat_of_a_removed_agent() {
     let response = env.get("/").await;
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_text(response).await;
-    // The chat is still listed, now by the id alone; the agent is gone from the chooser.
+    // The chat is still listed, now by the id alone.
     assert!(html.contains("tea please"), "{html}");
     assert!(!html.contains("Jeeves"), "{html}");
-    assert!(!html.contains(r#"<option value="jeeves">"#), "{html}");
+    let empty = "fedcba9876543210fedcba9876543210";
+    let page = body_text(env.get(&format!("/chats/{empty}")).await).await;
+    assert!(!page.contains(r#"<option value="jeeves""#), "{page}");
 }
 
 /// Says "idle" the first time it is asked and "busy" after, and notes whether the agent was in

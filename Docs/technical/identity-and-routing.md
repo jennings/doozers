@@ -386,16 +386,16 @@ per core, `Runtime::routes`) owns them:
   for a warning (`config_error` is for reload errors), and a new proto field wasn't worth it for a
   line already in the log and on the routes page.
 
-A web chat can be started with a chosen agent (the chat list's picker). Its chat id, which is the
-conversation id, is then `<agent>.<32 hex digits>` instead of 32 hex digits (`channels::chat_ids`:
-`new_agent_chat_id`, `chat_agent`). For an event from the `web` component with such an id,
-`classify` takes that agent ahead of every route, if `agents` (an `AgentPolicies`, in the daemon the
-running `LiveConfig`) has it; otherwise the message is dropped as `UnknownAgent`, never sent to a
-routed agent instead. The rule is only for the web component: on any other channel such an id is an
-ordinary conversation id. Because `agents` is the running configuration, an agent created in the web
-UI is reachable at once, with no route for it. Only a user whose identity matches gets past the
-sender check, and the web pages offer only the agents the user may use (every user may use all of
-them for now).
+A web chat can be started with a chosen agent (an agent's Chat button, or the picker of a chat with
+no message yet). Its chat id, which is the conversation id, is then `<agent>.<32 hex digits>`
+instead of 32 hex digits (`channels::chat_ids`: `new_agent_chat_id`, `chat_agent`). For an event
+from the `web` component with such an id, `classify` takes that agent ahead of every route, if
+`agents` (an `AgentPolicies`, in the daemon the running `LiveConfig`) has it; otherwise the message
+is dropped as `UnknownAgent`, never sent to a routed agent instead. The rule is only for the web
+component: on any other channel such an id is an ordinary conversation id. Because `agents` is the
+running configuration, an agent created in the web UI is reachable at once, with no route for it.
+Only a user whose identity matches gets past the sender check, and the web pages offer only the
+agents the user may use (every user may use all of them for now).
 
 ## Core commands
 

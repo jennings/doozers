@@ -381,7 +381,8 @@ pub(super) fn agent_choices(config: &Config) -> Vec<AgentChoice> {
 struct ChatItem {
     id: String,
     title: String,
-    /// The agent the chat was started with, if one was chosen.
+    /// The agent that answers the chat's next message, as a label ([`item_agent`]); none if no
+    /// route matches.
     agent: Option<String>,
     active: String,
     active_at: String,
@@ -394,31 +395,44 @@ struct ChatItem {
 
 impl ChatItem {
     /// The list's item for a chat as the store has it.
-    fn new(chat: ConversationActivity, open: Option<&ConversationId>, config: &Config) -> Self {
-        let line = title_line(chat.first_text.as_deref());
+    fn stored(app: &WebApp, chat: ConversationActivity, open: Option<&ConversationId>) -> Self {
+        Self::new(
+            app,
+            &chat.conversation,
+            chat.first_text.as_deref(),
+            chat.last_active_at,
+            open,
+        )
+    }
+
+    /// The list's item for `chat`, last active at `active`.
+    fn new(
+        app: &WebApp,
+        chat: &ConversationId,
+        first_text: Option<&str>,
+        active: Timestamp,
+        open: Option<&ConversationId>,
+    ) -> Self {
+        let line = title_line(first_text);
         Self {
-            current: open == Some(&chat.conversation),
-            id: chat.conversation.to_string(),
+            current: open == Some(chat),
+            id: chat.to_string(),
             untitled: line.is_none(),
             title: line.unwrap_or_else(|| UNTITLED_CHAT.to_owned()),
-            agent: chat_agent(chat.conversation.as_str()).map(|agent| agent_label(config, &agent)),
-            active: chat
-                .last_active_at
-                .strftime("%Y-%m-%d %H:%M UTC")
-                .to_string(),
-            active_at: chat.last_active_at.to_string(),
+            agent: item_agent(app, chat),
+            active: active.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+            active_at: active.to_string(),
         }
     }
 }
 
 /// The chat list beside every chat page: the user's chats or their archived chats, most recently
-/// active first, with `open` marked current, and the agents a new chat can be started with.
+/// active first, with `open` marked current.
 struct ChatList {
     chats: Vec<ChatItem>,
-    agents: Vec<AgentChoice>,
     /// Whether these are the archived chats.
     archived: bool,
-    /// The page's CSRF token, for the forms that start a chat.
+    /// The page's CSRF token, for the form that starts a chat.
     csrf: String,
     /// Whether the list is an out-of-band update of an open page ([`ChatListUpdate`]).
     oob: bool,
@@ -437,15 +451,13 @@ impl ChatList {
             .store
             .channel_conversations(channel, &user.user, archived, CHAT_LIST_LIMIT)
             .await?;
-        let config = app.inner.agents.get();
         let chats = listed
             .into_iter()
             .filter(|c| is_chat_id(c.conversation.as_str()))
-            .map(|c| ChatItem::new(c, open, &config))
+            .map(|c| ChatItem::stored(app, c, open))
             .collect();
         Ok(Self {
             chats,
-            agents: agent_choices(&config),
             archived,
             csrf: user.csrf.clone(),
             oob: false,
@@ -471,6 +483,10 @@ struct ChatListUpdate {
     list: ChatList,
     /// The chat's title, for its first message: the heading and the page title change to it.
     title: Option<String>,
+    /// With the title, the agent that answers the chat ([`item_agent`]), which replaces the agent
+    /// picker in the header: the chat has a message now. None if no route matches, which leaves the
+    /// picker, since the message is dropped.
+    agent: Option<String>,
 }
 
 #[derive(Template)]
@@ -502,7 +518,7 @@ async fn chat_list_page(app: &WebApp, user: &WebUser, archived: bool) -> Respons
 
 /// `GET /chats/new`: what the old New chat link and old bookmarks reach. A GET starts nothing (a
 /// prefetch, a link preview, or a reopened tab would), so it goes to the chat list, which has the
-/// buttons that start a chat.
+/// button that starts a chat.
 async fn new_chat_moved(_: WebUser) -> Response {
     Redirect::to("/").into_response()
 }
@@ -517,7 +533,8 @@ struct NewChatForm {
 
 /// `POST /chats/new` (CSRF-checked): a fresh chat id, routed by the stored routes, then 303 to its
 /// page; with `agent=<id>`, a chat with that agent ([`new_agent_chat_id`]), which must be one the
-/// user may start a chat with. Nothing is stored until the first message.
+/// user may start a chat with. Nothing is stored until the first message. The agent picker of a
+/// chat with no message yet posts here too: switching its agent is starting another chat.
 async fn new_chat(
     State(app): State<WebApp>,
     user: WebUser,
@@ -550,37 +567,67 @@ fn no_such_agent(agent: &str) -> Response {
     )
 }
 
-/// For a chat started with an agent: the agent's label, or the agent as the error if it isn't
-/// configured. `Ok(None)` for a chat routed by the stored routes.
-fn chosen_agent(app: &WebApp, chat: &ConversationId) -> Result<Option<String>, AgentId> {
+/// For a chat started with an agent: the agent, or the agent as the error if it isn't configured.
+/// `Ok(None)` for a chat routed by the stored routes.
+fn chosen_agent(app: &WebApp, chat: &ConversationId) -> Result<Option<AgentId>, AgentId> {
     let Some(agent) = chat_agent(chat.as_str()) else {
         return Ok(None);
     };
     let config = app.inner.agents.get();
-    agent_choices(&config)
-        .into_iter()
-        .find(|choice| choice.id == agent.as_str())
-        .map(|choice| Some(choice.label))
-        .ok_or(agent)
+    if agent_choices(&config)
+        .iter()
+        .any(|choice| choice.id == agent.as_str())
+    {
+        Ok(Some(agent))
+    } else {
+        Err(agent)
+    }
 }
 
-/// The agent that answers a message posted to `chat`, as a label, or `None` if nothing does: the
-/// agent the chat was started with (`chosen`, from [`chosen_agent`]), or else the one the router
-/// picks for it from the routes now, the way it routes a message posted here.
-fn answering_agent(app: &WebApp, chat: &ConversationId, chosen: Option<&str>) -> Option<String> {
-    if let Some(chosen) = chosen {
-        return Some(chosen.to_owned());
+/// The agent that answers a message posted to `chat`, or `None` if nothing does: the agent the
+/// chat was started with (`chosen`, from [`chosen_agent`]), or else the one the router picks for
+/// it from the routes now, the way it routes a message posted here.
+fn answering_agent(
+    app: &WebApp,
+    chat: &ConversationId,
+    chosen: Option<AgentId>,
+) -> Option<AgentId> {
+    if chosen.is_some() {
+        return chosen;
     }
     let conversation = ConversationRef {
         id: chat.clone(),
         kind: ConversationKind::Direct,
         title: None,
     };
-    let agent = app
-        .inner
+    app.inner
         .routes
-        .route(app.inner.channel.instance(), &conversation)?;
+        .route(app.inner.channel.instance(), &conversation)
+}
+
+/// [`answering_agent`] as a label.
+fn answering_label(app: &WebApp, chat: &ConversationId, chosen: Option<AgentId>) -> Option<String> {
+    let agent = answering_agent(app, chat, chosen)?;
     Some(agent_label(&app.inner.agents.get(), &agent))
+}
+
+/// The agent a chat list shows for `chat`, as a label: the one that answers its next message, the
+/// way the chat's page names it ([`answering_label`]), so the list, the header, and the message box
+/// agree. A chat started with an agent shows that agent, by id if it is no longer configured; any
+/// other chat shows the agent the routes pick now, none if no route matches.
+fn item_agent(app: &WebApp, chat: &ConversationId) -> Option<String> {
+    match chat_agent(chat.as_str()) {
+        Some(agent) => Some(agent_label(&app.inner.agents.get(), &agent)),
+        None => answering_label(app, chat, None),
+    }
+}
+
+/// An agent in the picker of a chat with no message yet.
+struct AgentOption {
+    id: String,
+    label: String,
+    /// Whether the agent answers the chat now.
+    selected: bool,
 }
 
 #[derive(Template)]
@@ -589,11 +636,14 @@ struct ChatPage<'a> {
     shell: Shell,
     list: ChatList,
     title: String,
-    /// The agent the chat was started with, if one was chosen.
-    agent: Option<String>,
     /// The agent that answers a message posted to the chat, chosen or routed; none if no route
-    /// matches, and the message would be dropped.
+    /// matches, and the message would be dropped. The header names it, and so do the chat list and
+    /// the message box.
     answering: Option<String>,
+    /// The agents the chat can be switched to, if it has no message yet: nothing is stored for it,
+    /// so another agent is another chat. `None` once it has a message, or if no agent is
+    /// configured.
+    picker: Option<Vec<AgentOption>>,
     /// Whether the user may open the route pages, to say where a missing route is added.
     admin: bool,
     /// Whether the chat is archived.
@@ -626,11 +676,15 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
     if let Err(response) = own_chat(&app, &user, &chat).await {
         return *response;
     }
-    let agent = match chosen_agent(&app, &chat) {
+    let chosen = match chosen_agent(&app, &chat) {
         Ok(agent) => agent,
         Err(agent) => return no_such_agent(agent.as_str()),
     };
-    let answering = answering_agent(&app, &chat, agent.as_deref());
+    let answering_id = answering_agent(&app, &chat, chosen);
+    let config = app.inner.agents.get();
+    let answering = answering_id
+        .as_ref()
+        .map(|agent| agent_label(&config, agent));
     let channel = &app.inner.channel;
     let hub = channel.hub(&chat);
     let snapshot = hub.snapshot();
@@ -693,11 +747,24 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
         Ok(list) => list,
         Err(err) => return internal_error("cannot list the web chats", &err),
     };
+    let unstarted = rows.is_empty() && items.is_empty();
+    let picker = (unstarted && !config.agents.is_empty()).then(|| {
+        agent_choices(&config)
+            .into_iter()
+            .map(|choice| AgentOption {
+                selected: answering_id
+                    .as_ref()
+                    .is_some_and(|agent| agent.as_str() == choice.id),
+                id: choice.id,
+                label: choice.label,
+            })
+            .collect()
+    });
     http::render(&ChatPage {
         shell: Shell::new(&user, Nav::Chats),
-        title: list.title(rows.is_empty() && items.is_empty()),
+        title: list.title(unstarted),
         list,
-        agent,
+        picker,
         admin: super::admin::may_administer(&user),
         answering: answering.clone(),
         archived,
@@ -747,27 +814,19 @@ async fn chat_list_update(
     let mut item = match list.chats.iter().position(|c| c.current) {
         Some(at) => list.chats.remove(at),
         None => {
-            let config = app.inner.agents.get();
             match store
                 .conversation_activity(instance, &user.user, chat)
                 .await
             {
-                Ok(Some(stored)) => ChatItem::new(stored, Some(chat), &config),
-                Ok(None) => ChatItem::new(
-                    ConversationActivity {
-                        conversation: chat.clone(),
-                        started_at: now,
-                        last_active_at: now,
-                        first_text: None,
-                    },
-                    Some(chat),
-                    &config,
-                ),
+                Ok(Some(stored)) => ChatItem::stored(app, stored, Some(chat)),
+                // Nothing is stored yet.
+                Ok(None) => ChatItem::new(app, chat, None, now, Some(chat)),
                 Err(err) => return failed("cannot read a web chat", err),
             }
         }
     };
     let mut title = None;
+    let agent = item.agent.clone();
     if item.untitled {
         match store
             .conversation_transcript(instance, chat, &user.user, 1)
@@ -802,7 +861,7 @@ async fn chat_list_update(
     list.chats.insert(0, item);
     list.chats.truncate(CHAT_LIST_LIMIT as usize);
     list.oob = true;
-    Some(render::fragment(&ChatListUpdate { list, title }))
+    Some(render::fragment(&ChatListUpdate { list, title, agent }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -835,7 +894,7 @@ async fn post_message(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let answering = answering_agent(&app, &chat, chosen.as_deref());
+    let answering = answering_label(&app, &chat, chosen);
     let htmx = is_htmx(&headers);
     let failed = |status: StatusCode, message: &str| {
         if htmx {

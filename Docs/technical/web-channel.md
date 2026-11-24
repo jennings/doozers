@@ -26,7 +26,7 @@ the live-output hook.
 
 | Route                          | Does                                                             |
 | ------------------------------ | ---------------------------------------------------------------- |
-| `GET /`                        | The user's chats on this instance that aren't archived, most recently active first, and the agent picker. |
+| `GET /`                        | The user's chats on this instance that aren't archived, most recently active first. |
 | `GET /chats/archived`          | The user's archived chats, most recently active first.           |
 | `POST /chats/new`              | CSRF-checked: 303 to `/chats/<new id>`; nothing is stored until a message. `agent=<id>`: a chat with that agent. |
 | `GET /chats/new`               | Starts nothing: 303 to `/`, so an old bookmark, a prefetch, or a link preview is harmless. |
@@ -121,30 +121,52 @@ outside the feature, because the router reads them.
 
 ### Choosing an agent
 
-A plain chat goes to whichever agent the stored routes pick. The chat list also has a picker, a form
-that posts to `/chats/new` with `agent=<id>` and the CSRF token, listing the agents the user may
-start a chat with (`agent_choices`, read from the running configuration, `WebApp`'s `LiveConfig`, so
-an agent added while Doozers runs is offered at once). Every user, admin or member, may use every
-agent; with per-user allowlists, that function is where they apply. The jobs page offers the same
-agents. The chat it opens has the id `<agent>.<hex>`, and the router sends its messages to that
-agent ahead of every route ([Identity and Routing](identity-and-routing.md#routing)), so a new agent
-needs no route. A chat's page shows its agent ("with Jeeves (jeeves)"), and so does the chat list.
-If the agent isn't configured (any more), `POST /chats/new` with that `agent`, the chat page, and
-both POSTs answer 404 "No such agent" (and the router would drop the message anyway).
+**New chat** on the chat list is the one way to start a chat there. It posts to `/chats/new` with
+the CSRF token and no `agent`, so the chat is routed: the stored routes pick its agent. With
+`agent=<id>`, `POST /chats/new` makes a chat with that agent. The chat has the id `<agent>.<hex>`,
+and the router sends its messages to that agent ahead of every route
+([Identity and Routing](identity-and-routing.md#routing)), so a new agent needs no route. The agent
+pages' Chat buttons and the picker below post that way.
+
+A chat with no message yet shows an agent picker in its header: `form#chat-agent.agent-switch`
+posting `agent=<id>` and the CSRF token to `/chats/new`, a `select` labelled "Agent" that lists the
+agents the user may start a chat with (`agent_choices`, read from the running configuration,
+`WebApp`'s `LiveConfig`, so an agent added while Doozers runs is offered at once), and a
+**Switch agent** button. It works without a script, and there is none. Every user, admin or member,
+may use every agent; with per-user allowlists, that function is where they apply. The jobs page
+offers the same agents. The picker has the agent that answers the chat now selected. Nothing is
+stored for a chat before its first message, so switching is starting another chat: the post answers
+303 to the new chat, and the old id is left unused. When no route matches the chat, no option is
+selected: the `select` is `required`, with a disabled "Choose an agent" option first, so
+**Switch agent** does nothing until an agent is picked. That is how a user fixes a chat nothing
+answers, and the banner below stays. The chat has no message while the transcript, the waiting inbox
+rows, and the live items are all empty (the same test as the "New chat" title). Once it has one, the
+page renders `span#chat-agent.muted`, "with <agent>", in the picker's place. The update of the first
+message ([Outbound and live output](#outbound-and-live-output)) carries the same span with
+`hx-swap-oob="true"`, which replaces the picker in an open page. It's left out when no agent answers
+the chat, because the message is dropped, so the picker stays.
+
+Every chat shows the agent that answers its next message, as an `agent_label` ("Jeeves (jeeves)"),
+routed chats included: in the chat list (`pages::item_agent`), in the header, and in the message
+box, from the same lookup, so they never disagree. A chat started with an agent shows that agent. A
+routed chat shows the agent the routes pick now, not the agent of the session it started with, which
+a changed route can leave behind. No agent is shown if no route matches, and the banner below says
+so. If the agent isn't configured (any more), `POST /chats/new` with that `agent`, the chat page,
+and both POSTs answer 404 "No such agent" (and the router would drop the message anyway).
 
 Every chat page also names who answers it, in the message box and in an empty chat's pane. The
 answering agent is the chosen one, or else the agent `RouteList::route` picks for
-`(web instance, Direct, chat id)` from the routes at render time (`pages::answering_agent`;
-`WebApp` holds the `RouteList` the router reads, and `Router::route` calls the same method), as an
+`(web instance, Direct, chat id)` from the routes at render time (`pages::answering_agent`; `WebApp`
+holds the `RouteList` the router reads, and `Router::route` calls the same method), as an
 `agent_label`. The compose form (`render::compose`, also what a post answers with) gets it as
 `aria-label="Message <agent>"` and the same text as `placeholder`, so the visible placeholder is in
 the accessible name. An empty chat with an answering agent shows `.chat-intro`, "Send a message to
 start chatting with <agent>." If no route matches, the router would drop the message (`NoRoute`):
-the chat column shows a `banner banner-warn` saying so, empty chat or not, so it stays after a
-send. It links to `/admin/routes` for admins and tells other users to ask an admin. The message box
-then keeps the plain name "Message" and has no placeholder. `.chat-intro` sits alone in `#messages`,
-and CSS hides it (`:not(:only-child)`) once anything else arrives there over the event stream. The
-header's "with <agent>" still shows only for a chat started with an agent.
+the chat column shows a `banner banner-warn` saying so, empty chat or not, so it stays after a send.
+It links to `/admin/routes` for admins and tells other users to ask an admin. The message box then
+keeps the plain name "Message" and has no placeholder. `.chat-intro` sits alone in `#messages`, and
+CSS hides it (`:not(:only-child)`) once anything else arrives there over the event stream. The
+header shows the agent too, as above.
 
 ## Who is asking
 
@@ -888,27 +910,27 @@ after the list. `render::announcement(markdown, media, state)` makes the out-of-
 region's content, so the region itself stays in the page. The fragment is part of the hub event that
 completes the reply, so one SSE event carries both the message and its announcement.
 
-A posted message also updates the chat list and, for an untitled chat, the title. The
-`post_message` handler builds the update before it calls `WebChannel::post`, because the reads are
-asynchronous and the event must follow the post at once, ahead of anything the agent shows. It
-publishes the update as a second hub event once the post succeeds. `chat_list_update` renders
-`chat_list_update.html`: the whole list, `ul#chat-list` (`p#chat-list` when it is empty) with
-`hx-swap-oob="true"`, from `ChatList::load` with the chat moved first, marked current
-(`aria-current`), and dated now. A chat the list doesn't have goes in at the top, the last item
-dropping out of a full list: a new chat, or a saved one older than the list's last item
-(`Store::conversation_activity` reads its title).
+A posted message also updates the chat list and, for an untitled chat, the title. The `post_message`
+handler builds the update before it calls `WebChannel::post`, because the reads are asynchronous and
+the event must follow the post at once, ahead of anything the agent shows. It publishes the update
+as a second hub event once the post succeeds. `chat_list_update` renders `chat_list_update.html`:
+the whole list, `ul#chat-list` (`p#chat-list` when it is empty) with `hx-swap-oob="true"`, from
+`ChatList::load` with the chat moved first, marked current (`aria-current`), and dated now. A chat
+the list doesn't have goes in at the top, the last item dropping out of a full list: a new chat, or
+a saved one older than the list's last item (`Store::conversation_activity` reads its title).
 
 A chat is untitled when the store has no first message with text for it (`ChatItem::untitled`, not a
 comparison of the title). The store has a message only once the core has taken the post and a turn
 has saved it, so the title comes from the oldest message still waiting in the store's inbox, then
 the oldest post the core hasn't taken (`WebChannel::unacked`), then the posted text. A chat that
 already has saved messages keeps its title. The update then also carries
-`<title>{title} - Doozers</title>` and `h2#chat-title`, which htmx uses as the document title and
-swaps in by id. The elements follow each other with nothing between them, so no text is left in
-`#messages`. None of it touches `#reply-announcer`, and nothing moves focus. The archived list has
-no `#chat-list`, so the update finds no target there. The stream is per chat, so only the pages of
-the chat that was posted to are updated, which includes other tabs on it. A page of another chat has
-the old list until it loads again.
+`<title>{title} - Doozers</title>`, `h2#chat-title`, and `span#chat-agent`, which htmx uses as the
+document title and swaps in by id. The list and the span name the agent the same way the page does
+(`item_agent`), also for a chat the store has no session for yet. The elements follow each other
+with nothing between them, so no text is left in `#messages`. None of it touches `#reply-announcer`,
+and nothing moves focus. The archived list has no `#chat-list`, so the update finds no target there.
+The stream is per chat, so only the pages of the chat that was posted to are updated, which includes
+other tabs on it. A page of another chat has the old list until it loads again.
 
 The announcement is text only, and it doesn't copy the message's HTML. The region is hidden from
 sight but not from the keyboard, so a link or image in it would be a tab stop nobody can see, and
@@ -1468,7 +1490,7 @@ the module docs; in short, under the manager's lock:
    `job_task` stops for an agent that isn't configured.
 
 Everything that looks agents up reads the running configuration, so the agent leaves the list, the
-chat chooser, `POST /chats/new` with that agent, the pages (404), the router
+agent picker, `POST /chats/new` with that agent, the pages (404), the router
 (`AgentPolicies::policy` is `None`, so a chat started with that agent is dropped as `UnknownAgent`),
 the core tools, and the agent loop together. A chat of the removed agent stays in the chat list
 (labelled by the id) and its page is a 404. Sessions, messages, summaries, usage, and inbox rows are
@@ -2169,9 +2191,15 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   heading in the update, also while the first message is still in the store's inbox. A later message
   moves the chat up with a new time, also one older than a full list, and leaves the heading, also
   for a chat whose first message says "Untitled chat".
-- Starting a chat: New chat, the picker, and the agents' Chat buttons are POST forms with the CSRF
-  token; the post needs the token and answers 303 to a fresh id (an agent's, or 404 for one that
-  isn't configured); a GET of `/chats/new` redirects to `/` and stores and queues nothing.
+- Starting a chat: New chat, the header's agent picker, and the agents' Chat buttons are POST forms
+  with the CSRF token; the post needs the token and answers 303 to a fresh id (an agent's, or 404
+  for one that isn't configured); a GET of `/chats/new` redirects to `/` and stores and queues
+  nothing. The chat list has no other picker.
+- The agent picker: an empty chat has it with the answering agent selected, switching stores and
+  queues nothing, it needs the CSRF token, no route leaves the choice empty, and a chat with a
+  message has the agent's name instead. A message posted while no route matches leaves the picker. A
+  chat shows the agent that answers its next message, by the routes now or its own agent, in the
+  list, the header, and the first message's update.
 - Posting: CSRF required (header or field), the event carries the chat, the sender, and
   `sender_authenticated`; blank and oversized texts refused with the text kept; `Busy` at the limit.
 - Acks: pending until acked, redelivered on a new stream, an open stream gets new posts, opening a
