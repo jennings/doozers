@@ -839,11 +839,12 @@ async fn a_member_starts_a_chat_with_any_agent_and_posts_as_themselves() {
     stored_users(&env).await;
     let mia = Browser::log_in(&env, "mia").await;
 
-    let list = body_text(mia.send(env.main_app(), Method::GET, "/", "").await).await;
+    let chat_path = format!("/chats/{}", chat());
+    let page = body_text(mia.send(env.main_app(), Method::GET, &chat_path, "").await).await;
     for agent in ["jeeves", "bunter"] {
         assert!(
-            list.contains(&format!(r#"<option value="{agent}">"#)),
-            "{list}"
+            page.contains(&format!(r#"<option value="{agent}""#)),
+            "{page}"
         );
     }
     let response = mia

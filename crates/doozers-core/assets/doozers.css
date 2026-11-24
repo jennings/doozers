@@ -1473,21 +1473,6 @@ details.card[open] > summary {
   }
 }
 
-.agent-picker {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-
-  & .field {
-    flex: 1 1 140px;
-  }
-}
-
 .chat-list {
   display: flex;
   flex-direction: column;
@@ -1565,7 +1550,8 @@ details.card[open] > summary {
     order: 1;
   }
 
-  & .muted {
+  & .muted,
+  & .agent-switch {
     flex: 0 0 100%;
     order: 2;
     overflow-wrap: anywhere;
@@ -1573,6 +1559,20 @@ details.card[open] > summary {
 
   & .all-chats {
     display: none;
+  }
+}
+
+/* The agent picker of a chat with no message yet, on the line under the title where a started chat
+   names its agent. */
+.agent-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+
+  & select {
+    flex: 1 1 10rem;
+    max-width: 18rem;
   }
 }
 

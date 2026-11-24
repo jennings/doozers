@@ -206,14 +206,16 @@ button and Cancel.
 **Chats** (`/`, `/chats/archived`, and `/chats/<id>`): two panes beside the sidebar.
 
 - The list pane is at least 280 px wide on the pane background, with a right border and 24 px 16 px
-  padding. It holds the `h1` "Chats" (22 px) with **New chat**, the "Chat with" picker card, the
-  list, and an "Archived chats" link at the foot. Each item is a block link with radius 8 px: the
-  title (14 px, 600), then the agent and the time in a 12 px muted row. The open chat's item has the
+  padding. It holds the `h1` "Chats" (22 px) with **New chat**, the list, and an "Archived chats"
+  link at the foot. Each item is a block link with radius 8 px: the title (14 px, 600), then the
+  agent that answers the chat and the time in a 12 px muted row. The open chat's item has the
   selected fill and `aria-current="page"`.
 - The archived list pane has a "Chats" back link and the `h1` "Archived chats" instead, without
-  **New chat** or the picker. An archived chat shows beside it.
+  **New chat**. An archived chat shows beside it.
 - The chat pane has a header with a bottom border (18 px 28 px): the chat title as an `h2` at 20 px,
-  then "with Jeeves" muted, then, pushed to the end, small **Archive** (or **Unarchive**) and
+  then "with Jeeves (jeeves)" muted (for a chat with no message yet, the agent picker in its place:
+  the label "Agent", a select, and a small **Switch agent** button; the select shrinks to keep the
+  button on its line on a phone), then, pushed to the end, small **Archive** (or **Unarchive**) and
   **Delete** buttons once the chat has something stored. Delete opens the confirmation dialog. The
   title and the buttons share the first line, and the agent goes under them at every width. A long
   title wraps inside its own space and stops at three lines. The chat list and the tab title show it
@@ -506,12 +508,13 @@ whose cells flow into lines by an `m-*` class on each cell. Give every cell one:
 
 ### Chat
 
-- `.chats` is the two-pane grid: `.chat-list-pane` (with the `.agent-picker` card, the `.chat-list`
-  of `.chat-item-title` and `.chat-item-meta`, and the `.archived-link`) and `.chat-pane` (with the
-  `.chat-head` and its `.chat-actions`, then a `.chat-column` of `.messages` and the compose form,
-  or `.chat-empty`). The container has `.has-chat` when a chat is open, which picks the pane narrow
-  screens show. `.messages` is the scroll container of the messages: it has `role="region"`,
-  `aria-label="Messages"`, and `tabindex="0"`, so the keyboard can scroll it.
+- `.chats` is the two-pane grid: `.chat-list-pane` (with the `.chat-list` of `.chat-item-title` and
+  `.chat-item-meta`, and the `.archived-link`) and `.chat-pane` (with the `.chat-head`, its
+  `.agent-switch` form while the chat has no message, and its `.chat-actions`, then a `.chat-column`
+  of `.messages` and the compose form, or `.chat-empty`). The container has `.has-chat` when a chat
+  is open, which picks the pane narrow screens show. `.messages` is the scroll container of the
+  messages: it has `role="region"`, `aria-label="Messages"`, and `tabindex="0"`, so the keyboard can
+  scroll it.
 - `.chat-notice` is a centered muted line among the messages, such as "Older messages aren't shown."
 - `.msg.user`: right aligned, at most 75% wide, accent fill, white text, radius 14 14 4 14.
 - `.msg.assistant`: left aligned, at most 80% wide, surface fill and border, radius 14 14 14 4.

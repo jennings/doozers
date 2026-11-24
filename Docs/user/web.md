@@ -268,14 +268,19 @@ and the chat list show the message's first line, and the chat moves to the top o
 Every message you send moves its chat to the top. A tab that shows another chat updates when you
 open or reload it.
 
-Messages in a chat you open with **New chat** go to the agent your [routes](#routes) pick. To talk
-to a particular agent instead, pick it under **Chat with** and press **Start**. That chat always
-goes to the agent you picked, and needs no route.
+Messages in a chat you open with **New chat** go to the agent your [routes](#routes) pick. Every
+chat names the agent that answers it, in the chat list and under the chat's title, as "Jeeves
+(jeeves)".
 
-An empty chat names the agent that answers it. The message box reads "Message Jeeves (jeeves)", and
-the pane invites you to send a first message. If no route matches, nothing answers the chat and a
-message you send is dropped. A warning above the messages says so, and admins get a link to the
-[routes](#routes) to add one.
+Before you send the first message, an **Agent** menu under the heading shows the agent that will
+answer. To talk to another agent, pick it from **Agent** and press **Switch agent**. That chat
+always goes to the agent you picked, and needs no route. The menu goes away once the chat has a
+message. The message box reads "Message Jeeves (jeeves)", and the pane invites you to send a first
+message.
+
+If no route matches, nothing answers the chat and a message you send is dropped. A warning above the
+messages says so, and admins get a link to the [routes](#routes) to add one. Pick an agent from
+**Agent** and press **Switch agent** to chat anyway.
 
 Press Enter in the message box to send the message, or press Shift+Enter to add a new line. On a
 phone or tablet, Enter always adds a new line and you press **Send**. After you send a message, the

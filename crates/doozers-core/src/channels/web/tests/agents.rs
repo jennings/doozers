@@ -404,7 +404,7 @@ async fn creating_an_agent_writes_files_that_load_and_makes_it_usable_at_once() 
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Be brief."), "{page}");
-    let chats = body_text(env.get("/").await).await;
+    let chats = body_text(env.get(&format!("/chats/{}", chat())).await).await;
     assert!(
         chats.contains(r#"<option value="butler">The Butler (butler)</option>"#),
         "{chats}"

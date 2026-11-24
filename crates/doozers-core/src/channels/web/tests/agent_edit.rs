@@ -342,9 +342,9 @@ async fn an_edit_changes_only_what_the_form_manages_and_applies_to_new_chats_at_
         .agents_call(&manager, Method::GET, "/admin/agents", None)
         .await;
     assert!(list.contains("Jeeves II (jeeves)"), "{list}");
-    let chats = body_text(env.get("/").await).await;
+    let chats = body_text(env.get(&format!("/chats/{}", chat())).await).await;
     assert!(
-        chats.contains(r#"<option value="jeeves">Jeeves II (jeeves)</option>"#),
+        chats.contains(r#"<option value="jeeves" selected>Jeeves II (jeeves)</option>"#),
         "{chats}"
     );
     let response = env.start_chat(Some("jeeves")).await;

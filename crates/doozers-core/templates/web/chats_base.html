@@ -15,20 +15,6 @@
 <form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{{ list.csrf }}"><button type="submit" class="button-primary">New chat</button></form>
 </div>
 {%- endif %}
-{%- if !list.archived && !list.agents.is_empty() %}
-<form class="agent-picker" method="post" action="/chats/new">
-<input type="hidden" name="csrf" value="{{ list.csrf }}">
-<div class="field">
-<label for="agent">Chat with</label>
-<select id="agent" name="agent">
-{%- for agent in list.agents %}
-<option value="{{ agent.id }}">{{ agent.label }}</option>
-{%- endfor %}
-</select>
-</div>
-<button type="submit">Start</button>
-</form>
-{%- endif %}
 {%- include "web/chat_list_items.html" %}
 {%- if !list.archived %}
 <a class="archived-link" href="/chats/archived">Archived chats</a>

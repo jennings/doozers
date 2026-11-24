@@ -821,8 +821,12 @@ async fn an_empty_routed_chat_names_the_agent_the_routes_pick() {
         "{page}"
     );
     assert!(!page.contains(NO_AGENT), "{page}");
-    // Showing the agent in the header of a routed chat is a separate decision.
-    assert!(!page.contains(r#"<span class="muted">with"#), "{page}");
+    // The picker has the agent the routes pick selected, and no other.
+    assert_eq!(page.matches(" selected>").count(), 1, "{page}");
+    assert!(
+        page.contains(r#"<option value="jeeves" selected>Jeeves (jeeves)</option>"#),
+        "{page}"
+    );
 
     // The next page follows the routes as they are then.
     env.route_list.set(vec![route_to("bunter")]);
@@ -883,9 +887,10 @@ async fn an_empty_chat_started_with_an_agent_names_that_agent() {
         "{page}"
     );
     assert!(
-        page.contains(r#"<span class="muted">with bunter</span>"#),
+        page.contains(r#"<option value="bunter" selected>bunter</option>"#),
         "{page}"
     );
+    assert_eq!(page.matches(" selected>").count(), 1, "{page}");
 
     // It doesn't need a route.
     env.route_list.set(Vec::new());
@@ -3258,22 +3263,6 @@ async fn a_tool_call_dropped_without_its_result_shows_as_stopped() {
 #[tokio::test]
 async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
     let env = env().await;
-    let list = body_text(env.get("/").await).await;
-    // The picker posts, like New chat: choosing an agent is not a link anything can follow.
-    assert!(
-        list.contains(&format!(
-            r#"<form class="agent-picker" method="post" action="/chats/new">
-<input type="hidden" name="csrf" value="{CSRF}">"#
-        )),
-        "{list}"
-    );
-    for option in [
-        r#"<option value="bunter">bunter</option>"#,
-        r#"<option value="jeeves">Jeeves (jeeves)</option>"#,
-    ] {
-        assert!(list.contains(option), "{option}\n{list}");
-    }
-
     let response = env.start_chat(Some("jeeves")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[LOCATION].to_str().unwrap().to_owned();
@@ -3281,7 +3270,7 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
     assert_eq!(chat_agent(id), Some(AgentId::new("jeeves").unwrap()));
     let page = body_text(env.get(&location).await).await;
     assert!(
-        page.contains(r#"<span class="muted">with Jeeves (jeeves)</span>"#),
+        page.contains(r#"<option value="jeeves" selected>Jeeves (jeeves)</option>"#),
         "{page}"
     );
     let response = env
@@ -3319,7 +3308,7 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
     // Only the message to Jeeves is waiting.
     assert_eq!(env.pending_texts().await, ["hello"]);
 
-    // A member is offered every agent and can pick one, like an admin.
+    // A member can pick any agent, like an admin.
     let guest = WebUser {
         user: UserId::new("guest").unwrap(),
         role: doozers_store::Role::Member,
@@ -3328,16 +3317,11 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
         display_name: "Test user".into(),
         login: auth::Login::Test,
     };
-    let list = body_text(
-        env.request(Some(guest.clone()), Method::GET, "/", &[], None)
-            .await,
-    )
-    .await;
-    assert!(list.contains("agent-picker"), "{list}");
+    let page = chat_page_as(&env, guest.clone(), chat().as_str()).await;
     for agent in ["jeeves", "bunter"] {
         assert!(
-            list.contains(&format!(r#"<option value="{agent}">"#)),
-            "{list}"
+            page.contains(&format!(r#"<option value="{agent}""#)),
+            "{page}"
         );
     }
     let response = env
@@ -3356,6 +3340,290 @@ async fn a_chat_can_be_started_with_any_agent_and_keeps_it() {
         .request(Some(guest), Method::GET, &chat, &[], None)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Nothing is stored for the chats `env` has been asked to start.
+async fn assert_nothing_stored(env: &Env) {
+    let chats = env
+        .store
+        .channel_conversations(INSTANCE, &identity::owner(), false, 10)
+        .await
+        .unwrap();
+    assert!(chats.is_empty(), "{chats:?}");
+    assert!(
+        env.pending()
+            .await
+            .iter()
+            .all(|event| !matches!(event, ChannelEvent::Message { .. }))
+    );
+}
+
+#[tokio::test]
+async fn the_chat_list_has_one_way_to_start_a_chat() {
+    let env = env().await;
+    for path in ["/".to_owned(), format!("/chats/{}", chat())] {
+        let list = body_text(env.get(&path).await).await;
+        assert!(list.contains(">New chat</button>"), "{path}\n{list}");
+        assert!(!list.contains("Chat with"), "{path}\n{list}");
+        assert!(!list.contains(">Start</button>"), "{path}\n{list}");
+    }
+    // Only an open chat has a picker, and it is not in the list pane.
+    let page = body_text(env.get("/").await).await;
+    assert!(!page.contains("<select"), "{page}");
+    assert!(!page.contains("agent-picker"), "{page}");
+}
+
+#[tokio::test]
+async fn an_unstarted_chat_has_an_agent_picker_that_switches_by_starting_another_chat() {
+    let env = env().await;
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    // A plain form post with a button: it works without a script.
+    assert!(
+        page.contains(&format!(
+            r#"<form id="chat-agent" class="agent-switch" method="post" action="/chats/new">
+<input type="hidden" name="csrf" value="{CSRF}">
+<label for="chat-agent-select">Agent</label>
+<select id="chat-agent-select" name="agent" required>
+<option value="bunter">bunter</option>
+<option value="jeeves" selected>Jeeves (jeeves)</option>
+</select>
+<button type="submit" class="button-small">Switch agent</button>
+</form>"#
+        )),
+        "{page}"
+    );
+    // The picker is in the header, not under the title as an agent name.
+    assert!(!page.contains(r#"<span id="chat-agent""#), "{page}");
+
+    // Switching posts what the form posts and lands on a new chat with that agent.
+    let response = env.start_chat(Some("bunter")).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let switched = response.headers()[LOCATION].to_str().unwrap().to_owned();
+    let id = switched.strip_prefix("/chats/").unwrap();
+    assert_eq!(chat_agent(id), Some(AgentId::new("bunter").unwrap()));
+    assert_ne!(id, chat().as_str());
+    // Nothing is stored or queued for either chat.
+    assert_nothing_stored(&env).await;
+    // The new chat has the picked agent selected, and is still switchable.
+    let page = body_text(env.get(&switched).await).await;
+    assert!(
+        page.contains(r#"<option value="bunter" selected>bunter</option>"#),
+        "{page}"
+    );
+    assert!(page.contains("Message bunter"), "{page}");
+    assert_nothing_stored(&env).await;
+
+    // Like every post, switching needs the CSRF token, and an agent that isn't there is refused.
+    for (headers, form) in [
+        (vec![], "agent=bunter"),
+        (vec![], "csrf=wrong&agent=bunter"),
+    ] {
+        let response = env
+            .request(
+                Some(owner()),
+                Method::POST,
+                "/chats/new",
+                &headers,
+                Some(form),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{form}");
+    }
+    assert_eq!(
+        env.start_chat(Some("gone")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_nothing_stored(&env).await;
+}
+
+#[tokio::test]
+async fn the_agent_picker_is_gone_once_the_chat_has_a_message() {
+    let env = env().await;
+    store_chat(
+        &env,
+        &chat(),
+        INSTANCE,
+        vec![stored(Role::User, vec![text("hello")])],
+    )
+    .await;
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(!page.contains("agent-switch"), "{page}");
+    assert!(!page.contains("<select"), "{page}");
+    assert!(!page.contains("chat-agent-select"), "{page}");
+    assert!(
+        page.contains(r#"<span id="chat-agent" class="muted">with Jeeves (jeeves)</span>"#),
+        "{page}"
+    );
+
+    // A chat started with an agent is the same.
+    let id = format!("bunter.{}", "c".repeat(32));
+    let conversation = ConversationId::new(&id).unwrap();
+    let key = SessionKey {
+        agent: AgentId::new("bunter").unwrap(),
+        channel: INSTANCE.into(),
+        conversation: conversation.clone(),
+    };
+    let (session, _) = env
+        .store
+        .open_session(
+            key,
+            SessionKind::Direct,
+            Some(identity::owner()),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    env.store
+        .append_messages(session.id, vec![stored(Role::User, vec![text("hi")])])
+        .await
+        .unwrap();
+    let page = chat_page_as(&env, owner(), &id).await;
+    assert!(!page.contains("agent-switch"), "{page}");
+    assert!(
+        page.contains(r#"<span id="chat-agent" class="muted">with bunter</span>"#),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_shows_the_agent_that_answers_its_next_message_in_the_list_and_the_header() {
+    let env = env().await;
+    // Routed (no agent in its id), with a message, and started under Jeeves.
+    store_chat(
+        &env,
+        &chat(),
+        INSTANCE,
+        vec![stored(Role::User, vec![text("hello")])],
+    )
+    .await;
+    let named = ConversationId::new(format!("bunter.{}", "c".repeat(32))).unwrap();
+    let (session, _) = env
+        .store
+        .open_session(
+            SessionKey {
+                agent: AgentId::new("bunter").unwrap(),
+                channel: INSTANCE.into(),
+                conversation: named.clone(),
+            },
+            SessionKind::Direct,
+            Some(identity::owner()),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    env.store
+        .append_messages(session.id, vec![stored(Role::User, vec![text("hi")])])
+        .await
+        .unwrap();
+
+    let routed = |agent: &str| format!(r#"<span class="chat-item-meta"><span>{agent}</span><time"#);
+    let named_page = format!("/chats/{named}");
+    for path in [
+        "/".to_owned(),
+        format!("/chats/{}", chat()),
+        named_page.clone(),
+    ] {
+        let html = body_text(env.get(&path).await).await;
+        assert!(html.contains(&routed("Jeeves (jeeves)")), "{path}\n{html}");
+        assert!(html.contains(&routed("bunter")), "{path}\n{html}");
+    }
+    let header = r#"<span id="chat-agent" class="muted">with"#;
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(
+        page.contains(&format!("{header} Jeeves (jeeves)</span>")),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"placeholder="Message Jeeves (jeeves)""#),
+        "{page}"
+    );
+
+    // A routed chat follows the routes now, in the list, the header, and the message box alike,
+    // not the agent of the session it started with. A chat started with an agent keeps it.
+    env.route_list.set(vec![route_to("bunter")]);
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(page.contains(&format!("{header} bunter</span>")), "{page}");
+    assert!(page.contains(r#"placeholder="Message bunter""#), "{page}");
+    assert!(!page.contains(&routed("Jeeves (jeeves)")), "{page}");
+    let list = body_text(env.get("/").await).await;
+    assert!(!list.contains(&routed("Jeeves (jeeves)")), "{list}");
+    assert_eq!(list.matches(&routed("bunter")).count(), 2, "{list}");
+    env.route_list.set(vec![route_to("jeeves")]);
+    let page = chat_page_as(&env, owner(), named.as_str()).await;
+    assert!(page.contains(&format!("{header} bunter</span>")), "{page}");
+    let list = body_text(env.get("/").await).await;
+    assert!(list.contains(&routed("bunter")), "{list}");
+
+    // No route matches: a routed chat names no agent, a chat started with one still does.
+    env.route_list.set(Vec::new());
+    let page = chat_page_as(&env, owner(), chat().as_str()).await;
+    assert!(!page.contains(r#"id="chat-agent""#), "{page}");
+    assert!(page.contains(NO_AGENT), "{page}");
+    assert!(
+        page.contains(r#"<span class="chat-item-meta"><span></span><time"#),
+        "{page}"
+    );
+    assert!(page.contains(&routed("bunter")), "{page}");
+}
+
+/// A message posted while no route matches is dropped, so the page keeps the agent picker: the
+/// update has the list, not the agent's name.
+#[tokio::test]
+async fn posting_while_no_route_matches_keeps_the_agent_picker() {
+    let env = env().await;
+    env.route_list.set(Vec::new());
+    let mut sse = Sse::open(&env, &format!("/chats/{}/events", chat()), &[]).await;
+    let path = format!("/chats/{}/messages", chat());
+    assert_eq!(
+        env.htmx_post(&path, "text=hello").await.status(),
+        StatusCode::OK
+    );
+    let _posted = sse.next().await;
+    let update = sse.next().await.data;
+    assert!(update.contains(r#"<h2 id="chat-title""#), "{update}");
+    assert!(!update.contains("chat-agent"), "{update}");
+    assert!(
+        update.contains(r#"<span class="chat-item-meta"><span></span><time"#),
+        "{update}"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_no_route_matches_still_offers_the_agents_to_pick() {
+    let env = env().await;
+    env.route_list.set(Vec::new());
+    for user in [owner(), agents::guest()] {
+        let page = chat_page_as(&env, user, chat().as_str()).await;
+        // The warning stays, and the picker starts with no agent chosen.
+        assert!(
+            page.contains(r#"<p class="banner banner-warn" role="status">No agent answers"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                r#"<select id="chat-agent-select" name="agent" required>
+<option value="" selected disabled>Choose an agent</option>
+<option value="bunter">bunter</option>
+<option value="jeeves">Jeeves (jeeves)</option>
+</select>"#
+            ),
+            "{page}"
+        );
+        assert_eq!(page.matches(" selected").count(), 1, "{page}");
+    }
+    // Picking one starts a chat that goes to that agent without a route.
+    let response = env.start_chat(Some("jeeves")).await;
+    let location = response.headers()[LOCATION].to_str().unwrap().to_owned();
+    let page = body_text(env.get(&location).await).await;
+    assert!(!page.contains(NO_AGENT), "{page}");
+    assert!(
+        page.contains(r#"<option value="jeeves" selected>Jeeves (jeeves)</option>"#),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"placeholder="Message Jeeves (jeeves)""#),
+        "{page}"
+    );
 }
 
 #[tokio::test]
@@ -3407,7 +3675,16 @@ async fn a_chats_first_message_adds_it_to_the_list_and_titles_the_page() {
         update.contains("</ul><title>Plan &#60;the&#62; trip - Doozers</title><h2 "),
         "{update}"
     );
-    assert!(update.ends_with("</h2>"), "{update}");
+    // The agent replaces the picker, and nothing follows it.
+    assert!(
+        update.contains(r#"</h2><span id="chat-agent" class="muted" hx-swap-oob="true">with Jeeves (jeeves)</span>"#),
+        "{update}"
+    );
+    assert!(update.ends_with("</span>"), "{update}");
+    assert!(
+        update.contains(r#"<span class="chat-item-meta"><span>Jeeves (jeeves)</span><time"#),
+        "{update}"
+    );
     assert!(
         update.contains(r#"<h2 id="chat-title" title="Plan &#60;the&#62; trip" hx-swap-oob="true">Plan &#60;the&#62; trip</h2>"#),
         "{update}"
