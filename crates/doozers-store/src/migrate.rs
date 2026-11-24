@@ -122,6 +122,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0025_user_date_time_formats",
         sql: include_str!("migrations/0025_user_date_time_formats.sql"),
     },
+    Migration {
+        name: "0026_conversation_titles",
+        sql: include_str!("migrations/0026_conversation_titles.sql"),
+    },
 ];
 
 /// The schema version this binary writes.
@@ -353,6 +357,7 @@ mod tests {
             "secrets",
             "secret_key",
             "archived_conversations",
+            "conversation_titles",
             "user_invites",
             "user_passwords",
             "user_passkeys",

@@ -30,8 +30,10 @@ the live-output hook.
 | `GET /chats/archived`          | The user's archived chats, most recently active first.           |
 | `POST /chats/new`              | CSRF-checked: 303 to `/chats/<new id>`; nothing is stored until a message. `agent=<id>`: a chat with that agent. |
 | `GET /chats/new`               | Starts nothing: 303 to `/`, so an old bookmark, a prefetch, or a link preview is harmless. |
-| `GET /chats/<id>`              | The chat list it is in, then the chat: transcript, live messages, pending prompts, and the form. Its title is its first message's, from the list. Every `/chats/<id>` route is the chat's user's only: 404 for anyone else. |
+| `GET /chats/<id>`              | The chat list it is in, then the chat: transcript, live messages, pending prompts, and the form. Its title is its name if the user gave it one, else its first message's, from the list. Every `/chats/<id>` route is the chat's user's only: 404 for anyone else. |
 | `POST /chats/<id>/messages`    | Unarchives the chat, then posts `text` as the user (CSRF-checked). |
+| `GET /chats/<id>/rename`       | The name form, with the chat's current title in it; 404 for a chat nobody has started ([Renaming chats](#renaming-chats)). |
+| `POST /chats/<id>/rename`      | Names the user's chat (CSRF-checked), 303 to the chat; an empty name clears it; 400 with the form for a name over 80 characters or with a line break. |
 | `POST /chats/<id>/archive`     | Archives the user's chat (CSRF-checked), 303 to `/` ([Archiving and deleting chats](#archiving-and-deleting-chats)). |
 | `POST /chats/<id>/unarchive`   | Unarchives the chat (CSRF-checked), 303 to the chat.            |
 | `POST /chats/<id>/delete`      | Deletes the user's chat and its workspaces (CSRF-checked), 303 to the list it was in; 409 while it's being worked on. |
@@ -204,7 +206,7 @@ exception: they are about the instance, not about an object of someone's, and an
 
 | Object | Belongs to | How a handler decides | Another user gets |
 | ------ | ---------- | --------------------- | ----------------- |
-| Chat: page, event stream, post, approval button, archive, unarchive, delete | The user of its sessions | `pages::own_chat` runs first in every `/chats/<id>` handler; below | 404 "No such chat" |
+| Chat: page, event stream, post, approval button, rename, archive, unarchive, delete | The user of its sessions | `pages::own_chat` runs first in every `/chats/<id>` handler; below | 404 "No such chat" |
 | Chat list, archived list | The signed-in user | `Store::channel_conversations(instance, user, ..)` lists only the user's sessions | Their own chats only |
 | Session | Its user | The session pump drops messages and commands in a conversation another user's session holds | Dropped |
 | Agent picker | Nobody's | Every user may use every agent | The same list |
@@ -919,8 +921,8 @@ the whole list, `ul#chat-list` (`p#chat-list` when it is empty) with `hx-swap-oo
 the list doesn't have goes in at the top, the last item dropping out of a full list: a new chat, or
 a saved one older than the list's last item (`Store::conversation_activity` reads its title).
 
-A chat is untitled when the store has no first message with text for it (`ChatItem::untitled`, not a
-comparison of the title). The store has a message only once the core has taken the post and a turn
+A chat is untitled when the store has no first message with text for it and no name
+(`ChatItem::untitled`, not a comparison of the title). The store has a message only once the core has taken the post and a turn
 has saved it, so the title comes from the oldest message still waiting in the store's inbox, then
 the oldest post the core hasn't taken (`WebChannel::unacked`), then the posted text. A chat that
 already has saved messages keeps its title. The update then also carries
@@ -1045,10 +1047,13 @@ prompt as Markdown, without the time prefix or the instructions the core adds (`
 messages stored before the marker existed show as user bubbles). A "New session" marker separates
 sessions (`/new`, idle reset). Messages sent with `send` that the agent loop doesn't store (notices)
 are only on pages that were open at the time. The chat list is
-`Store::channel_conversations(instance, user, archived, 200)`, titled with the first line of the
-first user message (80 characters at most; a job run's prompt gives the job's own prompt). A chat
-page lists the archived chats when its chat is archived (`Store::conversation_archived_at`), and the
-others otherwise.
+`Store::channel_conversations(instance, user, archived, 200)`, titled with the chat's name if the
+user gave it one ([Renaming chats](#renaming-chats)), else the first line of the first user message
+(80 characters at most, a longer line cut to make room for a final "…"; a job run's prompt gives the
+job's own prompt). A chat page lists the archived chats when its chat is archived
+(`Store::conversation_archived_at`), and the others otherwise. A chat older than the list's last
+item has its heading and page title from `Store::conversation_activity`, which titles it the same
+way.
 
 The page is assembled so that a message or tool call is shown once, whatever happens while it loads:
 
@@ -1074,6 +1079,34 @@ The page is assembled so that a message or tool call is shown once, whatever hap
 
 A post the router drops (no route) isn't in the inbox, so after a reload it's gone, like any dropped
 message.
+
+## Renaming chats
+
+In `chat_actions.rs`, with archive and delete. The name is a row of `conversation_titles` keyed like
+the conversation (`Store::set_conversation_title`), so it covers sessions that `/new` or an idle
+reset start later, and archiving and unarchiving don't touch it. `ConversationActivity::title` has
+it, and `ChatItem::new` shows it instead of the first message everywhere a chat is titled: the list,
+the archived list, the heading, and the document title.
+
+- **The form** (`GET /chats/<id>/rename`) has the chat's current title in the field and in its
+  heading and tab title (`Rename “<title>”`): the name, else the first line of the first message,
+  else nothing, with "Rename chat" as the heading (a chat that says "Untitled chat" for want of a
+  message has no title to keep). The automatic title is at most `CHAT_TITLE_MAX` characters
+  including its "…", so the form always takes it back. `POST` trims the name and checks it against
+  `CHAT_TITLE_MAX` (80 characters) and for control characters, and answers 400 with the form and
+  what was typed. An empty name deletes the row, so the first message titles the chat again. The
+  answer is 303 to the chat.
+- **Who and which chats.** `own_chat` runs first, so another user's chat is 404 "No such chat". Only
+  a chat the user has a session in can be named: `Store::conversation_activity` finds nothing for an
+  unstarted chat, and both routes answer 404 for it, as archive and delete do. The chat page shows
+  **Rename** with the other buttons once the chat has something stored.
+- **Live updates.** The update a post sends gives a chat its title from the first message only while
+  `ChatItem::untitled` holds: no name and no first message with text. A chat with a name is never
+  retitled, however little of it is stored. Other open pages of a renamed chat show the new name
+  when they are reloaded or the chat is opened again.
+- **Deleting and renaming the instance.** `Store::delete_conversation` deletes the row, and so does
+  forgetting a user for the conversations nothing else is in. `doozers channel rename` moves
+  `conversation_titles.channel` with the instance's other rows.
 
 ## Archiving and deleting chats
 
@@ -2268,6 +2301,13 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
 - Approvals: prompt fragment and page form, CSRF and validation, `yes! <code>` posted, the "Sent"
   replacement, `resolve_approval` outcomes (and `false` for unknown prompts and chats), plain-post
   redirect.
+- Renaming (`tests/chat_actions.rs`, and the live update in `tests.rs`): the form has the current
+  title, a name is trimmed and shows in the list, the heading and the document title, archiving
+  keeps it, an empty name brings back the first message, a name over 80 characters or with a line
+  break is a 400 with the form, a long first message gives a title the form takes back, the form
+  names the chat it renames, deleting the chat deletes the name, another user's chat and a chat
+  nobody started are 404, a chat older than the list has its title in the heading, and a later
+  message doesn't replace a name, whether or not the first message is stored yet.
 - Archiving and deleting (`tests/chat_actions.rs`, with the fake environment as `box`): archiving
   moves a chat to the archived list, whose page and chat pages say so and offer Unarchive, and keeps
   its workspace; Unarchive and a post bring it back; deleting removes the chat and deletes its

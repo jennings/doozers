@@ -334,15 +334,22 @@ fn is_htmx(headers: &HeaderMap) -> bool {
 /// What a chat is called when its first message has no text.
 const UNTITLED_CHAT: &str = "Untitled chat";
 
-/// The first line of a chat's first message (without the agent loop's time prefix), cut to 80
-/// characters. `None` if there is no such line.
-fn title_line(first_text: Option<&str>) -> Option<String> {
-    const MAX: usize = 80;
+/// The most characters a chat's title has: the automatic one is cut to it, and a name the user
+/// gives a chat may not be longer.
+pub(super) const CHAT_TITLE_MAX: usize = 80;
+
+/// The first line of a chat's first message (without the agent loop's time prefix), at most
+/// [`CHAT_TITLE_MAX`] characters: a longer line is cut to make room for a final "…". `None` if
+/// there is no such line. The result is always a name the rename form accepts.
+pub(super) fn title_line(first_text: Option<&str>) -> Option<String> {
     let line = first_text
         .map(history::strip_time_prefix)
         .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))?;
-    Some(match line.char_indices().nth(MAX) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
+    Some(match line.char_indices().nth(CHAT_TITLE_MAX) {
+        Some(_) => {
+            let (cut, _) = line.char_indices().nth(CHAT_TITLE_MAX - 1)?;
+            format!("{}…", &line[..cut])
+        }
         None => line.to_owned(),
     })
 }
@@ -389,8 +396,9 @@ struct ChatItem {
     active: TimeView,
     /// The chat the page shows.
     current: bool,
-    /// Whether the store has no first message with text for the chat, so `title` is
-    /// [`UNTITLED_CHAT`] for want of one, not because the message says so.
+    /// Whether the chat has no name its user gave it and the store has no first message with
+    /// text for it, so `title` is [`UNTITLED_CHAT`] for want of either, not because the message
+    /// says so. Only then does the chat's first message title it.
     untitled: bool,
 }
 
@@ -405,6 +413,7 @@ impl ChatItem {
         Self::new(
             app,
             &chat.conversation,
+            chat.title.as_deref(),
             chat.first_text.as_deref(),
             chat.last_active_at,
             open,
@@ -412,16 +421,18 @@ impl ChatItem {
         )
     }
 
-    /// The list's item for `chat`, last active at `active`.
+    /// The list's item for `chat`, last active at `active`, called `name` if its user named it,
+    /// else by the first line of `first_text`.
     fn new(
         app: &WebApp,
         chat: &ConversationId,
+        name: Option<&str>,
         first_text: Option<&str>,
         active: Timestamp,
         open: Option<&ConversationId>,
         times: &Times,
     ) -> Self {
-        let line = title_line(first_text);
+        let line = name.map(str::to_owned).or_else(|| title_line(first_text));
         Self {
             current: open == Some(chat),
             id: chat.to_string(),
@@ -472,13 +483,45 @@ impl ChatList {
         })
     }
 
-    /// The open chat's title, from its first message: "New chat" before it has one, and "Chat"
-    /// when it is too old to be in the list.
-    fn title(&self, empty: bool) -> String {
-        match self.chats.iter().find(|chat| chat.current) {
-            Some(chat) => chat.title.clone(),
-            None if empty => "New chat".to_owned(),
-            None => "Chat".to_owned(),
+    /// The open chat's title if the list has the chat.
+    fn current_title(&self) -> Option<String> {
+        self.chats
+            .iter()
+            .find(|chat| chat.current)
+            .map(|chat| chat.title.clone())
+    }
+}
+
+/// The open chat's heading and page title: its name or else its first message, "New chat" before
+/// it has stored anything (`empty`), and "Chat" if the store can't be read. A chat too old to be
+/// in `list` is read from the store by itself.
+async fn open_chat_title(
+    app: &WebApp,
+    user: &WebUser,
+    chat: &ConversationId,
+    list: &ChatList,
+    empty: bool,
+) -> String {
+    if let Some(title) = list.current_title() {
+        return title;
+    }
+    if empty {
+        return "New chat".to_owned();
+    }
+    let channel = app.inner.channel.instance().as_str();
+    match app
+        .inner
+        .store
+        .conversation_activity(channel, &user.user, chat)
+        .await
+    {
+        Ok(Some(activity)) => {
+            ChatItem::stored(app, activity, Some(chat), &app.times(&user.user)).title
+        }
+        Ok(None) => "Chat".to_owned(),
+        Err(err) => {
+            error!(error = %err, "cannot read a web chat");
+            "Chat".to_owned()
         }
     }
 }
@@ -768,9 +811,10 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
             })
             .collect()
     });
+    let title = open_chat_title(&app, &user, &chat, &list, unstarted).await;
     http::render(&ChatPage {
         shell: Shell::new(&user, Nav::Chats),
-        title: list.title(unstarted),
+        title,
         list,
         picker,
         admin: super::admin::may_administer(&user),
@@ -798,7 +842,8 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
 /// A chat the store has no first message for yet is untitled: its heading and page title get
 /// the title too, from that message. The store has a message only once the core has taken it and
 /// a turn saved it, so the first message is the oldest one waiting in the inbox, then the oldest
-/// the core hasn't taken, then `text`. A chat that already has saved messages keeps its title.
+/// the core hasn't taken, then `text`. A chat that already has saved messages keeps its title, and
+/// so does one the user named, whatever it has stored.
 /// A chat the list doesn't have (new, or older than the list's last item) goes in at the top,
 /// and the last item drops out of a full list. `None` if the store can't be read (logged).
 async fn chat_list_update(
@@ -829,7 +874,7 @@ async fn chat_list_update(
             {
                 Ok(Some(stored)) => ChatItem::stored(app, stored, Some(chat), &times),
                 // Nothing is stored yet.
-                Ok(None) => ChatItem::new(app, chat, None, now, Some(chat), &times),
+                Ok(None) => ChatItem::new(app, chat, None, None, now, Some(chat), &times),
                 Err(err) => return failed("cannot read a web chat", err),
             }
         }
@@ -1164,15 +1209,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_titles_use_the_first_line_cut_to_80_characters() {
+    fn chat_titles_use_the_first_line_cut_to_at_most_80_characters() {
         assert_eq!(chat_title(None), "Untitled chat");
         assert_eq!(chat_title(Some("  \n\n ")), "Untitled chat");
         assert_eq!(chat_title(Some("\n  hello there \nmore")), "hello there");
         let long = "é".repeat(100);
         let title = chat_title(Some(&long));
-        assert_eq!(title.chars().count(), 81);
-        assert!(title.ends_with('…'));
+        assert_eq!(title.chars().count(), CHAT_TITLE_MAX);
+        assert_eq!(title, format!("{}…", "é".repeat(CHAT_TITLE_MAX - 1)));
         assert_eq!(chat_title(Some(&"x".repeat(80))), "x".repeat(80));
+        assert_eq!(chat_title(Some(&"x".repeat(81))).chars().count(), 80);
         // The agent loop's time prefix isn't part of the title.
         assert_eq!(
             chat_title(Some("[Thu 2026-10-22 14:03 PDT] what's on today?\nmore")),

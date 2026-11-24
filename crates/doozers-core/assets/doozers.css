@@ -1536,7 +1536,7 @@ details.card[open] > summary {
      list and the tab title show the whole of it. */
   & h2 {
     display: -webkit-box;
-    flex: 1 1 8rem;
+    flex: 1 1 4rem;
     min-width: 0;
     font-size: 1.25rem;
     overflow: hidden;
@@ -1576,13 +1576,34 @@ details.card[open] > summary {
   }
 }
 
-/* Archive or Unarchive, and Delete, at the end of the chat's head. */
+/* Rename, Archive or Unarchive, and Delete, at the end of the chat's head. */
 .chat-actions {
   display: flex;
   flex: none;
   gap: 8px;
   align-self: center;
   margin-left: auto;
+}
+
+/* Rename is a word, and a pencil on the narrowest screens, where three words and a title don't
+   share a line. The link keeps its name through its `aria-label`. */
+.chat-rename svg {
+  display: none;
+}
+
+@media (width < 400px) {
+  .chat-rename {
+    width: 34px;
+    padding: 0;
+
+    & svg {
+      display: block;
+    }
+
+    & .chat-rename-label {
+      display: none;
+    }
+  }
 }
 
 /* "Archived chats", at the foot of the chat list. */
