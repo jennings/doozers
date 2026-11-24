@@ -256,7 +256,10 @@ async fn deleting_removes_the_chat_and_its_workspace() {
     assert!(home.contains("still going"), "{home}");
     let page = chats.page(&format!("/chats/{}", chat())).await;
     assert!(!page.contains("kept for later"), "{page}");
-    assert!(page.contains("<h2>New chat</h2>"), "{page}");
+    assert!(
+        page.contains(r#"<h2 title="New chat">New chat</h2>"#),
+        "{page}"
+    );
     let deleted = chats
         .workspaces
         .last_deleted(&workspace_owner(&chat()))

@@ -384,6 +384,37 @@ mod tests {
     }
 
     #[test]
+    fn the_chat_header_keeps_the_actions_beside_a_long_title() {
+        // The title and the actions share the first line, and the agent goes under them at every
+        // width: the title wraps inside its own space, and stops at three lines.
+        let css = std::str::from_utf8(STYLESHEET_BODY).unwrap();
+        let rule = |selector: &str| {
+            css.split(&format!("\n{selector} {{"))
+                .nth(1)
+                .and_then(|rest| rest.split("\n}").next())
+                .unwrap_or_else(|| panic!("the stylesheet styles {selector}"))
+        };
+        let head = rule(".chat-head");
+        assert!(head.contains("flex-wrap: wrap;"));
+        assert!(head.contains("flex: 1 1 8rem;"));
+        assert!(head.contains("min-width: 0;"));
+        assert!(head.contains("line-clamp: 3;"));
+        assert!(head.contains("flex: 0 0 100%;"));
+        assert!(!head.contains("max-width"));
+        assert!(rule(".chat-actions").contains("flex: none;"));
+        // Narrow screens put "All chats" on its own line without widening its link: it keeps the
+        // size of its text, and a pseudo-element breaks the line.
+        let narrow = css
+            .split("@media (width < 1024px) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap();
+        assert!(narrow.contains("&::after {"));
+        assert!(narrow.contains("flex-basis: 100%;"));
+        assert!(!narrow.contains("flex: 0 0 100%"));
+    }
+
+    #[test]
     fn placeholders_use_the_faint_text_color() {
         // Browsers' own gray is #757575, 4.3:1 on `--surface-inset` (#f6f8fc). `--text-faint` is
         // #5f6d88 there (4.9:1) and #8e9fc2 on dark (6.8:1), and `opacity: 1` stops Firefox from

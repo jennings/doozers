@@ -555,7 +555,11 @@ async fn the_chat_list_shows_this_instances_chats_newest_first() {
         )),
         "{page}"
     );
-    assert!(page.contains("<h2>second chat</h2>"), "{page}");
+    // The header clamps a long title, and the element's `title` has the whole of it for a mouse.
+    assert!(
+        page.contains(r#"<h2 title="second chat">second chat</h2>"#),
+        "{page}"
+    );
     assert!(
         page.contains(&format!(
             r#"<a href="/chats/{older}"><span class="chat-item-title">first &#60;chat&#62;</span>"#
