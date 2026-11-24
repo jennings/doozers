@@ -215,8 +215,11 @@ button and Cancel.
 - The chat pane has a header with a bottom border (18 px 28 px): the chat title as an `h2` at 20 px,
   then "with Jeeves" muted, then, pushed to the end, small **Archive** (or **Unarchive**) and
   **Delete** buttons once the chat has something stored. Delete opens the confirmation dialog. The
-  messages and the compose form sit in a centered column at most 880 px wide. An archived chat has
-  an info banner at the top of the column.
+  title and the buttons share the first line, and the agent goes under them at every width. A long
+  title wraps inside its own space and stops at three lines. The chat list and the tab title show it
+  in full, and its `title` attribute shows it to a mouse. When one pane shows, "All chats" takes a
+  line of its own and links only its own words. The messages and the compose form sit in a centered
+  column at most 880 px wide. An archived chat has an info banner at the top of the column.
 - The page itself never scrolls. `.chats` is as tall as the window (`100dvh`, less the top bar on
   narrow screens), the list pane scrolls inside itself, and so do the messages. The header, the
   banners, and the compose form keep their height, so the compose form stays at the foot of the

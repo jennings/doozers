@@ -1534,6 +1534,8 @@ details.card[open] > summary {
   overflow-y: auto;
 }
 
+/* The title and the actions share the first line, and the agent goes under them. A long title wraps
+   inside its own space instead of pushing the actions onto a line of their own. */
 .chat-head {
   display: flex;
   flex: none;
@@ -1543,8 +1545,27 @@ details.card[open] > summary {
   padding: 18px 28px;
   border-bottom: 1px solid var(--border);
 
+  /* The title wraps and stops at three lines, so a very long one can't fill the window. The chat
+     list and the tab title show the whole of it. */
   & h2 {
+    display: -webkit-box;
+    flex: 1 1 8rem;
+    min-width: 0;
     font-size: 1.25rem;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+  }
+
+  & .chat-actions {
+    order: 1;
+  }
+
+  & .muted {
+    flex: 0 0 100%;
+    order: 2;
     overflow-wrap: anywhere;
   }
 
@@ -1556,6 +1577,7 @@ details.card[open] > summary {
 /* Archive or Unarchive, and Delete, at the end of the chat's head. */
 .chat-actions {
   display: flex;
+  flex: none;
   gap: 8px;
   align-self: center;
   margin-left: auto;
@@ -1884,8 +1906,20 @@ details.card[open] > summary {
     border-right: none;
   }
 
-  .chat-head .all-chats {
-    display: inline;
+  /* One pane: "All chats" takes the first line. It keeps the size of its text, so only the words
+     are a link, and the pseudo-element breaks the line after it. */
+  .chat-head {
+    & .all-chats {
+      display: inline;
+      flex: none;
+      order: -2;
+    }
+
+    &::after {
+      content: "";
+      flex-basis: 100%;
+      order: -1;
+    }
   }
 }
 
