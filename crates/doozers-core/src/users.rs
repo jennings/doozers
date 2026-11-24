@@ -27,10 +27,11 @@
 //!
 //! [`Users::create_invite`] makes a one-time link that signs a user in: an `invite` sets up a new
 //! account, and a `recovery` link gets a user who lost every sign-in method back in
-//! (`doozers admin login-link`). Both last [`INVITE_TTL`] (72 hours), work once, and live in the
-//! database by the hash of their token, so they survive a restart and nothing stored can be
-//! replayed. Making one gives the user the `web:<id>` identity a web sign-in acts as. A recovery
-//! link takes nothing away from the user.
+//! (`doozers admin login-link`, which makes an invite instead for the first admin it creates).
+//! Both last [`INVITE_TTL`] (72 hours), work once, and live in the database by the hash of their
+//! token, so they survive a restart and nothing stored can be replayed. Making one gives the user
+//! the `web:<id>` identity a web sign-in acts as. A recovery link takes nothing away from the
+//! user.
 //!
 //! # Identities
 //!
@@ -386,6 +387,16 @@ impl From<UsersError> for UserError {
             }
         }
     }
+}
+
+/// Whose link [`Users::login_user`] found, and which kind of link suits them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginTarget {
+    /// The user the link signs in.
+    pub user: UserId,
+    /// [`InviteKind::Invite`] for the first admin that call just created, who is new and has
+    /// nothing to recover, and [`InviteKind::Recovery`] for a user who existed.
+    pub kind: InviteKind,
 }
 
 /// Why [`Users::login_user`] found no user for a link, or [`Users::create_invite`] couldn't make
@@ -1002,12 +1013,13 @@ impl Users {
         }
     }
 
-    /// The user `doozers admin login-link` makes a recovery link for, and the first admin if there
-    /// are no users yet.
+    /// The user `doozers admin login-link` makes a link for, and the first admin if there are no
+    /// users yet. The link is a recovery link for a user who existed, and an invite for the first
+    /// admin this call creates, who has nothing to recover ([`LoginTarget::kind`]).
     ///
     /// - With no `requested` user and no users at all, it creates the first admin, the id
     ///   [`identity::OWNER`] (the id an imported owner has, and the user config jobs run as), and
-    ///   returns it.
+    ///   returns it with an invite.
     /// - With no `requested` user and exactly one user, it is that user, as before there were
     ///   several.
     /// - With no `requested` user and several users, it asks for one
@@ -1021,7 +1033,7 @@ impl Users {
         &self,
         requested: Option<&UserId>,
         now: Timestamp,
-    ) -> Result<UserId, LoginUserError> {
+    ) -> Result<LoginTarget, LoginUserError> {
         let _changing = self.changing.lock().await;
         let directory = self.list.get();
         let id = match (requested, directory.users()) {
@@ -1048,7 +1060,10 @@ impl Users {
         if !user.is_active() {
             return Err(LoginUserError::Disabled(id.clone()));
         }
-        Ok(id.clone())
+        Ok(LoginTarget {
+            user: id.clone(),
+            kind: InviteKind::Recovery,
+        })
     }
 
     /// Makes a one-time link for `user`, valid from `now` for [`INVITE_TTL`], made by `created_by`
@@ -1114,7 +1129,7 @@ impl Users {
     }
 
     /// Creates the first admin, with the changes lock held.
-    async fn create_first_admin(&self, now: Timestamp) -> Result<UserId, LoginUserError> {
+    async fn create_first_admin(&self, now: Timestamp) -> Result<LoginTarget, LoginUserError> {
         let user = NewUser {
             id: identity::owner(),
             username: FIRST_ADMIN.0.to_owned(),
@@ -1134,7 +1149,10 @@ impl Users {
             .map_err(|e| LoginUserError::Users(UserError::from_store(e, &identity::owner())))?;
         self.publish().await.map_err(LoginUserError::Users)?;
         info!("created the first admin `{}`", identity::OWNER);
-        Ok(identity::owner())
+        Ok(LoginTarget {
+            user: identity::owner(),
+            kind: InviteKind::Invite,
+        })
     }
 }
 
@@ -2135,7 +2153,10 @@ mod tests {
     async fn login_with_no_users_creates_the_first_admin_once() {
         let home = Home::new().await;
         let (users, list) = home.open("").await.unwrap();
-        let first = users.login_user(None, at(0)).await.unwrap();
+        let target = users.login_user(None, at(0)).await.unwrap();
+        // The first admin is new, so their link is an invite, not a recovery.
+        assert_eq!(target.kind, InviteKind::Invite);
+        let first = target.user;
         assert_eq!(first, identity::owner());
         let directory = list.get();
         let admin = directory.user(&first).unwrap();
@@ -2154,8 +2175,17 @@ mod tests {
         // It's stored.
         assert_eq!(home.store.users().await.unwrap().len(), 1);
         // With one user, no name is needed, and naming them changes nothing.
-        assert_eq!(users.login_user(None, at(1)).await.unwrap(), first);
-        assert_eq!(users.login_user(Some(&first), at(2)).await.unwrap(), first);
+        // The next link is for a user who exists: a recovery.
+        let again = users.login_user(None, at(1)).await.unwrap();
+        assert_eq!(
+            (again.user.clone(), again.kind),
+            (first.clone(), InviteKind::Recovery)
+        );
+        let named = users.login_user(Some(&first), at(2)).await.unwrap();
+        assert_eq!(
+            (named.user, named.kind),
+            (first.clone(), InviteKind::Recovery)
+        );
         assert_eq!(list.get().user(&first).unwrap().identities.len(), 1);
         assert_eq!(home.store.users().await.unwrap().len(), 1);
         // With several, one must be named, and the message lists them.
@@ -2185,7 +2215,10 @@ mod tests {
                 .login_user(Some(&identity::owner()), at(0))
                 .await
                 .unwrap(),
-            identity::owner()
+            LoginTarget {
+                user: identity::owner(),
+                kind: InviteKind::Recovery
+            }
         );
         // Making the link is what gives the user an identity to sign in as.
         assert!(!resolves(&list, "web", "owner"));

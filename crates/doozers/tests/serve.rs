@@ -699,14 +699,14 @@ fn http_post_form(addr: SocketAddr, path: &str, headers: &str, form: &str) -> St
     response
 }
 
-/// Opens the invite page of `token` on `addr`, as a browser does, and posts its form: the whole
-/// response of the page, and of the post. The post carries the nonce the page set. A link that is
-/// dead has a page without one, so the post makes one up.
+/// Opens the page of `token` under `path` (`/invite` or `/recover`) on `addr`, as a browser does,
+/// and posts its form: the whole response of the page, and of the post. The post carries the nonce
+/// the page set. A link that is dead has a page without one, so the post makes one up.
 #[cfg(feature = "channel-web")]
-fn spend_link(addr: SocketAddr, token: &str) -> (String, String) {
+fn spend_link(addr: SocketAddr, path: &str, token: &str) -> (String, String) {
     let page = http_request(
         TcpStream::connect(addr).unwrap(),
-        &format!("/invite/{token}"),
+        &format!("{path}/{token}"),
         "",
     );
     let nonce = if page.starts_with("HTTP/1.1 200 OK\r\n") {
@@ -736,15 +736,18 @@ fn admin_login_link_prints_a_url_that_signs_in_once() {
         &["admin", "login-link", "--home", home_arg, "--user", "owner"],
     );
     assert!(ok, "{stderr}");
-    assert!(stderr.contains("The link works once, until"), "{stderr}");
+    assert!(
+        stderr.contains("The recovery link works once, until"),
+        "{stderr}"
+    );
     let url = stdout.trim();
-    let prefix = format!("http://{addr}/invite/");
+    let prefix = format!("http://{addr}/recover/");
     let token = url
         .strip_prefix(&prefix)
         .unwrap_or_else(|| panic!("{url} doesn't start with {prefix}"));
 
     // Opening the link shows a page; posting its form signs in, once.
-    let (_, first) = spend_link(addr, token);
+    let (_, first) = spend_link(addr, "/recover", token);
     assert!(first.starts_with("HTTP/1.1 303 "), "{first}");
     assert!(
         first
@@ -752,7 +755,7 @@ fn admin_login_link_prints_a_url_that_signs_in_once() {
             .contains("\r\nset-cookie: doozers_session="),
         "{first}"
     );
-    let (page, again) = spend_link(addr, token);
+    let (page, again) = spend_link(addr, "/recover", token);
     assert!(page.starts_with("HTTP/1.1 410 "), "{page}");
     assert!(again.starts_with("HTTP/1.1 410 "), "{again}");
 
@@ -811,7 +814,12 @@ fn a_fresh_install_without_an_owner_gets_its_first_admin_from_login_link() {
         .strip_prefix(&format!("http://{addr}/invite/"))
         .unwrap_or_else(|| panic!("{url}"))
         .to_owned();
-    let (_, login) = spend_link(addr, &token);
+    // The first admin is new, so the link is an invite.
+    assert!(
+        stderr_of_first.contains("The invite link logs in"),
+        "{stderr_of_first}"
+    );
+    let (_, login) = spend_link(addr, "/invite", &token);
     assert!(login.starts_with("HTTP/1.1 303 "), "{login}");
     // The first admin is a working user: the cookie opens the chat list, and the admin pages.
     let cookie = format!("cookie: {}\r\n", cookie_of(&login));
@@ -828,6 +836,9 @@ fn a_fresh_install_without_an_owner_gets_its_first_admin_from_login_link() {
     // With one user, a link needs no name, and `--user` names the same user.
     let (ok, stdout, stderr) = run_cli(&env, &["admin", "login-link", "--home", home_arg]);
     assert!(ok && stdout.starts_with("http://"), "{stdout}{stderr}");
+    // The user exists now, so the link recovers them.
+    assert!(stdout.contains("/recover/"), "{stdout}");
+    assert!(stderr.contains("The recovery link logs in"), "{stderr}");
     let (ok, _, stderr) = run_cli(
         &env,
         &["admin", "login-link", "--home", home_arg, "--user", "owner"],

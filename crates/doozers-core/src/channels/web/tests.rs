@@ -1552,8 +1552,12 @@ async fn invite_links_use_the_bound_address_unless_a_public_url_is_set() {
     env.channel
         .set_listen_addr("0.0.0.0:41234".parse().unwrap());
     assert_eq!(
-        env.channel.invite_url("abc"),
+        env.channel.invite_url("abc", InviteKind::Invite),
         "http://127.0.0.1:41234/invite/abc"
+    );
+    assert_eq!(
+        env.channel.invite_url("abc", InviteKind::Recovery),
+        "http://127.0.0.1:41234/recover/abc"
     );
 
     let config =
@@ -1563,7 +1567,7 @@ async fn invite_links_use_the_bound_address_unless_a_public_url_is_set() {
     env.channel
         .set_listen_addr("127.0.0.1:41234".parse().unwrap());
     assert_eq!(
-        env.channel.invite_url("abc"),
+        env.channel.invite_url("abc", InviteKind::Invite),
         "https://doozers.example.com/invite/abc"
     );
 }
@@ -1582,7 +1586,7 @@ async fn an_invite_sets_up_a_new_user_once() {
         )
         .await
         .unwrap();
-    let url = env.channel.invite_url(&invite.token);
+    let url = env.channel.invite_url(&invite.token, InviteKind::Invite);
     // `0.0.0.0:8080` becomes loopback.
     let path = url.strip_prefix("http://127.0.0.1:8080").unwrap();
     assert_eq!(path, format!("/invite/{}", invite.token));
@@ -1748,11 +1752,14 @@ async fn a_recovery_link_signs_a_user_in_and_keeps_every_way_they_had() {
     let before = users.list().get().user(&owner).unwrap().identities.clone();
 
     let token = invite_token(&env, &owner, InviteKind::Recovery).await;
-    let path = format!("/invite/{token}");
-    let response = call(env.main_app(), Method::GET, &path, &[], None).await;
+    let url = env.channel.invite_url(&token, InviteKind::Recovery);
+    let path = url.strip_prefix("http://127.0.0.1:8080").unwrap();
+    assert_eq!(path, format!("/recover/{token}"));
+    let response = call(env.main_app(), Method::GET, path, &[], None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_text(response).await;
     assert!(html.contains("Recover your account"), "{html}");
+    assert!(!html.contains("you're invited"), "{html}");
     assert!(
         html.contains("keeps every way you can already sign in"),
         "{html}"
@@ -1830,12 +1837,68 @@ async fn expired_and_unknown_links_log_nobody_in() {
     assert!(html.contains("doozers admin login-link"), "{html}");
 
     for token in ["nope", &"0".repeat(64)] {
-        let path = format!("/invite/{token}");
-        let response = call(env.main_app(), Method::GET, &path, &[], None).await;
-        assert_eq!(response.status(), StatusCode::GONE, "{token}");
+        for prefix in ["invite", "recover"] {
+            let path = format!("/{prefix}/{token}");
+            let response = call(env.main_app(), Method::GET, &path, &[], None).await;
+            assert_eq!(response.status(), StatusCode::GONE, "{path}");
+        }
         let response = redeem(env.main_app(), token, &[]).await;
         assert_eq!(response.status(), StatusCode::GONE, "{token}");
     }
+}
+
+#[tokio::test]
+async fn a_link_opened_at_the_other_kinds_path_redirects_to_its_own() {
+    let env = env().await;
+    let users = open_users(&env).await;
+    let owner = identity::owner();
+    let newbie = add_user(&users, "newbie", doozers_store::Role::Member).await;
+    let recovery = invite_token(&env, &owner, InviteKind::Recovery).await;
+    let invite = invite_token(&env, &newbie, InviteKind::Invite).await;
+
+    for (opened, token, own) in [
+        ("invite", &recovery, "recover"),
+        ("recover", &invite, "invite"),
+    ] {
+        let path = format!("/{opened}/{token}");
+        let response = call(env.main_app(), Method::GET, &path, &[], None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(response.headers()[LOCATION], format!("/{own}/{token}"));
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert!(!response.headers().contains_key(SET_COOKIE));
+        // The redirect doesn't spend the link: its own path shows the page.
+        let response = call(
+            env.main_app(),
+            Method::GET,
+            &format!("/{own}/{token}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{own}");
+    }
+
+    // A link that is dead isn't redirected: it is the same 410 page at both paths.
+    let expired = users
+        .create_invite(
+            &owner,
+            InviteKind::Recovery,
+            None,
+            Timestamp::now()
+                .checked_sub(INVITE_TTL + Duration::from_secs(1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let response = call(
+        env.main_app(),
+        Method::GET,
+        &format!("/invite/{}", expired.token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::GONE);
 }
 
 #[tokio::test]
@@ -1902,7 +1965,7 @@ async fn a_sign_in_post_needs_the_nonce_of_its_browsers_form() {
 async fn a_page_reuses_the_nonce_a_browser_already_has() {
     let env = env().await;
     let token = invite_token(&env, &identity::owner(), InviteKind::Recovery).await;
-    let path = format!("/invite/{token}");
+    let path = format!("/recover/{token}");
     let cookie = format!("{NONCE_COOKIE}={NONCE}");
     // A second tab opened before the first is submitted keeps the first's form working.
     let response = call(
@@ -2165,15 +2228,15 @@ async fn an_https_public_url_makes_the_cookies_secure() {
             .unwrap();
     let env = env_with(config, &["web:owner"]).await;
     let token = invite_token(&env, &identity::owner(), InviteKind::Recovery).await;
-    let url = env.channel.invite_url(&token);
+    let url = env.channel.invite_url(&token, InviteKind::Recovery);
     assert!(
-        url.starts_with("https://doozers.example.com/invite/"),
+        url.starts_with("https://doozers.example.com/recover/"),
         "{url}"
     );
     let response = call(
         env.main_app(),
         Method::GET,
-        &format!("/invite/{token}"),
+        &format!("/recover/{token}"),
         &[],
         None,
     )

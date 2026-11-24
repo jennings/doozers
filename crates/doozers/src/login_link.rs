@@ -1,5 +1,6 @@
-//! `doozers admin login-link [--user <user>]`: a one-time recovery URL that signs a user in to the
-//! web chat, from the admin service's `CreateLoginLink`.
+//! `doozers admin login-link [--user <user>]`: a one-time URL that signs a user in to the web chat,
+//! from the admin service's `CreateLoginLink`. It is an invite for the first admin it creates and a
+//! recovery link for a user who existed.
 
 use std::path::Path;
 
@@ -18,10 +19,18 @@ pub fn run(home: Option<&Path>, args: &LoginLinkArgs) -> anyhow::Result<()> {
         Ok(client.create_login_link(request).await?.into_inner())
     })?;
     println!("{}", link.url);
-    eprintln!("The link logs in {} (id {}).", link.username, link.user);
+    let kind = if link.kind() == pb::LoginLinkKind::Invite {
+        "invite"
+    } else {
+        "recovery"
+    };
+    eprintln!(
+        "The {kind} link logs in {} (id {}).",
+        link.username, link.user
+    );
     if let Some(expires_at) = link.expires_at {
         eprintln!(
-            "The link works once, until {}.",
+            "The {kind} link works once, until {}.",
             proto_time(expires_at, &TimeZone::system())
         );
     }

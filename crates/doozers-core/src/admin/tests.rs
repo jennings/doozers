@@ -112,8 +112,12 @@ impl PluginControl for FakeControl {
 struct FakeLinks;
 
 impl InviteLinks for FakeLinks {
-    fn invite_url(&self, token: &str) -> String {
-        format!("http://127.0.0.1:8080/invite/{token}")
+    fn invite_url(&self, token: &str, kind: InviteKind) -> String {
+        let path = match kind {
+            InviteKind::Invite => "invite",
+            InviteKind::Recovery => "recover",
+        };
+        format!("http://127.0.0.1:8080/{path}/{token}")
     }
 }
 
@@ -1357,7 +1361,7 @@ async fn sessions_are_listed_and_reset() {
 
 /// The token at the end of a link's URL.
 fn token_of(url: &str) -> &str {
-    url.strip_prefix("http://127.0.0.1:8080/invite/")
+    url.strip_prefix("http://127.0.0.1:8080/recover/")
         .unwrap_or_else(|| panic!("{url}"))
 }
 
@@ -1405,6 +1409,7 @@ async fn login_links_are_recovery_links_the_web_channel_places() {
         .into_inner();
     // The link is a recovery row, which works once for 72 hours from now, the operator's.
     let expires_at = at(1000 + 72 * 60 * 60);
+    assert_eq!(link.kind(), pb::LoginLinkKind::Recovery);
     assert_eq!(link.expires_at.unwrap().seconds, expires_at.as_second());
     let stored = h
         .store
@@ -1504,18 +1509,14 @@ async fn a_fresh_install_gets_its_first_admin_from_the_first_login_link() {
         .await
         .unwrap()
         .into_inner();
-    assert!(
-        link.url.starts_with("http://127.0.0.1:8080/invite/"),
-        "{}",
-        link.url
-    );
-    let stored = h
-        .store
-        .user_invite(token_of(&link.url), at(1001))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.kind, InviteKind::Recovery);
+    // The first admin is new, so their link is an invite, with an invite's path.
+    assert_eq!(link.kind(), pb::LoginLinkKind::Invite);
+    let token = link
+        .url
+        .strip_prefix("http://127.0.0.1:8080/invite/")
+        .unwrap_or_else(|| panic!("{}", link.url));
+    let stored = h.store.user_invite(token, at(1001)).await.unwrap().unwrap();
+    assert_eq!(stored.kind, InviteKind::Invite);
     assert_eq!(stored.user.as_str(), "owner");
     let directory = h.users.list().get();
     let [first] = directory.users() else {
@@ -1540,6 +1541,9 @@ async fn a_fresh_install_gets_its_first_admin_from_the_first_login_link() {
         .unwrap()
         .into_inner();
     assert_eq!(next.user, "owner");
+    // The user exists now, so the next link recovers them.
+    assert_eq!(next.kind(), pb::LoginLinkKind::Recovery);
+    assert!(next.url.contains("/recover/"), "{}", next.url);
     assert_eq!(h.store.users().await.unwrap().len(), 1);
     let again = pb::CreateLoginLinkRequest {
         user: "owner".into(),

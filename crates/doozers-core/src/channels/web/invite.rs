@@ -1,8 +1,10 @@
 //! Invite and recovery links (PLAN section 3.4), and the setup page a user lands on after
 //! spending one. Design: `Docs/technical/web-channel.md`.
 //!
-//! - `GET /invite/<token>` shows a page with a button. Opening the link doesn't spend it, so a
-//!   chat app or mail client that fetches links for a preview can't.
+//! - `GET /invite/<token>` (a new user's invite) and `GET /recover/<token>` (a recovery link) show
+//!   a page with a button. Opening the link doesn't spend it, so a chat app or mail client that
+//!   fetches links for a preview can't. A link opened at the other kind's path redirects to its
+//!   own, so links sent before the two had separate paths still work.
 //! - `POST /invite` spends the link and signs the browser in, once. Like every sign-in POST it
 //!   needs the nonce its form carried to match the browser's nonce cookie (login CSRF).
 //! - `GET /setup` is where the user goes next, to add a way to sign in.
@@ -13,7 +15,7 @@ use axum::Router;
 use axum::extract::{Form, Path, State};
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use doozers_store::{InviteKind, SignInMethod};
 use serde::Deserialize;
@@ -28,10 +30,20 @@ use super::signin::SetupOption;
 use crate::http;
 use crate::users::is_invite_token;
 
-/// The invite routes: `GET /invite/<token>`, `POST /invite`, and `GET /setup`.
+/// The path a link of `kind` is under: `/invite` or `/recover`, followed by `/<token>`.
+pub(super) fn link_path(kind: InviteKind) -> &'static str {
+    match kind {
+        InviteKind::Invite => "/invite",
+        InviteKind::Recovery => "/recover",
+    }
+}
+
+/// The invite routes: `GET /invite/<token>`, `GET /recover/<token>`, `POST /invite`, and
+/// `GET /setup`.
 pub(super) fn routes() -> Router<WebApp> {
     Router::new()
-        .route("/invite/{token}", get(invite_page))
+        .route("/invite/{token}", get(invite_link_page))
+        .route("/recover/{token}", get(recovery_link_page))
         .route("/invite", post(spend_invite))
         .route("/setup", get(setup_page))
 }
@@ -57,13 +69,34 @@ struct InvitePage<'a> {
     expires: String,
 }
 
-/// `GET /invite/<token>`: a page with a button that spends the link, and the nonce the button's
-/// form carries (also set as a cookie).
-async fn invite_page(
+/// `GET /invite/<token>`: [`link_page`] for an invite.
+async fn invite_link_page(
+    app: State<WebApp>,
+    trusted: Option<Extension<TrustedProxy>>,
+    headers: HeaderMap,
+    token: Path<String>,
+) -> Response {
+    link_page(app, trusted, headers, token, InviteKind::Invite).await
+}
+
+/// `GET /recover/<token>`: [`link_page`] for a recovery link.
+async fn recovery_link_page(
+    app: State<WebApp>,
+    trusted: Option<Extension<TrustedProxy>>,
+    headers: HeaderMap,
+    token: Path<String>,
+) -> Response {
+    link_page(app, trusted, headers, token, InviteKind::Recovery).await
+}
+
+/// A page with a button that spends the link, and the nonce the button's form carries (also set
+/// as a cookie). A link of the other kind than the path's is 303 to its own path.
+async fn link_page(
     State(app): State<WebApp>,
     trusted: Option<Extension<TrustedProxy>>,
     headers: HeaderMap,
     Path(token): Path<String>,
+    path_kind: InviteKind,
 ) -> Response {
     if !is_invite_token(&token) {
         return dead_link();
@@ -74,6 +107,11 @@ async fn invite_page(
         Ok(None) => return dead_link(),
         Err(err) => return internal_error("cannot look up an invite", &err),
     };
+    if invite.kind != path_kind {
+        return no_store(
+            Redirect::to(&format!("{}/{token}", link_path(invite.kind))).into_response(),
+        );
+    }
     let name = app
         .inner
         .channel
