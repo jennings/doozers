@@ -116,6 +116,10 @@
 <h2 id="remove">Remove</h2>
 <div class="card">
 <p>Removing a user deletes all data. Disable them instead to keep it.</p>
+{%- if you %}
+<p class="help">You can't remove yourself. Ask another admin.</p>
+{%- else %}
 <p><a class="button button-danger" href="/admin/users/{{ id }}/remove">Remove {{ username }}</a></p>
+{%- endif %}
 </div>
 {% endblock %}

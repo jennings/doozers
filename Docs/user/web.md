@@ -384,7 +384,8 @@ The page reloads itself until the channel connects, so it always shows the newes
 (admin or member), state (active or disabled), and when they last signed in. A user who hasn't
 signed in shows **Never**, and so does one who only logs in through a
 [trusted proxy](#a-trusted-reverse-proxy). **Manage** opens a user's page, **Remove** opens the page
-that removes them, and **Invite a user** adds a new one. Only an admin can open the pages.
+that removes them, and **Invite a user** adds a new one. Your own row has no **Remove**. Only an
+admin can open the pages.
 
 ### Inviting a user
 
@@ -415,7 +416,8 @@ each thing you can change:
 - **Recovery link**: **Make a recovery link** shows a link like the one `doozers admin login-link`
   makes. It signs in whoever opens it first, once, within 72 hours, and keeps every way the user can
   already sign in. A disabled user can't have one.
-- **Remove**: opens the [page that removes the user](#removing-a-user).
+- **Remove**: opens the [page that removes the user](#removing-a-user). Your own page doesn't have
+  it.
 
 A form that Doozers refuses, such as a username another user has, shows the page again with the
 reason and what you typed.
@@ -474,7 +476,8 @@ delete a removed agent's `memory.db` yourself if it has memories of the user.
 
 Doozers refuses to remove a user in two cases. The page says which one.
 
-- **It's you.** Ask another admin to remove your account.
+- **It's you.** Neither the list nor your page offers **Remove**, and Doozers refuses a request for
+  it. Ask another admin to remove your account.
 - **They are working right now.** A chat turn or one of their jobs is running, or messages of theirs
   are waiting. Have them stop the chat with `/stop`, or wait, then try again. Doozers doesn't stop
   it for you.

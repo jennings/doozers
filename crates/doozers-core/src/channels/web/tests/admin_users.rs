@@ -316,12 +316,17 @@ async fn the_list_shows_each_user_with_role_and_state_and_a_remove_link() {
         html.contains(r#"<span class="pill pill-warn">Disabled</span>"#),
         "{html}"
     );
-    for id in ["owner", "root", "mia"] {
+    for id in ["root", "mia"] {
         assert!(
             html.contains(&format!(r#"href="/admin/users/{id}/remove""#)),
             "{id}: {html}"
         );
     }
+    // Your own row has no Remove: the server refuses it.
+    assert!(
+        !html.contains(r#"href="/admin/users/owner/remove""#),
+        "{html}"
+    );
     // The sidebar's Admin group has the link, marked current.
     assert!(
         html.contains(r#"<a href="/admin/users" aria-current="page">Users</a>"#),
@@ -449,6 +454,20 @@ async fn removing_a_user_needs_the_csrf_token_then_forgets_them_and_says_so() {
 #[tokio::test]
 async fn an_admin_cant_remove_themselves() {
     let p = Pages::new().await;
+    // Their own page doesn't offer it and says why, as it does for disabling; another user's does.
+    let (_, html, _) = p.get("/admin/users/owner").await;
+    assert!(
+        html.contains("You can't remove yourself. Ask another admin."),
+        "{html}"
+    );
+    assert!(
+        !html.contains(r#"href="/admin/users/owner/remove""#),
+        "{html}"
+    );
+    let (_, html, _) = p.get("/admin/users/mia").await;
+    assert!(html.contains(r#"href="/admin/users/mia/remove""#), "{html}");
+    assert!(!html.contains("remove yourself"), "{html}");
+
     let (status, html, _) = p.get("/admin/users/owner/remove").await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("You can&#39;t remove yourself"), "{html}");
