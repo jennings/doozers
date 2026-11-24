@@ -624,4 +624,44 @@ mod tests {
             "failed (not retried until its binary changes or it's restarted); 2 restarts"
         );
     }
+
+    #[test]
+    fn only_an_unavailable_sandbox_is_marked_in_the_status_cards() {
+        use doozers_types::{NativeId, UserId};
+
+        use super::super::auth::Login;
+
+        let owner = WebUser {
+            user: UserId::new("owner").unwrap(),
+            role: Role::Admin,
+            sender: NativeId::new("owner").unwrap(),
+            csrf: "token".into(),
+            display_name: "Owner".into(),
+            login: Login::Test,
+        };
+        let page = |host: Option<pb::SandboxHost>| {
+            StatusPage::new(
+                Shell::new(&owner, Nav::Status),
+                &pb::StatusResponse {
+                    sandbox_host: host,
+                    ..pb::StatusResponse::default()
+                },
+            )
+            .render()
+            .unwrap()
+        };
+        let host = |available| pb::SandboxHost {
+            available,
+            description: "Landlock ABI 4 and seccomp filters".into(),
+            ..pb::SandboxHost::default()
+        };
+
+        // Like the version, an available sandbox's value is plain text: no link-colored style.
+        let html = page(Some(host(true)));
+        assert!(
+            html.contains("<span class=\"stat-value\">Landlock ABI 4 and seccomp filters</span>")
+        );
+        assert!(page(Some(host(false))).contains("<span class=\"stat-value warn\">unavailable:"));
+        assert!(page(None).contains("<span class=\"stat-value warn\">unknown</span>"));
+    }
 }

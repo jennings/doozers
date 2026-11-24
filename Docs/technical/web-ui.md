@@ -427,7 +427,9 @@ view, except the chat page's approvals. Inside a table, every action is a `butto
   shows below 760 px, and above that the summary is hidden and the content always shown
   (`::details-content`).
 - `.stats` holds `.stat` cards, each with a `.stat-label` (12 px, uppercase, faint) and a
-  `.stat-value` (22 px, display font). Below 760 px they become one card of label and value lines.
+  `.stat-value` (22 px, display font, text color). Add `.warn` to a value that needs attention. A
+  value that is only information has no color, since the link color means something to click. Below
+  760 px they become one card of label and value lines.
 - `.confirm`: a card with the warn border, at most 620 px wide. As a `<dialog>` it has the scrim
   backdrop, and it's hidden while closed, since `.card` sets `display`.
 - `.subtitle`: the quieter second half of a heading, such as "doozers-channel-irc, wasm" after a
