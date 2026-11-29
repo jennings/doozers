@@ -358,6 +358,15 @@ impl Harness {
         self.settle().await;
     }
 
+    /// Tells the scheduler the runtime jobs changed in the store and lets it apply that: read
+    /// them again, stop the tasks of edited, disabled, and deleted jobs, and let each new task
+    /// compute its first time. Until then a manual advance (which, unlike auto-advance, doesn't
+    /// wait for the store's blocking reads) could pass a time of the old schedule.
+    async fn jobs_changed(&self) {
+        self.changes.notify();
+        self.settle().await;
+    }
+
     fn reply_with(&self, reply: &'static str) {
         self.replies.replies.lock().unwrap().push_back(reply);
     }
@@ -874,10 +883,9 @@ async fn runtime_jobs_run_as_their_creator_and_one_shots_are_deleted() {
         )
         .await
         .unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
     h.store.job_delete(cancelled.id).await.unwrap();
-    h.changes.notify();
+    h.jobs_changed().await;
 
     let ran = h.ran().await;
     assert_eq!(ran.at, ts("2026-10-22T15:00:00Z"));
@@ -917,7 +925,7 @@ async fn job_in_conversation(h: &Harness, channel: &str, session: &str) {
         )
         .await
         .unwrap();
-    h.changes.notify();
+    h.jobs_changed().await;
 }
 
 fn other_key() -> SessionKey {
@@ -1135,14 +1143,12 @@ async fn cancelling_a_job_stops_its_run_waiting_for_the_dm() {
         )
         .await
         .unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
     let busy = h.sessions.hold(dm.id).await.unwrap();
     h.advance_to(ts("2026-10-22T15:01:00Z")).await;
     // Waiting behind the busy DM; cancelled meanwhile.
     h.store.job_delete(job.id).await.unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
     drop(busy);
     h.assert_nothing_ran().await;
     assert!(
@@ -1167,9 +1173,9 @@ async fn a_job_that_cancels_itself_still_delivers_and_appends_its_reply() {
         )
         .await
         .unwrap();
-    h.changes.notify();
     *h.replies.cancel_own.lock().unwrap() = Some(job.id);
     h.reply_with("It shipped.");
+    h.jobs_changed().await;
 
     h.ran().await;
     assert_eq!(h.delivered(1).await[0].markdown, "It shipped.");
@@ -1326,8 +1332,7 @@ async fn a_runtime_job_of_a_removed_agent_does_not_run() {
         )
         .await
         .unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
 
     // The agent goes while its job is waiting (the row is still there: the caller deletes it).
     h.registry
@@ -1367,7 +1372,7 @@ async fn a_disabled_runtime_job_waits_and_switching_it_on_makes_up_no_missed_tim
         )
         .await
         .unwrap();
-    h.changes.notify();
+    h.jobs_changed().await;
     // 15:00, 16:00, and 17:00 passed while it was off: none of them runs now.
     h.assert_nothing_ran().await;
     assert_eq!(h.ran().await.at, ts("2026-10-22T18:00:00Z"));
@@ -1388,8 +1393,7 @@ async fn an_edited_runtime_job_runs_on_its_new_schedule_and_a_disabled_one_stops
         )
         .await
         .unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
 
     // 07:00 PDT: moved to 07:30 with a new prompt.
     h.store
@@ -1399,7 +1403,7 @@ async fn an_edited_runtime_job_runs_on_its_new_schedule_and_a_disabled_one_stops
         )
         .await
         .unwrap();
-    h.changes.notify();
+    h.jobs_changed().await;
     let ran = h.ran().await;
     assert_eq!(ran.at, ts("2026-10-22T14:30:00Z"));
     assert!(ran.prompt.ends_with("Half past seven."));
@@ -1414,7 +1418,7 @@ async fn an_edited_runtime_job_runs_on_its_new_schedule_and_a_disabled_one_stops
         )
         .await
         .unwrap();
-    h.changes.notify();
+    h.jobs_changed().await;
     h.advance_to(ts("2026-10-23T15:00:00Z")).await;
     h.assert_nothing_ran().await;
     h.stop().await;
@@ -1470,8 +1474,7 @@ async fn a_user_is_busy_for_as_long_as_a_run_of_a_job_they_made_is() {
         )
         .await
         .unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
     assert!(!scheduler.user_busy(&owner()));
 
     // The isolated run's turn waits at the gate. The session manager knows nothing of it, so only
@@ -1508,8 +1511,7 @@ async fn a_job_whose_creator_is_no_longer_active_does_not_run() {
         )
         .await
         .unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
     // The creator is removed (or disabled) before the time comes.
     h.registry.users().set(Vec::new());
     h.advance_to(ts("2026-10-22T15:00:01Z")).await;
@@ -1540,8 +1542,7 @@ async fn the_jobs_of_a_disabled_creator_wait_and_resume_when_they_are_active_aga
         )
         .await
         .unwrap();
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
 
     // The creator is disabled: neither job runs at its time.
     let active = h.registry.users().get().users().to_vec();
@@ -1562,8 +1563,7 @@ async fn the_jobs_of_a_disabled_creator_wait_and_resume_when_they_are_active_aga
 
     // An unrelated change to the jobs, and to the users that leaves the creator disabled, start no
     // run either, and the job is still there.
-    h.changes.notify();
-    h.settle().await;
+    h.jobs_changed().await;
     h.registry.users().set(disabled_users);
     h.settle().await;
     h.assert_nothing_ran().await;
