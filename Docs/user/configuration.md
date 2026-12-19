@@ -61,6 +61,7 @@ Settings of the core itself. Optional.
 | `journal_mode`    | `"wal"`            | SQLite journal mode of `data/doozers.db`: `wal`, `delete`, `truncate`, `persist` |
 | `secret_key_file` | `"secret.key"`     | The key that unlocks the secrets Doozers stores, relative to the data root     |
 | `timezone`        | system             | Time zone of users who haven't set their own, for message times and job schedules |
+| `user_networks`   | `[]`               | Networks beyond public addresses that instances users create may reach |
 
 To reach Doozers from other machines, or from outside a container, set `http_listen` to
 `"0.0.0.0:8080"`. The web interface does not handle TLS, so read
@@ -132,6 +133,35 @@ setting.
 In a container, use the platform's secret files instead
 ([Running in a container](container.md#secrets)). No plugin may be granted the key file or a
 directory holding it in its [sandbox](#sandbox).
+
+#### `user_networks`
+
+Instances that users create can reach only public addresses, over HTTPS. Instances that admins
+create can reach any address, so an Ollama server or an MCP server on the same host or LAN works for
+them. The limit stops a user from making Doozers send requests to services on the Doozers host, on
+your LAN, or at your cloud provider's metadata address, and from reading the answers.
+
+Doozers refuses these addresses, for IPv4 and IPv6, including IPv6 forms that carry an IPv4 address:
+
+- loopback, such as `127.0.0.1` and `::1`
+- private, such as `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `fc00::/7`
+- link-local, such as `169.254.169.254`, which cloud providers use for instance metadata
+- unspecified, broadcast, multicast, and reserved
+
+To let user instances reach a network that is not public, list its range. This allows a toolset that
+runs in a sibling container:
+
+```toml
+[core]
+user_networks = ["10.20.0.0/16", "fd00:20::/32"]
+```
+
+**Every user can then reach every address in these ranges.** List the narrowest range that works. A
+range such as `169.254.0.0/16` would allow the metadata address.
+
+An instance that isn't allowed is refused when it's saved and fails to connect, with an error that
+names the address and `[core] user_networks`. Plain `http://` is refused whatever you list. User
+instances connect directly and ignore `HTTPS_PROXY` and the other proxy settings.
 
 ### `[owner]`
 

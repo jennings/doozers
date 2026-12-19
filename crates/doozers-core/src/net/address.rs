@@ -63,6 +63,7 @@ impl AddressKind {
             || a >= 240
             || (a == 198 && matches!(b, 18 | 19))
             || (a == 192 && b == 0 && c == 0)
+            || (a == 192 && b == 88 && c == 99)
         {
             Self::Reserved
         } else {
@@ -82,10 +83,16 @@ impl AddressKind {
             Self::Unspecified
         } else if addr.is_multicast() {
             Self::Multicast
-        } else if segments[..2] == [0x2001, 0x0db8]
+        } else if (segments[0] & 0xffc0) == 0xfec0 {
+            // Site-local, deprecated: used like a private network where it is used at all.
+            Self::Private
+        } else if (segments[0] & 0xe000) != 0x2000
+            || segments[..2] == [0x2001, 0x0db8]
             || segments[..2] == [0x2001, 0]
-            || segments[..3] == [0x64, 0xff9b, 1]
+            || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
         {
+            // Outside `2000::/3`, which holds every global unicast address assigned so far, or
+            // documentation, or Teredo, which carries an obfuscated IPv4 address.
             Self::Reserved
         } else {
             Self::Public
@@ -98,19 +105,31 @@ impl AddressKind {
     }
 }
 
+impl AddressKind {
+    /// What the kind is called in an error message: `loopback`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Loopback => "loopback",
+            Self::Private => "private",
+            Self::LinkLocal => "link-local",
+            Self::Unspecified => "unspecified",
+            Self::Broadcast => "broadcast",
+            Self::Multicast => "multicast",
+            Self::Reserved => "reserved",
+        }
+    }
+}
+
 impl fmt::Display for AddressKind {
-    /// What the kind is called in an error message: "a loopback address".
+    /// `a loopback address`, `an unspecified address`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Public => "a public address",
-            Self::Loopback => "a loopback address",
-            Self::Private => "a private address",
-            Self::LinkLocal => "a link-local address",
-            Self::Unspecified => "an unspecified address",
-            Self::Broadcast => "a broadcast address",
-            Self::Multicast => "a multicast address",
-            Self::Reserved => "a reserved address",
-        })
+        let article = if *self == Self::Unspecified {
+            "an"
+        } else {
+            "a"
+        };
+        write!(f, "{article} {} address", self.name())
     }
 }
 
@@ -170,6 +189,7 @@ mod tests {
             ("192.0.2.1", AddressKind::Reserved),
             ("198.18.0.1", AddressKind::Reserved),
             ("192.0.0.8", AddressKind::Reserved),
+            ("192.88.99.1", AddressKind::Reserved),
         ] {
             assert_eq!(kind(addr), expected, "{addr}");
         }
@@ -186,6 +206,12 @@ mod tests {
             ("::", AddressKind::Unspecified),
             ("ff02::1", AddressKind::Multicast),
             ("2001:db8::1", AddressKind::Reserved),
+            ("2001::1", AddressKind::Reserved),
+            ("3fff::1", AddressKind::Reserved),
+            ("fec0::1", AddressKind::Private),
+            ("100::1", AddressKind::Reserved),
+            ("64:ff9b:1::1", AddressKind::Reserved),
+            ("5f00::1", AddressKind::Reserved),
         ] {
             assert_eq!(kind(addr), expected, "{addr}");
         }
