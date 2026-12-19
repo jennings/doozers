@@ -104,8 +104,9 @@ table (`[core]`, instance tables and their `sandbox` tables, `agent.toml` and it
 recognizes exactly what the `Raw*` structs declare. No configuration struct uses
 `deny_unknown_fields`. A table serde skips as a whole is one entry (`[cores]` is `cores`, not
 `cores.x`). Hand-checked tables report theirs through `Ctx::unknown`: the keys of an `auth` table
-next to its method, and of an `oauth` table. An `auth` table with no `bearer` or `oauth` is still an
-error: it isn't an unknown key, and ignoring it would leave a remote without credentials.
+next to its method, and of an `oauth` or `basic` table. An `auth` table with no `bearer`, `oauth`,
+or (for a toolset) `basic` is still an error: it isn't an unknown key, and ignoring it would leave a
+remote without credentials.
 
 A misspelled key leaves its setting at the default. For a few settings the default is the less safe
 one: a misspelled `sandbox.network = false` leaves a channel's network open, and a misspelled `ask`
@@ -261,8 +262,8 @@ database. It reads `secrets.toml` for every validation and adds its own rules. A
 `[toolset.<name>]` table of `doozers.toml` uses is refused, and so is `new`, the address of the web
 form for a new toolset. A name only an [ignored table](#ignored-toolset-tables) has is free. A
 stored toolset is a remote server: a spec without `url` is refused as an `Invalid` at `url`, and an
-`auth.bearer` that isn't `{ secret = "<name>" }` at `auth.bearer`. Stdio toolsets of `doozers.toml`
-keep accepting every credential form in `env`.
+`auth.bearer` that isn't `{ secret = "<name>" }` at `auth.bearer` (likewise `auth.basic.password`).
+Stdio toolsets of `doozers.toml` keep accepting every credential form in `env`.
 
 ## Secrets
 
@@ -275,8 +276,8 @@ string. References are resolved in three places:
 
 - Anywhere in an instance's `config` table, including inside arrays. A one-key `secret`/`env` table
   there is always a reference, so components can't use that shape as data.
-- Credentials: `auth.bearer`, `auth.oauth.client_secret`, and the values of a stdio toolset's `env`.
-  These also accept a literal string.
+- Credentials: `auth.bearer`, `auth.basic.password`, `auth.oauth.client_secret`, and the values of a
+  stdio toolset's `env`. These also accept a literal string.
 
 `{ env = ... }` reads the process environment through `LoadOptions::env`; an unset variable or a
 non-UTF-8 value is an error. A missing secret names the secrets file, and says when it doesn't

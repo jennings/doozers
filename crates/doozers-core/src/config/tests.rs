@@ -1809,6 +1809,17 @@ fn auth_and_env_rules() {
             "unknown auth",
         ),
         (
+            &format!("{remote}\nauth = {{ basic = {{ username = \"u\", password = \"p\" }} }}"),
+            "channel.x.auth.basic",
+            "unknown auth",
+        ),
+        (
+            "[environment.far]\ncomponent = \"docker\"\naddress = \"http://127.0.0.1:9000\"\n\
+             auth = { basic = { username = \"u\", password = \"p\" } }",
+            "environment.far.auth.basic",
+            "unknown auth",
+        ),
+        (
             &format!("{remote}\nauth = {{ bearer = [] }}"),
             "channel.x.auth.bearer",
             "not array",

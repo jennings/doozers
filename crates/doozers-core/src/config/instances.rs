@@ -158,13 +158,20 @@ pub struct Remote {
     pub insecure: bool,
 }
 
-/// How the core authenticates to a remote component: `auth = { bearer = ... }` or
-/// `auth = { oauth = { ... } }`.
+/// How the core authenticates to a remote component: `auth = { bearer = ... }`,
+/// `auth = { basic = { ... } }` (remote toolsets only), or `auth = { oauth = { ... } }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Auth {
     /// A static bearer token.
     Bearer(Secret),
+    /// HTTP basic authentication; remote toolsets only.
+    Basic {
+        /// The user name, which can't contain `:`.
+        username: String,
+        /// The password.
+        password: Secret,
+    },
     /// OAuth 2.0 client credentials; remote channels and environments only.
     OAuth(Box<OAuthClientCredentials>),
     /// OAuth 2.1 authorization code sign-in, each user with their own account; remote toolsets
@@ -286,11 +293,11 @@ pub(crate) struct RawEnvironment {
 /// Nothing is checked yet beyond each value's type. [`validate_toolset`](super::validate_toolset)
 /// turns it into a [`ToolsetInstance`], resolving credentials.
 ///
-/// Credentials stay unresolved. `auth` is `{ bearer = <credential> }`, and the values of `env`
-/// are credentials; a credential is a plain string or a reference, `{ secret = "<name>" }` (from
-/// `secrets.toml`) or `{ env = "<VAR>" }`. `env` and `auth` are therefore raw values that
-/// validation checks by hand: serde's type errors quote the offending value. `Debug` leaves both
-/// out.
+/// Credentials stay unresolved. `auth` is `{ bearer = <credential> }` or
+/// `{ basic = { username, password = <credential> } }`, and the values of `env` are credentials;
+/// a credential is a plain string or a reference, `{ secret = "<name>" }` (from `secrets.toml`) or
+/// `{ env = "<VAR>" }`. `env` and `auth` are therefore raw values that validation checks by hand:
+/// serde's type errors quote the offending value. `Debug` leaves both out.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolsetSpec {
     /// `command`: the stdio server to run, an absolute path or a program name on `$PATH`.
@@ -305,7 +312,8 @@ pub struct ToolsetSpec {
     /// `url`: the address of a remote server, which makes the toolset remote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// `auth`: how to authenticate to a remote server, `{ bearer = <credential> }`.
+    /// `auth`: how to authenticate to a remote server, `{ bearer = <credential> }`,
+    /// `{ basic = { username, password = <credential> } }`, or `{ oauth = { ... } }`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<toml::Value>,
     /// `insecure`: allow plain `http` to a host other than loopback.
@@ -809,8 +817,9 @@ impl Ctx<'_> {
         Ok(command)
     }
 
-    /// A remote component's `address` or `url`, and `auth`. `toolset` says what `oauth` is:
-    /// client credentials (remote plugins) or each user's sign-in (remote toolsets).
+    /// A remote component's `address` or `url`, and `auth`. `toolset` says what the component is:
+    /// `oauth` is each user's sign-in for a remote toolset and client credentials for a remote
+    /// plugin, and only a remote toolset has `basic`.
     fn remote(
         &self,
         path: &KeyPath,
@@ -833,21 +842,28 @@ impl Ctx<'_> {
         })
     }
 
-    /// `auth = { bearer = <credential> }` or `auth = { oauth = { ... } }`: for a remote plugin
-    /// `{ token_url, client_id, client_secret = <credential>, scopes }` (client credentials), for
-    /// a remote toolset (`toolset`) `{ client_id, client_secret = <credential>, scopes }`,
-    /// all optional (each user's sign-in).
+    /// `auth = { bearer = <credential> }` or `auth = { oauth = { ... } }`, and for a remote
+    /// toolset (`toolset`) `auth = { basic = { username, password = <credential> } }`. The `oauth`
+    /// table is `{ token_url, client_id, client_secret = <credential>, scopes }` for a remote
+    /// plugin (client credentials), and `{ client_id, client_secret = <credential>, scopes }`, all
+    /// optional, for a remote toolset (each user's sign-in).
     ///
-    /// Exactly one of `bearer` and `oauth` must be there: without a method, ignoring the table
-    /// would silently leave the remote unauthenticated. Other keys are unknown and ignored.
+    /// Exactly one method must be there: without one, ignoring the table would silently leave the
+    /// remote unauthenticated. Other keys are unknown and ignored.
     fn auth(&self, path: &KeyPath, auth: &toml::Value, toolset: bool) -> Result<Auth, ConfigError> {
-        let shape = "must be { bearer = ... } or { oauth = { ... } }";
+        let shape = if toolset {
+            "must be { bearer = ... }, { basic = { ... } }, or { oauth = { ... } }"
+        } else {
+            "must be { bearer = ... } or { oauth = { ... } }"
+        };
         let table = auth
             .as_table()
             .ok_or_else(|| self.err(path.clone(), shape))?;
-        let mut methods = table
-            .iter()
-            .filter(|(key, _)| matches!(key.as_str(), "bearer" | "oauth"));
+        let mut methods = table.iter().filter(|(key, _)| match key.as_str() {
+            "bearer" | "oauth" => true,
+            "basic" => toolset,
+            _ => false,
+        });
         let (method, value) = match (methods.next(), methods.next()) {
             (Some(method), None) => method,
             (None, None) if table.len() == 1 => {
@@ -865,9 +881,42 @@ impl Ctx<'_> {
         let at = path.key(method);
         match method.as_str() {
             "bearer" => Ok(Auth::Bearer(self.resolver.value(self.file, &at, value)?)),
+            "basic" => self.basic(&at, value),
             _ if toolset => Ok(Auth::UserOAuth(Box::new(self.user_oauth(&at, value)?))),
             _ => Ok(Auth::OAuth(Box::new(self.oauth(&at, value)?))),
         }
+    }
+
+    /// A remote toolset's `basic = { username, password = <credential> }`. The user name can't
+    /// contain `:`, which ends it in the credentials HTTP sends.
+    fn basic(&self, path: &KeyPath, value: &toml::Value) -> Result<Auth, ConfigError> {
+        let table = value
+            .as_table()
+            .ok_or_else(|| self.err(path.clone(), "must be a table with username, password"))?;
+        self.unknown.borrow_mut().extend(
+            table
+                .keys()
+                .filter(|key| !matches!(key.as_str(), "username" | "password"))
+                .map(|key| path.key(key)),
+        );
+        let username = match table.get("username") {
+            Some(toml::Value::String(name)) if name.is_empty() => {
+                return Err(self.err(path.key("username"), "must not be empty"));
+            }
+            Some(toml::Value::String(name)) if name.contains(':') => {
+                return Err(self.err(path.key("username"), "must not contain `:`"));
+            }
+            Some(toml::Value::String(name)) => name.clone(),
+            Some(_) => return Err(self.err(path.key("username"), "must be a string")),
+            None => return Err(self.err(path.clone(), "missing field `username`")),
+        };
+        let password = table
+            .get("password")
+            .ok_or_else(|| self.err(path.clone(), "missing field `password`"))?;
+        let password = self
+            .resolver
+            .value(self.file, &path.key("password"), password)?;
+        Ok(Auth::Basic { username, password })
     }
 
     /// A remote toolset's `oauth = { client_id, client_secret, scopes }`, each optional.

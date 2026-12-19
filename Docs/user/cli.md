@@ -144,14 +144,22 @@ deadline = "2m"
 bearer = "<token>"
 ```
 
-| Key        | Default | Meaning                                                       |
-| ---------- | ------- | ------------------------------------------------------------- |
-| `url`      |         | The server's `https://` (or `http://`) URL                    |
-| `auth`     | none    | `{ bearer = "<token>" }`, or `{ oauth = { ... } }` below      |
-| `insecure` | `false` | Allow plain `http://` to a host other than this machine       |
-| `deadline` | `"5m"`  | How long one tool call may run                                |
-| `parallel` | `false` | The toolset's tools may run in parallel                       |
-| `skills`   | `[]`    | Absolute paths of skill directories the toolset offers        |
+| Key        | Default | Meaning                                                                         |
+| ---------- | ------- | ------------------------------------------------------------------------------- |
+| `url`      |         | The server's `https://` (or `http://`) URL                                      |
+| `auth`     | none    | `{ bearer = "<token>" }`, `{ basic = { ... } }`, or `{ oauth = { ... } }` below |
+| `insecure` | `false` | Allow plain `http://` to a host other than this machine                         |
+| `deadline` | `"5m"`  | How long one tool call may run                                                  |
+| `parallel` | `false` | The toolset's tools may run in parallel                                         |
+| `skills`   | `[]`    | Absolute paths of skill directories the toolset offers                          |
+
+For a server that uses HTTP basic authentication, set `auth.basic`. The user name can't contain `:`.
+
+```toml
+[auth.basic]
+username = "<user name>"
+password = "<password>"
+```
 
 For a server that each user signs in to, set `auth.oauth` to the keys of the
 [web form](web.md#adding-a-server-that-each-user-signs-in-to). Each one is optional.
@@ -163,11 +171,13 @@ client_secret = "<client secret>"
 scopes = ["repo"]
 ```
 
-Doozers moves a token or client secret into its encrypted secret store and keeps only a reference in
-the spec. `show` prints that reference, `{ secret = "toolsets/<name>/bearer-token" }`, never the
-token. Delete the spec file once `set` succeeds, or pipe the spec through standard input so the
-token never lands in a file. To keep the stored token when you change other keys, leave the
-reference as `show` printed it.
+Doozers moves a token, password, or client secret into its encrypted secret store and keeps only a
+reference in the spec. `show` prints that reference, such as
+`{ secret = "toolsets/<name>/bearer-token" }` or `{ secret = "toolsets/<name>/basic-password" }`,
+never the value. Delete the spec file once `set` succeeds, or pipe the spec through standard input
+so the secret never lands in a file. To keep the stored secret when you change other keys, leave the
+reference as `show` printed it. If you change `url` to another scheme, host, or port, give the
+secret again.
 
 A server that Doozers runs on this machine, a stdio server, is a
 [`[toolset.<name>]` table](configuration.md#toolsets) in `doozers.toml`. `set` refuses a spec

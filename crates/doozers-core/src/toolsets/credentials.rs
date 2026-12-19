@@ -19,6 +19,9 @@ use crate::secrets::{SecretError, SecretPath, SecretProvider};
 /// The leaf of a toolset's static bearer token.
 pub(crate) const BEARER_TOKEN: &str = "bearer-token";
 
+/// The leaf of a toolset's basic authentication password.
+pub(crate) const BASIC_PASSWORD: &str = "basic-password";
+
 /// The leaf of a toolset's OAuth client secret.
 pub(crate) const OAUTH_CLIENT_SECRET: &str = "oauth-client-secret";
 
@@ -28,6 +31,7 @@ pub(crate) const OAUTH_TOKEN: &str = "oauth-token";
 /// Where in `auth` a credential sits, and the leaf of the path it's stored at.
 const SLOTS: &[(&[&str], &str)] = &[
     (&["bearer"], BEARER_TOKEN),
+    (&["basic", "password"], BASIC_PASSWORD),
     (&["oauth", "client_secret"], OAUTH_CLIENT_SECRET),
 ];
 
@@ -303,6 +307,36 @@ mod tests {
             assert_eq!(err.key.to_string(), "auth.bearer", "{bad}");
         }
         assert!(take_literals("-x", &mut spec(r#"{ "bearer": "t" }"#)).is_err());
+    }
+
+    #[test]
+    fn a_basic_password_is_a_credential_too() {
+        let mut spec = spec(r#"{ "basic": { "username": "alice", "password": "pw-1" } }"#);
+        let taken = take_literals("Files", &mut spec).unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0.as_str(), "toolsets/files/basic-password");
+        assert_eq!(taken[0].1.expose(), "pw-1");
+        assert_eq!(references(&spec), ["toolsets/files/basic-password"]);
+        let keys = reference_keys(&spec);
+        assert_eq!(keys[0].0.to_string(), "auth.basic.password");
+        assert!(!signs_users_in(&spec));
+        assert!(!serde_json::to_string(&spec).unwrap().contains("pw-1"));
+        // The user name stays in the spec.
+        assert!(serde_json::to_string(&spec).unwrap().contains("alice"));
+
+        let mut own = spec.clone();
+        assert!(take_literals("files", &mut own).unwrap().is_empty());
+        let err = take_literals(
+            "files",
+            &mut self::spec(
+                r#"{ "basic": { "username": "a", "password": { "secret": "github" } } }"#,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(err.key.to_string(), "auth.basic.password");
+
+        let renamed = retarget(&spec, "files", "docs");
+        assert_eq!(references(&renamed), ["toolsets/docs/basic-password"]);
     }
 
     #[test]

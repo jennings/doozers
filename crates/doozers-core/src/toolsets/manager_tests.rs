@@ -585,6 +585,127 @@ async fn a_stored_credential_never_follows_the_toolset_to_another_server() {
 }
 
 #[tokio::test]
+async fn a_basic_password_is_the_toolsets_own_secret_and_never_follows_it_to_another_server() {
+    let f = Fixture::start("", &[], vec![("files", Script::new(&["read"]))]).await;
+    let basic = |url: &str, user: &str, password: &str| {
+        spec(&format!(
+            r#"{{ "url": "{url}",
+                 "auth": {{ "basic": {{ "username": "{user}", "password": {password} }} }} }}"#
+        ))
+    };
+    let password = || async {
+        let path = SecretPath::new("toolsets/files/basic-password").unwrap();
+        f.secrets
+            .get(&path)
+            .await
+            .unwrap()
+            .map(|secret| secret.expose().to_owned())
+    };
+    let own = r#"{ "secret": "toolsets/files/basic-password" }"#;
+    let key = KeyPath::root().key("auth").key("basic").key("password");
+    let url = "https://files.example.com/mcp";
+
+    // The password is stored as the toolset's own secret, and the row holds the reference.
+    f.manager
+        .add("files", &basic(url, "alice", r#""pw-1""#))
+        .await
+        .unwrap();
+    assert_eq!(password().await.as_deref(), Some("pw-1"));
+    let stored = f.stored_spec("files").await;
+    assert!(stored.contains("toolsets/files/basic-password"), "{stored}");
+    assert!(
+        stored.contains("alice") && !stored.contains("pw-1"),
+        "{stored}"
+    );
+
+    // The reference keeps the password, on the same server and for another user name; a new value
+    // replaces it.
+    f.manager
+        .update("files", &basic(url, "bob", own), None)
+        .await
+        .unwrap();
+    f.manager
+        .update(
+            "files",
+            &basic("https://files.example.com/v2/mcp", "bob", own),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(password().await.as_deref(), Some("pw-1"));
+    f.manager
+        .update("files", &basic(url, "bob", r#""pw-2""#), None)
+        .await
+        .unwrap();
+    assert_eq!(password().await.as_deref(), Some("pw-2"));
+
+    // Another scheme, host, or port takes the password typed again; nothing changes until then.
+    for other in [
+        "https://evil.example/mcp",
+        "http://files.example.com/mcp",
+        "https://files.example.com:8443/mcp",
+    ] {
+        let (at, reason) = invalid(
+            f.manager
+                .update("files", &basic(other, "bob", own), None)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(at, key, "{other}");
+        assert!(reason.contains("another server"), "{reason}");
+    }
+    assert!(
+        f.stored_spec("files")
+            .await
+            .contains("files.example.com/mcp")
+    );
+    assert_eq!(password().await.as_deref(), Some("pw-2"));
+    f.manager
+        .update(
+            "files",
+            &basic("https://other.example/mcp", "bob", r#""pw-3""#),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(password().await.as_deref(), Some("pw-3"));
+
+    // Another toolset's password can't be named, and a user name can't hold a `:`.
+    let theirs = r#"{ "secret": "toolsets/other/basic-password" }"#;
+    let (at, _) = invalid(
+        f.manager
+            .update("files", &basic(url, "bob", theirs), None)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(at, key);
+    let (at, reason) = invalid(
+        f.manager
+            .update("files", &basic(url, "a:b", r#""pw-4""#), None)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(at, KeyPath::root().key("auth").key("basic").key("username"));
+    assert!(reason.contains(':'), "{reason}");
+    assert_eq!(password().await.as_deref(), Some("pw-3"));
+
+    // Renaming moves the password, and dropping the auth deletes it.
+    f.manager.rename("files", "notes").await.unwrap();
+    assert_eq!(password().await, None);
+    let moved = SecretPath::new("toolsets/notes/basic-password").unwrap();
+    assert!(f.secrets.get(&moved).await.unwrap().is_some());
+    f.manager
+        .update(
+            "notes",
+            &spec(r#"{ "url": "https://other.example/mcp" }"#),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(f.secrets.list(None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_oauth_client_secret_and_the_users_tokens_live_and_die_with_the_toolset() {
     let f = Fixture::start(
         "",

@@ -298,6 +298,10 @@ async fn connect_remote(
     server.auth = match &remote.auth {
         None => None,
         Some(Auth::Bearer(token)) => Some(HttpAuth::Bearer(token.clone())),
+        Some(Auth::Basic { username, password }) => Some(HttpAuth::Basic {
+            username: username.clone(),
+            password: password.clone(),
+        }),
         // A toolset that signs users in is connected by `connect_oauth`, and config loading
         // refuses client credentials for toolsets.
         Some(_) => {

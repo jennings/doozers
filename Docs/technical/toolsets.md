@@ -20,9 +20,12 @@ for `PATH` lookups (tests).
 - **Stdio** (`command`): `resolve` finds the program, then `launch` starts it in its sandbox (below)
   and hands the command to `McpToolset::connect_stdio` with the `env` values as the secrets to
   scrub.
-- **Remote** (`url`): `McpToolset::connect_http` with the bearer token from `auth`, if any. A remote
-  toolset with `auth.oauth` signs each user in instead ([Each user's sign-in](#each-users-sign-in)):
-  `connect_oauth` returns a `UserOAuthToolset`. OAuth client credentials are for remote channels.
+- **Remote** (`url`): `McpToolset::connect_http` with the bearer token or the basic user name and
+  password from `auth`, if any (`HttpAuth::Bearer` or `HttpAuth::Basic`). A remote toolset with
+  `auth.oauth` signs each user in instead ([Each user's sign-in](#each-users-sign-in)):
+  `connect_oauth` returns a `UserOAuthToolset`. OAuth client credentials are for remote channels,
+  and basic authentication is for remote toolsets only: config loading refuses `auth.basic` for a
+  channel, an environment, or a plugin.
 
 Errors are `doozers_types::Error`, prefixed `toolset <instance>:`. `InvalidRequest` means retrying
 won't help (the host can't sandbox, an invalid spec, the sandbox trampoline failing at launch with
@@ -278,20 +281,22 @@ is in the toolset rows.
 
 `toolsets::credentials` owns the rule. A stored toolset `<name>` owns the secrets at
 `toolsets/<name>/...`, with `<name>` in lower case (names are unique ignoring case):
-`toolsets/<name>/bearer-token` and `toolsets/<name>/oauth-client-secret`. It also owns each user's
-tokens, `users/<user>/toolsets/<name>/oauth-token`, which no spec refers to.
+`toolsets/<name>/bearer-token`, `toolsets/<name>/basic-password`, and
+`toolsets/<name>/oauth-client-secret`. It also owns each user's tokens,
+`users/<user>/toolsets/<name>/oauth-token`, which no spec refers to.
 
-- **In.** A spec given to `add` or `update` may hold `auth.bearer` or `auth.oauth.client_secret` as
-  the value itself. `take_literals` moves it out, to be stored at the toolset's path, and leaves
-  `{ secret = "toolsets/<name>/bearer-token" }` in its place. A reference must name the toolset's
-  own path. A reference to `secrets.toml`, to another toolset's secret, to a user's secret, or to
-  the environment is an `Invalid` at `auth.bearer`. A web login therefore can't bind a secret it
-  didn't set.
+- **In.** A spec given to `add` or `update` may hold `auth.bearer`, `auth.basic.password`, or
+  `auth.oauth.client_secret` as the value itself. `take_literals` moves each one out, to be stored
+  at the toolset's path, and leaves `{ secret = "toolsets/<name>/bearer-token" }` (or the leaf of
+  its own secret) in its place. The user name, `auth.basic.username`, isn't a secret and stays in
+  the spec. A reference must name the toolset's own path. A reference to `secrets.toml`, to another
+  toolset's secret, to a user's secret, or to the environment is an `Invalid` at the credential's
+  key, such as `auth.bearer`. A web login therefore can't bind a secret it didn't set.
 - **Another server.** An `update` whose URL has another scheme, host, or port than the stored one
-  refuses a credential given as a reference (an `Invalid` at its key): it must be given as the value
-  again. A stolen web session therefore can't point a toolset at its own server and collect the
-  stored token. The users' OAuth tokens are deleted on such a change, since they were issued for the
-  old server.
+  refuses a credential given as a reference (an `Invalid` at its key, `auth.basic.password` for a
+  basic password): it must be given as the value again. A stolen web session therefore can't point a
+  toolset at its own server and collect the stored token or password. The users' OAuth tokens are
+  deleted on such a change, since they were issued for the old server.
 - **Validation.** `credential_values` reads the referenced secrets from the store, with the literals
   about to be stored on top, and hands them to `validate_toolset` as `Secrets::from_store`. A
   reference to a secret that isn't stored fails as `no secret "<path>" in the secret store`.
@@ -548,27 +553,29 @@ failed write is logged.
   registry, and the host (an edit restarts the toolset and drops the old connection; a stale update
   and an invalid one change nothing); an invalid spec is refused with its key and nothing is stored;
   a spec without `url`, with a key of a stdio server, or with a bearer token that is neither the
-  token nor a reference to the toolset's own secret is refused at that key; a token is stored in the
-  secret store with only the reference in the row, kept by an edit that references it, replaced by
-  one that gives a new value, moved by a rename, and deleted with the auth or the toolset; startup
-  moves a token out of `secrets.toml`; startup adds the valid stored toolset beside a `doozers.toml`
-  toolset and reports each failure (missing secret, a name taken by a toolset of `doozers.toml` with
-  the exact reason, a stdio spec, a damaged spec) as failed, and saving or removing a failed toolset
-  works and leaves the toolset that kept the name running; toolsets of `doozers.toml` can't be
-  changed, and a stored name is unique ignoring case, though a provider or a channel may share it.
-  The admin tests cover a `Failed` runtime that the configuration doesn't have in `ListPlugins` and
-  `Status` (also when a `doozers.toml` toolset has the name, which keeps the host's report), and
-  restarting it. Renaming: a running toolset offers its tools under the new prefix, and the agents'
-  files and the live configuration say the new name (and the preview lists the same globs and
-  changes nothing); a name that is taken (by a stored toolset or by a toolset of `doozers.toml`),
-  reserved, invalid, or the same is refused, and so are globs that match by the old name and an
-  agent file that can't be edited, with the globs listed and nothing changed, while data left under
-  the new name is not; a failed agent write is undone (the agents, the row, and the running toolset
-  are as before); a failed toolset is renamed and started once it validates, and one that lost its
-  name to `doozers.toml` leaves that toolset's globs alone; the case of a name changes. The rename
-  tests (`rename/tests.rs`) cover the offline rename of a stored toolset: the row and the agents'
-  globs; the refusals; the case of a name; a failure undone with the row put back exactly; and a run
-  that stopped after the row finished by running it again.
+  token nor a reference to the toolset's own secret is refused at that key (so is a basic user name
+  with a `:`, an empty one, or a missing password); a token is stored in the secret store with only
+  the reference in the row, kept by an edit that references it, replaced by one that gives a new
+  value, moved by a rename, and deleted with the auth or the toolset, and a basic password follows
+  the same rules, and an update to another scheme, host, or port refuses the stored password until
+  it is typed again; startup moves a token out of `secrets.toml`; startup adds the valid stored
+  toolset beside a `doozers.toml` toolset and reports each failure (missing secret, a name taken by
+  a toolset of `doozers.toml` with the exact reason, a stdio spec, a damaged spec) as failed, and
+  saving or removing a failed toolset works and leaves the toolset that kept the name running;
+  toolsets of `doozers.toml` can't be changed, and a stored name is unique ignoring case, though a
+  provider or a channel may share it. The admin tests cover a `Failed` runtime that the
+  configuration doesn't have in `ListPlugins` and `Status` (also when a `doozers.toml` toolset has
+  the name, which keeps the host's report), and restarting it. Renaming: a running toolset offers
+  its tools under the new prefix, and the agents' files and the live configuration say the new name
+  (and the preview lists the same globs and changes nothing); a name that is taken (by a stored
+  toolset or by a toolset of `doozers.toml`), reserved, invalid, or the same is refused, and so are
+  globs that match by the old name and an agent file that can't be edited, with the globs listed and
+  nothing changed, while data left under the new name is not; a failed agent write is undone (the
+  agents, the row, and the running toolset are as before); a failed toolset is renamed and started
+  once it validates, and one that lost its name to `doozers.toml` leaves that toolset's globs alone;
+  the case of a name changes. The rename tests (`rename/tests.rs`) cover the offline rename of a
+  stored toolset: the row and the agents' globs; the refusals; the case of a name; a failure undone
+  with the row put back exactly; and a run that stopped after the row finished by running it again.
 - `crates/doozers-core/tests/toolset_oauth.rs`, against a fake authorization server and an MCP
   server whose tools depend on the account: a user signs in, and their tokens are stored, used,
   refreshed, and deleted. With two users signed in, each is offered only the tools their own account

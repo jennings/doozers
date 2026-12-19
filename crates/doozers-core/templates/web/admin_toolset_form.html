@@ -50,6 +50,7 @@
 <select id="auth" name="auth">
 <option value="none"{% if form.auth == "none" %} selected{% endif %}>No authentication</option>
 <option value="token"{% if form.auth == "token" %} selected{% endif %}>Bearer token</option>
+<option value="basic"{% if form.auth == "basic" %} selected{% endif %}>Basic: user name and password</option>
 <option value="oauth"{% if form.auth == "oauth" %} selected{% endif %}>OAuth: each user signs in</option>
 </select>
 </div>
@@ -60,6 +61,21 @@
 <input type="hidden" name="bearer_stored" value="1">
 {%- endif %}
 <p class="help">Only when Authentication is Bearer token. Doozers keeps the token encrypted and never shows it again. To change it, type the new one.</p>
+</div>
+<div class="field-row" data-show-when="auth=basic">
+<div class="field">
+<label for="basic_username">User name</label>
+<input id="basic_username" name="basic_username" value="{{ form.basic_username }}" autocomplete="off" class="mono">
+<p class="help">Only when Authentication is Basic. It can't contain <code>:</code>.</p>
+</div>
+<div class="field">
+<label for="basic_password">Password</label>
+<input type="password" id="basic_password" name="basic_password" autocomplete="off" {% if form.basic_stored %}placeholder="stored; leave blank to keep it"{% endif %}>
+{%- if form.basic_stored %}
+<input type="hidden" name="basic_stored" value="1">
+{%- endif %}
+<p class="help">Doozers keeps the password encrypted and never shows it again. To change it, type the new one.</p>
+</div>
 </div>
 <div class="field-row" data-show-when="auth=oauth">
 <div class="field">

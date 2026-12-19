@@ -93,11 +93,12 @@ manager is part of the `MergedControl` that handles it.
 
 A `Toolset` message has the name as it was written, the `source` (`STORED` or `DOOZERS_TOML`), the
 spec as TOML text, `updated_at`, and `failure`. The spec is `ToolsetSpec::to_toml`: the keys of a
-`[toolset.<name>]` table at the top level, with the bearer token as the reference it was stored as
-(`{ secret = "name" }`), so no call ever resolves a secret or shows its value. Durations are whole
-milliseconds (`"300000ms"`), as in the stored JSON. A toolset of `doozers.toml` has no `spec_toml`
-and no `updated_at`. A stored toolset whose JSON can't be read has no `spec_toml` either, and
-`failure` says why. `updated_at` is the stale-update token: the stored time, to the millisecond.
+`[toolset.<name>]` table at the top level, with each credential (the bearer token or basic password)
+as the reference it was stored as (`{ secret = "name" }`), so no call ever resolves a secret or
+shows its value. Durations are whole milliseconds (`"300000ms"`), as in the stored JSON. A toolset
+of `doozers.toml` has no `spec_toml` and no `updated_at`. A stored toolset whose JSON can't be read
+has no `spec_toml` either, and `failure` says why. `updated_at` is the stale-update token: the
+stored time, to the millisecond.
 
 `SetToolset` reads `spec_toml` with `ToolsetSpec::from_toml`, which refuses a key the spec doesn't
 have (`doozers.toml` only warns about one), so a typo isn't dropped silently. It then calls
@@ -109,7 +110,7 @@ the toolset as stored.
 
 The manager stores only remote servers. A spec without `url` (a stdio server, which belongs in
 `doozers.toml`) is `Invalid` at `url`, and a bearer token that isn't `{ secret = "name" }` is
-`Invalid` at `auth.bearer`.
+`Invalid` at `auth.bearer` (a basic password, at `auth.basic.password`).
 
 | What happened                                              | Status                                                                 |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------- |

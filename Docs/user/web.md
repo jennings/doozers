@@ -703,16 +703,18 @@ A remote server is one you reach over the network. Doozers doesn't run or sandbo
    `github__<tool>`.
 2. Enter the **URL**, such as `https://api.githubcopilot.com/mcp/`.
 3. For **Authentication**, choose **Bearer token**, then paste the token. The token field shows once
-   you choose it.
+   you choose it. If the server uses HTTP basic authentication instead, choose
+   **Basic: user name and password**, then enter the **User name** and the **Password**. The user
+   name can't contain `:`.
 4. Select **Add**.
 
 The server's page opens and shows its state and its tools. If Doozers can't connect, the page shows
 why.
 
-Doozers keeps the token encrypted and never shows it again. When you edit the server, leave the
-token field blank to keep the stored token, or type a new one to replace it. If you change the URL
-to another server, type the token again. Doozers never sends a stored token to a server it wasn't
-given for.
+Doozers keeps the token or password encrypted and never shows it again. When you edit the server,
+leave the token or password field blank to keep the stored one, or type a new one to replace it. If
+you change the URL to another server, type the token or password again. Doozers never sends a stored
+credential to a server it wasn't given for.
 
 ### Adding a server that each user signs in to
 

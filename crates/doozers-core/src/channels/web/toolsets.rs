@@ -12,11 +12,11 @@
 //! The form adds and edits remote MCP servers only, as the manager stores nothing else: a server
 //! Doozers runs on the host is configured in `doozers.toml`, and the pages list it read-only.
 //!
-//! No page shows a secret value. A bearer token or an OAuth client secret is typed into a
-//! write-only field, which the manager stores in the secret store; the pages only say whether one
-//! is stored, and an edit that leaves the field blank keeps it. A server with OAuth signs each user
-//! in on the Connections page (`connections.rs`); its page shows the callback URL to register with
-//! the server.
+//! No page shows a secret value. A bearer token, a basic authentication password, or an OAuth
+//! client secret is typed into a write-only field, which the manager stores in the secret store;
+//! the pages only say whether one is stored, and an edit that leaves the field blank keeps it. A
+//! server with OAuth signs each user in on the Connections page (`connections.rs`); its page shows
+//! the callback URL to register with the server.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -381,12 +381,18 @@ struct ToolsetForm {
     name: String,
     url: String,
     insecure: bool,
-    /// `none`, `token`, or `oauth`.
+    /// `none`, `token`, `basic`, or `oauth`.
     auth: String,
     /// The token as typed. Never filled in from a stored toolset, and never shown again.
     bearer_token: String,
     /// Whether the toolset has a token stored, which a blank `bearer_token` keeps.
     bearer_stored: bool,
+    /// The user name for basic authentication.
+    basic_username: String,
+    /// The password as typed, like `bearer_token`.
+    basic_password: String,
+    /// Whether the toolset has a password stored, which a blank `basic_password` keeps.
+    basic_stored: bool,
     /// The OAuth client id; blank to register a client dynamically.
     oauth_client_id: String,
     /// The OAuth client secret as typed, like `bearer_token`.
@@ -426,11 +432,12 @@ fn humanize(duration: Duration) -> String {
     format!("{millis}ms")
 }
 
-/// A stored `auth`'s method: `token`, `oauth`, or `none`. A stored toolset's credentials are
-/// always references to its own secrets.
+/// A stored `auth`'s method: `token`, `basic`, `oauth`, or `none`. A stored toolset's credentials
+/// are always references to its own secrets.
 fn auth_method(auth: Option<&toml::Value>) -> &'static str {
     match auth.and_then(toml::Value::as_table) {
         Some(table) if table.contains_key("bearer") => "token",
+        Some(table) if table.contains_key("basic") => "basic",
         Some(table) if table.contains_key("oauth") => "oauth",
         _ => "none",
     }
@@ -456,6 +463,9 @@ impl ToolsetForm {
             auth: "none".to_owned(),
             bearer_token: String::new(),
             bearer_stored: false,
+            basic_username: String::new(),
+            basic_password: String::new(),
+            basic_stored: false,
             oauth_client_id: String::new(),
             oauth_client_secret: String::new(),
             oauth_secret_stored: false,
@@ -481,6 +491,11 @@ impl ToolsetForm {
                 .unwrap_or_default()
                 .to_owned()
         };
+        let basic = spec
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.get("basic"))
+            .and_then(toml::Value::as_table);
         Self {
             updated_at: updated_at.map(|at| at.to_string()).unwrap_or_default(),
             name: name.to_owned(),
@@ -489,6 +504,13 @@ impl ToolsetForm {
             auth: auth.to_owned(),
             bearer_token: String::new(),
             bearer_stored: auth == "token",
+            basic_username: basic
+                .and_then(|basic| basic.get("username"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            basic_password: String::new(),
+            basic_stored: basic.is_some_and(|basic| basic.contains_key("password")),
             oauth_client_id: oauth_text("client_id"),
             oauth_client_secret: String::new(),
             oauth_secret_stored: oauth.is_some_and(|oauth| oauth.contains_key("client_secret")),
@@ -529,6 +551,7 @@ impl ToolsetForm {
         let flag = |key: &str| fields.contains_key(key);
         let auth = match text("auth").as_str() {
             "token" => "token",
+            "basic" => "basic",
             "oauth" => "oauth",
             _ => "none",
         };
@@ -540,6 +563,9 @@ impl ToolsetForm {
             auth: auth.to_owned(),
             bearer_token: text("bearer_token").trim().to_owned(),
             bearer_stored: flag("bearer_stored"),
+            basic_username: text("basic_username").trim().to_owned(),
+            basic_password: text("basic_password"),
+            basic_stored: flag("basic_stored"),
             oauth_client_id: text("oauth_client_id").trim().to_owned(),
             oauth_client_secret: text("oauth_client_secret").trim().to_owned(),
             oauth_secret_stored: flag("oauth_secret_stored"),
@@ -587,6 +613,25 @@ impl ToolsetForm {
             auth.insert("bearer".to_owned(), bearer);
             map.insert("auth".to_owned(), Value::Object(auth));
         }
+        if self.auth == "basic" {
+            let key = KeyPath::root().key("auth").key("basic").key("password");
+            let password = if !self.basic_password.is_empty() {
+                text(&self.basic_password)
+            } else if self.basic_stored {
+                own_reference(&self.name, credentials::BASIC_PASSWORD, key)?
+            } else {
+                return Err(ToolsetError {
+                    key,
+                    reason: "enter the password".to_owned(),
+                });
+            };
+            let mut basic = Map::new();
+            basic.insert("username".to_owned(), text(&self.basic_username));
+            basic.insert("password".to_owned(), password);
+            let mut auth = Map::new();
+            auth.insert("basic".to_owned(), Value::Object(basic));
+            map.insert("auth".to_owned(), Value::Object(auth));
+        }
         if self.auth == "oauth" {
             let mut oauth = Map::new();
             if !self.oauth_client_id.is_empty() {
@@ -632,8 +677,8 @@ impl ToolsetForm {
     }
 }
 
-/// The settings of the toolset the form describes, for its page: the ones the owner set. A token
-/// or client secret is never shown, only that there is one.
+/// The settings of the toolset the form describes, for its page: the ones the owner set. A token,
+/// password, or client secret is never shown, only that there is one.
 fn settings(form: &ToolsetForm) -> Vec<Setting> {
     fn add(out: &mut Vec<Setting>, label: &'static str, values: Vec<String>) {
         if !values.is_empty() {
@@ -654,6 +699,16 @@ fn settings(form: &ToolsetForm) -> Vec<Setting> {
             &mut out,
             "Authentication",
             vec!["bearer token (stored)".to_owned()],
+        );
+    }
+    if form.auth == "basic" {
+        add(
+            &mut out,
+            "Authentication",
+            vec![format!(
+                "basic, user name {} (password stored)",
+                form.basic_username
+            )],
         );
     }
     if form.auth == "oauth" {
