@@ -29,6 +29,7 @@ mod messages;
 mod migrate;
 mod oidc;
 mod outbox;
+mod plugins;
 mod routes;
 mod search;
 mod secrets;
@@ -74,6 +75,7 @@ pub use oidc::{
     is_provider_id,
 };
 pub use outbox::{NewOutbox, OutboxEntry, OutboxId, OutboxTarget};
+pub use plugins::{NewPlugin, StoredPlugin};
 pub use routes::{NewRoute, RouteId, StoredRoute};
 pub use search::{SNIPPET_ELLIPSIS, SNIPPET_END, SNIPPET_START, SearchHit, SearchScope};
 pub use secrets::{SealedValue, SecretRecord, WrappedKey};

@@ -145,24 +145,25 @@ against the instances as they are then.
 - Agent, user, and conversation ids are stored as their string forms. A plugin instance is stored as
   the id of its row in `instances`, a foreign key in a column named `..._instance_id`.
 
-## Schema (version 29)
+## Schema (version 30)
 
 The files in `crates/doozers-store/src/migrations/` are the authority. `0001_initial.sql` has every
 table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 `archived_conversations`, `ssh_keys`, `ssh_known_hosts`, `users`, `user_identities`,
 `users_imported`, `user_invites`, `user_passwords`, `user_passkeys`, `passkey_fake_key`,
-`oidc_providers`, `user_oidc_connections`, `user_link_codes`, and `conversation_titles`, which
-`0002_blobs.sql`, `0003_routes.sql`, `0004_toolsets.sql`, `0005_workspaces.sql`, `0007_secrets.sql`,
-`0009_archived_conversations.sql`, `0012_ssh_keys.sql`, `0014_ssh_known_hosts.sql`,
-`0015_users.sql`, `0018_user_invites.sql`, `0019_user_passwords.sql`, `0020_user_passkeys.sql`,
-`0021_oidc.sql`, `0022_user_link_codes.sql`, and `0026_conversation_titles.sql` add
-(`0013_workspace_key_user.sql` adds `workspaces.key_user`, `0016_workspace_user.sql` adds
-`workspaces.user_id`, `0018_user_invites.sql` adds `web_sessions.method`,
-`0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`, and `reverified_at`,
-`0024_user_last_sign_in.sql` adds `users.last_sign_in_at`, `0025_user_date_time_formats.sql` adds
-`users.date_format` and `users.time_format`, `0027_user_language_locale.sql` adds `users.language`
-and `users.locale`, `0028_instances.sql` adds `instances`, and `0029_instance_ids.sql` replaces
-every instance name with a reference to it). This is their outline.
+`oidc_providers`, `user_oidc_connections`, `user_link_codes`, `conversation_titles`, `plugins`, and
+`plugins_imported`, which `0002_blobs.sql`, `0003_routes.sql`, `0004_toolsets.sql`,
+`0005_workspaces.sql`, `0007_secrets.sql`, `0009_archived_conversations.sql`, `0012_ssh_keys.sql`,
+`0014_ssh_known_hosts.sql`, `0015_users.sql`, `0018_user_invites.sql`, `0019_user_passwords.sql`,
+`0020_user_passkeys.sql`, `0021_oidc.sql`, `0022_user_link_codes.sql`,
+`0026_conversation_titles.sql`, and `0030_plugins.sql` add (`0013_workspace_key_user.sql` adds
+`workspaces.key_user`, `0016_workspace_user.sql` adds `workspaces.user_id`, `0018_user_invites.sql`
+adds `web_sessions.method`, `0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`,
+and `reverified_at`, `0024_user_last_sign_in.sql` adds `users.last_sign_in_at`,
+`0025_user_date_time_formats.sql` adds `users.date_format` and `users.time_format`,
+`0027_user_language_locale.sql` adds `users.language` and `users.locale`, `0028_instances.sql` adds
+`instances`, and `0029_instance_ids.sql` replaces every instance name with a reference to it). This
+is their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
@@ -180,6 +181,8 @@ every instance name with a reference to it). This is their outline.
 | `routes`       | The ordered routing rules: `position` (dense, 0 first), `channel_instance_id`, `kind` (`direct`, `group`), `conversation` (each null for any), `agent`. Ids are `AUTOINCREMENT`, never reused. |
 | `routes_imported` | One row, once the `[[routes]]` of `doozers.toml` were imported: `at`.                |
 | `toolsets`     | The MCP toolsets the web UI manages: `name` (primary key, `NOCASE`), `spec` (JSON text), `created_at`, `updated_at`. |
+| `plugins`      | How the core connects to a remote plugin: `kind` (`channel`, `environment`) and `name` (together the primary key, `name` is `NOCASE`), `connection` (JSON text), `created_at`, `updated_at`. See [Plugin connections](#plugin-connections). |
+| `plugins_imported` | One row, once the `auth` of the `doozers.toml` tables was imported: `at`.         |
 | `workspaces`   | The environment workspaces: `id` (core-assigned, primary key), `environment_instance_id`, the owner (`agent`, `channel_instance_id`, `conversation`, or `job_session`; exactly one form), `options` (JSON), the plugin's `description`, `working_directory`, `persistence`, `state` (`creating`, `active`, `deleting`, `deleted`), `created_at`, `last_used_at`, `deleted_at`, `delete_reason`, `user_id` (the user of a direct conversation's owner, or null), `key_user` (the user whose SSH keys it gets, or null). Partial unique indexes allow one `creating` or `active` row per owner. See [Workspaces](#workspaces). |
 | `secrets`      | The local secret store: `path` (primary key), `description`, `algorithm`, `nonce`, `ciphertext` (the sealed value), `created_at`, `created_by`, `updated_at`, `updated_by` (user ids, null when no user did it). See [Secrets](#secrets). |
 | `secret_key`   | One row, once the secret store has a data key: `source` (the key source that wrapped it), `algorithm`, `nonce`, `wrapped`, `created_at`. |
@@ -927,6 +930,29 @@ write are one transaction. `None` skips the check, for a caller that means to ov
 also moves `updated_at`, so a form loaded before a rename is stale too (and its name no longer finds
 the row). The absence check comes first: a missing toolset is `NoSuchToolset` whatever else is
 wrong.
+
+## Plugin connections
+
+`plugins` holds how the core connects to each remote plugin: one row per plugin that has had its
+credentials set, `connection` being the JSON of the settings the core owns (the auth method, and for
+OAuth the token URL, client id, and scopes). The credentials are secrets, in the secret store, so
+the table holds none. The store keeps `connection` as the text it was given and checks nothing about
+it; the core parses and validates it before it writes. A plugin with no row has no credentials yet.
+Only channels and environments have rows (`Error::InvalidRequest` for another kind), and `name` is
+`COLLATE NOCASE`, as it is for toolsets.
+
+| Method                                    | Contract                                                         |
+| ----------------------------------------- | ---------------------------------------------------------------- |
+| `plugins`                                 | Every row, ordered by kind, then lower-cased name.               |
+| `plugin(kind, name)`                      | The row, if the plugin has one.                                  |
+| `plugin_set(kind, name, connection, now)` | Adds the row, or replaces `connection` and `updated_at` and keeps the name and `created_at`. |
+| `plugins_imported`                        | Whether the import below has run.                                |
+| `plugins_import(plugins, now)`            | Runs the import once.                                            |
+
+`plugins_import` is the one-time import of the `auth` of the `doozers.toml` tables, with the same
+shape as the [routes](#routes) import. If `plugins_imported` has no row it inserts one, and stores
+each plugin that has no row yet. The marker and the rows are one transaction. It returns how many
+rows it stored, or `None` when the import had run before, whatever it was given.
 
 ## Secrets
 
