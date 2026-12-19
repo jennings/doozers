@@ -15,6 +15,7 @@ use crate::links::Links;
 use crate::memory_dbs::MemoryDbs;
 use crate::outbox::Outbox;
 use crate::paths::DataRoot;
+use crate::plugins::{Plugins, PluginsError};
 use crate::registry::{Registry, RegistryError};
 use crate::router::Router;
 use crate::routes::{Routes, RoutesError};
@@ -71,6 +72,9 @@ pub enum StartError {
     /// The owner couldn't be imported from `doozers.toml` or the users couldn't be loaded.
     #[error(transparent)]
     Users(#[from] UsersError),
+    /// The remote plugins' credentials couldn't be imported from `doozers.toml` or loaded.
+    #[error(transparent)]
+    Plugins(#[from] PluginsError),
     /// Startup recovery of the sessions failed (PLAN section 6.3).
     #[error("cannot recover the sessions: {0}")]
     Sessions(#[source] doozers_store::Error),
@@ -133,12 +137,16 @@ pub struct Runtime {
     pub workspaces: Workspaces,
     /// The SSH keys users keep: metadata in the database, private keys in [`secrets`](Self::secrets).
     pub ssh_keys: SshKeys,
+    /// How the core authenticates to each remote plugin, set in the web UI: the plugin host
+    /// connects with it ([`Plugins::connection`]).
+    pub plugins: Plugins,
 }
 
 impl Runtime {
     /// Opens (and migrates) the database, unlocks the local secret store
     /// ([`LocalSecrets::open`]), opens the blob store under `root`, builds the registry
     /// from `config` with built-in providers reading attachments from the blob store, imports
+    /// the `auth` of the remote plugins' tables if that never happened ([`Plugins::open`]), imports
     /// `doozers.toml`'s `[owner]` if that never happened and loads the users ([`Users::open`]),
     /// does the same for `[[routes]]` ([`Routes::open`]), and registers the core tools. The data root's layout must exist. `serve`
     /// logs the registry's summary ([`Registry::log_summary`]) once it has registered the toolsets.
@@ -191,6 +199,16 @@ impl Runtime {
             .map_err(|source| StartError::Blobs { path, source })?;
         let media = Arc::new(BlobMedia::new(blobs.clone()));
         let registry = Arc::new(Registry::from_config(root.clone(), config.clone(), media)?);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(secrets);
+        // Before the users: an install that ran before has imported `[owner]` already, which is how
+        // the plugins tell it from a fresh one ([`Plugins::open`]).
+        let plugins = Plugins::open(
+            store.clone(),
+            secrets.clone(),
+            config.clone(),
+            clock.clone(),
+        )
+        .await?;
         let users = Arc::new(
             Users::open(
                 store.clone(),
@@ -207,7 +225,6 @@ impl Runtime {
             registry.clone(),
             clock.clone(),
         ));
-        let secrets: Arc<dyn SecretProvider> = Arc::new(secrets);
         let ssh_keys = SshKeys::new(
             store.clone(),
             secrets.clone(),
@@ -235,6 +252,7 @@ impl Runtime {
             links,
             jobs: JobChanges::default(),
             workspaces,
+            plugins,
         };
         core_tools::register(&runtime)?;
         Ok(runtime)

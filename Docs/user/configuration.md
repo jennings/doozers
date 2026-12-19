@@ -294,7 +294,7 @@ someone else runs it.
 | `sandbox`     | launched plugins  |            | Extra sandbox grants ([Sandbox](#sandbox))               |
 | `unsandboxed` | launched plugins  | `false`    | Run without a sandbox (logged as a warning at every launch) |
 | `address`     | remote plugins    |            | `https://host:port` (or `http://`) of a running plugin   |
-| `auth`        | remote plugins    | none       | `{ bearer = <credential> }` or `{ oauth = { ... } }`, below |
+| `auth`        | remote plugins    |            | Imported on the first start only; see [Remote plugins](#remote-plugins) |
 | `insecure`    | remote plugins    | `false`    | Allow plain `http://` to a host other than this machine  |
 
 An attachment larger than `max_blob`, or one the plugin fails to hand over, doesn't stop the
@@ -303,26 +303,14 @@ message. The agent gets the message without it, plus a line saying why, so it ca
 Without `insecure`, plain `http://` is accepted only for `localhost`, `127.0.0.0/8`, and `::1`.
 Without TLS, anyone on the network path could inject messages.
 
-An address can't contain a user name or password. Use `auth` instead:
+An address can't contain a user name or password. A remote channel's table has the address and
+nothing about credentials, which you set on the plugin's page in the [web UI](web.md#plugins):
 
 ```toml
 [channel.mail]
 component = "email"
 address = "https://mail-bridge.example.com:7443"
-
-[channel.mail.auth.oauth]
-token_url = "https://auth.example.com/token"
-client_id = "doozers"
-client_secret = { secret = "mail-bridge" }
-scopes = ["channel"]
 ```
-
-`oauth` uses the OAuth 2.0 client credentials grant, with these keys:
-
-- `token_url`: `https://`, or `http://` on this machine.
-- `client_id`.
-- `client_secret`: a credential.
-- `scopes`: optional.
 
 ##### Remote plugins
 
@@ -339,10 +327,19 @@ stops, or sandboxes it, and the plugin keeps its own state.
   issued by a public certificate authority in Doozers' built-in copy of the Mozilla list. Doozers
   doesn't use the system's trust store.
 - `insecure = true` only allows plain `http://`. It never turns certificate checks off.
-- `auth = { bearer = ... }` sends `Authorization: Bearer <token>` on every call. Without `auth`,
-  Doozers sends no credentials.
-- With `oauth`, Doozers gets an access token from `token_url` before connecting, using HTTP Basic
-  auth with the client id and secret. It sends that token, and gets a new one before it expires.
+- Doozers connects with the credentials you set on the plugin's page. Until you set them, it doesn't
+  connect, and `doozers status` shows `waiting for connection credentials`. The page offers no
+  authentication, a bearer token, or OAuth client credentials. A bearer token is sent as
+  `Authorization: Bearer <token>` on every call. With OAuth, Doozers gets an access token from the
+  token URL before connecting, using HTTP Basic auth with the client id and secret. It sends that
+  token, and gets a new one before it expires.
+- Changing the credentials reconnects the plugin at once.
+- On the first start, Doozers imports the `auth` of each remote plugin's table: `{ bearer = ... }`,
+  or `{ oauth = { token_url, client_id, client_secret, scopes } }`, with credentials that are plain
+  strings or [references](#secrets). When you upgrade an install that ran before, a table with no
+  `auth` imports as no authentication, as it connected before. On a new install it has no
+  credentials until you set them. After the import Doozers ignores `auth` and logs a warning for
+  each one at every start. Remove it from `doozers.toml`.
 - When Doozers stops, the plugin keeps running. Messages that arrive meanwhile wait in it until
   Doozers connects again.
 
@@ -359,7 +356,7 @@ An environment gives agents isolated workspaces to run commands and edit files i
 | `stop_after`   | `"30m"`        | Stop a workspace after this long without use                     |
 | `delete_after` | `"30d"`        | Delete a workspace after its conversation and the workspace have been unused this long |
 | `sandbox`, `unsandboxed` |      | As for channels, except the network is off by default            |
-| `address`, `auth`, `insecure` |  | Run the plugin yourself, as for [remote channels](#remote-plugins) |
+| `address`, `insecure` |         | Run the plugin yourself, as for [remote channels](#remote-plugins) |
 
 The [Docker environment](docker-environment.md) shows the sandbox grants its plugin needs.
 
@@ -514,8 +511,8 @@ instead, use `{ env = "<VARIABLE>" }`. A reference works in these places:
 
 - Anywhere in an instance's `config` table, at any depth. There, a table whose only key is `secret`
   or `env` is always a reference.
-- As a credential: `auth.bearer`, `auth.oauth.client_secret`, and the values of a toolset's `env`. A
-  credential may also be a plain string.
+- As a credential: the values of a toolset's `env`, and the `auth` that Doozers imports from a
+  remote plugin's table on the first start. A credential may also be a plain string.
 
 ```toml
 [provider.anthropic]

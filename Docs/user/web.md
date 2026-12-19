@@ -407,6 +407,25 @@ Below the plugins, it lists each instance in detail, including its state, restar
 It lists MCP toolsets too, with the number of tools each offers. **Restart** restarts an instance
 now, even one that failed for good or is waiting to retry.
 
+### Connection credentials
+
+A plugin that you run yourself, a channel or environment with an `address`, needs credentials for
+Doozers to connect with. Until you set them, its state is `needs connection credentials` and Doozers
+doesn't connect to it.
+
+1. Choose **Edit** in the plugin's **Credentials** column.
+2. Choose how the plugin checks Doozers' calls:
+   - **Bearer token**: paste the token you gave the plugin.
+   - **OAuth client credentials**: enter the token URL, the client ID, the client secret, and
+     optionally the scopes.
+   - **No authentication**: only for a plugin on a network that something else protects.
+3. Choose **Save and reconnect**.
+
+Doozers stores the token and the client secret encrypted and never shows them again. To change one,
+type the new value. Leave the field blank to keep the stored one. Saving reconnects the plugin at
+once, so you can use it to try a new token. [Running a plugin on another machine](remote-plugins.md)
+shows how to make the token.
+
 ### Linking a channel
 
 A channel that needs linking or a login, such as WhatsApp before you've linked it, shows what it

@@ -806,6 +806,16 @@ its channel instance (`SendRequest.conversation_id`, which works on channels tha
 A first-party toolset is a stdio MCP server configured with `command` like any other: toolsets have
 no component and no plugin binary name.
 
+Each `[<kind>.<name>]` table in `doozers.toml` defines the plugin `<name>`. Its `component` defaults
+to the table name and is a built-in or the binary `doozers-<kind>-<component>`, and a table can
+reuse a built-in under another name (`[provider.ollama] component = "openai"`). The table also holds
+the plugin's `address` and `insecure` when it is remote, its `sandbox` grants, and its limits. The
+built-ins are available under their own names with no table: the providers `anthropic` and `openai`
+(OpenAI-compatible), the channel `web`, and the toolset `mcp` (a remote MCP server). The admin
+Plugins page lists every plugin with its kind, its component or address, and its connection state.
+Until instances are stored in the database, a table still carries the settings of its one instance
+(`config`, a stdio toolset's `env`).
+
 For gRPC plugins, the core checks that the kind in `Describe` matches the `<type>` in the binary
 name, and refuses the plugin otherwise.
 
@@ -927,7 +937,18 @@ clean up:
 ### 7.6 Remote plugins
 
 User-run plugins reached over TCP, with optional TLS and a bearer token or OAuth client credentials.
+The credentials are not in `doozers.toml`. They are set on the plugin's page in the web UI: the
+method, the bearer token, or the OAuth client id, token URL, scopes, and client secret. The settings
+are a `plugins` row (section 11.4) and the secret values are in the secret store, at
+`plugins/<kind>/<name>/bearer-token` and `plugins/<kind>/<name>/oauth-client-secret`. Values are
+write-only: a page says whether one is set and never shows it, and a blank field keeps it.
 
+- A remote plugin with no credentials yet isn't connected, and its status says "needs connection
+  credentials". A change to its credentials reconnects it at once.
+- On the first start, each remote table's `auth` is imported once: its secret values are resolved
+  from `secrets.toml` or the environment and put in the store, and, when upgrading an existing
+  install, a table without `auth` imports as "no authentication". After that `auth` is ignored, with
+  a warning at every start.
 - Plain TCP to a non-loopback address is refused unless the instance sets `insecure = true`. TLS
   also authenticates the plugin to the core; without it, anyone on the path could inject messages or
   tool results.
@@ -969,6 +990,8 @@ User-run plugins reached over TCP, with optional TLS and a bearer token or OAuth
   with AES-256-GCM in `doozers.db`, under a data key wrapped by the key in `<root>/secret.key`,
   behind a `SecretProvider` trait that Vault and `doozers-secret-*` plugins will also implement
   (#29).
+- A remote plugin's connection credentials (section 7.6) are secrets at `plugins/<kind>/<name>/…`,
+  set in the web UI, not in `secrets.toml`.
 - Validation errors, logs, and `doozers status` never show a value at a secret path; they show the
   path and `<redacted>`.
 
@@ -1478,6 +1501,8 @@ Doozers creates and edits them:
   `doozers.toml` is ignored with a warning at every start, and nothing is migrated from it.
 - Provider and channel instances that launch no program are headed for the web UI too, within the
   limits `doozers.toml` sets; how they're managed there is not designed yet.
+- The credentials the core connects to a remote plugin with (a bearer token, or OAuth client
+  credentials): set on the plugin's page in the web UI and kept in the secret store (section 7.6).
 
 Where each kind of data is stored, in SQLite or in Markdown, JSONL, or other text files under
 `DOOZERS_HOME`, is decided as each is built. `secrets.toml` stays operator-written; a stored toolset
@@ -1493,7 +1518,12 @@ time zone, and records that it did (`users_imported`), and every later start ign
 logs a warning while the file still has it. An `[owner]` that is invalid stops the first start, and
 nothing is imported. A fresh install has no `[owner]` and records the import anyway, so an `[owner]`
 added later is ignored too. The first login (section 3.4) creates the first admin, so no bootstrap
-identity stays in `doozers.toml`. Remote toolsets moved with no migration (above).
+identity stays in `doozers.toml`. Remote toolsets moved with no migration (above). The `auth` of the
+remote plugin tables moved too, with an import: the first start puts each table's credentials in the
+secret store and a `plugins` row (when upgrading an existing install, a table without `auth` imports
+as "no authentication"; on a fresh one it has no credentials yet) and records that it did
+(`plugins_imported`), and every later start ignores `auth` and logs a warning for each one still in
+the file. An `auth` that can't be read stops the first start, and nothing is imported.
 
 The current layout has two kinds of TOML file: `doozers.toml` and `agents/<agent>/agent.toml`.
 Doozers may create and edit `agent.toml` files, for example for an agent created in the web UI.
@@ -1545,13 +1575,16 @@ sandbox = { read = ["/Users/stephen/Documents"] }
 idle_stop = "30m"
 ```
 
-Keys at the instance level belong to the core: `component` (providers, channels, and environments),
-`address`, `auth`, `insecure`, `sandbox`, `unknown_senders`, `deadline`, `idle_stop`, `max_blob`,
-`unsandboxed`, for environments `description`, `stop_after`, and `delete_after`, and for toolsets
-`command` (required), `args`, `env`, `skills`, `parallel`. Only the `config` table goes to a
-provider, channel, or launched environment component. A `[toolset.<instance>]` table with `url` is
-ignored whatever else it holds, and each start logs a warning naming it. `component` in any other
-`[toolset.<instance>]` table is an error.
+Each `[<kind>.<name>]` table defines the plugin `<name>` (section 7.1), and the built-ins (the
+providers `anthropic` and `openai`, the channel `web`, the toolset `mcp`) need no table. Keys at the
+instance level belong to the core: `component` (providers, channels, and environments), `address`,
+`insecure`, `sandbox`, `unknown_senders`, `deadline`, `idle_stop`, `max_blob`, `unsandboxed`, for
+environments `description`, `stop_after`, and `delete_after`, and for toolsets `command` (required),
+`args`, `env`, `skills`, `parallel`. Only the `config` table goes to a provider, channel, or
+launched environment component. A `[toolset.<instance>]` table with `url` is ignored whatever else
+it holds, and each start logs a warning naming it. `component` in any other `[toolset.<instance>]`
+table is an error. `auth` of a remote channel or environment is read once, for the import above, and
+ignored afterwards.
 
 A key in `doozers.toml` or `agent.toml` that the core doesn't know is ignored with a startup
 warning, wherever it is (`sandbox` tables, the web channel's `proxy` table, and `[[routes]]` rules
@@ -1638,6 +1671,7 @@ is `FULL`. Main tables:
 | `usage`        | Section 11.7                                                           |
 | `web_sessions` | Web login sessions                                                     |
 | `routes`       | The ordered routing rules (section 6.1), and a marker that `doozers.toml`'s `[[routes]]` were imported |
+| `plugins`      | How the core connects to each remote plugin (section 7.6): kind, name, and the settings it owns as JSON; the credentials are in the secret store. With a marker that the `auth` of `doozers.toml` was imported |
 | `workspaces`   | Environment workspaces (section 8.8): the core-assigned id, environment instance, owner (agent, channel instance, conversation, and for a direct conversation its user, or an isolated job session), options, state, last use, and when and why one was deleted |
 | `search`       | FTS5 index over `messages`, maintained by triggers (section 6.7)        |
 

@@ -95,6 +95,10 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     })
     .await
     .context("cannot read the stored toolsets")?;
+    // What is left of the remote plugins' `auth` after the import is ignored, at every start.
+    for ignored in runtime.plugins.ignored_auth() {
+        warn!("{ignored}");
+    }
     runtime.registry.log_summary();
 
     let listener = http::bind(config.core.http_listen).await?;
@@ -152,7 +156,12 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     let plugins = Arc::new(PluginHost::new(
         Launcher::new(root.clone(), doozers_exe, sandbox.clone().map(drop)),
         wiring,
+        runtime.plugins.clone(),
     ));
+    // A change to a remote plugin's credentials in the web UI reconnects it.
+    runtime
+        .plugins
+        .reconnect_through(Arc::downgrade(&plugins) as std::sync::Weak<dyn PluginControl>);
     // The built-in web channel, if one is configured, says where invite and recovery links point.
     #[cfg(feature = "channel-web")]
     let invite_links = runtime
@@ -213,7 +222,10 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
                 Arc::new(sessions.clone()),
                 runtime.workspaces.clone(),
             );
-            let builder = web.install_agents(web.install_admin(builder, admin.clone()), manager);
+            let builder = web.install_agents(
+                web.install_admin(builder, admin.clone(), runtime.plugins.clone()),
+                manager,
+            );
             let builder = web.install_routes(builder, runtime.routes.clone());
             let builder = web.install_oidc(builder, runtime.secrets.clone());
             let builder = web.install_connections(builder, toolset_manager.clone());

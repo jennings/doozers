@@ -98,6 +98,10 @@ pub(crate) struct LaunchFailure {
     pub message: String,
     /// Whether relaunching with backoff may help.
     pub retryable: bool,
+    /// Whether only a restart request may help, whatever `retryable` says: the plugin is waiting
+    /// for something an admin sets (a remote plugin's credentials), and setting it restarts the
+    /// plugin. There is no backoff and no binary to watch.
+    pub until_restart: bool,
 }
 
 /// One plugin instance's launches, as supervision sees them.
@@ -354,6 +358,7 @@ impl Supervisor {
                             let failure = LaunchFailure {
                                 message: reason,
                                 retryable: true,
+                                until_restart: false,
                             };
                             (failure, true)
                         }
@@ -362,7 +367,13 @@ impl Supervisor {
                 Err(failure) => (failure, false),
             };
             self.update(|status| status.last_error = Some(failure.message.clone()));
-            let waited = if failure.retryable {
+            let waited = if failure.until_restart {
+                warn!(error = %failure.message, "the plugin isn't launched until it is restarted");
+                self.update(|status| status.state = PluginState::Failed);
+                let waited = self.wait(std::future::pending()).await;
+                backoff.reset();
+                waited
+            } else if failure.retryable {
                 let delay = backoff.next_delay();
                 if crashed {
                     warn!(error = %failure.message, retry_in = ?delay, "plugin down; relaunching after a delay");

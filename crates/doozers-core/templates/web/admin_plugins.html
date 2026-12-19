@@ -8,10 +8,10 @@
 <h2>Plugins</h2>
 <div class="table-wrap">
 <table class="table">
-<thead><tr><th>Plugin</th><th>Kind</th><th>Defined in</th><th>Component</th><th>Runs</th><th>State</th></tr></thead>
+<thead><tr><th>Plugin</th><th>Kind</th><th>Defined in</th><th>Component</th><th>Runs</th><th>Credentials</th><th>State</th></tr></thead>
 <tbody>
 {%- for plugin in definitions %}
-<tr id="def-{{ plugin.route_kind }}-{{ plugin.name }}"><td data-label="Plugin" class="m-title">{{ plugin.name }}</td><td data-label="Kind" class="secondary m-meta">{{ plugin.kind }}</td><td data-label="Defined in" class="secondary m-meta">{{ plugin.source }}</td><td data-label="Component" class="secondary m-meta">{{ plugin.component }}</td><td data-label="Runs" class="secondary m-meta"><code>{{ plugin.location }}</code></td><td data-label="State" class="m-aside"><span class="pill pill-{{ plugin.class }}">{{ plugin.state_word }}</span>{% if !plugin.detail.is_empty() %} <span class="muted">({{ plugin.detail }})</span>{% endif %}</td></tr>
+<tr id="def-{{ plugin.route_kind }}-{{ plugin.name }}"><td data-label="Plugin" class="m-title">{{ plugin.name }}</td><td data-label="Kind" class="secondary m-meta">{{ plugin.kind }}</td><td data-label="Defined in" class="secondary m-meta">{{ plugin.source }}</td><td data-label="Component" class="secondary m-meta">{{ plugin.component }}</td><td data-label="Runs" class="secondary m-meta"><code>{{ plugin.location }}</code></td><td data-label="Credentials" class="secondary m-meta">{% if let Some(connection) = plugin.connection %}{{ connection.summary }} <a href="{{ connection.href }}" aria-label="Edit the connection credentials of {{ plugin.kind }} {{ plugin.name }}">Edit</a>{% endif %}</td><td data-label="State" class="m-aside"><span class="pill pill-{{ plugin.class }}">{{ plugin.state_word }}</span>{% if !plugin.detail.is_empty() %} <span class="muted">({{ plugin.detail }})</span>{% endif %}</td></tr>
 {%- endfor %}
 </tbody>
 </table>

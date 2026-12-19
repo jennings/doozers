@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use doozers_core::admin::PluginControl;
 use doozers_core::commands::NoPendingApprovals;
 use doozers_core::config::{Builtins, ChannelInstance, Config, Kind, LoadOptions};
 use doozers_core::paths::DataRoot;
 use doozers_core::plugin_host::{ChannelWiring, Launcher, PluginHost};
+use doozers_core::plugins::{AuthMethod, ConnectionUpdate};
 use doozers_core::runtime::Runtime;
 use doozers_core::sessions::{Sessions, Turn, TurnOutcome, TurnRunner};
 use doozers_plugin_sdk::async_trait;
@@ -184,6 +186,20 @@ impl Home {
 
     /// [`Home::start_core`] with the plugin host using `launcher`.
     pub async fn start_core_with(&self, launcher: Launcher) -> Core {
+        self.start_core_granting(launcher, true).await
+    }
+
+    /// [`Home::start_core`], with no credentials for a remote plugin that has none: a plugin
+    /// added to `doozers.toml` of a fresh install, which isn't connected until an admin sets them.
+    pub async fn start_core_without_credentials(&self) -> Core {
+        self.start_core_granting(self.launcher(PathBuf::from("/nonexistent/doozers")), false)
+            .await
+    }
+
+    /// Starts the core. With `grant_none`, a remote plugin that has no credentials gets "no
+    /// authentication" before the host connects: the tests' plugins don't check calls, so they
+    /// stand in for an admin setting that.
+    async fn start_core_granting(&self, launcher: Launcher, grant_none: bool) -> Core {
         let runtime = Runtime::start(self.root.clone(), Arc::new(self.config()))
             .await
             .unwrap();
@@ -202,7 +218,35 @@ impl Home {
             sessions: sessions.clone(),
             blobs: runtime.blobs.clone(),
         };
-        let host = Arc::new(PluginHost::new(launcher, wiring));
+        let host = Arc::new(PluginHost::new(launcher, wiring, runtime.plugins.clone()));
+        // As in `doozers serve`: a change to a remote plugin's credentials reconnects it.
+        runtime
+            .plugins
+            .reconnect_through(Arc::downgrade(&host) as std::sync::Weak<dyn PluginControl>);
+        if grant_none {
+            for plugin in self.config().plugins().iter().filter(|p| p.is_remote()) {
+                let name = plugin.name.as_str();
+                if runtime
+                    .plugins
+                    .view(plugin.kind, name)
+                    .await
+                    .unwrap()
+                    .method
+                    .is_none()
+                {
+                    runtime
+                        .plugins
+                        .set(
+                            plugin.kind,
+                            name,
+                            ConnectionUpdate::new(AuthMethod::None),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        }
         tokio::time::timeout(WAIT, host.start(&self.config()))
             .await
             .unwrap();

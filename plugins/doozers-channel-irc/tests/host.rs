@@ -144,7 +144,11 @@ async fn owner_queries_become_turns_and_replies_go_back() {
         sessions: sessions.clone(),
         blobs: runtime.blobs.clone(),
     };
-    let host = Arc::new(PluginHost::new(home.launcher(), wiring));
+    let host = Arc::new(PluginHost::new(
+        home.launcher(),
+        wiring,
+        runtime.plugins.clone(),
+    ));
     tokio::time::timeout(WAIT, host.start(&config))
         .await
         .unwrap();

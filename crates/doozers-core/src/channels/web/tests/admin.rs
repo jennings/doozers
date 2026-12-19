@@ -279,7 +279,11 @@ impl Env {
     fn admin_router(&self, admin: &Arc<FakeAdmin>, user: Option<WebUser>) -> axum::Router {
         let app = self
             .app
-            .install_admin(self.app.install(RouterBuilder::new()), admin.clone())
+            .install_admin(
+                self.app.install(RouterBuilder::new()),
+                admin.clone(),
+                self.plugins.clone(),
+            )
             .build();
         match user {
             Some(user) => app.layer(Extension(user)),
@@ -313,6 +317,8 @@ async fn only_an_admin_gets_the_admin_pages() {
         (Method::GET, "/admin"),
         (Method::GET, "/admin/plugins"),
         (Method::POST, "/admin/plugins/channel/libera/restart"),
+        (Method::GET, "/admin/plugins/channel/mail/credentials"),
+        (Method::POST, "/admin/plugins/channel/mail/credentials"),
     ];
     for (method, path) in cases {
         for (user, expected) in [
@@ -799,4 +805,288 @@ async fn restarting_a_plugin_needs_the_csrf_token() {
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(admin.restarted().len(), 3);
+}
+
+/// A remote channel `mail` and the credentials of it.
+const MAIL: &str = "[channel.mail]\ncomponent = \"email\"\n\
+                    address = \"https://mail.example.com:7443\"\n";
+
+/// Remembers the plugins it is asked to restart, as the plugin host does for a credential change.
+#[derive(Default)]
+struct Reconnects(Mutex<Vec<String>>);
+
+impl crate::admin::PluginControl for Reconnects {
+    fn plugins(&self) -> Vec<crate::admin::PluginRuntime> {
+        Vec::new()
+    }
+
+    fn restart(&self, kind: crate::config::Kind, instance: &str) -> bool {
+        self.0.lock().unwrap().push(format!("{kind}/{instance}"));
+        true
+    }
+}
+
+impl Env {
+    /// Posts `form` (with the CSRF token) to the credentials form of `mail` as the owner.
+    async fn post_credentials(&self, admin: &Arc<FakeAdmin>, form: &str) -> Response {
+        let response = call(
+            self.admin_router(admin, Some(owner())),
+            Method::POST,
+            "/admin/plugins/channel/mail/credentials",
+            &[("x-csrf-token", CSRF)],
+            Some(&format!("csrf={CSRF}&{form}")),
+        )
+        .await;
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        response
+    }
+}
+
+#[tokio::test]
+async fn a_remote_plugin_without_credentials_says_it_needs_them() {
+    let env = env_with_toml(WebConfig::default(), &["web:owner"], MAIL).await;
+    let admin = Arc::new(FakeAdmin::default());
+    let (status, html) = env.admin_page(&admin, "/admin/plugins").await;
+    let html = without_now(&html);
+    assert_eq!(status, StatusCode::OK);
+    let (_, mail) = html.split_once(r#"<tr id="def-channel-mail">"#).unwrap();
+    let mail = mail.split_once("</tr>").unwrap().0;
+    for expected in [
+        "email",
+        "<code>https://mail.example.com:7443/</code>",
+        "not set",
+        r#"<a href="/admin/plugins/channel/mail/credentials""#,
+        r#"<span class="pill pill-warn">needs connection credentials</span>"#,
+    ] {
+        assert!(mail.contains(expected), "{expected}\n{mail}");
+    }
+    // Only a remote plugin has credentials.
+    let (_, web) = html.split_once(r#"<tr id="def-channel-web">"#).unwrap();
+    assert!(!web.split_once("</tr>").unwrap().0.contains("/credentials"));
+
+    // The form starts at a bearer token and says nothing is stored.
+    let (status, html) = env
+        .admin_page(&admin, "/admin/plugins/channel/mail/credentials")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        "Connection credentials of mail",
+        "Doozers doesn't connect to this plugin until you save its credentials.",
+        r#"<option value="bearer" selected>"#,
+        r#"<input type="password" id="bearer_token" name="bearer_token" autocomplete="off" >"#,
+        r#"action="/admin/plugins/channel/mail/credentials""#,
+        &format!(r#"<input type="hidden" name="csrf" value="{CSRF}">"#),
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(!html.contains("stored; leave blank"), "{html}");
+}
+
+#[tokio::test]
+async fn saving_a_bearer_token_stores_it_write_only_and_reconnects_the_plugin() {
+    let env = env_with_toml(WebConfig::default(), &["web:owner"], MAIL).await;
+    let admin = Arc::new(FakeAdmin::default());
+    let host = Arc::new(Reconnects::default());
+    env.plugins.reconnect_through(
+        Arc::downgrade(&host) as std::sync::Weak<dyn crate::admin::PluginControl>
+    );
+
+    let response = env
+        .post_credentials(&admin, "auth=bearer&bearer_token=s3cret-t0ken")
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[LOCATION], "/admin/plugins");
+    let path = crate::secrets::SecretPath::new("plugins/channel/mail/bearer-token").unwrap();
+    let stored = env.secrets.get(&path).await.unwrap().unwrap();
+    assert_eq!(stored.expose(), "s3cret-t0ken");
+    assert_eq!(*host.0.lock().unwrap(), ["channel/mail"]);
+    // Who set it is recorded.
+    let meta = env.secrets.metadata(&path).await.unwrap().unwrap();
+    assert_eq!(meta.updated_by, Some(identity::owner()));
+
+    // Neither page shows the token again, and both say that a token is stored.
+    let (_, plugins) = env.admin_page(&admin, "/admin/plugins").await;
+    assert!(plugins.contains("bearer token"), "{plugins}");
+    assert!(
+        !plugins.contains("needs connection credentials"),
+        "{plugins}"
+    );
+    let (_, form) = env
+        .admin_page(&admin, "/admin/plugins/channel/mail/credentials")
+        .await;
+    assert!(
+        form.contains(r#"placeholder="stored; leave blank to keep it""#),
+        "{form}"
+    );
+    assert!(
+        form.contains(r#"<option value="bearer" selected>"#),
+        "{form}"
+    );
+    for html in [&plugins, &form] {
+        assert!(!html.contains("s3cret-t0ken"), "{html}");
+        assert!(!html.contains("<script>alert"), "{html}");
+    }
+
+    // A blank token keeps the stored one, and the plugin reconnects.
+    let response = env
+        .post_credentials(&admin, "auth=bearer&bearer_token=")
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        env.secrets.get(&path).await.unwrap().unwrap().expose(),
+        "s3cret-t0ken"
+    );
+    assert_eq!(host.0.lock().unwrap().len(), 2);
+
+    // OAuth client credentials replace the token. The secret isn't shown, and the other settings
+    // are.
+    let response = env
+        .post_credentials(
+            &admin,
+            "auth=oauth&oauth_token_url=https%3A%2F%2Fauth.example.com%2Ftoken\
+             &oauth_client_id=doozers&oauth_client_secret=cl13nt-s3cret&oauth_scopes=chat+admin",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        env.secrets.get(&path).await.unwrap().is_none(),
+        "the old token is deleted"
+    );
+    let (_, form) = env
+        .admin_page(&admin, "/admin/plugins/channel/mail/credentials")
+        .await;
+    for expected in [
+        r#"<option value="oauth" selected>"#,
+        r#"value="https://auth.example.com/token""#,
+        r#"name="oauth_client_id" value="doozers""#,
+        r#"name="oauth_scopes" value="chat admin""#,
+        r#"placeholder="stored; leave blank to keep it""#,
+    ] {
+        assert!(form.contains(expected), "{expected}\n{form}");
+    }
+    assert!(!form.contains("cl13nt-s3cret"), "{form}");
+    let (_, plugins) = env.admin_page(&admin, "/admin/plugins").await;
+    assert!(plugins.contains("OAuth client credentials"), "{plugins}");
+}
+
+#[tokio::test]
+async fn a_form_that_is_not_valid_is_shown_again_and_stores_nothing() {
+    let env = env_with_toml(WebConfig::default(), &["web:owner"], MAIL).await;
+    let admin = Arc::new(FakeAdmin::default());
+    let host = Arc::new(Reconnects::default());
+    env.plugins.reconnect_through(
+        Arc::downgrade(&host) as std::sync::Weak<dyn crate::admin::PluginControl>
+    );
+
+    let cases = [
+        (
+            "auth=bearer&bearer_token=",
+            "Bearer token: enter the bearer token",
+        ),
+        (
+            "auth=oauth&oauth_client_id=c&oauth_client_secret=x",
+            "Token URL: enter the token URL",
+        ),
+        (
+            "auth=oauth&oauth_token_url=http%3A%2F%2Fauth.example.com%2Ft&oauth_client_id=c&oauth_client_secret=x",
+            "Token URL: plain-text http",
+        ),
+        (
+            "auth=oauth&oauth_token_url=https%3A%2F%2Fa%2Ft&oauth_client_secret=x",
+            "Client ID: enter the client id",
+        ),
+        (
+            "auth=oauth&oauth_token_url=https%3A%2F%2Fa%2Ft&oauth_client_id=c",
+            "Client secret: enter the client secret",
+        ),
+        ("auth=sideways", "choose how Doozers authenticates"),
+        ("", "choose how Doozers authenticates"),
+    ];
+    for (form, message) in cases {
+        let response = env.post_credentials(&admin, form).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{form}");
+        let html = body_text(response).await;
+        assert!(html.contains(message), "{message}\n{html}");
+        assert!(html.contains(r#"class="banner banner-error""#), "{html}");
+        assert!(!html.contains("x</"), "{html}");
+    }
+    // What was typed (but no secret) is shown again.
+    let response = env
+        .post_credentials(
+            &admin,
+            "auth=oauth&oauth_token_url=ftp%3A%2F%2Fx&oauth_client_id=my-client\
+             &oauth_client_secret=typed-secret&oauth_scopes=a+b",
+        )
+        .await;
+    let html = body_text(response).await;
+    assert!(
+        html.contains(r#"name="oauth_client_id" value="my-client""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"name="oauth_scopes" value="a b""#),
+        "{html}"
+    );
+    assert!(!html.contains("typed-secret"), "{html}");
+
+    assert!(env.store.plugins().await.unwrap().is_empty());
+    assert!(host.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_credentials_form_needs_the_csrf_token_and_a_remote_plugin() {
+    let env = env_with_toml(WebConfig::default(), &["web:owner"], MAIL).await;
+    let admin = Arc::new(FakeAdmin::default());
+    let post = async |path: &str, headers: &[(&str, &str)], form: &str| {
+        let response = call(
+            env.admin_router(&admin, Some(owner())),
+            Method::POST,
+            path,
+            headers,
+            Some(form),
+        )
+        .await;
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        response.status()
+    };
+    let mail = "/admin/plugins/channel/mail/credentials";
+    let form = format!("csrf={CSRF}&auth=none");
+    let header = [("x-csrf-token", CSRF)];
+    assert_eq!(post(mail, &[], "auth=none").await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(mail, &[], "csrf=wrong&auth=none").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(mail, &[("x-csrf-token", "wrong")], &form).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(env.store.plugins().await.unwrap().is_empty());
+
+    // A plugin that isn't a remote one of `doozers.toml` has no credentials to set, or to see.
+    for path in [
+        "/admin/plugins/channel/web/credentials",
+        "/admin/plugins/channel/nope/credentials",
+        "/admin/plugins/environment/mail/credentials",
+        "/admin/plugins/provider/fake/credentials",
+        "/admin/plugins/toolset/files/credentials",
+        "/admin/plugins/channel/%3Cb%3E/credentials",
+    ] {
+        assert_eq!(
+            post(path, &header, &form).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+        let (status, html) = env.admin_page(&admin, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(!html.contains("<b>"), "{html}");
+    }
+    assert!(env.store.plugins().await.unwrap().is_empty());
+
+    // The name is matched ignoring case, as it is in `doozers.toml`.
+    assert_eq!(
+        post("/admin/plugins/channel/MAIL/credentials", &header, &form).await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(env.store.plugins().await.unwrap().len(), 1);
 }

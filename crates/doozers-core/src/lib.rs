@@ -24,6 +24,7 @@ pub mod net;
 pub mod outbox;
 pub mod paths;
 pub mod plugin_host;
+pub mod plugins;
 mod process_group;
 pub mod providers;
 pub mod registry;

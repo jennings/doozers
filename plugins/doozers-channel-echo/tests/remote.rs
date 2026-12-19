@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use doozers_core::admin::PluginControl as _;
 use doozers_core::config::Kind;
 use doozers_core::plugin_host::PluginState;
+use doozers_core::plugins::{AuthMethod, ConnectionUpdate};
 use doozers_plugin_sdk::doozers_types::{ConversationId, OutboundMessage, SendTarget};
 use doozers_plugin_sdk::tls::rustls::RootCertStore;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -301,6 +302,87 @@ async fn a_wrong_bearer_token_is_refused_and_retried() {
     );
     assert!(!error.contains("wrong-token"), "{error}");
     assert!(core.runtime.registry.channel("echo").is_none());
+    core.stop().await;
+    plugin.kill().await;
+}
+
+/// A bearer token as the form would post it.
+fn bearer(token: &str) -> ConnectionUpdate {
+    ConnectionUpdate {
+        bearer_token: Some(token.to_owned()),
+        ..ConnectionUpdate::new(AuthMethod::Bearer)
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_with_no_credentials_stays_unconnected_and_a_credential_change_reconnects_it() {
+    // The first start imports the `auth` of the tables there are, which are none.
+    let home = Home::serving("");
+    home.start_core().await.stop().await;
+
+    // A remote plugin added since has no credentials, and `auth` in its table is ignored.
+    let mut plugin =
+        Remote::start("127.0.0.1:0", &home.data_dir("echo"), Some("right"), None).await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"\nauth = {{ bearer = \"right\" }}",
+        plugin.addr
+    ));
+    let core = home.start_core_without_credentials().await;
+    let keys: Vec<String> = core
+        .runtime
+        .plugins
+        .ignored_auth()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(
+        keys[0].starts_with("doozers.toml: channel.echo.auth is ignored"),
+        "{keys:?}"
+    );
+
+    // It isn't connected, whatever the file says: not retried either (it isn't backing off),
+    // and nothing is registered.
+    let status = core.host.status("echo").unwrap();
+    assert_eq!(status.state, PluginState::Failed);
+    let error = status.last_error.unwrap();
+    assert!(error.starts_with("needs connection credentials"), "{error}");
+    assert!(error.contains("Admin → Plugins"), "{error}");
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert_eq!(core.host.status("echo").unwrap().state, PluginState::Failed);
+    assert_eq!(core.host.status("echo").unwrap().restarts, 0);
+    assert!(core.runtime.registry.channel("echo").is_none());
+
+    // Setting the credentials connects it at once.
+    let plugins = &core.runtime.plugins;
+    plugins
+        .set(Kind::Channel, "echo", bearer("right"), None)
+        .await
+        .unwrap();
+    running(&core).await;
+    round_trip(&home, &core, "connected", 1).await;
+    assert_eq!(core.host.status("echo").unwrap().restarts, 1);
+
+    // A change reconnects with the new credentials: a wrong token is refused...
+    plugins
+        .set(Kind::Channel, "echo", bearer("wrong"), None)
+        .await
+        .unwrap();
+    let error = backing_off(&core).await;
+    assert!(
+        error.starts_with("Describe failed: Unauthenticated"),
+        "{error}"
+    );
+    assert!(!error.contains("wrong"), "{error}");
+
+    // ... and the right one connects again, without waiting for the backoff.
+    plugins
+        .set(Kind::Channel, "echo", bearer("right"), None)
+        .await
+        .unwrap();
+    running(&core).await;
+    round_trip(&home, &core, "reconnected", 2).await;
+    assert!(plugin.alive());
     core.stop().await;
     plugin.kill().await;
 }

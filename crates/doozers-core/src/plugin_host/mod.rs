@@ -76,6 +76,7 @@ use crate::config::{
 };
 use crate::identity::{NamespaceError, validate_namespace};
 use crate::paths::{DataRoot, PathsError};
+use crate::plugins::{ConnectionError, Plugins};
 use crate::registry::{EnvironmentCapabilities, Registry};
 use crate::sandbox::{self, SpecError, TMP_DIR_NAME};
 use crate::sessions::Sessions;
@@ -898,6 +899,8 @@ impl ChannelWiring {
 pub struct PluginHost {
     launcher: Launcher,
     wiring: ChannelWiring,
+    /// The credentials a remote plugin is connected with.
+    plugins: Plugins,
     channels: Supervision,
     environments: Supervision,
 }
@@ -905,7 +908,9 @@ pub struct PluginHost {
 impl PluginHost {
     /// A host supervising nothing yet that hands launched channels to `wiring` (and launched
     /// environments to its registry), with the `Describe` caches of the launcher's data root.
-    pub fn new(launcher: Launcher, wiring: ChannelWiring) -> Self {
+    /// A remote plugin is connected with the credentials in `plugins`, and reconnected when they
+    /// change.
+    pub fn new(launcher: Launcher, wiring: ChannelWiring, plugins: Plugins) -> Self {
         let cache = |kind| DescribeCache::new(launcher.root(), kind);
         let (channels, environments) = (
             Supervision::new(cache(Kind::Channel)),
@@ -914,6 +919,7 @@ impl PluginHost {
         Self {
             launcher,
             wiring,
+            plugins,
             channels,
             environments,
         }
@@ -976,6 +982,7 @@ impl PluginHost {
                 launcher,
                 instance,
                 attach,
+                plugins: self.plugins.clone(),
             }),
         };
         supervision.supervise(name, component, config_hash, launch)
@@ -1213,6 +1220,7 @@ impl Launch for PluginLaunch {
             .map_err(|error| LaunchFailure {
                 message: error.to_string(),
                 retryable: error.is_retryable(),
+                until_restart: false,
             })?;
         if let Err(error) = self.attach.attach(&plugin).await {
             if let Err(error) = plugin.stop(STOP_GRACE).await {
@@ -1225,6 +1233,7 @@ impl Launch for PluginLaunch {
                     error.reason
                 ),
                 retryable: error.retryable,
+                until_restart: false,
             });
         }
         Ok(Box::new(Live {
@@ -1278,6 +1287,7 @@ struct RemoteLaunch {
     launcher: Launcher,
     instance: PluginInstance,
     attach: Arc<dyn Attach>,
+    plugins: Plugins,
 }
 
 #[async_trait]
@@ -1287,16 +1297,33 @@ impl Launch for RemoteLaunch {
         None
     }
 
-    /// Connects. Every failure is retried with backoff: whoever runs the plugin can fix it
-    /// (start it, upgrade it, restart it with another config) without the core noticing.
+    /// Connects with the credentials set in the web UI. A plugin with none isn't connected until
+    /// an admin sets them, which restarts it. Every other failure is retried with backoff: whoever
+    /// runs the plugin can fix it (start it, upgrade it, restart it with another config) without
+    /// the core noticing.
     async fn launch(&self) -> Result<Box<dyn Running>, LaunchFailure> {
+        let auth = match self
+            .plugins
+            .connection(self.instance.kind(), self.instance.name.as_str())
+            .await
+        {
+            Ok(auth) => auth,
+            Err(error) => {
+                return Err(LaunchFailure {
+                    message: error.to_string(),
+                    retryable: true,
+                    until_restart: matches!(error, ConnectionError::NeedsCredentials(_)),
+                });
+            }
+        };
         let plugin = self
             .launcher
-            .connect_remote_plugin(&self.instance)
+            .connect_remote_plugin(&self.instance, auth)
             .await
             .map_err(|error| LaunchFailure {
                 message: error.to_string(),
                 retryable: true,
+                until_restart: false,
             })?;
         if let Err(error) = self.attach.attach_remote(&plugin).await {
             plugin.stop(REMOTE_SHUTDOWN_TIMEOUT).await;
@@ -1307,6 +1334,7 @@ impl Launch for RemoteLaunch {
                     error.reason
                 ),
                 retryable: true,
+                until_restart: false,
             });
         }
         Ok(Box::new(Connected {

@@ -35,6 +35,7 @@ mod passkey_signin;
 mod password;
 mod password_pages;
 mod pending;
+mod plugin_credentials;
 mod proxy;
 mod qr;
 mod render;

@@ -7,9 +7,8 @@
 #
 # - CONTAINER_ENGINE_SOCKET: the engine's socket on the host, such as
 #   /run/user/1000/podman/podman.sock for rootless Podman.
-# - DOOZERS_ENVIRONMENT_DOCKER_TOKEN: the token Doozers authenticates to the plugin with
-#   (`openssl rand -hex 32`). doozers.toml refers to it as
-#   `{ env = "DOOZERS_ENVIRONMENT_DOCKER_TOKEN" }`.
+# - DOOZERS_ENVIRONMENT_DOCKER_TOKEN: the token the plugin accepts (`openssl rand -hex 32`). Set
+#   the same token on the plugin's page in the web interface, so Doozers can connect to it.
 
 name: doozers
 
@@ -26,8 +25,6 @@ services:
     ports:
       # doozers.toml must set `http_listen = "0.0.0.0:8080"`.
       - 127.0.0.1:8080:8080
-    environment:
-      DOOZERS_ENVIRONMENT_DOCKER_TOKEN: ${DOOZERS_ENVIRONMENT_DOCKER_TOKEN:?set DOOZERS_ENVIRONMENT_DOCKER_TOKEN in .env}
 
   doozers-environment-docker:
     image: ghcr.io/jennings/doozers-environment-docker:latest

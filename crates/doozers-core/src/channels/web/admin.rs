@@ -32,42 +32,56 @@ use tracing::error;
 
 use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
+use super::plugin_credentials;
 use super::qr;
 use super::shell::{Nav, Shell};
 use super::times::{Sentence, TimeView, Times};
 use crate::config::{LiveConfig, Plugin, PluginLocation, PluginSource};
 use crate::http::{self, RouterBuilder};
+use crate::plugins::{AuthMethod, ConnectionView, Plugins};
 
 /// How often the status page reloads itself while a channel needs linking, in seconds, so it
 /// shows the newest QR code (WhatsApp replaces its code about every 20 seconds).
 pub const ADMIN_REFRESH_SECS: u32 = 5;
 
-/// The admin pages' state: the admin service, and the running configuration, which says what
-/// plugins there are.
+/// The admin pages' state: the admin service, the running configuration, which says what plugins
+/// there are, and the remote plugins' credentials.
 #[derive(Clone)]
-struct AdminPages {
-    admin: Arc<dyn AdminRpc>,
-    config: LiveConfig,
+pub(super) struct AdminPages {
+    pub(super) admin: Arc<dyn AdminRpc>,
+    pub(super) config: LiveConfig,
+    pub(super) plugins: Plugins,
     app: WebApp,
 }
 
 impl WebApp {
     /// Adds the admin pages over `admin` (in `doozers serve`, the [`AdminService`] the admin socket
-    /// serves) to `builder`, behind the same authentication middleware as the chat pages. Every
-    /// answer on these routes (pages, errors, redirects, the login page) is `no-store`: they show
-    /// live state.
+    /// serves) to `builder`, behind the same authentication middleware as the chat pages. The
+    /// forms that set a remote plugin's credentials change them through `plugins`. Every answer on
+    /// these routes (pages, errors, redirects, the login page) is `no-store`: they show live state.
     ///
     /// [`AdminService`]: crate::admin::AdminService
-    pub fn install_admin(&self, builder: RouterBuilder, admin: Arc<dyn AdminRpc>) -> RouterBuilder {
+    pub fn install_admin(
+        &self,
+        builder: RouterBuilder,
+        admin: Arc<dyn AdminRpc>,
+        plugins: Plugins,
+    ) -> RouterBuilder {
         let auth = from_fn_with_state(self.clone(), super::login::authenticate);
         builder.merge(
             Router::new()
                 .route("/admin", get(status_page))
                 .route("/admin/plugins", get(plugins_page))
                 .route("/admin/plugins/{kind}/{instance}/restart", post(restart))
+                .route(
+                    "/admin/plugins/{kind}/{name}/credentials",
+                    get(plugin_credentials::credentials_page)
+                        .post(plugin_credentials::set_credentials),
+                )
                 .with_state(AdminPages {
                     admin,
                     config: self.inner.agents.clone(),
+                    plugins,
                     app: self.clone(),
                 })
                 .route_layer(auth)
@@ -330,6 +344,10 @@ pub(super) fn plugin_row(plugin: &pb::PluginInstance, times: &Times) -> PluginRo
             "bad",
             Sentence::new().text(if plugin.kind() == pb::InstanceKind::Toolset {
                 "not retried until it's restarted"
+            } else if plugin.sandbox.is_none() {
+                // A remote plugin fails for good only while it waits for its connection
+                // credentials, and saving them restarts it.
+                "waiting for connection credentials"
             } else {
                 "not retried until its binary changes or it's restarted"
             }),
@@ -479,6 +497,38 @@ struct PluginDefRow {
     state_word: &'static str,
     class: &'static str,
     detail: Sentence,
+    /// The connection credentials of a remote plugin.
+    connection: Option<ConnectionRow>,
+}
+
+/// A remote plugin's connection credentials, as the plugins page shows them.
+#[derive(Debug)]
+struct ConnectionRow {
+    /// Which method is set, or that none is.
+    summary: &'static str,
+    /// The form that changes them.
+    href: String,
+}
+
+impl ConnectionRow {
+    fn new(plugin: &Plugin, view: &ConnectionView) -> Self {
+        let summary = match view.method {
+            None => "not set",
+            Some(AuthMethod::None) => "no authentication",
+            Some(AuthMethod::Bearer) if view.bearer_token_set => "bearer token",
+            Some(AuthMethod::Bearer) => "bearer token missing",
+            Some(AuthMethod::OAuth) if view.client_secret_set => "OAuth client credentials",
+            Some(AuthMethod::OAuth) => "OAuth client secret missing",
+        };
+        Self {
+            summary,
+            href: format!(
+                "/admin/plugins/{}/{}/credentials",
+                plugin.kind.as_str(),
+                plugin.name
+            ),
+        }
+    }
 }
 
 /// The kind as the page says it.
@@ -493,16 +543,21 @@ fn kind_label(kind: Kind) -> &'static str {
 
 impl PluginDefRow {
     /// `plugin`, with the state of its instance in `instances` (the page's rows of what
-    /// supervision reports), if supervision has one.
-    fn new(plugin: &Plugin, instances: &[PluginRow]) -> Self {
+    /// supervision reports), if supervision has one, and for a remote plugin its credentials as
+    /// `credentials` has them. A remote plugin that lacks them isn't connected, whatever
+    /// supervision last saw.
+    fn new(plugin: &Plugin, instances: &[PluginRow], credentials: Option<&ConnectionView>) -> Self {
         let route = plugin.kind.as_str();
         let instance = instances
             .iter()
             .find(|row| row.route_kind == route && row.instance == plugin.name.as_str());
-        let (state_word, class, detail) = match (&plugin.location, instance) {
-            (PluginLocation::BuiltIn, _) => ("built in", "ok", Sentence::new()),
-            (_, Some(row)) => (row.state_word, row.class, row.detail.clone()),
-            (_, None) => ("unknown", "unknown", Sentence::new()),
+        let (state_word, class, detail) = match (&plugin.location, instance, credentials) {
+            (PluginLocation::BuiltIn, _, _) => ("built in", "ok", Sentence::new()),
+            (_, _, Some(view)) if view.needs_credentials() => {
+                ("needs connection credentials", "warn", Sentence::new())
+            }
+            (_, Some(row), _) => (row.state_word, row.class, row.detail.clone()),
+            (_, None, _) => ("unknown", "unknown", Sentence::new()),
         };
         Self {
             name: plugin.name.to_string(),
@@ -522,6 +577,7 @@ impl PluginDefRow {
             state_word,
             class,
             detail,
+            connection: credentials.map(|view| ConnectionRow::new(plugin, view)),
         }
     }
 }
@@ -555,13 +611,25 @@ async fn plugins_page(State(pages): State<AdminPages>, user: WebUser) -> Respons
                 .iter()
                 .map(|plugin| plugin_row(plugin, &times))
                 .collect();
-            let definitions = pages
-                .config
-                .get()
-                .plugins()
-                .iter()
-                .map(|plugin| PluginDefRow::new(plugin, &plugins))
-                .collect();
+            let mut definitions = Vec::new();
+            for plugin in pages.config.get().plugins() {
+                let credentials = if plugin.is_remote() {
+                    match pages.plugins.view(plugin.kind, plugin.name.as_str()).await {
+                        Ok(view) => Some(view),
+                        Err(err) => {
+                            error!(error = %err, plugin = %plugin.name, "cannot read a plugin's credentials");
+                            return error_page(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Something went wrong",
+                                "Doozers couldn't read the plugins' credentials. The error is in its log.",
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                definitions.push(PluginDefRow::new(&plugin, &plugins, credentials.as_ref()));
+            }
             http::render(&PluginsPage {
                 shell: Shell::new(&user, Nav::Plugins),
                 definitions,
@@ -750,9 +818,19 @@ mod tests {
         assert_eq!(row.tools, Some(0));
         assert!(row.restartable);
         plugin.kind = pb::InstanceKind::Channel.into();
+        plugin.sandbox = Some(pb::SandboxStatus {
+            enabled: true,
+            ..pb::SandboxStatus::default()
+        });
         assert_eq!(
             plugin_row(&plugin, &times()).detail.as_html(),
             "not retried until its binary changes or it&#39;s restarted; 2 restarts"
+        );
+        // A remote plugin (no sandbox) that failed for good is waiting for its credentials.
+        plugin.sandbox = None;
+        assert_eq!(
+            plugin_row(&plugin, &times()).detail.as_html(),
+            "waiting for connection credentials; 2 restarts"
         );
 
         // With no note of its own the detail is the restarts alone, without a leading "; ".

@@ -16,6 +16,8 @@ use crate::plugin_host::describe_cache::RequestedGrants;
 enum Plan {
     /// It fails.
     Fail { retryable: bool },
+    /// It fails, and only a restart request helps: the plugin waits for its credentials.
+    NeedsRestart,
     /// It comes up, and the process exits after the duration (never with `None`).
     Up(Option<Duration>),
 }
@@ -57,6 +59,18 @@ impl Launch for FakeLaunch {
                 Err(LaunchFailure {
                     message: "the plugin exited before the handshake".into(),
                     retryable,
+                    until_restart: false,
+                })
+            }
+            Plan::NeedsRestart => {
+                let _ = self.launched.send(Launched {
+                    at: Instant::now(),
+                    pid: None,
+                });
+                Err(LaunchFailure {
+                    message: "needs connection credentials".into(),
+                    retryable: true,
+                    until_restart: true,
                 })
             }
             Plan::Up(exit_after) => {
@@ -364,6 +378,34 @@ async fn a_failure_that_wont_pass_waits_for_a_new_binary() {
     let status = h.status();
     assert!(matches!(status.state, PluginState::Running { .. }));
     assert_eq!(status.restarts, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plugin_waiting_for_its_credentials_is_only_launched_by_a_restart_request() {
+    let mut h = Harness::new(&[Plan::NeedsRestart]);
+    h.start();
+    h.next_launch().await;
+    h.settle().await;
+    let status = h.status();
+    assert_eq!(status.state, PluginState::Failed);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("needs connection credentials")
+    );
+
+    // No backoff, and no new binary to wait for: it stays as it is however long it waits, and
+    // even when its binary (none, for a remote plugin) is checked.
+    *lock(&h.fake.binary) = Some([2; 32]);
+    tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+    assert!(h.launched.try_recv().is_err());
+    assert_eq!(h.status().state, PluginState::Failed);
+
+    // Setting the credentials restarts it at once, with the backoff reset.
+    assert!(h.supervision.restart("irc"));
+    let second = h.next_launch().await;
+    assert_eq!(second.pid, Some(1));
+    h.settle().await;
+    assert!(matches!(h.status().state, PluginState::Running { .. }));
 }
 
 #[tokio::test(start_paused = true)]
