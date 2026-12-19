@@ -809,7 +809,7 @@ impl Ctx<'_> {
         Ok(command)
     }
 
-    /// A remote component's `address` or `url`, and `auth`. `user_sign_in` says what `oauth` is:
+    /// A remote component's `address` or `url`, and `auth`. `toolset` says what `oauth` is:
     /// client credentials (remote plugins) or each user's sign-in (remote toolsets).
     fn remote(
         &self,
@@ -818,13 +818,13 @@ impl Ctx<'_> {
         text: &str,
         auth: Option<toml::Value>,
         insecure: Option<bool>,
-        user_sign_in: bool,
+        toolset: bool,
     ) -> Result<Remote, ConfigError> {
         let insecure = insecure.unwrap_or(false);
         let url =
             parse_remote_url(text, insecure).map_err(|reason| self.err(path.key(key), reason))?;
         let auth = auth
-            .map(|auth| self.auth(&path.key("auth"), &auth, user_sign_in))
+            .map(|auth| self.auth(&path.key("auth"), &auth, toolset))
             .transpose()?;
         Ok(Remote {
             url,
@@ -835,17 +835,12 @@ impl Ctx<'_> {
 
     /// `auth = { bearer = <credential> }` or `auth = { oauth = { ... } }`: for a remote plugin
     /// `{ token_url, client_id, client_secret = <credential>, scopes }` (client credentials), for
-    /// a remote toolset (`user_sign_in`) `{ client_id, client_secret = <credential>, scopes }`,
+    /// a remote toolset (`toolset`) `{ client_id, client_secret = <credential>, scopes }`,
     /// all optional (each user's sign-in).
     ///
     /// Exactly one of `bearer` and `oauth` must be there: without a method, ignoring the table
     /// would silently leave the remote unauthenticated. Other keys are unknown and ignored.
-    fn auth(
-        &self,
-        path: &KeyPath,
-        auth: &toml::Value,
-        user_sign_in: bool,
-    ) -> Result<Auth, ConfigError> {
+    fn auth(&self, path: &KeyPath, auth: &toml::Value, toolset: bool) -> Result<Auth, ConfigError> {
         let shape = "must be { bearer = ... } or { oauth = { ... } }";
         let table = auth
             .as_table()
@@ -870,7 +865,7 @@ impl Ctx<'_> {
         let at = path.key(method);
         match method.as_str() {
             "bearer" => Ok(Auth::Bearer(self.resolver.value(self.file, &at, value)?)),
-            _ if user_sign_in => Ok(Auth::UserOAuth(Box::new(self.user_oauth(&at, value)?))),
+            _ if toolset => Ok(Auth::UserOAuth(Box::new(self.user_oauth(&at, value)?))),
             _ => Ok(Auth::OAuth(Box::new(self.oauth(&at, value)?))),
         }
     }

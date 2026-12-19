@@ -41,7 +41,7 @@ use self::client::{ClientState, ProgressSubscription};
 use self::convert::Origin;
 use self::elicitation::{CallSlot, Pending};
 use self::files::HandedFiles;
-pub use self::http::HttpServer;
+pub use self::http::{HttpAuth, HttpServer};
 pub use self::media::{MAX_RESULT_MEDIA_BYTES, McpMedia};
 pub use self::stdio::{DirectCommand, STDERR_TARGET};
 use crate::config::Secret;
@@ -148,8 +148,8 @@ impl McpToolset {
         connect(origin, span, io, Some(child), media).await
     }
 
-    /// Connects to a remote server over streamable HTTP, with the server's bearer token if it has
-    /// one; the token is scrubbed from error messages. Returns once the server has answered
+    /// Connects to a remote server over streamable HTTP, with the server's credentials if it has
+    /// any; they are scrubbed from error messages. Returns once the server has answered
     /// `initialize`. Media in tool results is stored in `blobs`.
     ///
     /// A non-HTTP url and rejected credentials (HTTP 401 or 403) are [`Error::InvalidRequest`]; an
@@ -169,7 +169,7 @@ impl McpToolset {
     }
 
     /// Connects to a remote server over streamable HTTP as one user, with `auth` holding their
-    /// OAuth sign-in (`server.bearer` is not sent). Otherwise as
+    /// OAuth sign-in (`server.auth` is not sent). Otherwise as
     /// [`connect_http`](Self::connect_http).
     pub async fn connect_http_oauth(
         instance: impl Into<String>,

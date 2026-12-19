@@ -74,10 +74,10 @@ instance's `env` values ([Toolsets](toolsets.md)).
 
 ### Streamable HTTP
 
-`HttpServer { url, bearer, connect_timeout }` describes a remote server: an `http` or `https`
-`url::Url` (any other scheme is `InvalidRequest`), an optional bearer token (a `config::Secret`),
-and a connect timeout (10 s by default). The deprecated HTTP+SSE transport isn't supported (PLAN
-section 7.10).
+`HttpServer { url, auth, connect_timeout }` describes a remote server: an `http` or `https`
+`url::Url` (any other scheme is `InvalidRequest`), optional credentials (`HttpAuth::Bearer`, with a
+`config::Secret`), and a connect timeout (10 s by default). The deprecated HTTP+SSE transport isn't
+supported (PLAN section 7.10).
 
 - **Auth.** The token is sent as `Authorization: Bearer <token>` on every request; `reqwest` marks
   the header sensitive so its own logging hides it, and the token is scrubbed from error messages

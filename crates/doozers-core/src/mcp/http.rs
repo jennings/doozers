@@ -11,15 +11,22 @@ use url::Url;
 use super::convert::Origin;
 use crate::config::Secret;
 
+/// How the core authenticates every request to a remote MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpAuth {
+    /// `Authorization: Bearer <token>` (`auth = { bearer = ... }`).
+    Bearer(Secret),
+}
+
 /// A remote MCP server: a streamable HTTP endpoint (PLAN section 7.10). The deprecated HTTP+SSE
 /// transport isn't supported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpServer {
     /// The MCP endpoint, an `http` or `https` URL.
     pub url: Url,
-    /// Sent as `Authorization: Bearer <token>` on every request (`auth = { bearer = ... }`), and
-    /// scrubbed from error messages.
-    pub bearer: Option<Secret>,
+    /// Sent in the `Authorization` header of every request, and scrubbed from error messages.
+    pub auth: Option<HttpAuth>,
     /// Limit on establishing a connection, TLS handshake included.
     pub connect_timeout: Duration,
 }
@@ -29,14 +36,17 @@ impl HttpServer {
     pub fn new(url: Url) -> Self {
         Self {
             url,
-            bearer: None,
+            auth: None,
             connect_timeout: Duration::from_secs(10),
         }
     }
 
     /// The secrets to scrub from this server's messages.
     pub(crate) fn secrets(&self) -> Vec<Secret> {
-        self.bearer.iter().cloned().collect()
+        match &self.auth {
+            Some(HttpAuth::Bearer(token)) => vec![token.clone()],
+            None => Vec::new(),
+        }
     }
 
     /// The `rmcp` transport for this server: a client from
@@ -49,14 +59,17 @@ impl HttpServer {
     ) -> Result<StreamableHttpClientTransport<reqwest::Client>> {
         let client = self.client(origin)?;
         let mut config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str());
-        if let Some(bearer) = &self.bearer {
-            // `reqwest` sends it with `bearer_auth`, which marks the header sensitive.
-            config = config.auth_header(bearer.expose());
+        match &self.auth {
+            Some(HttpAuth::Bearer(token)) => {
+                // `reqwest` sends it with `bearer_auth`, which marks the header sensitive.
+                config = config.auth_header(token.expose());
+            }
+            None => {}
         }
         Ok(StreamableHttpClientTransport::with_client(client, config))
     }
 
-    /// The `rmcp` transport for this server with a user's OAuth sign-in instead of `bearer`: the
+    /// The `rmcp` transport for this server with a user's OAuth sign-in instead of `auth`: the
     /// client of [`transport`](Self::transport), with `auth` adding the user's access token to
     /// every request. `auth` reads the token from its credential store each time, refreshing it
     /// when it is about to expire or the server rejects it.
@@ -101,7 +114,7 @@ mod tests {
     #[test]
     fn the_token_is_redacted() {
         let mut server = HttpServer::new("https://mcp.example.com/mcp".parse().unwrap());
-        server.bearer = Some(Secret::new("s3cret-token"));
+        server.auth = Some(HttpAuth::Bearer(Secret::new("s3cret-token")));
         let debug = format!("{server:?}");
         assert!(!debug.contains("s3cret-token"), "{debug}");
         assert_eq!(server.secrets(), [Secret::new("s3cret-token")]);
