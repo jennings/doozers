@@ -395,9 +395,17 @@ admins.
 
 `/admin` shows what [`doozers status`](cli.md) shows, including each channel's last status.
 
-`/admin/plugins` shows each plugin in detail, including its state, restarts, and last error. It
-lists MCP toolsets too, with the number of tools each offers. **Restart** restarts a plugin or
-toolset now, even one that failed for good or is waiting to retry.
+`/admin/plugins` is the [Plugins page](#plugins).
+
+### Plugins
+
+The Plugins page lists every plugin: the built-in ones and those you define in
+[`doozers.toml`](configuration.md#plugins). For each plugin it shows the kind, where it's defined,
+the component or address it runs, and its state.
+
+Below the plugins, it lists each instance in detail, including its state, restarts, and last error.
+It lists MCP toolsets too, with the number of tools each offers. **Restart** restarts an instance
+now, even one that failed for good or is waiting to retry.
 
 ### Linking a channel
 

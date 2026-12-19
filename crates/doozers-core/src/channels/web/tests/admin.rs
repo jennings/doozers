@@ -615,6 +615,53 @@ async fn the_plugins_page_shows_each_plugin_and_restart_buttons_for_supervised_o
 }
 
 #[tokio::test]
+async fn the_plugins_page_lists_the_built_ins_and_the_plugins_of_doozers_toml() {
+    let env = env().await;
+    let admin = Arc::new(FakeAdmin {
+        status: Mutex::new(state()),
+        ..FakeAdmin::default()
+    });
+    let (status, html) = env.admin_page(&admin, "/admin/plugins").await;
+    let html = without_now(&html);
+    assert_eq!(status, StatusCode::OK);
+    let row = |kind: &str, name: &str| {
+        let (_, rest) = html
+            .split_once(&format!(r#"<tr id="def-{kind}-{name}">"#))
+            .unwrap_or_else(|| panic!("no row for {kind} {name}\n{html}"));
+        rest.split_once("</tr>").unwrap().0.to_owned()
+    };
+    // The built-ins are listed with no table, the same for a build's providers and the web channel
+    // and for the MCP server plugin.
+    for (kind, name) in [
+        ("provider", "anthropic"),
+        ("provider", "openai"),
+        ("toolset", "mcp"),
+    ] {
+        let row = row(kind, name);
+        assert!(row.contains("built in"), "{row}");
+        assert!(
+            row.contains(r#"<span class="pill pill-ok">built in</span>"#),
+            "{row}"
+        );
+    }
+    // A table that reuses a built-in under another name is defined in doozers.toml.
+    let fake = row("provider", "fake");
+    assert!(fake.contains("openai"), "{fake}");
+    assert!(fake.contains("doozers.toml"), "{fake}");
+    // A stdio server shows its command and what supervision reports for the instance of its name.
+    let files = row("toolset", "files");
+    assert!(files.contains("MCP server"), "{files}");
+    assert!(files.contains("<code>/x</code>"), "{files}");
+    assert!(
+        files.contains(r#"<span class="pill pill-ok">running</span>"#),
+        "{files}"
+    );
+    // Stored toolsets are instances, not plugins: only the instances section has them.
+    assert!(!html.contains(r#"id="def-toolset-search""#), "{html}");
+    assert!(html.contains(r#"id="plugin-toolset-search""#), "{html}");
+}
+
+#[tokio::test]
 async fn the_plugins_page_shows_a_toolsets_state_and_a_restart_form() {
     let env = env().await;
     let admin = Arc::new(FakeAdmin {

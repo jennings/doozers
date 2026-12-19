@@ -25,6 +25,7 @@ use doozers_proto::channel::v1::needs_auth::Challenge;
 use doozers_proto::channel::v1::{ChannelStatus, NeedsAuth};
 use doozers_proto::plugin::v1::SandboxGrants;
 use doozers_store::Role;
+use doozers_types::Kind;
 use serde::Deserialize;
 use tonic::{Code, Request};
 use tracing::error;
@@ -34,16 +35,19 @@ use super::pages::{WebApp, error_page, no_store};
 use super::qr;
 use super::shell::{Nav, Shell};
 use super::times::{Sentence, TimeView, Times};
+use crate::config::{LiveConfig, Plugin, PluginLocation, PluginSource};
 use crate::http::{self, RouterBuilder};
 
 /// How often the status page reloads itself while a channel needs linking, in seconds, so it
 /// shows the newest QR code (WhatsApp replaces its code about every 20 seconds).
 pub const ADMIN_REFRESH_SECS: u32 = 5;
 
-/// The admin pages' state: the admin service.
+/// The admin pages' state: the admin service, and the running configuration, which says what
+/// plugins there are.
 #[derive(Clone)]
 struct AdminPages {
     admin: Arc<dyn AdminRpc>,
+    config: LiveConfig,
     app: WebApp,
 }
 
@@ -63,6 +67,7 @@ impl WebApp {
                 .route("/admin/plugins/{kind}/{instance}/restart", post(restart))
                 .with_state(AdminPages {
                     admin,
+                    config: self.inner.agents.clone(),
                     app: self.clone(),
                 })
                 .route_layer(auth)
@@ -456,16 +461,83 @@ async fn status_page(State(pages): State<AdminPages>, user: WebUser) -> Response
     }
 }
 
+/// A plugin, as the plugins page lists it: what defines it, where it runs, and how it is doing.
+#[derive(Debug)]
+struct PluginDefRow {
+    name: String,
+    /// The kind, as the page says it.
+    kind: &'static str,
+    /// The kind as the routes spell it.
+    route_kind: &'static str,
+    /// A built-in's name, a binary's component, or a stdio toolset's command.
+    component: String,
+    /// `built in`, or `doozers.toml` for a plugin a table defines.
+    source: &'static str,
+    /// What the component is, and where it runs: `built in`, the binary, the command, or the
+    /// address.
+    location: String,
+    state_word: &'static str,
+    class: &'static str,
+    detail: Sentence,
+}
+
+/// The kind as the page says it.
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Provider => "provider",
+        Kind::Channel => "channel",
+        Kind::Toolset => "MCP server",
+        Kind::Environment => "environment",
+    }
+}
+
+impl PluginDefRow {
+    /// `plugin`, with the state of its instance in `instances` (the page's rows of what
+    /// supervision reports), if supervision has one.
+    fn new(plugin: &Plugin, instances: &[PluginRow]) -> Self {
+        let route = plugin.kind.as_str();
+        let instance = instances
+            .iter()
+            .find(|row| row.route_kind == route && row.instance == plugin.name.as_str());
+        let (state_word, class, detail) = match (&plugin.location, instance) {
+            (PluginLocation::BuiltIn, _) => ("built in", "ok", Sentence::new()),
+            (_, Some(row)) => (row.state_word, row.class, row.detail.clone()),
+            (_, None) => ("unknown", "unknown", Sentence::new()),
+        };
+        Self {
+            name: plugin.name.to_string(),
+            kind: kind_label(plugin.kind),
+            route_kind: route,
+            component: plugin.component.clone(),
+            source: match plugin.source {
+                PluginSource::BuiltIn => "built in",
+                PluginSource::Table => "doozers.toml",
+            },
+            location: match &plugin.location {
+                PluginLocation::BuiltIn => "built in".to_owned(),
+                PluginLocation::Binary(binary) => binary.clone(),
+                PluginLocation::Command(command) => command.clone(),
+                PluginLocation::Remote(url) => url.to_string(),
+            },
+            state_word,
+            class,
+            detail,
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "web/admin_plugins.html")]
 struct PluginsPage {
     shell: Shell,
+    definitions: Vec<PluginDefRow>,
     plugins: Vec<PluginRow>,
     csrf: String,
 }
 
-/// `GET /admin/plugins`: every plugin instance with what supervision knows, and a restart button
-/// for each supervised one.
+/// `GET /admin/plugins`: every plugin, built in or defined in `doozers.toml`, with where it runs
+/// and how it is doing, and below it every plugin instance with what supervision knows and a
+/// restart button for each supervised one.
 async fn plugins_page(State(pages): State<AdminPages>, user: WebUser) -> Response {
     if !may_administer(&user) {
         return forbidden();
@@ -475,19 +547,28 @@ async fn plugins_page(State(pages): State<AdminPages>, user: WebUser) -> Respons
         .list_plugins(Request::new(pb::ListPluginsRequest {}))
         .await
     {
-        Ok(listed) => http::render(&PluginsPage {
-            shell: Shell::new(&user, Nav::Plugins),
-            plugins: {
-                let times = pages.app.times(&user.user);
-                listed
-                    .get_ref()
-                    .plugins
-                    .iter()
-                    .map(|plugin| plugin_row(plugin, &times))
-                    .collect()
-            },
-            csrf: user.csrf,
-        }),
+        Ok(listed) => {
+            let times = pages.app.times(&user.user);
+            let plugins: Vec<PluginRow> = listed
+                .get_ref()
+                .plugins
+                .iter()
+                .map(|plugin| plugin_row(plugin, &times))
+                .collect();
+            let definitions = pages
+                .config
+                .get()
+                .plugins()
+                .iter()
+                .map(|plugin| PluginDefRow::new(plugin, &plugins))
+                .collect();
+            http::render(&PluginsPage {
+                shell: Shell::new(&user, Nav::Plugins),
+                definitions,
+                plugins,
+                csrf: user.csrf,
+            })
+        }
         Err(status) => call_failed("ListPlugins", "Plugins unavailable", &status),
     }
 }
