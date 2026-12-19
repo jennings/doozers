@@ -4,6 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::migrate::MEMORY_MIGRATIONS;
 use crate::{JournalMode, MEMORY_SCHEMA_VERSION, SCHEMA_VERSION};
 
 const CAP: usize = 2200;
@@ -12,10 +13,19 @@ fn at(ms: i64) -> Timestamp {
     Timestamp::from_millisecond(ms).unwrap()
 }
 
+/// The `doozers.db` of the data root `dir`, which the group owners' instance ids come from.
+async fn instances_in(dir: &Path) -> Store {
+    Store::open(dir.join("doozers.db")).await.unwrap()
+}
+
 async fn open_in(dir: &Path) -> MemoryStore {
-    MemoryStore::open(dir.join("agents/helper/memory.db"), OpenOptions::new())
-        .await
-        .unwrap()
+    MemoryStore::open(
+        dir.join("agents/helper/memory.db"),
+        OpenOptions::new(),
+        &instances_in(dir).await,
+    )
+    .await
+    .unwrap()
 }
 
 async fn open() -> (tempfile::TempDir, MemoryStore) {
@@ -170,7 +180,10 @@ async fn an_existing_file_keeps_its_mode() {
     let path = dir.path().join("memory.db");
     std::fs::write(&path, b"").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    MemoryStore::open(&path, OpenOptions::new()).await.unwrap();
+    let instances = instances_in(dir.path()).await;
+    MemoryStore::open(&path, OpenOptions::new(), &instances)
+        .await
+        .unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o640
@@ -190,9 +203,13 @@ async fn reopening_keeps_the_data_and_does_not_migrate_again() {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     });
-    let store = MemoryStore::open(dir.path().join("agents/helper/memory.db"), options)
-        .await
-        .unwrap();
+    let store = MemoryStore::open(
+        dir.path().join("agents/helper/memory.db"),
+        options,
+        &instances_in(dir.path()).await,
+    )
+    .await
+    .unwrap();
     assert!(!ran_hook.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(store.get(&owner(), memory.id).await.unwrap(), memory);
     assert_eq!(user_version(&store.store).await, MEMORY_SCHEMA_VERSION);
@@ -217,7 +234,10 @@ async fn the_schema_version_is_independent_from_doozers_db() {
 async fn a_database_from_a_newer_doozers_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("memory.db");
-    let store = MemoryStore::open(&path, OpenOptions::new()).await.unwrap();
+    let instances = instances_in(dir.path()).await;
+    let store = MemoryStore::open(&path, OpenOptions::new(), &instances)
+        .await
+        .unwrap();
     store
         .store
         .write(|conn| {
@@ -227,7 +247,7 @@ async fn a_database_from_a_newer_doozers_is_refused() {
         .await
         .unwrap();
     drop(store);
-    let err = MemoryStore::open(&path, OpenOptions::new())
+    let err = MemoryStore::open(&path, OpenOptions::new(), &instances)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -241,9 +261,13 @@ async fn a_database_from_a_newer_doozers_is_refused() {
 async fn the_journal_mode_option_applies() {
     let dir = tempfile::tempdir().unwrap();
     let options = OpenOptions::new().journal_mode(JournalMode::Delete);
-    let store = MemoryStore::open(dir.path().join("memory.db"), options)
-        .await
-        .unwrap();
+    let store = MemoryStore::open(
+        dir.path().join("memory.db"),
+        options,
+        &instances_in(dir.path()).await,
+    )
+    .await
+    .unwrap();
     let mode: String = store
         .store
         .read(|conn| Ok(conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?))
@@ -258,7 +282,9 @@ async fn vacuum_into_snapshots_the_memories() {
     let memory = add(&store, &owner(), new("snapshot me")).await;
     let dest = dir.path().join("snapshot.db");
     store.vacuum_into(dest.clone()).await.unwrap();
-    let copy = MemoryStore::open(&dest, OpenOptions::new()).await.unwrap();
+    let copy = MemoryStore::open(&dest, OpenOptions::new(), &store.instances)
+        .await
+        .unwrap();
     assert_eq!(copy.get(&owner(), memory.id).await.unwrap(), memory);
 }
 
@@ -1208,6 +1234,16 @@ async fn recall_matches_fts5_syntax_characters_as_text() {
     assert_eq!(found, [memory.id, other.id]);
 }
 
+/// Renames the channel instance `old` to `new` the way the rename command does: one update of its
+/// row in `doozers.db`, which `store` reads its group owners' ids from.
+async fn rename_instance(store: &MemoryStore, old: &str, new: &str) {
+    store
+        .instances
+        .rename_instance(Kind::Channel, old, new, at(0), |_| Ok(()))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn renaming_an_instance_moves_its_group_memories_to_the_new_name() {
     let (_dir, store) = open().await;
@@ -1226,9 +1262,11 @@ async fn renaming_an_instance_moves_its_group_memories_to_the_new_name() {
     .await;
     let job = add(&store, &config_job(), new_shared("from a job")).await;
     assert_eq!(shared_by_group.owner, group_owner("libera", "#giles"));
+    let stored_before = owners_column(&store).await;
 
-    let changed = store.rename_instance("libera", "oftc").await.unwrap();
-    assert_eq!(changed, 4);
+    rename_instance(&store, "libera", "oftc").await;
+    // The memory database is as it was: the owners are ids, and the id didn't change.
+    assert_eq!(owners_column(&store).await, stored_before);
 
     let old_viewer = group("libera", "#giles");
     let new_viewer = group("oftc", "#giles");
@@ -1292,39 +1330,242 @@ async fn renaming_an_instance_moves_its_group_memories_to_the_new_name() {
     );
     assert_eq!(store.get(&owner(), shared.id).await.unwrap(), shared);
     assert_eq!(store.get(&config_job(), job.id).await.unwrap(), job);
+    let groups: Vec<_> = store
+        .group_owners()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| (g.instance, g.conversation.to_string(), g.memories))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("oftc".to_owned(), "#giles".to_owned(), 2),
+            ("oftc".to_owned(), "#other".to_owned(), 1),
+            ("web".to_owned(), "#giles".to_owned(), 1),
+        ]
+    );
+}
+
+/// `memories.owner_instance` of every row, as the database holds it.
+async fn owners_column(store: &MemoryStore) -> Vec<Option<i64>> {
+    store
+        .store
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT owner_instance FROM memories ORDER BY id")?;
+            query_all(&mut stmt, [], |row| Ok(row.get(0)?))
+        })
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
-async fn renaming_an_instance_again_or_one_without_memories_changes_nothing() {
+async fn the_database_holds_the_id_of_the_instance_a_group_belongs_to() {
     let (_dir, store) = open().await;
-    let one = add(&store, &group("libera", "#giles"), new("one")).await;
+    add(&store, &group("libera", "#giles"), new("one")).await;
     add(&store, &owner(), new("two")).await;
-    assert_eq!(store.rename_instance("libera", "oftc").await.unwrap(), 1);
-    // Run again: nothing is left under the old name.
-    assert_eq!(store.rename_instance("libera", "oftc").await.unwrap(), 0);
-    // An instance no group of which wrote anything.
-    assert_eq!(store.rename_instance("quiet", "loud").await.unwrap(), 0);
+    let libera = store
+        .instances
+        .instance(Kind::Channel, "libera")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owners_column(&store).await, [Some(libera.id.get()), None]);
+    // Case doesn't make another instance.
+    add(&store, &group("LIBERA", "#giles"), new("three")).await;
+    assert_eq!(store.instances.instances().await.unwrap(), [libera]);
+}
+
+#[tokio::test]
+async fn a_new_instance_with_the_name_of_a_removed_one_starts_with_no_memories() {
+    let (_dir, store) = open().await;
+    let old = add(&store, &group("libera", "#giles"), new("from before")).await;
+    store
+        .instances
+        .remove_instance(Kind::Channel, "libera", at(1))
+        .await
+        .unwrap();
+    // The memory still belongs to the instance that was removed, which the name no longer means.
+    assert!(
+        visible_to(&store, &group("libera", "#giles"), &[old.id])
+            .await
+            .is_empty()
+    );
+    let fresh = add(&store, &group("libera", "#giles"), new("from now")).await;
     assert_eq!(
-        visible_to(&store, &group("oftc", "#giles"), &[one.id]).await,
-        [one.id]
+        visible_to(&store, &group("libera", "#giles"), &[old.id, fresh.id]).await,
+        [fresh.id]
+    );
+    // The listing names both, one for each instance.
+    let groups = store.group_owners().await.unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().all(|g| g.instance == "libera"));
+}
+
+#[tokio::test]
+async fn a_group_of_an_instance_nothing_has_created_has_no_memories_and_reading_creates_nothing() {
+    let (_dir, store) = open().await;
+    let viewer = group("ghost", "#giles");
+    assert!(store.list(&viewer, 10).await.unwrap().is_empty());
+    assert!(
+        store
+            .recall(&viewer, "anything", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .core_memories(&viewer)
+            .await
+            .unwrap()
+            .own
+            .memories
+            .is_empty()
+    );
+    assert!(store.instances.instances().await.unwrap().is_empty());
+}
+
+/// A memory database as version 1 left it: group owners are names.
+async fn version_1_database(dir: &Path) -> PathBuf {
+    let path = dir.join("agents/helper/memory.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = Store::open_migrating(path.clone(), OpenOptions::new(), &MEMORY_MIGRATIONS[..1])
+        .await
+        .unwrap();
+    store
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO memories
+                     (id, content, owner_kind, owner_user, owner_instance, owner_conversation,
+                      shared, core, created_at, updated_at)
+                 VALUES
+                     (1, 'topic is rust', 'group', NULL, 'libera', '#giles', 0, 1, 1, 1),
+                     (2, 'elsewhere', 'group', NULL, 'libera', '#other', 0, 0, 2, 2),
+                     (3, 'on the web', 'group', NULL, 'web', '#giles', 0, 0, 3, 3),
+                     (4, 'said in the channel', 'group', NULL, 'Libera', '#giles', 1, 0, 4, 4),
+                     (5, 'private to the owner', 'user', 'owner', NULL, NULL, 0, 0, 5, 5),
+                     (6, 'from a job', 'none', NULL, NULL, NULL, 1, 0, 6, 6);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn opening_a_version_1_database_turns_its_group_names_into_instance_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = version_1_database(dir.path()).await;
+    let instances = instances_in(dir.path()).await;
+    // `libera` is configured, so it has its row; `web` is only in the memory database.
+    let libera = instances
+        .ensure_instance(Kind::Channel, "libera")
+        .await
+        .unwrap();
+
+    let store = MemoryStore::open(&path, OpenOptions::new(), &instances)
+        .await
+        .unwrap();
+    assert_eq!(user_version(&store.store).await, MEMORY_SCHEMA_VERSION);
+    let all = instances.instances().await.unwrap();
+    let names: Vec<_> = all.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["libera", "web"],
+        "a row for the name only the memories used"
+    );
+    let web = &all[1];
+    // `Libera` is the same instance as `libera`.
+    assert_eq!(
+        owners_column(&store).await,
+        [
+            Some(libera.id.get()),
+            Some(libera.id.get()),
+            Some(web.id.get()),
+            Some(libera.id.get()),
+            None,
+            None
+        ]
+    );
+
+    // The memories read as they did, under their names.
+    let viewer = group("libera", "#giles");
+    let mine = store.get(&viewer, MemoryId::new(1)).await.unwrap();
+    assert_eq!(mine.content, "topic is rust");
+    assert_eq!(mine.owner, group_owner("libera", "#giles"));
+    assert!(mine.core);
+    assert_eq!(
+        visible_to(
+            &store,
+            &viewer,
+            &(1..=6).map(MemoryId::new).collect::<Vec<_>>()
+        )
+        .await,
+        [1, 4, 6].map(MemoryId::new)
+    );
+    assert_eq!(
+        visible_to(&store, &group("web", "#giles"), &[MemoryId::new(3)]).await,
+        [MemoryId::new(3)]
+    );
+    // The search index still finds them, and a new memory continues the numbering.
+    let found = store.recall(&viewer, "rust", 10).await.unwrap();
+    assert_eq!(ids(&found), [MemoryId::new(1)]);
+    let next = add(&store, &viewer, new("later")).await;
+    assert_eq!(next.id, MemoryId::new(7));
+    let groups: Vec<_> = store
+        .group_owners()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| (g.instance, g.conversation.to_string(), g.memories))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("libera".to_owned(), "#giles".to_owned(), 2),
+            ("libera".to_owned(), "#other".to_owned(), 1),
+            ("web".to_owned(), "#giles".to_owned(), 1),
+        ]
     );
 }
 
 #[tokio::test]
-async fn renaming_an_instance_needs_two_different_names() {
-    let (_dir, store) = open().await;
-    let memory = add(&store, &group("libera", "#giles"), new("one")).await;
-    for (from, to) in [("libera", "libera"), ("", "oftc"), ("libera", ""), ("", "")] {
-        let err = store.rename_instance(from, to).await.unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidRequest(_)),
-            "{from:?} {to:?}: {err:?}"
-        );
-    }
+async fn a_version_1_databases_groups_follow_a_rename_made_after_it_was_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = version_1_database(dir.path()).await;
+    let instances = instances_in(dir.path()).await;
+    let store = MemoryStore::open(&path, OpenOptions::new(), &instances)
+        .await
+        .unwrap();
+    rename_instance(&store, "libera", "oftc").await;
     assert_eq!(
-        visible_to(&store, &group("libera", "#giles"), &[memory.id]).await,
-        [memory.id]
+        visible_to(&store, &group("oftc", "#giles"), &[MemoryId::new(1)]).await,
+        [MemoryId::new(1)]
     );
+}
+
+#[tokio::test]
+async fn a_snapshot_is_a_copy_of_the_file_at_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = version_1_database(dir.path()).await;
+    let dest = dir.path().join("snapshot.db");
+    MemoryStore::snapshot(path.clone(), dest.clone())
+        .await
+        .unwrap();
+    // Neither the file nor its copy was migrated.
+    for file in [&path, &dest] {
+        let conn = rusqlite::Connection::open(file).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1, "{}", file.display());
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 6);
+    }
 }
 
 fn expecting(content: &str, updated_at: Timestamp) -> MemoryEdit {

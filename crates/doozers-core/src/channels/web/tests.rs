@@ -209,11 +209,12 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
     );
     Env {
         _dir: dir,
-        store,
         memory_dbs: crate::memory_dbs::MemoryDbs::new(
             registry.root().clone(),
             doozers_store::JournalMode::Wal,
+            store.clone(),
         ),
+        store,
         blobs,
         channel,
         registry,

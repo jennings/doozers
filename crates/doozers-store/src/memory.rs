@@ -23,6 +23,14 @@
 //!   [`Error::SharedWriteForbidden`]. A shared memory keeps its creator as owner. Un-sharing one
 //!   makes it private to the viewer who un-shared it.
 //!
+//! # Group owners
+//!
+//! A group conversation's channel instance is `memories.owner_instance`, the id of its row in
+//! `instances` in `doozers.db`. Another file can't hold a foreign key, but ids are never reused, so
+//! the id names the same instance for good, through a rename and after a removal. The methods here
+//! still take and return the instance's name ([`MemoryOwner::Group`]); the store turns it into
+//! the id with the instance table of the [`Store`] it was opened with.
+//!
 //! # Limits
 //!
 //! Enforced inside the write transaction, so concurrent writers can't break them:
@@ -47,9 +55,10 @@ use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use doozers_types::{ConversationId, Timestamp, UserId};
+use doozers_types::{ConversationId, Kind, Timestamp, UserId};
 use rusqlite::{Connection, Row, params};
 
+use crate::instances::{Instance, InstanceId, SELECT_INSTANCE, instance_from_row};
 use crate::migrate::MEMORY_MIGRATIONS;
 use crate::search::fts_query;
 use crate::sessions::SessionId;
@@ -85,22 +94,151 @@ pub enum MemoryOwner {
     None,
 }
 
-impl MemoryOwner {
+/// An id no instance has. An owner whose channel instance doesn't exist resolves to it, which
+/// matches no memory.
+const NO_INSTANCE: InstanceId = InstanceId::new(0);
+
+/// A [`MemoryOwner`] as the database holds it: a group's channel instance is its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Owner {
+    User(UserId),
+    Group {
+        instance: InstanceId,
+        conversation: ConversationId,
+    },
+    None,
+}
+
+impl Owner {
     /// The columns this owner is stored in: kind, user, instance, conversation.
-    fn columns(&self) -> (&'static str, Option<&str>, Option<&str>, Option<&str>) {
+    fn columns(&self) -> (&'static str, Option<&str>, Option<InstanceId>, Option<&str>) {
         match self {
             Self::User(user) => ("user", Some(user.as_str()), None, None),
             Self::Group {
                 instance,
                 conversation,
-            } => (
-                "group",
-                None,
-                Some(instance.as_str()),
-                Some(conversation.as_str()),
-            ),
+            } => ("group", None, Some(*instance), Some(conversation.as_str())),
             Self::None => ("none", None, None, None),
         }
+    }
+}
+
+/// [`MemoryScope`] with its owner resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scope {
+    Shared,
+    Private(Owner),
+}
+
+/// The channel instances of the install: how a group owner turns between the name callers use and
+/// the id the database holds.
+struct Directory {
+    channels: Vec<Instance>,
+}
+
+impl Directory {
+    /// The live channel instance called `name`, ignoring case.
+    fn id(&self, name: &str) -> Option<InstanceId> {
+        self.channels
+            .iter()
+            .find(|i| i.deleted_at.is_none() && i.name.eq_ignore_ascii_case(name))
+            .map(|i| i.id)
+    }
+
+    /// The name of channel instance `id`, a removed one included. An id with no row, which a
+    /// restored copy of an agent's database can have, shows as a placeholder so the agent's other
+    /// memories stay readable.
+    fn name(&self, id: InstanceId) -> String {
+        self.channels
+            .iter()
+            .find(|i| i.id == id)
+            .map_or_else(|| format!("(unknown instance {id})"), |i| i.name.clone())
+    }
+
+    fn owner(&self, owner: &MemoryOwner) -> Owner {
+        match owner {
+            MemoryOwner::User(user) => Owner::User(user.clone()),
+            MemoryOwner::Group {
+                instance,
+                conversation,
+            } => Owner::Group {
+                instance: self.id(instance).unwrap_or(NO_INSTANCE),
+                conversation: conversation.clone(),
+            },
+            MemoryOwner::None => Owner::None,
+        }
+    }
+
+    fn public_owner(&self, owner: &Owner) -> Result<MemoryOwner> {
+        Ok(match owner {
+            Owner::User(user) => MemoryOwner::User(user.clone()),
+            Owner::Group {
+                instance,
+                conversation,
+            } => MemoryOwner::Group {
+                instance: self.name(*instance),
+                conversation: conversation.clone(),
+            },
+            Owner::None => MemoryOwner::None,
+        })
+    }
+
+    fn public_scope(&self, scope: &Scope) -> Result<MemoryScope> {
+        Ok(match scope {
+            Scope::Shared => MemoryScope::Shared,
+            Scope::Private(owner) => MemoryScope::Private(self.public_owner(owner)?),
+        })
+    }
+
+    fn viewer(&self, viewer: &MemoryViewer) -> Viewer {
+        Viewer {
+            owner: self.owner(&viewer.owner),
+            can_write_shared: viewer.can_write_shared,
+        }
+    }
+}
+
+/// A [`MemoryViewer`] with its owner resolved.
+struct Viewer {
+    owner: Owner,
+    can_write_shared: bool,
+}
+
+impl Viewer {
+    /// Whether `memory` is visible to this viewer.
+    fn sees(&self, memory: &Stored) -> bool {
+        memory.shared || (self.owner != Owner::None && memory.owner == self.owner)
+    }
+}
+
+/// A row of `memories`.
+struct Stored {
+    id: MemoryId,
+    content: String,
+    owner: Owner,
+    shared: bool,
+    core: bool,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    source_session: Option<SessionId>,
+}
+
+impl Stored {
+    fn chars(&self) -> usize {
+        self.content.chars().count()
+    }
+
+    fn into_memory(self, directory: &Directory) -> Result<Memory> {
+        Ok(Memory {
+            id: self.id,
+            content: self.content,
+            owner: directory.public_owner(&self.owner)?,
+            shared: self.shared,
+            core: self.core,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            source_session: self.source_session,
+        })
     }
 }
 
@@ -132,11 +270,6 @@ impl MemoryViewer {
             can_write_shared,
         }
     }
-
-    /// Whether `memory` is visible to this viewer.
-    fn sees(&self, memory: &Memory) -> bool {
-        memory.shared || (self.owner != MemoryOwner::None && memory.owner == self.owner)
-    }
 }
 
 /// A stored memory.
@@ -163,7 +296,11 @@ pub struct Memory {
 impl Memory {
     /// The scope whose core cap this memory counts against.
     pub fn scope(&self) -> MemoryScope {
-        scope_of(self.shared, &self.owner)
+        if self.shared {
+            MemoryScope::Shared
+        } else {
+            MemoryScope::Private(self.owner.clone())
+        }
     }
 
     /// The content's length in characters.
@@ -258,6 +395,8 @@ pub struct CoreOverflow {
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
     store: Store,
+    /// The `doozers.db` whose `instances` table the group owners' ids refer to.
+    instances: Store,
 }
 
 impl MemoryStore {
@@ -267,12 +406,81 @@ impl MemoryStore {
     /// Missing parent directories are created with mode 0700 and a missing file with mode 0600
     /// (an existing file or directory keeps its mode). `options` apply as for
     /// [`Store::open_with`], including the journal mode.
-    pub async fn open(path: impl Into<PathBuf>, options: OpenOptions) -> Result<Self> {
+    ///
+    /// `instances` is the `doozers.db` the group owners' instance ids come from. A memory database
+    /// from before ids named its groups' channel instances; opening one gives each name an
+    /// instance row there, if it has none, and migrates the owners to the ids.
+    ///
+    pub async fn open(
+        path: impl Into<PathBuf>,
+        options: OpenOptions,
+        instances: &Store,
+    ) -> Result<Self> {
         let path = path.into();
         let create = path.clone();
         tokio::task::spawn_blocking(move || create_private_file(&create)).await??;
-        let store = Store::open_migrating(path, options, MEMORY_MIGRATIONS).await?;
-        Ok(Self { store })
+        let (handle, lookup) = (tokio::runtime::Handle::current(), instances.clone());
+        let store = Store::open_migrating_with(path, options, MEMORY_MIGRATIONS, move |conn| {
+            // On the writer, after SQLite has dealt with a hot journal the file may have.
+            let owners = group_owner_names(conn)?;
+            if owners.is_empty() {
+                return Ok(());
+            }
+            let ids =
+                handle
+                    .block_on(lookup.ensure_instances(
+                        owners.into_iter().map(|n| (Kind::Channel, n)).collect(),
+                    ))?;
+            conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS memory_instance_ids (
+                     name TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
+                     id   INTEGER NOT NULL
+                 ) STRICT",
+            )?;
+            let mut insert = conn
+                .prepare("INSERT OR REPLACE INTO memory_instance_ids (name, id) VALUES (?1, ?2)")?;
+            for instance in &ids {
+                insert.execute(params![instance.name, instance.id])?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(Self {
+            store,
+            instances: instances.clone(),
+        })
+    }
+
+    /// Writes a consistent snapshot of the memory database at `path` to `dest` with `VACUUM INTO`,
+    /// without opening it as a [`MemoryStore`]: the file is left at its schema version, in its
+    /// journal mode, and no instance table is needed. A running core or another process can have
+    /// the database open. `dest` must not exist.
+    pub async fn snapshot(path: PathBuf, dest: PathBuf) -> Result<()> {
+        Store::snapshot_file(path, dest).await
+    }
+
+    /// The channel instances of the install, which group owners are ids of.
+    async fn directory(&self) -> Result<Directory> {
+        let channels = channel_instances(&self.instances).await?;
+        Ok(Directory { channels })
+    }
+
+    /// [`directory`](Self::directory), after making sure the group `owner` (if it is one) has a
+    /// channel instance: a memory it writes names it.
+    async fn directory_for_write(&self, owner: &MemoryOwner) -> Result<Directory> {
+        // A read finds the instance nearly always; only a new one takes the write lock.
+        if let MemoryOwner::Group { instance, .. } = owner
+            && self
+                .instances
+                .instance(Kind::Channel, instance)
+                .await?
+                .is_none()
+        {
+            self.instances
+                .ensure_instance(Kind::Channel, instance)
+                .await?;
+        }
+        self.directory().await
     }
 
     /// The database file.
@@ -284,37 +492,6 @@ impl MemoryStore {
     /// store keeps serving. See [`Store::vacuum_into`], which this is.
     pub async fn vacuum_into(&self, dest: PathBuf) -> Result<()> {
         self.store.vacuum_into(dest).await
-    }
-
-    /// Renames a channel instance in the group owners: every memory whose owner is a group of
-    /// the instance `old` becomes a group of `new`, in one write transaction. A shared memory
-    /// keeps its author, so one written by a group counts too. User-owned and ownerless memories
-    /// don't change. Returns how many memories changed (none if no group of `old` wrote any).
-    ///
-    /// Nothing in the schema is unique over the owner columns, so the rows of `new` already
-    /// there (if any) stay and the two instances' groups are not told apart afterwards; a caller
-    /// that must not merge instances checks `new` first. This is the memory half of
-    /// `doozers channel rename`; running it again after it succeeded changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidRequest`] if the names are equal or empty.
-    pub async fn rename_instance(&self, old: &str, new: &str) -> Result<usize> {
-        if old.is_empty() || new.is_empty() || old == new {
-            return Err(Error::invalid(
-                "an instance rename needs two different, non-empty names",
-            ));
-        }
-        let (old, new) = (old.to_owned(), new.to_owned());
-        self.store
-            .write(move |conn| {
-                Ok(conn.execute(
-                    "UPDATE memories SET owner_instance = ?2
-                     WHERE owner_kind = 'group' AND owner_instance = ?1",
-                    params![old, new],
-                )?)
-            })
-            .await
     }
 
     /// How many private memories `user` has in this database: what
@@ -381,9 +558,10 @@ impl MemoryStore {
         core_cap: usize,
         now: Timestamp,
     ) -> Result<Memory> {
-        let viewer = viewer.clone();
+        let directory = self.directory_for_write(&viewer.owner).await?;
+        let viewer = directory.viewer(viewer);
         self.store
-            .write(move |conn| add_memory(conn, &viewer, new, core_cap, now))
+            .write(move |conn| add_memory(conn, &directory, &viewer, new, core_cap, now))
             .await
     }
 
@@ -406,9 +584,10 @@ impl MemoryStore {
         core_cap: usize,
         now: Timestamp,
     ) -> Result<Memory> {
-        let viewer = viewer.clone();
+        let directory = self.directory_for_write(&viewer.owner).await?;
+        let viewer = directory.viewer(viewer);
         self.store
-            .write(move |conn| edit_memory(conn, &viewer, id, edit, core_cap, now))
+            .write(move |conn| edit_memory(conn, &directory, &viewer, id, edit, core_cap, now))
             .await
     }
 
@@ -419,7 +598,8 @@ impl MemoryStore {
     /// [`Error::UnknownMemory`] if the viewer can't see `id`; [`Error::SharedWriteForbidden`] for
     /// a shared memory the viewer can't write.
     pub async fn forget(&self, viewer: &MemoryViewer, id: MemoryId) -> Result<Memory> {
-        let viewer = viewer.clone();
+        let directory = self.directory().await?;
+        let viewer = directory.viewer(viewer);
         self.store
             .write(move |conn| {
                 let memory = visible(conn, &viewer, id)?;
@@ -427,7 +607,7 @@ impl MemoryStore {
                     return Err(Error::SharedWriteForbidden);
                 }
                 conn.execute("DELETE FROM memories WHERE id = ?1", [id])?;
-                Ok(memory)
+                memory.into_memory(&directory)
             })
             .await
     }
@@ -438,26 +618,35 @@ impl MemoryStore {
     ///
     /// [`Error::UnknownMemory`] if it doesn't exist or the viewer can't see it.
     pub async fn get(&self, viewer: &MemoryViewer, id: MemoryId) -> Result<Memory> {
-        let viewer = viewer.clone();
+        let directory = self.directory().await?;
+        let viewer = directory.viewer(viewer);
         self.store
-            .read(move |conn| visible(conn, &viewer, id))
+            .read(move |conn| visible(conn, &viewer, id)?.into_memory(&directory))
             .await
     }
 
     /// The core memories the viewer sees, shared first and then its own, each scope with its
     /// total characters.
     pub async fn core_memories(&self, viewer: &MemoryViewer) -> Result<CoreMemories> {
-        let owner = viewer.owner.clone();
+        let directory = self.directory().await?;
+        let owner = directory.owner(&viewer.owner);
         self.store
             .read(move |conn| {
-                let shared = core_in_scope(conn, &MemoryScope::Shared)?;
+                let shared = core_in_scope(conn, &Scope::Shared)?;
                 let own = match owner {
-                    MemoryOwner::None => Vec::new(),
-                    owner => core_in_scope(conn, &MemoryScope::Private(owner))?,
+                    Owner::None => Vec::new(),
+                    owner => core_in_scope(conn, &Scope::Private(owner))?,
+                };
+                let public = |memories: Vec<Stored>| -> Result<CoreScope> {
+                    let memories = memories
+                        .into_iter()
+                        .map(|memory| memory.into_memory(&directory))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(CoreScope::new(memories))
                 };
                 Ok(CoreMemories {
-                    shared: CoreScope::new(shared),
-                    own: CoreScope::new(own),
+                    shared: public(shared)?,
+                    own: public(own)?,
                 })
             })
             .await
@@ -477,7 +666,8 @@ impl MemoryStore {
         let Some(query) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        let owner = viewer.owner.clone();
+        let directory = self.directory().await?;
+        let owner = directory.owner(&viewer.owner);
         self.store
             .read(move |conn| {
                 let (kind, user, instance, conversation) = owner.columns();
@@ -503,7 +693,10 @@ impl MemoryStore {
                     ":conversation": conversation,
                     ":limit": limit.max(1),
                 };
-                query_all(&mut stmt, params, memory_from_row)
+                query_all(&mut stmt, params, memory_from_row)?
+                    .into_iter()
+                    .map(|memory| memory.into_memory(&directory))
+                    .collect()
             })
             .await
     }
@@ -511,7 +704,8 @@ impl MemoryStore {
     /// The memories the viewer sees (shared ones, and its own private ones), core ones
     /// included: at most `limit` (and at least one), newest first by `updated_at`, then by id.
     pub async fn list(&self, viewer: &MemoryViewer, limit: u32) -> Result<Vec<Memory>> {
-        let owner = viewer.owner.clone();
+        let directory = self.directory().await?;
+        let owner = directory.owner(&viewer.owner);
         self.store
             .read(move |conn| {
                 let (kind, user, instance, conversation) = owner.columns();
@@ -534,7 +728,10 @@ impl MemoryStore {
                     ":conversation": conversation,
                     ":limit": limit.max(1),
                 };
-                query_all(&mut stmt, params, memory_from_row)
+                query_all(&mut stmt, params, memory_from_row)?
+                    .into_iter()
+                    .map(|memory| memory.into_memory(&directory))
+                    .collect()
             })
             .await
     }
@@ -547,29 +744,64 @@ impl MemoryStore {
     /// User-owned and ownerless memories never count. The result isn't filtered by viewer; the
     /// caller decides who may see the list (the web page restricts it to the agent's owner).
     pub async fn group_owners(&self) -> Result<Vec<MemoryGroup>> {
-        self.store
-            .read(|conn| {
+        let directory = self.directory().await?;
+        let mut groups = self
+            .store
+            .read(move |conn| {
                 let mut stmt = conn.prepare_cached(
                     "SELECT owner_instance, owner_conversation, count(*)
                      FROM memories
                      WHERE shared = 0 AND owner_kind = 'group'
-                     GROUP BY owner_instance, owner_conversation
-                     ORDER BY owner_instance, owner_conversation",
+                     GROUP BY owner_instance, owner_conversation",
                 )?;
                 query_all(&mut stmt, params![], |row| {
-                    let instance: String = row.get(0)?;
+                    let instance: InstanceId = row.get(0)?;
                     let conversation: String = row.get(1)?;
                     let memories: i64 = row.get(2)?;
                     Ok(MemoryGroup {
-                        instance,
+                        instance: directory.name(instance),
                         conversation: parse_id(conversation, ConversationId::new)?,
                         memories: u64::try_from(memories)
                             .map_err(|_| Error::corrupt("negative memory count"))?,
                     })
                 })
             })
-            .await
+            .await?;
+        groups.sort_by(|a, b| {
+            (&a.instance, a.conversation.as_str()).cmp(&(&b.instance, b.conversation.as_str()))
+        });
+        Ok(groups)
     }
+}
+
+/// Every channel instance, removed ones included, by id: a query of its own, so that a group's
+/// write doesn't read the rest of the table.
+async fn channel_instances(instances: &Store) -> Result<Vec<Instance>> {
+    instances
+        .read(|conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "{SELECT_INSTANCE} WHERE kind = 'channel' ORDER BY id"
+            ))?;
+            query_all(&mut stmt, [], instance_from_row)
+        })
+        .await
+}
+
+/// The names the groups of the memory database `conn` is open on have for their channel
+/// instances, if it is a database from before the owners were ids (schema version 1): the names the
+/// migration turns into ids. Empty for a database that is new or already migrated.
+fn group_owner_names(conn: &Connection) -> Result<Vec<String>> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != 1 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT owner_instance FROM memories WHERE owner_kind = 'group' ORDER BY 1",
+    )?;
+    let names = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(names)
 }
 
 /// Creates the file's missing parent directories (mode 0700) and the file itself (mode 0600),
@@ -595,21 +827,21 @@ const COLUMNS: &str = "m.id, m.content, m.owner_kind, m.owner_user, m.owner_inst
                        m.owner_conversation, m.shared, m.core, m.created_at, m.updated_at, \
                        m.source_session";
 
-fn memory_from_row(row: &Row<'_>) -> Result<Memory> {
+fn memory_from_row(row: &Row<'_>) -> Result<Stored> {
     let kind: String = row.get(2)?;
     let user: Option<String> = row.get(3)?;
-    let instance: Option<String> = row.get(4)?;
+    let instance: Option<InstanceId> = row.get(4)?;
     let conversation: Option<String> = row.get(5)?;
     let owner = match (kind.as_str(), user, instance, conversation) {
-        ("user", Some(user), None, None) => MemoryOwner::User(parse_id(user, UserId::new)?),
-        ("group", None, Some(instance), Some(conversation)) => MemoryOwner::Group {
+        ("user", Some(user), None, None) => Owner::User(parse_id(user, UserId::new)?),
+        ("group", None, Some(instance), Some(conversation)) => Owner::Group {
             instance,
             conversation: parse_id(conversation, ConversationId::new)?,
         },
-        ("none", None, None, None) => MemoryOwner::None,
+        ("none", None, None, None) => Owner::None,
         _ => return Err(Error::corrupt(format!("memory owner of kind {kind:?}"))),
     };
-    Ok(Memory {
+    Ok(Stored {
         id: row.get(0)?,
         content: row.get(1)?,
         owner,
@@ -621,22 +853,22 @@ fn memory_from_row(row: &Row<'_>) -> Result<Memory> {
     })
 }
 
-fn scope_of(shared: bool, owner: &MemoryOwner) -> MemoryScope {
+fn scope_of(shared: bool, owner: &Owner) -> Scope {
     if shared {
-        MemoryScope::Shared
+        Scope::Shared
     } else {
-        MemoryScope::Private(owner.clone())
+        Scope::Private(owner.clone())
     }
 }
 
-fn fetch(conn: &Connection, id: MemoryId) -> Result<Option<Memory>> {
+fn fetch(conn: &Connection, id: MemoryId) -> Result<Option<Stored>> {
     let mut stmt =
         conn.prepare_cached(&format!("SELECT {COLUMNS} FROM memories m WHERE m.id = ?1"))?;
     query_opt(&mut stmt, [id], memory_from_row)
 }
 
 /// The memory, if it exists and `viewer` sees it; [`Error::UnknownMemory`] either way it doesn't.
-fn visible(conn: &Connection, viewer: &MemoryViewer, id: MemoryId) -> Result<Memory> {
+fn visible(conn: &Connection, viewer: &Viewer, id: MemoryId) -> Result<Stored> {
     fetch(conn, id)?
         .filter(|memory| viewer.sees(memory))
         .ok_or(Error::UnknownMemory(id))
@@ -659,9 +891,9 @@ fn check_content(content: &str) -> Result<String> {
 }
 
 /// The core memories of `scope`, oldest id first.
-fn core_in_scope(conn: &Connection, scope: &MemoryScope) -> Result<Vec<Memory>> {
+fn core_in_scope(conn: &Connection, scope: &Scope) -> Result<Vec<Stored>> {
     match scope {
-        MemoryScope::Shared => {
+        Scope::Shared => {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM memories m
                  WHERE m.shared = 1 AND m.core = 1
@@ -669,7 +901,7 @@ fn core_in_scope(conn: &Connection, scope: &MemoryScope) -> Result<Vec<Memory>> 
             ))?;
             query_all(&mut stmt, params![], memory_from_row)
         }
-        MemoryScope::Private(owner) => {
+        Scope::Private(owner) => {
             let (kind, user, instance, conversation) = owner.columns();
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM memories m
@@ -697,23 +929,27 @@ fn core_in_scope(conn: &Connection, scope: &MemoryScope) -> Result<Vec<Memory>> 
 /// lowered) is allowed.
 fn enforce_core_cap(
     conn: &Connection,
-    scope: MemoryScope,
+    directory: &Directory,
+    scope: Scope,
     id: Option<MemoryId>,
     chars: usize,
     cap: usize,
 ) -> Result<()> {
     let current = core_in_scope(conn, &scope)?;
-    let used: usize = current.iter().map(Memory::chars).sum();
+    let used: usize = current.iter().map(Stored::chars).sum();
     let others: usize = current
         .iter()
         .filter(|memory| Some(memory.id) != id)
-        .map(Memory::chars)
+        .map(Stored::chars)
         .sum();
     let after = others + chars;
     if after > cap && after > used {
         return Err(Error::CoreCapExceeded(Box::new(CoreOverflow {
-            scope,
-            memories: current,
+            scope: directory.public_scope(&scope)?,
+            memories: current
+                .into_iter()
+                .map(|memory| memory.into_memory(directory))
+                .collect::<Result<_>>()?,
             used,
             cap,
             overflow: after - cap,
@@ -724,7 +960,8 @@ fn enforce_core_cap(
 
 fn add_memory(
     conn: &Connection,
-    viewer: &MemoryViewer,
+    directory: &Directory,
+    viewer: &Viewer,
     new: NewMemory,
     core_cap: usize,
     now: Timestamp,
@@ -732,7 +969,7 @@ fn add_memory(
     if new.shared && !viewer.can_write_shared {
         return Err(Error::SharedWriteForbidden);
     }
-    if !new.shared && viewer.owner == MemoryOwner::None {
+    if !new.shared && viewer.owner == Owner::None {
         return Err(Error::invalid(
             "a memory with no owner must be shared: nothing could read it back otherwise",
         ));
@@ -740,7 +977,14 @@ fn add_memory(
     let content = check_content(&new.content)?;
     if new.core {
         let scope = scope_of(new.shared, &viewer.owner);
-        enforce_core_cap(conn, scope, None, content.chars().count(), core_cap)?;
+        enforce_core_cap(
+            conn,
+            directory,
+            scope,
+            None,
+            content.chars().count(),
+            core_cap,
+        )?;
     }
     let (kind, user, instance, conversation) = viewer.owner.columns();
     let at = to_millis(now);
@@ -762,12 +1006,15 @@ fn add_memory(
         ],
     )?;
     let id = MemoryId::new(conn.last_insert_rowid());
-    fetch(conn, id)?.ok_or_else(|| Error::corrupt(format!("memory {id} vanished after insert")))
+    fetch(conn, id)?
+        .ok_or_else(|| Error::corrupt(format!("memory {id} vanished after insert")))?
+        .into_memory(directory)
 }
 
 fn edit_memory(
     conn: &Connection,
-    viewer: &MemoryViewer,
+    directory: &Directory,
+    viewer: &Viewer,
     id: MemoryId,
     edit: MemoryEdit,
     core_cap: usize,
@@ -802,7 +1049,7 @@ fn edit_memory(
     } else {
         memory.owner.clone()
     };
-    if !shared && owner == MemoryOwner::None {
+    if !shared && owner == Owner::None {
         return Err(Error::invalid(
             "a memory with no owner must be shared: nothing could read it back otherwise",
         ));
@@ -810,6 +1057,7 @@ fn edit_memory(
     if core {
         enforce_core_cap(
             conn,
+            directory,
             scope_of(shared, &owner),
             Some(id),
             content.chars().count(),
@@ -834,7 +1082,9 @@ fn edit_memory(
             to_millis(now),
         ],
     )?;
-    fetch(conn, id)?.ok_or_else(|| Error::corrupt(format!("memory {id} vanished after update")))
+    fetch(conn, id)?
+        .ok_or_else(|| Error::corrupt(format!("memory {id} vanished after update")))?
+        .into_memory(directory)
 }
 
 #[cfg(test)]

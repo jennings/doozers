@@ -170,6 +170,14 @@ impl Runtime {
                 path: root.database_file(),
                 source,
             })?;
+        // Memory databases name their groups' instances by id, so each is migrated now, while the
+        // names in it still mean what they did.
+        crate::memory_dbs::migrate_all(&root, &store, Some(mode))
+            .await
+            .map_err(|source| StartError::Store {
+                path: root.database_file(),
+                source,
+            })?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let secrets = LocalSecrets::open(
             store.clone(),
@@ -215,7 +223,7 @@ impl Runtime {
         workspaces.recover().await.map_err(StartError::Workspaces)?;
         let runtime = Self {
             ssh_keys,
-            memory_dbs: MemoryDbs::new(root.clone(), mode),
+            memory_dbs: MemoryDbs::new(root.clone(), mode, store.clone()),
             root,
             outbox: Outbox::new(store.clone(), registry.clone(), clock),
             store,
@@ -459,6 +467,56 @@ mod tests {
         // A second start finds the same rows; none is added.
         let runtime = start(&root).await.unwrap();
         assert_eq!(runtime.store.instances().await.unwrap(), rows);
+    }
+
+    #[tokio::test]
+    async fn start_migrates_the_memory_databases_of_live_and_removed_agents() {
+        let (_dir, root) = data_root("");
+        let live = root.agents_dir().join("jeeves/memory.db");
+        std::fs::create_dir_all(root.agents_dir().join("jeeves")).unwrap();
+        std::fs::write(
+            root.agents_dir().join("jeeves/agent.toml"),
+            "name = \"Jeeves\"\nmodels = [\"ollama/m\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.config_file(),
+            "[owner]\nidentities = [\"web:owner\"]\n[provider.ollama]\ncomponent = \"openai\"\n",
+        )
+        .unwrap();
+        let trashed = root
+            .trash_dir()
+            .join("agents/bunter-20261024T120000Z/memory.db");
+        for path in [&live, &trashed] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(include_str!(
+                "../../doozers-store/src/memory_migrations/0001_initial.sql"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memories (content, owner_kind, owner_instance, owner_conversation,
+                                       shared, core, created_at, updated_at)
+                 VALUES ('x', 'group', 'libera', '#giles', 0, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let runtime = start(&root).await.unwrap();
+        for path in [&live, &trashed] {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, doozers_store::MEMORY_SCHEMA_VERSION, "{path:?}");
+        }
+        // Its group's channel instance has a row now.
+        let rows = runtime.store.instances().await.unwrap();
+        assert!(
+            rows.iter()
+                .any(|i| i.kind == Kind::Channel && i.name == "libera")
+        );
     }
 
     #[tokio::test]

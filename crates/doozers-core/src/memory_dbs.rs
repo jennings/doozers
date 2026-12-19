@@ -1,7 +1,8 @@
 //! [`MemoryDbs`]: the open per-agent memory databases (`agents/<agent>/memory.db`).
 //!
 //! Each agent has its own [`MemoryStore`]. The registry opens one on first use, in the journal mode
-//! of `[core] journal_mode` (as for `doozers.db`), and keeps it open: every [`get`](MemoryDbs::get)
+//! of `[core] journal_mode` (as for `doozers.db`) and with the `doozers.db` its group owners'
+//! instance ids come from, and keeps it open: every [`get`](MemoryDbs::get)
 //! of the same agent returns a handle to the same connections, and concurrent first calls open the
 //! file once. A database nothing asks for is never opened, so an agent that has never remembered
 //! anything has no `memory.db` until its first `get`.
@@ -21,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use doozers_store::{JournalMode, MemoryStore, OpenOptions};
+use doozers_store::{JournalMode, MemoryStore, OpenOptions, Store};
 use doozers_types::AgentId;
 use tokio::sync::OnceCell;
 
@@ -38,6 +39,8 @@ pub struct MemoryDbs {
 struct Inner {
     root: DataRoot,
     journal_mode: JournalMode,
+    /// The database whose `instances` the memory databases' group owners refer to.
+    store: Store,
     /// A slot per agent, filled by the first `get`. Held only to find or insert a slot, never
     /// across an await.
     open: Mutex<HashMap<AgentId, Arc<OnceCell<MemoryStore>>>>,
@@ -47,13 +50,14 @@ struct Inner {
 }
 
 impl MemoryDbs {
-    /// A registry of the memory databases under `root`, opened in `journal_mode`. Nothing is
-    /// opened until the first [`get`](Self::get).
-    pub fn new(root: DataRoot, journal_mode: JournalMode) -> Self {
+    /// A registry of the memory databases under `root`, opened in `journal_mode`, for the install
+    /// whose database is `store`. Nothing is opened until the first [`get`](Self::get).
+    pub fn new(root: DataRoot, journal_mode: JournalMode, store: Store) -> Self {
         Self {
             inner: Arc::new(Inner {
                 root,
                 journal_mode,
+                store,
                 open: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 opens: std::sync::atomic::AtomicUsize::new(0),
@@ -92,6 +96,7 @@ impl MemoryDbs {
                 MemoryStore::open(
                     path,
                     OpenOptions::new().journal_mode(self.inner.journal_mode),
+                    &self.inner.store,
                 )
                 .await
             })
@@ -117,6 +122,55 @@ impl MemoryDbs {
     }
 }
 
+/// Opens every memory database under `root`, in `agents/` and in `trash/agents/` (the agents
+/// removed in the web UI, which can be restored), so that each is migrated: a database from before
+/// group owners were instance ids names their channel instances, and is only migrated against the
+/// instance table as it is now. Left for the first use, a rename in between would detach the
+/// groups from their memories.
+///
+/// `journal_mode` is the journal mode to open them in, or `None` to keep the one each file has (a
+/// command that runs with the core stopped mustn't undo the daemon's choice). A directory with no
+/// `memory.db` is skipped, and nothing is created.
+///
+/// # Errors
+///
+/// The first database that can't be opened or migrated, and the directory that can't be listed.
+pub async fn migrate_all(
+    root: &DataRoot,
+    store: &Store,
+    journal_mode: Option<JournalMode>,
+) -> doozers_store::Result<()> {
+    let dirs = [root.agents_dir(), root.trash_dir().join("agents")];
+    let databases =
+        tokio::task::spawn_blocking(move || -> std::io::Result<Vec<std::path::PathBuf>> {
+            let mut found = Vec::new();
+            for dir in dirs {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                for entry in entries {
+                    let path = entry?.path().join("memory.db");
+                    if path.is_file() {
+                        found.push(path);
+                    }
+                }
+            }
+            found.sort();
+            Ok(found)
+        })
+        .await??;
+    for path in databases {
+        let options = match journal_mode {
+            Some(mode) => OpenOptions::new().journal_mode(mode),
+            None => OpenOptions::new().keep_journal_mode(),
+        };
+        MemoryStore::open(path, options, store).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -129,9 +183,10 @@ mod tests {
 
     const CAP: usize = 2200;
 
-    fn dbs(dir: &tempfile::TempDir) -> MemoryDbs {
+    async fn dbs(dir: &tempfile::TempDir) -> MemoryDbs {
         let root = DataRoot::new(dir.path(), std::path::Path::new("/tmp")).unwrap();
-        MemoryDbs::new(root, JournalMode::Wal)
+        let store = Store::open(dir.path().join("doozers.db")).await.unwrap();
+        MemoryDbs::new(root, JournalMode::Wal, store)
     }
 
     fn agent(name: &str) -> AgentId {
@@ -174,7 +229,7 @@ mod tests {
     #[tokio::test]
     async fn a_database_is_opened_lazily_in_the_agents_directory_and_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let dbs = dbs(&dir);
+        let dbs = dbs(&dir).await;
         let path = dir.path().join("agents/jeeves/memory.db");
         assert!(!path.exists());
 
@@ -199,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_first_calls_open_the_database_once() {
         let dir = tempfile::tempdir().unwrap();
-        let dbs = dbs(&dir);
+        let dbs = dbs(&dir).await;
         let id = agent("jeeves");
         let stores = futures::future::join_all((0..8).map(|_| dbs.get(&id))).await;
         assert_eq!(dbs.inner.opens.load(Ordering::SeqCst), 1);
@@ -213,7 +268,7 @@ mod tests {
     #[tokio::test]
     async fn close_then_get_reopens_with_the_data() {
         let dir = tempfile::tempdir().unwrap();
-        let dbs = dbs(&dir);
+        let dbs = dbs(&dir).await;
         let id = agent("jeeves");
         let store = dbs.get(&id).await.unwrap();
         remember(&store, "likes tea").await;
@@ -230,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn close_checkpoints_so_the_directory_can_move_and_come_back() {
         let dir = tempfile::tempdir().unwrap();
-        let dbs = dbs(&dir);
+        let dbs = dbs(&dir).await;
         let id = agent("jeeves");
         let store = dbs.get(&id).await.unwrap();
         remember(&store, "likes tea").await;
@@ -254,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_agent_name_is_an_error_and_a_failed_open_is_retried() {
         let dir = tempfile::tempdir().unwrap();
-        let dbs = dbs(&dir);
+        let dbs = dbs(&dir).await;
         // `AgentId` accepts what the directory layout doesn't.
         let bad = AgentId::new("a/b").unwrap();
         assert!(matches!(

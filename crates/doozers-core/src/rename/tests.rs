@@ -1737,10 +1737,12 @@ fn undo_reports_what_it_could_not_take_back() {
     assert!(message.contains("partly done"), "{message}");
 }
 
-/// The agents' memory databases (`agents/<agent>/memory.db`): the group owners' channel instance
-/// is renamed with the rest.
+/// The agents' memory databases (`agents/<agent>/memory.db`): a group's channel instance is its id
+/// there, so a rename doesn't touch them and the groups follow the new name.
 mod memory {
-    use doozers_store::{Memory, MemoryId, MemoryOwner, MemoryViewer, NewMemory};
+    use doozers_store::{
+        Memory, MemoryId, MemoryOwner, MemoryStore, MemoryViewer, NewMemory, OpenOptions,
+    };
 
     use super::*;
 
@@ -1771,8 +1773,10 @@ mod memory {
         MemoryViewer::new(MemoryOwner::User(UserId::new(name).unwrap()), true)
     }
 
-    async fn open_db(path: PathBuf) -> MemoryStore {
-        MemoryStore::open(path, OpenOptions::new()).await.unwrap()
+    async fn open_db(home: &Home, path: PathBuf) -> MemoryStore {
+        MemoryStore::open(path, OpenOptions::new(), &home.store)
+            .await
+            .unwrap()
     }
 
     async fn remember(
@@ -1792,15 +1796,15 @@ mod memory {
     }
 
     /// Whether `viewer` can read memory `id` of the database at `path`.
-    async fn sees(path: PathBuf, viewer: &MemoryViewer, id: MemoryId) -> bool {
-        open_db(path).await.get(viewer, id).await.is_ok()
+    async fn sees(home: &Home, path: PathBuf, viewer: &MemoryViewer, id: MemoryId) -> bool {
+        open_db(home, path).await.get(viewer, id).await.is_ok()
     }
 
     /// `jeeves` and `bunter` each get a memory database with group memories on `libera`, and
     /// memories a rename must leave alone.
     async fn seed_memories(home: &Home) -> Seeded {
-        let jeeves = open_db(home.path("agents/jeeves/memory.db")).await;
-        let bunter = open_db(home.path("agents/bunter/memory.db")).await;
+        let jeeves = open_db(home, home.path("agents/jeeves/memory.db")).await;
+        let bunter = open_db(home, home.path("agents/bunter/memory.db")).await;
         Seeded {
             jeeves_group: remember(&jeeves, &group("libera", "#giles", false), false, "quiet")
                 .await,
@@ -1823,29 +1827,37 @@ mod memory {
     }
 
     #[tokio::test]
-    async fn group_memories_follow_the_instance_to_its_new_name() {
+    async fn group_memories_follow_the_instance_to_its_new_name_without_a_change_to_the_databases()
+    {
         let home = Home::populated().await;
         let s = seed_memories(&home).await;
+        let before = [db(&home, "jeeves"), db(&home, "bunter")].map(|path| rusqlite_dump(&path));
 
-        let report = home.rename(Kind::Channel, "libera", "oftc").await.unwrap();
-        // Agents in name order; the count is the memories whose group owner changed.
-        assert_eq!(
-            report.memory_dbs,
-            [(db(&home, "bunter"), 1), (db(&home, "jeeves"), 2)]
-        );
+        home.rename(Kind::Channel, "libera", "oftc").await.unwrap();
+        // The memory databases weren't written: their group owners are ids.
+        let after = [db(&home, "jeeves"), db(&home, "bunter")].map(|path| rusqlite_dump(&path));
+        assert_eq!(before, after);
 
         let jeeves = db(&home, "jeeves");
-        let (new_doozers, old_doozers) = (
+        let (new_name, old_name) = (
             group("oftc", "#giles", false),
             group("libera", "#giles", false),
         );
         for id in [s.jeeves_group.id, s.jeeves_shared_by_group.id] {
-            assert!(sees(jeeves.clone(), &new_doozers, id).await);
+            assert!(sees(&home, jeeves.clone(), &new_name, id).await);
         }
         // The private one isn't visible to the old name any more; the shared one still is.
-        assert!(!sees(jeeves.clone(), &old_doozers, s.jeeves_group.id).await);
-        assert!(sees(jeeves.clone(), &old_doozers, s.jeeves_shared_by_group.id).await);
-        let author = open_db(jeeves.clone())
+        assert!(!sees(&home, jeeves.clone(), &old_name, s.jeeves_group.id).await);
+        assert!(
+            sees(
+                &home,
+                jeeves.clone(),
+                &old_name,
+                s.jeeves_shared_by_group.id
+            )
+            .await
+        );
+        let author = open_db(&home, jeeves.clone())
             .await
             .get(&user("owner"), s.jeeves_shared_by_group.id)
             .await
@@ -1861,6 +1873,7 @@ mod memory {
         let bunter = db(&home, "bunter");
         assert!(
             sees(
+                &home,
                 bunter.clone(),
                 &group("oftc", "nick", false),
                 s.bunter_group.id
@@ -1869,6 +1882,7 @@ mod memory {
         );
         assert!(
             !sees(
+                &home,
                 bunter.clone(),
                 &group("libera", "nick", false),
                 s.bunter_group.id
@@ -1876,9 +1890,9 @@ mod memory {
             .await
         );
 
-        // Memories of a user, of the instance `web`, and shared ones are untouched.
+        // Memories of a user, of the instance `web`, and shared ones are as they were.
         assert_eq!(
-            open_db(jeeves.clone())
+            open_db(&home, jeeves.clone())
                 .await
                 .get(&user("owner"), s.jeeves_user.id)
                 .await
@@ -1886,7 +1900,7 @@ mod memory {
             s.jeeves_user
         );
         assert_eq!(
-            open_db(jeeves.clone())
+            open_db(&home, jeeves.clone())
                 .await
                 .get(&group("web", "chat-1", false), s.jeeves_web.id)
                 .await
@@ -1894,7 +1908,7 @@ mod memory {
             s.jeeves_web
         );
         assert_eq!(
-            open_db(bunter)
+            open_db(&home, bunter)
                 .await
                 .get(&group("elsewhere", "x", false), s.bunter_shared.id)
                 .await
@@ -1909,30 +1923,47 @@ mod memory {
         );
     }
 
+    /// The `memories` rows of the database at `path`, as text.
+    fn rusqlite_dump(path: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id || '|' || owner_kind || '|' || coalesce(owner_instance, '') || '|' ||
+                        coalesce(owner_conversation, '') || '|' || updated_at
+                 FROM memories ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
     #[tokio::test]
-    async fn a_removed_agents_memory_database_in_the_trash_is_left_alone() {
+    async fn a_removed_agents_memory_database_in_the_trash_follows_the_rename_too() {
         let home = Home::populated().await;
         let s = seed_memories(&home).await;
         let trashed = home.path("trash/agents/jeeves-20261024T120000Z");
         fs::create_dir_all(trashed.parent().unwrap()).unwrap();
         fs::rename(home.path("agents/jeeves"), &trashed).unwrap();
 
-        let report = home.rename(Kind::Channel, "libera", "oftc").await.unwrap();
-        assert_eq!(report.memory_dbs, [(db(&home, "bunter"), 1)]);
-        // The trashed copy keeps the old name, so restoring the agent restores what it had.
+        home.rename(Kind::Channel, "libera", "oftc").await.unwrap();
+        // Restoring the agent restores its groups under the instance's new name.
         let trashed_db = trashed.join("memory.db");
         assert!(
             sees(
+                &home,
                 trashed_db.clone(),
-                &group("libera", "#giles", false),
+                &group("oftc", "#giles", false),
                 s.jeeves_group.id
             )
             .await
         );
         assert!(
             !sees(
+                &home,
                 trashed_db,
-                &group("oftc", "#giles", false),
+                &group("libera", "#giles", false),
                 s.jeeves_group.id
             )
             .await
@@ -1940,100 +1971,74 @@ mod memory {
     }
 
     #[tokio::test]
-    async fn agents_without_a_memory_database_are_skipped_and_none_is_created() {
+    async fn a_rename_creates_no_memory_database() {
         let home = Home::populated().await;
-        let report = home.rename(Kind::Channel, "libera", "oftc").await.unwrap();
-        assert!(report.memory_dbs.is_empty(), "{:?}", report.memory_dbs);
+        home.rename(Kind::Channel, "libera", "oftc").await.unwrap();
         for agent in ["jeeves", "bunter"] {
             assert!(!db(&home, agent).exists(), "{agent}");
         }
     }
 
-    #[tokio::test]
-    async fn a_run_after_a_partial_rename_finishes_the_databases_left() {
-        let home = Home::populated().await;
-        let s = seed_memories(&home).await;
-        // The first attempt rewrote doozers.toml and renamed the owners in bunter's database, then
-        // died before jeeves's and the commit.
-        home.write(
-            "doozers.toml",
-            &DOOZERS_TOML
-                .replace("[channel.libera]", "[channel.oftc]")
-                .replace("channel = \"libera\"", "channel = \"oftc\""),
-        );
-        let done = open_db(db(&home, "bunter")).await;
-        assert_eq!(done.rename_instance("libera", "oftc").await.unwrap(), 1);
-        drop(done);
-
-        let report = home.rename(Kind::Channel, "libera", "oftc").await.unwrap();
-        // Only what was left is counted: bunter's database has nothing under `libera` any more.
-        assert_eq!(report.memory_dbs, [(db(&home, "jeeves"), 2)]);
-        assert!(
-            sees(
-                db(&home, "jeeves"),
-                &group("oftc", "#giles", false),
-                s.jeeves_group.id
-            )
-            .await
-        );
-        assert!(
-            sees(
-                db(&home, "bunter"),
-                &group("oftc", "nick", false),
-                s.bunter_group.id
-            )
-            .await
-        );
-        assert_eq!(home.rows().await["oftc"].sessions, 2);
+    /// A memory database as an older release left it: group owners are names.
+    fn write_version_1_database(path: &Path, instance: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(include_str!(
+            "../../../doozers-store/src/memory_migrations/0001_initial.sql"
+        ))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (content, owner_kind, owner_instance, owner_conversation,
+                                   shared, core, created_at, updated_at)
+             VALUES ('topic is rust', 'group', ?1, '#giles', 0, 0, 1, 1)",
+            [instance],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
     }
 
     #[tokio::test]
-    async fn a_database_that_cannot_be_renamed_undoes_the_ones_before_it() {
+    async fn a_database_from_before_ids_is_migrated_before_the_rename_so_its_groups_follow() {
+        // Neither the core nor anything else has opened these since the upgrade, as when the
+        // command runs first, and one of them is in the trash.
         let home = Home::populated().await;
-        let s = seed_memories(&home).await;
-        // `zed` sorts after the other agents, so theirs are renamed first.
-        home.write("agents/zed/memory.db", &"not a database. ".repeat(40));
+        write_version_1_database(&db(&home, "jeeves"), "libera");
+        let trashed = home.path("trash/agents/bunter-20261024T120000Z/memory.db");
+        write_version_1_database(&trashed, "libera");
 
+        home.rename(Kind::Channel, "libera", "libera-chat")
+            .await
+            .unwrap();
+
+        for path in [db(&home, "jeeves"), trashed] {
+            let found = open_db(&home, path)
+                .await
+                .list(&group("libera-chat", "#giles", false), 10)
+                .await
+                .unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].content, "topic is rust");
+            assert_eq!(
+                found[0].owner,
+                MemoryOwner::Group {
+                    instance: "libera-chat".to_owned(),
+                    conversation: ConversationId::new("#giles").unwrap(),
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_memory_database_that_cannot_be_opened_stops_the_rename_with_nothing_changed() {
+        let home = Home::populated().await;
+        home.write("agents/zed/memory.db", &"not a database. ".repeat(40));
         let err = home
             .rename(Kind::Channel, "libera", "oftc")
             .await
             .unwrap_err();
-        assert!(
-            matches!(&err, RenameError::Failed { step, undo_errors, .. }
-                if step.contains("zed") && undo_errors.is_empty()),
-            "{err}"
-        );
-        assert!(err.to_string().contains("Nothing was changed"), "{err}");
-
-        // The memories, the rows, the configuration and the directories are as they were.
-        assert!(
-            sees(
-                db(&home, "jeeves"),
-                &group("libera", "#giles", false),
-                s.jeeves_group.id
-            )
-            .await
-        );
-        assert!(
-            sees(
-                db(&home, "bunter"),
-                &group("libera", "nick", false),
-                s.bunter_group.id
-            )
-            .await
-        );
-        assert!(
-            !sees(
-                db(&home, "jeeves"),
-                &group("oftc", "#giles", false),
-                s.jeeves_group.id
-            )
-            .await
-        );
+        assert!(matches!(err, RenameError::Store(_)), "{err}");
         assert_eq!(home.read("doozers.toml"), DOOZERS_TOML);
         assert_eq!(home.rows().await["libera"].sessions, 2);
-        assert!(home.path("data/channel/libera/state.json").is_file());
-        assert!(home.path("agents/jeeves/groups/libera").is_dir());
     }
 }
 
@@ -2103,9 +2108,13 @@ async fn a_provider_rename_leaves_the_groups_and_memories_of_a_channel_of_that_n
         },
         false,
     );
-    let memories = doozers_store::MemoryStore::open(db.clone(), doozers_store::OpenOptions::new())
-        .await
-        .unwrap();
+    let memories = doozers_store::MemoryStore::open(
+        db.clone(),
+        doozers_store::OpenOptions::new(),
+        &home.store,
+    )
+    .await
+    .unwrap();
     let new = doozers_store::NewMemory {
         content: "left behind".to_owned(),
         core: false,
@@ -2122,19 +2131,19 @@ async fn a_provider_rename_leaves_the_groups_and_memories_of_a_channel_of_that_n
         .unwrap();
 
     assert_eq!(report.kind, Kind::Provider);
-    assert!(report.memory_dbs.is_empty(), "{:?}", report.memory_dbs);
     assert!(
         home.path("agents/jeeves/groups/ollama/c/MEMORY.md")
             .is_file()
     );
     assert!(!home.path("agents/jeeves/groups/local").exists());
-    let owner = doozers_store::MemoryStore::open(db, doozers_store::OpenOptions::new())
-        .await
-        .unwrap()
-        .get(&viewer, memory.id)
-        .await
-        .unwrap()
-        .owner;
+    let owner =
+        doozers_store::MemoryStore::open(db, doozers_store::OpenOptions::new(), &home.store)
+            .await
+            .unwrap()
+            .get(&viewer, memory.id)
+            .await
+            .unwrap()
+            .owner;
     assert_eq!(
         owner,
         MemoryOwner::Group {

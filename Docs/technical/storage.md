@@ -128,7 +128,12 @@ Reopening an up-to-date database runs nothing. A released migration file is neve
 changes are new files.
 
 `MemoryStore` opens `memory.db` with its own list, so its version counts that list alone; the same
-rules apply, and `before_migrate` receives that file's plan.
+rules apply, and `before_migrate` receives that file's plan. Its migration 2 turns the group owners'
+channel instance names into instance ids: `MemoryStore::open` takes the `doozers.db` to read them
+from, and gives each name the file has an `instances` row before it migrates. It reads the names on
+the writer connection, after SQLite has dealt with any hot journal. The core opens every memory
+database, including the removed agents' in `trash/agents/`, when it starts, so each is migrated
+against the instances as they are then.
 
 ## Conventions
 
@@ -308,7 +313,7 @@ Schema (version 1):
 
 | Table           | Columns and rules                                                                    |
 | --------------- | ------------------------------------------------------------------------------------ |
-| `memories`      | `id` (integer, what the model names a memory by), `content`, owner (`owner_kind` of `user`, `group`, or `none`, with `owner_user`, or `owner_instance` and `owner_conversation`; checks keep the columns consistent with the kind), `shared`, `core`, `created_at`, `updated_at`, `source_session`. |
+| `memories`      | `id` (integer, what the model names a memory by), `content`, owner (`owner_kind` of `user`, `group`, or `none`, with `owner_user`, or `owner_instance` (the id of the group's channel instance in `doozers.db`) and `owner_conversation`; checks keep the columns consistent with the kind), `shared`, `core`, `created_at`, `updated_at`, `source_session`. |
 | `memory_search` | FTS5 over `content`, `rowid` = memory id.                                            |
 
 `source_session` is the `doozers.db` session the memory was written in. It is only recorded: the
@@ -322,7 +327,13 @@ update of `content`, and on delete, so no code path can forget to update the ind
 
 **Owner.** The owner is who created the memory: a user (internal user id), a group (channel instance
 and conversation), or nobody (`none`: a config job, which has no requester). It is kept for shared
-memories too, as their author.
+memories too, as their author. A group's instance is an id because the instance can be renamed;
+another file can't hold a foreign key, but ids are never reused, so the id names the same instance
+for good. The methods take and return the instance's name: `MemoryStore` looks the id up in the
+`instances` table of the `doozers.db` it was opened with, and a name with no live instance matches
+no memory. A new instance that takes the name of a removed one starts with no memories. An id with
+no row, which a restored copy of a database can have, shows as `(unknown instance <id>)`, so the
+agent's other memories stay readable.
 
 **Visibility.** Every method takes a `MemoryViewer`: the session's owner scope (`MemoryOwner::User`,
 `Group`, or `None`) and `can_write_shared`, true for admins' turns and for config jobs.
@@ -364,7 +375,7 @@ memories too, as their author.
   like `recall`. It is the web page's listing; the same visibility as `recall`, so another user's or
   another group's private memories never appear.
 - `group_owners()`: the group conversations that own private memories, as `MemoryGroup` (`instance`,
-  `conversation`, `memories`), ordered by instance and then conversation. Only private memories
+  `conversation`, `memories`), ordered by instance name and then conversation. Only private memories
   count: a shared memory a group authored is everyone's and doesn't list its group, and user-owned
   or ownerless memories never do. It isn't filtered by viewer; the caller restricts it (the web page
   shows it to admins only, who then lists a group's memories with a `MemoryViewer` for that group).

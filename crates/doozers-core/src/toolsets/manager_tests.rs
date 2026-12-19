@@ -1276,7 +1276,7 @@ async fn an_agent_edit_waits_for_the_lock_the_toolset_manager_shares() {
     let agents = Arc::new(AgentManager::new(AgentManagerOptions {
         registry: f.registry.clone(),
         store: f.store.clone(),
-        memory_dbs: MemoryDbs::new(f.root.clone(), JournalMode::Wal),
+        memory_dbs: MemoryDbs::new(f.root.clone(), JournalMode::Wal, f.store.clone()),
         routes: Arc::new(
             Routes::open(f.store.clone(), f.registry.live_config().clone())
                 .await
