@@ -602,6 +602,36 @@ fn record_usage(home: &Path, agent: &str, usage: doozers_types::Usage) {
 }
 
 #[test]
+fn a_remote_plugin_without_credentials_says_in_status_that_it_waits_for_them() {
+    let env = Env::new();
+    let home = env.path("home");
+    let home_arg = home.to_str().unwrap();
+    // A fresh install: the remote plugin has no credentials, so nothing connects to it, whatever
+    // its `auth` says after the import.
+    write_config(
+        &home,
+        &format!(
+            "{MINIMAL_CONFIG}\n[channel.mail]\ncomponent = \"email\"\n\
+             address = \"http://127.0.0.1:9\"\n"
+        ),
+    );
+    let daemon = Daemon::start(env.command(&["serve", "--home", home_arg]));
+    let (ok, stdout, stderr) = run_cli(&env, &["status", "--home", home_arg]);
+    assert!(ok, "{stderr}");
+    for expected in [
+        "  mail (channel, email)\n",
+        "state:     failed (waiting for connection credentials; set them in the web UI)",
+        "error:     needs connection credentials: ",
+        "sandbox:   none (remote)",
+    ] {
+        assert!(stdout.contains(expected), "{expected:?} in:\n{stdout}");
+    }
+    assert!(!stdout.contains("binary changes"), "{stdout}");
+    let (status, log) = daemon.stop("TERM");
+    assert!(status.success(), "{status}\n{log}");
+}
+
+#[test]
 fn status_usage_and_login_link_ask_the_running_daemon() {
     let env = Env::new();
     let home = env.path("home");

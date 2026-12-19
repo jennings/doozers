@@ -69,24 +69,30 @@ Run `doozers-channel-discord --help` for the full list of options.
 
 ## Point Doozers at it
 
-Add `address` and `auth` to the instance in `doozers.toml`. The plugin's settings stay in `config`,
-the same as for a plugin Doozers launches:
+Add `address` to the instance in `doozers.toml`. The plugin's settings stay in `config`, the same as
+for a plugin Doozers launches:
 
 ```toml
 [channel.discord]
 component = "discord"
 address = "https://discord.example.com:7443"
-auth = { bearer = { secret = "discord-remote" } }
 
 [channel.discord.config]
 token = { secret = "discord" }
 ```
 
-Put the same token in `secrets.toml` as `discord-remote`. See
-[Configuration](configuration.md#remote-plugins) for the keys of a remote instance.
-
 The certificate must be valid for the host in `address` and issued by a public certificate
-authority.
+authority. See [Configuration](configuration.md#remote-plugins) for the keys of a remote instance.
+
+Then give Doozers the token:
+
+1. Open **Admin**, **Plugins** in the [web interface](web.md#connection-credentials) and choose
+   **Edit** in the **Credentials** column for `discord`.
+2. Choose **Bearer token** and paste the token you created.
+3. Save.
+
+Doozers connects at once. Until you do this, `discord` shows `needs connection credentials` and
+Doozers doesn't connect. The page never shows the token again. To change it, type the new one.
 
 ## Check that it works
 
@@ -112,16 +118,15 @@ the plugin. Doozers then reconnects by itself.
 ## Run an environment plugin remotely
 
 An `[environment.<name>]` with `address` connects to an environment plugin you run yourself, the
-same way. Create a token and start the plugin as above, then set `address` and `auth` in
-`doozers.toml`:
+same way. Create a token and start the plugin as above, then set `address` in `doozers.toml`:
 
 ```toml
 [environment.docker]
 address = "https://builder.example.com:7443"
-auth = { bearer = { secret = "docker-remote" } }
 ```
 
-To pass the token in the environment instead of a file, set `DOOZERS_ENVIRONMENT_DOCKER_TOKEN`.
+Set the token on the plugin's page, as above. To pass the token to the plugin in the environment
+instead of a file, set `DOOZERS_ENVIRONMENT_DOCKER_TOKEN`.
 
 A remote environment has no `config` in `doozers.toml`. Doozers refuses it, because the plugin reads
 its settings from the `[config]` table of its own `--config` file, on the machine that runs it.

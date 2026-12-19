@@ -139,6 +139,12 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
             report.kind
         );
     }
+    if report.plugin_credentials {
+        let _ = writeln!(
+            text,
+            "  connection credentials: moved to {new:?} (the plugins row and its secrets)"
+        );
+    }
     if report.legacy_routes > 0 {
         let _ = writeln!(
             text,
@@ -188,6 +194,7 @@ mod tests {
                 routes: 4,
             },
             config_table: true,
+            plugin_credentials: false,
             stored_toolset: false,
             legacy_routes: 2,
             agent_files: vec![(Path::new("/g/agents/jeeves/agent.toml").to_owned(), 1)],
@@ -226,12 +233,17 @@ mod tests {
                 ..RenamedRows::default()
             },
             config_table: true,
+            plugin_credentials: true,
             stored_toolset: false,
             legacy_routes: 0,
             agent_files: Vec::new(),
             moved: Vec::new(),
         };
         let text = format_report(&root(), "docker", "sandbox", &report);
+        assert!(
+            text.contains("  connection credentials: moved to \"sandbox\""),
+            "{text}"
+        );
         assert!(
             text.contains("  database: 3 workspaces, 2 known SSH hosts\n"),
             "{text}"
@@ -245,6 +257,7 @@ mod tests {
             kind: Kind::Toolset,
             rows: RenamedRows::default(),
             config_table: false,
+            plugin_credentials: false,
             stored_toolset: true,
             legacy_routes: 0,
             agent_files: vec![(Path::new("/g/agents/jeeves/agent.toml").to_owned(), 2)],

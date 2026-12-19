@@ -144,7 +144,21 @@ impl Core {
         };
         let launcher =
             Launcher::new(root, PathBuf::from("/nonexistent/doozers"), Ok(())).env(|_| None);
-        let host = Arc::new(PluginHost::new(launcher, wiring));
+        let host = Arc::new(PluginHost::new(launcher, wiring, runtime.plugins.clone()));
+        // A fresh install's remote plugin has no credentials until an admin sets them; this one
+        // takes none.
+        runtime
+            .plugins
+            .set(
+                doozers_core::config::Kind::Channel,
+                "discord",
+                doozers_core::plugins::ConnectionUpdate::new(
+                    doozers_core::plugins::AuthMethod::None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(WAIT, host.start(&config))
             .await
             .unwrap();

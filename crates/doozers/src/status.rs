@@ -120,6 +120,11 @@ fn format_plugin(out: &mut String, plugin: &pb::PluginInstance, tz: &TimeZone) {
         pb::PluginState::Failed if plugin.kind() == pb::InstanceKind::Toolset => {
             "failed (not retried until it's restarted)".to_owned()
         }
+        // A remote plugin has no sandbox, and fails for good only while it waits for its
+        // connection credentials, which saving them in the web UI supplies.
+        pb::PluginState::Failed if plugin.sandbox.is_none() => {
+            "failed (waiting for connection credentials; set them in the web UI)".to_owned()
+        }
         pb::PluginState::Failed => {
             "failed (not retried until its binary changes or it's restarted)".to_owned()
         }
@@ -413,10 +418,27 @@ Plugins:
         );
 
         let mut out = String::new();
-        format_plugin(&mut out, &failed(pb::InstanceKind::Channel), &TimeZone::UTC);
+        let launched = pb::PluginInstance {
+            sandbox: Some(pb::SandboxStatus {
+                enabled: true,
+                ..pb::SandboxStatus::default()
+            }),
+            ..failed(pb::InstanceKind::Channel)
+        };
+        format_plugin(&mut out, &launched, &TimeZone::UTC);
         assert!(
             out.contains(
                 "state:     failed (not retried until its binary changes or it's restarted)\n"
+            ),
+            "{out}"
+        );
+
+        // A remote plugin (no sandbox) that failed for good is waiting for its credentials.
+        let mut out = String::new();
+        format_plugin(&mut out, &failed(pb::InstanceKind::Channel), &TimeZone::UTC);
+        assert!(
+            out.contains(
+                "state:     failed (waiting for connection credentials; set them in the web UI)\n"
             ),
             "{out}"
         );

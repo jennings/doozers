@@ -105,8 +105,9 @@ recognizes exactly what the `Raw*` structs declare. No configuration struct uses
 `deny_unknown_fields`. A table serde skips as a whole is one entry (`[cores]` is `cores`, not
 `cores.x`). Hand-checked tables report theirs through `Ctx::unknown`: the keys of an `auth` table
 next to its method, and of an `oauth` or `basic` table. An `auth` table with no `bearer`, `oauth`,
-or (for a toolset) `basic` is still an error: it isn't an unknown key, and ignoring it would leave a
-remote without credentials.
+or (for a toolset) `basic` is still an error for a remote toolset: it isn't an unknown key, and
+ignoring it would leave a remote without credentials. For a remote plugin it's an error only when
+the `auth` is imported ([Remote plugin credentials](#remote-plugin-credentials)).
 
 A misspelled key leaves its setting at the default. For a few settings the default is the less safe
 one: a misspelled `sandbox.network = false` leaves a channel's network open, and a misspelled `ask`
@@ -168,8 +169,8 @@ Each instance kind has a raw struct with every core-owned key as an `Option`, so
 | Type                | Shapes (enum)                                                    |
 | ------------------- | ---------------------------------------------------------------- |
 | `ProviderInstance`  | Built-in only (provider plugins are deferred)                    |
-| `ChannelInstance`   | `ChannelRuntime::{BuiltIn, Plugin(Launch), Remote(Remote)}`      |
-| `EnvironmentInstance` | `EnvironmentRuntime::{Plugin(Launch), Remote(Remote)}`         |
+| `ChannelInstance`   | `ChannelRuntime::{BuiltIn, Plugin(Launch), Remote(RemoteAddress)}` |
+| `EnvironmentInstance` | `EnvironmentRuntime::{Plugin(Launch), Remote(RemoteAddress)}`  |
 | `ToolsetInstance`   | `ToolsetTransport::{Stdio(StdioServer), Http(Remote)}`           |
 
 Component resolution is `Builtins::resolve(kind, component)`: a name in the built-in list for that
@@ -203,12 +204,34 @@ A toolset has no component. `component` in a `[toolset.<name>]` table without `u
 no such key). Such a table used to run a first-party plugin binary named after the component, so the
 reason names that binary as the program to set in `command`.
 
+A remote channel or environment is a `RemoteAddress { url, insecure }`: where the plugin is and
+nothing about how to authenticate. A remote toolset is a `Remote { url, auth, insecure }`, because
+its credentials are in its spec ([Validating one toolset](#validating-one-toolset)).
+
 Remote URLs (`address`, `url`) are parsed with `url`, must be `http` or `https` with a host and no
 credentials, and plain `http` needs `insecure = true` unless the host is `localhost`, `127.0.0.0/8`,
 or `::1` (PLAN section 7.6).
 
 The `config` table becomes a `PluginConfig`, a JSON object for `Configure` (PLAN section 7.7). TOML
 datetimes become their TOML text; infinite and NaN floats, which JSON can't carry, are errors.
+
+## Remote plugin credentials
+
+The `auth` of a remote channel or environment table (`address` set) is not a setting any more: the
+credentials the core connects with are set in the web UI and stored by `doozers_core::plugins`
+([Plugin host](plugin-host.md#connection-credentials)). Loading still reads the table, but only to
+keep it for the one-time import. `Ctx::keep_legacy_auth` parses it like any `auth` (so its unknown
+keys are reported and its references resolved) and keeps the outcome in
+`Config::legacy_plugin_auth`, by kind and name, as a
+`LegacyAuth { key, auth: Result<Auth, String> }`. A table without `auth` has no entry. A problem in
+it (an `auth` with no method, a secret that doesn't exist) isn't a `ConfigError`: it is kept as the
+message, which names the key and never a credential. Only the import raises it, so once the import
+has run a leftover `auth` whose secret is gone can't stop startup. `auth` on a table with no
+`address` is still an error, as for any key that doesn't apply to its shape.
+
+`Plugins::open` imports `legacy_plugin_auth` on the first start, and lists what is left of it on
+every later start (`Plugins::ignored_auth`) for `doozers serve` to log
+([Secret store](secret-store.md#plugin-credentials)).
 
 ## Ignored toolset tables
 
@@ -298,8 +321,9 @@ string. References are resolved in three places:
 
 - Anywhere in an instance's `config` table, including inside arrays. A one-key `secret`/`env` table
   there is always a reference, so components can't use that shape as data.
-- Credentials: `auth.bearer`, `auth.basic.password`, `auth.oauth.client_secret`, and the values of a
-  stdio toolset's `env`. These also accept a literal string.
+- Credentials: `auth.bearer`, `auth.basic.password`, and `auth.oauth.client_secret` of a remote
+  toolset or, for the one-time import only, a remote plugin, and the values of a stdio toolset's
+  `env`. These also accept a literal string.
 
 `{ env = ... }` reads the process environment through `LoadOptions::env`; an unset variable or a
 non-UTF-8 value is an error. A missing secret names the secrets file, and says when it doesn't

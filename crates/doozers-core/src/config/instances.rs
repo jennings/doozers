@@ -87,7 +87,7 @@ pub enum ChannelRuntime {
     /// A plugin binary the core launches.
     Plugin(Launch),
     /// A plugin someone else runs, reached over TCP (PLAN section 7.6).
-    Remote(Remote),
+    Remote(RemoteAddress),
 }
 
 /// An `[environment.<instance>]`: isolated workspaces for an agent's workspace tools, provided by
@@ -122,7 +122,7 @@ pub enum EnvironmentRuntime {
     /// A plugin binary the core launches.
     Plugin(Launch),
     /// A plugin someone else runs, reached over TCP (PLAN section 7.6).
-    Remote(Remote),
+    Remote(RemoteAddress),
 }
 
 /// A plugin binary the core launches under the sandbox.
@@ -146,7 +146,33 @@ pub struct Sandbox {
     pub grants: Grants,
 }
 
-/// A remote component: a gRPC plugin at `address`, or an MCP server at `url` (PLAN section 7.6).
+/// Where a remote plugin is: its `address` (PLAN section 7.6). The credentials the core connects
+/// with aren't here. They are set in the web UI and kept in the secret store
+/// ([`crate::plugins`]); `doozers.toml` only has them for the one-time import
+/// ([`LegacyAuth`]).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RemoteAddress {
+    /// `http` or `https`. Plain `http` to a host other than loopback requires `insecure`.
+    pub url: Url,
+    /// `insecure = true`: allow plain text to a non-loopback host.
+    pub insecure: bool,
+}
+
+/// The `auth` of a remote plugin's table in `doozers.toml`, read for the one-time import into the
+/// web UI's credentials. It is not checked until then: once the import has run, the core ignores
+/// it, so a problem in it (a secret that is gone) must not stop startup.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct LegacyAuth {
+    /// Where it is, `channel.mail.auth`.
+    pub key: KeyPath,
+    /// The credentials with their references resolved, or why they can't be: the message names
+    /// the key and never quotes a credential.
+    pub auth: Result<Auth, String>,
+}
+
+/// A remote toolset: an MCP server at `url` (PLAN section 7.6).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Remote {
@@ -159,7 +185,9 @@ pub struct Remote {
 }
 
 /// How the core authenticates to a remote component: `auth = { bearer = ... }`,
-/// `auth = { basic = { ... } }` (remote toolsets only), or `auth = { oauth = { ... } }`.
+/// `auth = { basic = { ... } }` (remote toolsets only), or `auth = { oauth = { ... } }`. A remote
+/// toolset keeps it in its spec. A remote plugin has it in the web UI ([`crate::plugins`]), and in
+/// `doozers.toml` only for the one-time import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Auth {
@@ -172,7 +200,8 @@ pub enum Auth {
         /// The password.
         password: Secret,
     },
-    /// OAuth 2.0 client credentials; remote channels and environments only.
+    /// OAuth 2.0 client credentials; only in the `auth` of a remote plugin's table, which is
+    /// imported once.
     OAuth(Box<OAuthClientCredentials>),
     /// OAuth 2.1 authorization code sign-in, each user with their own account; remote toolsets
     /// only.
@@ -496,6 +525,8 @@ pub(crate) struct Ctx<'a> {
     /// The keys found in `auth` tables that nothing recognizes: ignored, and reported by the
     /// caller (the rest are found by serde, in `parse_toml_lenient`).
     pub unknown: RefCell<Vec<KeyPath>>,
+    /// The `auth` of each remote plugin's table that has one, for the one-time import.
+    pub legacy_auth: RefCell<BTreeMap<(Kind, InstanceName), LegacyAuth>>,
 }
 
 impl Ctx<'_> {
@@ -597,14 +628,9 @@ impl Ctx<'_> {
                 let why = "on a remote channel (one with `address`)";
                 self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
                 self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
-                ChannelRuntime::Remote(self.remote(
-                    &path,
-                    "address",
-                    &address,
-                    raw.auth,
-                    raw.insecure,
-                    false,
-                )?)
+                let address = self.address(&path, "address", &address, raw.insecure)?;
+                self.keep_legacy_auth(Kind::Channel, &name, &path, raw.auth);
+                ChannelRuntime::Remote(address)
             }
             (Component::Plugin { binary, .. }, None) => {
                 let why = "without `address`";
@@ -665,14 +691,9 @@ impl Ctx<'_> {
                          are in the configuration file of the plugin, on the host that runs it",
                     ));
                 }
-                EnvironmentRuntime::Remote(self.remote(
-                    &path,
-                    "address",
-                    &address,
-                    raw.auth,
-                    raw.insecure,
-                    false,
-                )?)
+                let address = self.address(&path, "address", &address, raw.insecure)?;
+                self.keep_legacy_auth(Kind::Environment, &name, &path, raw.auth);
+                EnvironmentRuntime::Remote(address)
             }
             None => {
                 let why = "without `address`";
@@ -724,7 +745,7 @@ impl Ctx<'_> {
             self.forbid(&path, "idle_stop", raw.idle_stop.is_some(), why)?;
             self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
             self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
-            ToolsetTransport::Http(self.remote(&path, "url", &url, raw.auth, raw.insecure, true)?)
+            ToolsetTransport::Http(self.remote(&path, "url", &url, raw.auth, raw.insecure)?)
         } else {
             let why = "without `url`";
             self.forbid(&path, "auth", raw.auth.is_some(), why)?;
@@ -817,9 +838,43 @@ impl Ctx<'_> {
         Ok(command)
     }
 
-    /// A remote component's `address` or `url`, and `auth`. `toolset` says what the component is:
-    /// `oauth` is each user's sign-in for a remote toolset and client credentials for a remote
-    /// plugin, and only a remote toolset has `basic`.
+    /// A remote plugin's `address`.
+    fn address(
+        &self,
+        path: &KeyPath,
+        key: &str,
+        text: &str,
+        insecure: Option<bool>,
+    ) -> Result<RemoteAddress, ConfigError> {
+        let insecure = insecure.unwrap_or(false);
+        let url =
+            parse_remote_url(text, insecure).map_err(|reason| self.err(path.key(key), reason))?;
+        Ok(RemoteAddress { url, insecure })
+    }
+
+    /// Keeps the `auth` of a remote plugin's table, if it has one, for the import. It is read
+    /// like any `auth` (so its unknown keys are reported), but a problem in it isn't an error here:
+    /// it only matters if the import runs.
+    fn keep_legacy_auth(
+        &self,
+        kind: Kind,
+        name: &InstanceName,
+        path: &KeyPath,
+        auth: Option<toml::Value>,
+    ) {
+        let Some(auth) = auth else { return };
+        let key = path.key("auth");
+        let resolved = self.auth(&key, &auth, false).map_err(|e| e.to_string());
+        self.legacy_auth.borrow_mut().insert(
+            (kind, name.clone()),
+            LegacyAuth {
+                key,
+                auth: resolved,
+            },
+        );
+    }
+
+    /// A remote toolset's `url`, and `auth` (each user's sign-in for `oauth`).
     fn remote(
         &self,
         path: &KeyPath,
@@ -827,13 +882,10 @@ impl Ctx<'_> {
         text: &str,
         auth: Option<toml::Value>,
         insecure: Option<bool>,
-        toolset: bool,
     ) -> Result<Remote, ConfigError> {
-        let insecure = insecure.unwrap_or(false);
-        let url =
-            parse_remote_url(text, insecure).map_err(|reason| self.err(path.key(key), reason))?;
+        let RemoteAddress { url, insecure } = self.address(path, key, text, insecure)?;
         let auth = auth
-            .map(|auth| self.auth(&path.key("auth"), &auth, toolset))
+            .map(|auth| self.auth(&path.key("auth"), &auth, true))
             .transpose()?;
         Ok(Remote {
             url,

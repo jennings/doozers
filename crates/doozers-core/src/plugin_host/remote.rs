@@ -143,10 +143,11 @@ impl Secrets {
 }
 
 impl super::Launcher {
-    /// Connects to the remote plugin channel `instance` and configures it: the OAuth token if the
-    /// instance uses client credentials, TCP and TLS ([`REMOTE_CONNECT_TIMEOUT`]), then
-    /// `Describe` and `Configure` as for a launched plugin. Logs under a
-    /// `launch` span.
+    /// Connects to the remote plugin channel `instance` and configures it: the OAuth token if
+    /// `auth` is client credentials, TCP and TLS ([`REMOTE_CONNECT_TIMEOUT`]), then `Describe` and
+    /// `Configure` as for a launched plugin. `auth` is how the core authenticates to the plugin:
+    /// the credentials set in the web UI ([`crate::plugins::Plugins::connection`]), or `None` for
+    /// no authentication. Logs under a `launch` span.
     ///
     /// # Errors
     ///
@@ -154,9 +155,10 @@ impl super::Launcher {
     pub async fn connect_remote(
         &self,
         instance: &ChannelInstance,
+        auth: Option<Auth>,
     ) -> Result<RemotePlugin, LaunchError> {
         let instance = PluginInstance::channel(instance).ok_or(LaunchError::NotRemote)?;
-        self.connect_remote_plugin(&instance).await
+        self.connect_remote_plugin(&instance, auth).await
     }
 
     /// [`connect_remote`](Self::connect_remote) for the environment `instance`.
@@ -167,8 +169,9 @@ impl super::Launcher {
     pub async fn connect_remote_environment(
         &self,
         instance: &EnvironmentInstance,
+        auth: Option<Auth>,
     ) -> Result<RemotePlugin, LaunchError> {
-        self.connect_remote_plugin(&PluginInstance::environment(instance))
+        self.connect_remote_plugin(&PluginInstance::environment(instance), auth)
             .await
     }
 
@@ -176,6 +179,7 @@ impl super::Launcher {
     pub(crate) async fn connect_remote_plugin(
         &self,
         instance: &PluginInstance,
+        auth: Option<Auth>,
     ) -> Result<RemotePlugin, LaunchError> {
         let InstanceRuntime::Remote(remote) = &instance.runtime else {
             return Err(LaunchError::NotRemote);
@@ -184,7 +188,7 @@ impl super::Launcher {
         async {
             let mut secrets: Vec<Secret> = instance.config.secrets().cloned().collect();
             let mut refresh = None;
-            let authorization = match &remote.auth {
+            let authorization = match &auth {
                 None => Authorization::None,
                 Some(Auth::Bearer(token)) => {
                     secrets.push(token.clone());
@@ -192,7 +196,7 @@ impl super::Launcher {
                         LaunchError::Auth("the bearer token is not a valid header value".into())
                     })?
                 }
-                // Config loading allows these only for remote toolsets.
+                // Only a remote toolset signs users in.
                 Some(Auth::UserOAuth(_)) => {
                     return Err(LaunchError::Auth(
                         "a remote plugin can't use each user's OAuth sign-in".into(),

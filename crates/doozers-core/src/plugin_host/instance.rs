@@ -12,7 +12,7 @@ use doozers_proto::plugin::v1::{DescribeResponse, PluginKind, describe_response}
 
 use crate::config::{
     ChannelInstance, ChannelRuntime, ConfigHash, EnvironmentInstance, EnvironmentRuntime,
-    InstanceName, Kind, Launch, PluginConfig, Remote,
+    InstanceName, Kind, Launch, PluginConfig, RemoteAddress,
 };
 
 /// What differs between the kinds of gRPC plugin.
@@ -99,7 +99,7 @@ pub(crate) enum InstanceRuntime {
     /// A binary the core launches.
     Launched(Launch),
     /// A plugin someone else runs.
-    Remote(Remote),
+    Remote(RemoteAddress),
 }
 
 /// One configured plugin instance: what a launch or a connection, and supervision, need.

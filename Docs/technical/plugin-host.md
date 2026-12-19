@@ -214,16 +214,17 @@ stdin, up to `grace` (`STOP_GRACE`, 10 s: the SDK drains for up to 5 s) for the 
 
 A `[channel.<instance>]` with `address` (PLAN section 7.6) is a plugin someone runs themselves; the
 config loader already checked the URL (`http` or `https`, no credentials, plain `http` only to
-loopback unless `insecure = true`) and `auth` ([Configuration](config.md)). The SDK side is
+loopback unless `insecure = true`) ([Configuration](config.md)). How the core authenticates isn't in
+the file: see [Connection credentials](#connection-credentials). The SDK side is
 `ChannelPlugin::serve_remote` ([Plugin SDK](plugin-sdk.md#remote-plugins)), which every shipped
 plugin's `serve` subcommand calls ([Command line](plugin-sdk.md#command-line)).
 
-`Launcher::connect_remote(&ChannelInstance)` (module `remote`), under a `launch` span inside the
-supervisor's `channel{name=<name>}` span:
+`Launcher::connect_remote(&ChannelInstance, Option<Auth>)` (module `remote`), under a `launch` span
+inside the supervisor's `channel{name=<name>}` span:
 
-1. Credentials. `auth = { bearer = ... }`: `authorization: Bearer <token>` (marked sensitive) on
-   every call. `auth = { oauth = ... }`: a token request first (`oauth::TokenClient`, below), whose
-   access token is the bearer token. No `auth`: no `authorization` header.
+1. Credentials, the `Auth` it is given. `Auth::Bearer`: `authorization: Bearer <token>` (marked
+   sensitive) on every call. `Auth::OAuth`: a token request first (`oauth::TokenClient`, below),
+   whose access token is the bearer token. `None`: no `authorization` header.
 2. TCP to the URL's host and port (80 or 443 by default; a domain's addresses in turn), with
    `TCP_NODELAY`, then for `https` a TLS handshake with `tokio-rustls`: the SDK's
    `tls::client_config()` (the bundled Mozilla roots, never the OS store;
@@ -264,6 +265,33 @@ old `RemoteChannel` fail.
 connection as above. The SDK takes `Shutdown` as the core disconnecting and keeps serving. Dropping
 a `RemotePlugin` disconnects the same way without `Shutdown`.
 
+### Connection credentials
+
+The credentials of a remote channel or environment plugin are set on its page in the web UI and kept
+by `doozers_core::plugins::Plugins`, which `Runtime` builds (`Runtime::plugins`) and the host is
+given (`PluginHost::new(launcher, wiring, plugins)`). The settings (the auth method, and for OAuth
+the token URL, client id, and scopes) are a `plugins` row ([Storage](storage.md#plugin-connections))
+and the values are in the [secret store](secret-store.md#plugin-credentials). `RemoteLaunch::launch`
+asks `Plugins::connection(kind, name)` before each connection, so it always connects with what is
+stored now:
+
+- A method with its secrets: `Some(Auth::Bearer(token))`, `Some(Auth::OAuth(credentials))`, or
+  `None` for "no authentication".
+- No row, a method whose secret is missing or can't be opened, or a row that doesn't parse:
+  `ConnectionError::NeedsCredentials`. The launch fails with `LaunchFailure::until_restart`. The
+  supervisor doesn't connect, back off, or watch for a new binary: it stays in `Failed` with
+  `needs connection credentials: ...; set them on the plugin's page in the web UI (Admin → Plugins)`
+  as the last error, until a restart request. Nothing connects to the plugin meanwhile.
+- The database or the secret store failing: `ConnectionError::Unavailable`, retried with backoff.
+
+`Plugins::set` stores a change (validating it first, so a bad value changes nothing; secrets first,
+then the row, then the secrets the new method doesn't use are deleted) and calls `restart` on the
+plugin host, which `serve` gives it with `Plugins::reconnect_through` (a weak reference: the host
+holds the `Plugins`). The supervisor stops the plugin's connection, and connects again with the new
+credentials without a backoff, so a plugin that was `Failed` for lack of them, or backing off
+because the old ones were refused, connects at once. Work that was in flight on the old connection
+fails with it, as for any restart. Setting the same credentials again also reconnects.
+
 ### OAuth client credentials
 
 `oauth::TokenClient` (RFC 6749 section 4.4) posts `grant_type=client_credentials` (and `scope`, the
@@ -295,7 +323,9 @@ registers its new `RemoteChannel` and attaches it to the session manager. The di
 - Every failure is retried with backoff (1 s doubling to 5 min), whatever `is_retryable` says: the
   core can't see the plugin being started, upgraded, or restarted with another config, so it never
   waits in `Failed`. While it's down, the instance has no channel registered (or a stale one that
-  fails every call), and `doozers status` shows `backing off` with the last error.
+  fails every call), and `doozers status` shows `backing off` with the last error. The one exception
+  is a plugin with no [connection credentials](#connection-credentials): it waits in `Failed` for
+  them, and setting them restarts it.
 - A crash is the connection closing (`the plugin disconnected`); a failed health check stops
   (disconnects) and reconnects the same way.
 - Stopping, at shutdown or for a restart request, is `RemotePlugin::stop`.
@@ -447,17 +477,17 @@ different kinds with one name never share a file.
 
 ## Startup and shutdown
 
-`PluginHost::new(launcher, ChannelWiring { registry, sessions, blobs })` and then `start(&config)`
-start supervising every plugin channel after the sessions start, and return once each has had its
-first launch attempt, before `doozers started` (see [The `doozers` binary](daemon.md)). Each
-launched plugin is wired at once by `ChannelWiring::attach(&plugin, max_blob)` (a remote one by
-`attach_remote`): its `RemoteChannel` is registered with `Registry::register_channel` (so replies
-and `Registry::pending` see it) and attached with
-`Sessions::attach_channel(instance, component, channel)` (so its events flow). A shutdown signal
-during startup stops waiting for the first attempts. At shutdown, after the sessions have stopped,
-`stop_all()` stops every supervisor, which stops its plugin (or abandons its launch in progress,
-killing its process group), and waits for them; nothing is relaunched afterwards. A plugin that
-crashed stays registered (its `RemoteChannel` fails every call) until its relaunch replaces it.
+`PluginHost::new(launcher, ChannelWiring { registry, sessions, blobs }, plugins)` and then
+`start(&config)` start supervising every plugin channel after the sessions start, and return once
+each has had its first launch attempt, before `doozers started` (see
+[The `doozers` binary](daemon.md)). Each launched plugin is wired at once by
+`ChannelWiring::attach(&plugin, max_blob)` (a remote one by `attach_remote`): its `RemoteChannel` is
+registered with `Registry::register_channel` (so replies and `Registry::pending` see it) and
+attached with `Sessions::attach_channel(instance, component, channel)` (so its events flow). A
+shutdown signal during startup stops waiting for the first attempts. At shutdown, after the sessions
+have stopped, `stop_all()` stops every supervisor, which stops its plugin (or abandons its launch in
+progress, killing its process group), and waits for them; nothing is relaunched afterwards. A plugin
+that crashed stays registered (its `RemoteChannel` fails every call) until its relaunch replaces it.
 
 ## Environment plugins
 
@@ -505,6 +535,13 @@ withdrawals.
   oversized answer, no endpoint), response parsing, `refresh_delay`, and `keep_fresh` replacing the
   header after each refresh (and adding each token to the scrubbed secrets, the oldest dropped),
   keeping the old token through a failed refresh, and stopping when dropped.
+- `plugins/tests.rs`: the credentials against a temporary database and secret store: the import of a
+  bearer token and of OAuth client credentials (and of a table with no `auth`, only on an install
+  that ran before), a plugin with no credentials saying why, an `auth` left in `doozers.toml` after
+  the import being ignored and listed (even one that can't be resolved), a failing import changing
+  nothing, a change storing the secret and asking the host to reconnect, a blank secret keeping the
+  stored one, a method that doesn't use a secret deleting it, values that aren't valid changing
+  nothing, and plugins that aren't remote channels or environments refusing credentials.
 - `plugin_host/remote_channel/tests.rs`: `RemoteChannel` against a fake plugin served in-process
   over a socket pair, for what the SDK can't produce: unknown and invalid events acked and skipped,
   attachments hashed whatever the handle claims and each event's handles released right after its
@@ -514,10 +551,11 @@ withdrawals.
 - `plugin_host/supervisor/tests.rs`: supervision against fake launches in paused Tokio time: backoff
   1 s doubling to 5 min after crashes and failed launches, the reset after 10 minutes up (and none
   after 9), health checks every 30 s and a failed one stopping and relaunching the plugin, a failure
-  that won't pass waiting until the binary's hash changes, restart requests, shutdown of a running
-  plugin and during a backoff, and the `Describe` cache shown while the plugin is down (only for the
-  binary it came from). `describe_cache.rs` unit tests: matching on binary and config, rewriting,
-  mode 0600, a damaged file.
+  that won't pass waiting until the binary's hash changes, a plugin waiting for its credentials
+  launched only by a restart request, restart requests, shutdown of a running plugin and during a
+  backoff, and the `Describe` cache shown while the plugin is down (only for the binary it came
+  from). `describe_cache.rs` unit tests: matching on binary and config, rewriting, mode 0600, a
+  damaged file.
 - `crates/doozers-core/tests/plugin_host.rs`: shell scripts as plugins (and as a fake trampoline):
   handshake timeout, malformed line, unoffered protocol, exit 76, an early exit with scrubbed stderr
   under the instance span and exactly the scrubbed environment, a trampoline exiting 125 (and the
@@ -548,12 +586,15 @@ withdrawals.
   keeps running, logs the retryable one's backoff and the other as waiting for a new binary, and
   stops cleanly; a shutdown signal while a plugin launches exits at once and kills the plugin.
 - `plugins/doozers-channel-echo/tests/remote.rs`: the echo binary as a remote plugin on `127.0.0.1`
-  (`serve --listen`) of a running core: a bearer token, messages both ways, `Running` without a pid
-  or binary; stopping the core leaves the plugin running, and the next core (configuring it again)
-  gets the message that arrived in between; a wrong token backing off with `UNAUTHENTICATED`; an
-  unreachable address backing off until the plugin comes up, a killed plugin reported as
-  `the plugin disconnected` and reconnected once it's back; OAuth client credentials from a fake
-  token endpoint (and a refused request backing off, scrubbed); TLS with a test certificate
-  authority, refused with the bundled roots and accepted with `remote_tls_roots`; after a restart
-  request, calls through the first connection's `RemoteChannel` (still referenced) fail and nothing
-  reaches the plugin through it, while the new connection carries messages.
+  (`serve --listen`) of a running core, its credentials imported from `doozers.toml`: a bearer
+  token, messages both ways, `Running` without a pid or binary; stopping the core leaves the plugin
+  running, and the next core (configuring it again) gets the message that arrived in between; a
+  wrong token backing off with `UNAUTHENTICATED`; an unreachable address backing off until the
+  plugin comes up, a killed plugin reported as `the plugin disconnected` and reconnected once it's
+  back; OAuth client credentials from a fake token endpoint (and a refused request backing off,
+  scrubbed); TLS with a test certificate authority, refused with the bundled roots and accepted with
+  `remote_tls_roots`; after a restart request, calls through the first connection's `RemoteChannel`
+  (still referenced) fail and nothing reaches the plugin through it, while the new connection
+  carries messages. A plugin added after the first start has no credentials: it stays `Failed` and
+  unconnected with its `auth` ignored (and listed), setting them connects it at once, and changing
+  them to a wrong token and back reconnects it each time without waiting for the backoff.

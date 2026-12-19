@@ -241,11 +241,11 @@ exist.
 
 Choose how the plugin checks Doozers' calls:
 
-- `RemoteAuth::Bearer(token)` accepts only calls carrying the token from the instance's
-  `auth = { bearer = ... }`.
-- With `auth = { oauth = ... }`, Doozers gets access tokens from your OAuth server. Check them with
-  `RemoteAuth::verify(|token| ...)`, by signature or introspection. It runs on every call, so cache
-  slow checks.
+- `RemoteAuth::Bearer(token)` accepts only calls carrying the bearer token that an admin set on the
+  plugin's page in the web UI.
+- With OAuth client credentials set on that page, Doozers gets access tokens from your OAuth server.
+  Check them with `RemoteAuth::verify(|token| ...)`, by signature or introspection. It runs on every
+  call, so cache slow checks.
 - `RemoteAuth::None` accepts anyone who can reach the port.
 
 `.tls(...)` takes your certificate chain and key in PEM. Doozers checks the certificate against the

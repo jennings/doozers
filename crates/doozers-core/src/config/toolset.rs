@@ -131,6 +131,7 @@ pub fn validate_toolset(
         builtins: &ctx.options.builtins,
         resolver: &resolver,
         unknown: RefCell::default(),
+        legacy_auth: RefCell::default(),
     };
     let instance = validation
         .toolset(name, spec.clone(), spec.config_hash())

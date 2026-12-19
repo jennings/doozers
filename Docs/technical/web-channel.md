@@ -13,7 +13,7 @@ feature `channel-web` (default on, forwarded by the `doozers` crate). It has two
   with `WebApp::from_runtime(&runtime, shutdown)` (from `Registry::web_channel()`, the typed handle;
   it also spawns the hourly expired-session cleanup) and `web.install(RouterBuilder::new())`, which
   replaces the placeholder `/` with the chat list and merges the other routes, all behind the
-  authentication middleware. `web.install_admin(builder, admin)` adds the admin pages
+  authentication middleware. `web.install_admin(builder, admin, plugins)` adds the admin pages
   ([Admin pages](#admin-pages)). If a trusted proxy is configured, `serve` also opens
   `web.bind_proxy(&root)` before startup completes and serves `web.proxy_app(app)` on it
   ([Login](#login)).
@@ -71,6 +71,8 @@ the live-output hook.
 | `GET /admin`                   | The status page ([Admin pages](#admin-pages)).                   |
 | `GET /admin/plugins`           | The plugins page.                                                |
 | `POST /admin/plugins/<k>/<i>/restart` | Restarts the `<k>` instance `<i>` (CSRF-checked), 303 back. |
+| `GET /admin/plugins/<k>/<n>/credentials` | The form that sets how Doozers authenticates to the remote plugin `<n>` (`<k>` is `channel` or `environment`). |
+| `POST /admin/plugins/<k>/<n>/credentials` | Stores the credentials and reconnects the plugin (CSRF-checked), 303 back to the plugins page. |
 | `GET /admin/agents`            | Every agent ([Agent pages](#agent-pages)).                       |
 | `GET /admin/agents/new`        | The form that creates an agent.                                  |
 | `POST /admin/agents`           | Creates the agent (CSRF-checked), 303 to its page.               |
@@ -1247,7 +1249,7 @@ but change only in `agent.toml` ([Scheduler](scheduler.md)).
 
 PLAN sections 8.7 and 10; code in `admin.rs` (pages) and `qr.rs` (QR codes). The admin pages are a
 client of the admin service ([Admin service](admin.md)), like `doozers status`, but in-process:
-`WebApp::install_admin(builder, admin: Arc<dyn AdminService>)` takes the generated
+`WebApp::install_admin(builder, admin: Arc<dyn AdminService>, plugins: Plugins)` takes the generated
 `doozers.admin.v1` server trait, and `doozers serve` passes the same `Arc<AdminService>` it serves
 on the admin socket (`AdminListener::serve` takes the `Arc`). So the pages show exactly what the CLI
 shows, and there's no token to handle: the socket's token keeps local processes (plugins included)
@@ -1263,19 +1265,41 @@ implementation of the trait.
   (always unset in v1), every configured channel with its runtime and last status (and when it
   arrived), and a table of the plugins (instance, kind, one-word state, and for a toolset the number
   of tools it offers) linking to the plugins page.
-- `GET /admin/plugins` calls `ListPlugins`: per plugin its state with details (pid, start time,
-  retry time, restarts), last error, channel status, location, version, the number of tools a
-  toolset offers (`tool_count`), sandbox, what the sandbox lacks on this host, and the grants it
-  requested. A plugin with a known state (supervision reports it) has a **Restart** form: channel
-  plugins and toolsets alike, since `serve` merges both hosts into one `PluginControl`. A failed
-  toolset's state says only a restart retries it (a failed channel plugin's also names a changed
-  binary).
+- `GET /admin/plugins` lists every plugin first (`Config::plugins()`,
+  [Configuration](config.md#plugins)): the built-ins and the tables of `doozers.toml`, each with its
+  kind, where it is defined, its component, where it runs (built in, the binary, the command, or the
+  address), and its state. A plugin that runs as an instance takes the state of the instance of its
+  name from the same `ListPlugins` call as below; a built-in says `built in`. A remote channel or
+  environment also has its connection credentials (below) and, until they are set, the state
+  `needs connection credentials`. Rows are `def-<kind>-<name>`, so they don't clash with the
+  instances' anchors. Below that the page calls `ListPlugins`: per plugin instance its state with
+  details (pid, start time, retry time, restarts), last error, channel status, location, version,
+  the number of tools a toolset offers (`tool_count`), sandbox, what the sandbox lacks on this host,
+  and the grants it requested. A plugin with a known state (supervision reports it) has a
+  **Restart** form: channel plugins and toolsets alike, since `serve` merges both hosts into one
+  `PluginControl`. A failed toolset's state says only a restart retries it (a failed channel
+  plugin's also names a changed binary, and a failed remote plugin, which is only waiting for its
+  connection credentials, says so).
 - `POST /admin/plugins/<kind>/<instance>/restart` checks the role, then CSRF (`check_csrf`: the
   `csrf` field or the `X-CSRF-Token` header), then calls `RestartPlugin` with the kind (`channel`,
   `toolset`, or `provider`; any other is a 404) and the instance, and answers 303 to
   `/admin/plugins`. Each plugin's form names its own kind. Errors show the service's message:
   `NOT_FOUND` as 404, `FAILED_PRECONDITION` as 409, `UNAVAILABLE` as 503, `INVALID_ARGUMENT` as 400;
   anything else is logged and a generic 500.
+- `GET` and `POST /admin/plugins/<kind>/<name>/credentials` (`plugin_credentials.rs`) set the
+  [connection credentials](plugin-host.md#connection-credentials) of a remote channel or environment
+  (`kind` is `channel` or `environment`; any other, and a plugin that isn't a remote one of
+  `doozers.toml`, is a 404; the name matches ignoring case). The form has the method (none, bearer
+  token, or OAuth client credentials) and, with `data-show-when` and the shared choice-fields
+  script, the fields of the method. The token and the client secret are write-only: the form never
+  has a value in them, and shows `stored; leave blank to keep it` when one is stored
+  (`Plugins::view` asks the secret store for its metadata, never the value). A blank field keeps the
+  stored secret, and the fields the chosen method doesn't use are ignored (and their stored secrets
+  deleted). The post checks the role, then CSRF, then calls `Plugins::set` with the signed-in user,
+  which stores the secrets and the settings and makes the plugin host reconnect the plugin, and
+  answers 303 to `/admin/plugins`. A value that isn't valid (`PluginsError::Invalid`: no token, a
+  token URL that isn't `https`, no client id or secret) shows the form again with the field's name
+  and the reason as a 400, with what was typed (never a secret) and nothing stored.
 - Every answer on the admin routes (pages, error pages, the 401 login page, redirects) is
   `Cache-Control: no-store`: a `map_response` route layer outside the authentication middleware
   applies `pages::no_store`, the helper the login routes use too. Times are the signed-in user's
@@ -2502,12 +2526,17 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   channel gets an `<svg>` (a new payload, a new code), the refresh, and never the payload text; pair
   codes and URLs are escaped, and a `javascript:` URL isn't a link; the plugins page shows details
   and a restart form only for supervised plugins, including a running and a failed toolset (state,
-  tool count, and error); the status summary has the tool count; restarting needs the CSRF token
-  (field or header), works for a toolset, and shows the service's `NOT_FOUND` escaped; every admin
-  answer, refusals and redirects included, is `no-store`. `qr.rs` checks that the SVG draws exactly
-  the code's dark modules inside the quiet zone, and that an oversized payload is an error.
-  `crates/doozers/tests/serve.rs` checks that the daemon serves `/admin` from its own admin service,
-  behind the login.
+  tool count, and error); it lists the built-in plugins and the tables of `doozers.toml` with where
+  each runs and a remote plugin's credentials (a remote plugin with none says it needs them); saving
+  a bearer token or OAuth client credentials stores the secret (never shown again on either page,
+  kept by a blank field, the old method's secret deleted), records who set it, and reconnects the
+  plugin, an invalid form is shown again with its reason and stores nothing, the form needs the CSRF
+  token and a remote plugin of the kind, and the name matches ignoring case; the status summary has
+  the tool count; restarting needs the CSRF token (field or header), works for a toolset, and shows
+  the service's `NOT_FOUND` escaped; every admin answer, refusals and redirects included, is
+  `no-store`. `qr.rs` checks that the SVG draws exactly the code's dark modules inside the quiet
+  zone, and that an oversized payload is an error. `crates/doozers/tests/serve.rs` checks that the
+  daemon serves `/admin` from its own admin service, behind the login.
 - Route pages (`tests/routes.rs`, over the test configuration): anonymous requests get 401 and a
   member 403 on every route including the POSTs, with nothing changed; every POST needs the CSRF
   token (a wrong or missing one is 403, the header works as well as the field); the list is in order

@@ -107,16 +107,17 @@ For rootless Podman, run it with `podman run` as the user that owns the socket. 
 SELinux, such as Fedora, also pass `--security-opt label=disable`, or the plugin can't open the
 socket. Add `--network doozers` to the command that starts Doozers too.
 
-In `doozers.toml`, the instance has the plugin's address and the token, stored as the secret
-`docker-remote` ([Secrets](configuration.md#secrets)):
+In `doozers.toml`, the instance has the plugin's address:
 
 ```toml
 [environment.docker]
 description = "Disposable Linux containers for running code and building software."
 address = "http://doozers-environment-docker:7443"
 insecure = true
-auth = { bearer = { secret = "docker-remote" } }
 ```
+
+Then [set the token on the plugin's page](remote-plugins.md#point-doozers-at-it) in the web
+interface.
 
 `insecure = true` allows plain HTTP, which stays on the `doozers` network. The plugin's messages are
 in `docker logs doozers-environment-docker`.
@@ -154,7 +155,6 @@ into the container. Then use an `https://` address and drop `insecure`:
 [environment.docker]
 description = "Disposable Linux containers for running code and building software."
 address = "https://builder.example.com:7443"
-auth = { bearer = { secret = "docker-remote" } }
 ```
 
 ### Run the plugin without a container

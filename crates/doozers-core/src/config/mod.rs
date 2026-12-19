@@ -52,11 +52,12 @@ pub(crate) use doozers::{parse_timezone, timezone_options_html};
 pub use doozers_types::Kind;
 pub use error::{ConfigError, IgnoredToolsetTable, KeyPath, Position, Segment, UnknownKey};
 pub use hash::ConfigHash;
+pub(crate) use instances::parse_remote_url;
 pub use instances::{
     Auth, ChannelInstance, ChannelRuntime, DEFAULT_DELETE_AFTER, DEFAULT_MAX_BLOB,
     DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance, EnvironmentRuntime, Launch,
-    OAuthClientCredentials, ProviderInstance, Remote, Sandbox, StdioServer, ToolsetInstance,
-    ToolsetSpec, ToolsetTransport, UserOAuth,
+    LegacyAuth, OAuthClientCredentials, ProviderInstance, Remote, RemoteAddress, Sandbox,
+    StdioServer, ToolsetInstance, ToolsetSpec, ToolsetTransport, UserOAuth,
 };
 pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,
@@ -127,6 +128,10 @@ pub struct Config {
     /// this is imported once by [`Users::open`](crate::users::Users::open) and then only
     /// reported.
     pub legacy_owner: Option<toml::Value>,
+    /// The `auth` of each remote channel and environment plugin's table, by kind and name:
+    /// imported once into the web UI's credentials by [`Plugins::open`](crate::plugins::Plugins::open)
+    /// and only reported after that. Tables without `auth` have no entry.
+    pub legacy_plugin_auth: BTreeMap<(Kind, InstanceName), LegacyAuth>,
     /// Every `agents/<agent>/agent.toml`, by agent id.
     pub agents: BTreeMap<AgentId, AgentConfig>,
     /// The built-in components this core has, which [`plugins`](Self::plugins) lists.
@@ -246,6 +251,7 @@ impl Config {
             builtins: &options.builtins,
             resolver: &resolver,
             unknown: RefCell::default(),
+            legacy_auth: RefCell::default(),
         };
         let mut providers = BTreeMap::new();
         for (name, instance) in std::mem::take(&mut raw.provider) {
@@ -285,6 +291,7 @@ impl Config {
             environments.keys().map(InstanceName::as_str).collect();
         let (agents, agent_unknown) = load_agents(root, &provider_names, &environment_names)?;
 
+        let legacy_plugin_auth = ctx.legacy_auth.into_inner();
         // In file order, as they are logged: `doozers.toml`, then each agent's file.
         let mut unknown_keys: Vec<UnknownKey> = unknown
             .into_iter()
@@ -304,6 +311,7 @@ impl Config {
             unknown_keys,
             legacy_routes: std::mem::take(&mut raw.routes),
             legacy_owner: raw.owner.take(),
+            legacy_plugin_auth,
             agents,
             builtins: options.builtins,
         })

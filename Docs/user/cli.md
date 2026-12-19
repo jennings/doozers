@@ -317,6 +317,10 @@ they are. [Instance rename](../technical/instance-rename.md) lists everything th
 The command renames a channel and nothing else. A provider or toolset with the same name keeps its
 own table and data.
 
+For a remote channel, the command also moves its
+[connection credentials](web.md#connection-credentials), so the renamed channel connects as before.
+It does the same for a remote environment.
+
 If you rename a table in `doozers.toml` without this command, `doozers serve` starts the renamed
 channel with no sessions, inbox, or directories of its own, and leaves the old name's data where it
 is. To move the data to the renamed table, run the command before you start Doozers again. It

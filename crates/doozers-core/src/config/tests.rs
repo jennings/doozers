@@ -1794,24 +1794,20 @@ fn secret_references_resolve() {
     assert_eq!(anthropic.redacted()["api_key"], "<redacted>");
     assert_eq!(anthropic.redacted()["region"], "us");
 
-    let ChannelRuntime::Remote(mail) = &config.channels["mail"].runtime else {
-        panic!()
+    // A remote plugin's `auth` is kept for the one-time import, resolved: the table is read, but
+    // the credentials aren't a part of the plugin's address.
+    let legacy = |name: &str| {
+        let key = (Kind::Channel, InstanceName::new(name).unwrap());
+        config.legacy_plugin_auth[&key].auth.clone().unwrap()
     };
-    let Some(Auth::OAuth(oauth)) = &mail.auth else {
-        panic!("{:?}", mail.auth)
+    let Auth::OAuth(oauth) = legacy("mail") else {
+        panic!()
     };
     assert_eq!(oauth.token_url.as_str(), "https://auth.example.com/token");
     assert_eq!(oauth.client_id, "doozers");
     assert_eq!(oauth.client_secret.expose(), "mail-secret");
     assert_eq!(oauth.scopes, ["chat", "admin"]);
-
-    let ChannelRuntime::Remote(relay) = &config.channels["relay"].runtime else {
-        panic!()
-    };
-    assert_eq!(
-        relay.auth,
-        Some(Auth::Bearer(Secret::new("literal-bearer")))
-    );
+    assert_eq!(legacy("relay"), Auth::Bearer(Secret::new("literal-bearer")));
     let ToolsetTransport::Stdio(files) = &config.toolsets["files"].transport else {
         panic!()
     };
@@ -1979,7 +1975,29 @@ fn auth_and_env_rules() {
     ];
     for (toml, key, reason) in cases {
         let home = Home::new(&format!("{MINIMAL}{toml}\n"));
-        assert_error(&home, "doozers.toml", key, reason);
+        let remote_plugin = [
+            ("channel.x.auth", Kind::Channel, "x"),
+            ("environment.far.auth", Kind::Environment, "far"),
+        ]
+        .into_iter()
+        .find(|(prefix, _, _)| key.starts_with(prefix));
+        if let Some((table_key, kind, name)) =
+            remote_plugin.filter(|_| !reason.contains("without `address`"))
+        {
+            // The `auth` of a remote plugin is only read for the one-time import, so a problem in
+            // it isn't a load error: it is kept, and fails the import.
+            let config = home.load_ok();
+            let legacy = &config.legacy_plugin_auth[&(kind, InstanceName::new(name).unwrap())];
+            assert_eq!(legacy.key.to_string(), table_key);
+            let error = legacy.auth.as_ref().unwrap_err();
+            assert!(
+                error.contains(&format!(": {key}: ")),
+                "{error}\nexpected key: {key}"
+            );
+            assert!(error.contains(reason), "{error}\nexpected reason: {reason}");
+        } else {
+            assert_error(&home, "doozers.toml", key, reason);
+        }
     }
 }
 
@@ -1996,8 +2014,11 @@ fn errors_never_show_credential_values() {
     ];
     for toml in cases {
         let home = Home::new(&format!("{MINIMAL}{toml}\n"));
-        let err = home.load().unwrap_err();
-        let shown = format!("{err} {err:?}");
+        // A remote plugin's `auth` isn't a load error: it fails the import, with the same care.
+        let shown = match home.load() {
+            Err(err) => format!("{err} {err:?}"),
+            Ok(config) => format!("{:?}", config.legacy_plugin_auth),
+        };
         assert!(!shown.contains("98765432"), "{shown}");
     }
     let home = Home::new(MINIMAL);

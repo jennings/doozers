@@ -5,8 +5,9 @@ Code: `crates/doozers-core/src/secrets/` (`doozers_core::secrets`), with its row
 [#29 Secrets storage](https://github.com/jennings/doozers/issues/29).
 
 The secret store holds named credentials that the core injects into the components using them.
-Stored remote toolsets keep their credentials in it ([Toolsets](toolsets.md#credentials)), and
-users' OAuth tokens for them in each user's space
+Stored remote toolsets keep their credentials in it ([Toolsets](toolsets.md#credentials)), remote
+plugins keep the credentials the core connects with ([Plugin credentials](#plugin-credentials)), and
+users' OAuth tokens for toolsets are in each user's space
 ([Each user's sign-in](toolsets.md#each-users-sign-in)). Each user's SSH private keys are in their
 space too, at `users/<user>/ssh-keys/<id>` ([SSH keys](ssh.md)). In `doozers.toml`,
 `{ secret = "name" }` references still resolve against `secrets.toml`
@@ -24,6 +25,36 @@ leading, trailing, or doubled `/`. Paths are valid Vault paths as written.
 - A path prefix is a group. `list(Some("ssh"))` returns `ssh/prod`, not `ssh` or `ssh-old/a`.
 
 Paths aren't sensitive. They appear in errors, logs, and config.
+
+## Plugin credentials
+
+A remote channel or environment plugin `<name>` owns the secrets at `plugins/<kind>/<name>/…`,
+`<name>` in lower case (plugin names are unique ignoring case). The core sends them to the plugin
+only as the credentials of its connection ([Plugin host](plugin-host.md#connection-credentials)).
+
+| Path                                          | Holds                         |
+| --------------------------------------------- | ----------------------------- |
+| `plugins/<kind>/<name>/bearer-token`          | The static bearer token       |
+| `plugins/<kind>/<name>/oauth-client-secret`   | The OAuth client secret       |
+
+The rest of the connection settings (the auth method, the token URL, the client id, and the scopes)
+aren't secrets and are the plugin's `plugins` row. A change in the web UI writes the new secret,
+then the row, then deletes the secret the new method doesn't use. A plugin whose name starts with
+`-` can't have secrets, because a path segment can't, and its page says so.
+
+Values are write-only, the rule of [#71](https://github.com/jennings/doozers/issues/71): nothing
+returns one to a page, a form says only whether one is stored (`SecretProvider::metadata`, which
+doesn't open the value), and a blank field keeps it.
+
+On the first start the `auth` of the `doozers.toml` tables is imported (`Plugins::open`): each
+remote plugin's bearer token or client secret is resolved from `secrets.toml` or the environment and
+written to its path here, and the settings become the row. The import and its marker are recorded
+together, so it runs once. A table without `auth` gets a row for "no authentication" only when
+upgrading an install that ran before (`[owner]` was imported: `Runtime::start` opens the plugins
+before the users, so a fresh install hasn't yet). On a fresh install it has no row, so it needs
+credentials. A leftover `auth` is ignored afterwards, and `doozers serve` logs a warning for each at
+every start. A reference to `secrets.toml` that was only used by an imported `auth` can then be
+removed.
 
 ## Provider interface
 

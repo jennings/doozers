@@ -1219,6 +1219,179 @@ async fn a_stored_toolset_is_renamed_with_its_secrets() {
     assert_eq!(stored_names(&home).await, ["memos"]);
 }
 
+/// A remote plugin's connection credentials, the `plugins` row and the secrets at
+/// `plugins/<kind>/<name>/...`, move with its name.
+async fn seed_credentials(home: &Home, kind: Kind, name: &str) -> crate::secrets::LocalSecrets {
+    use crate::secrets::{KeyFile, LocalSecrets, SecretPath, SecretProvider};
+    let secrets = LocalSecrets::open(
+        home.store.clone(),
+        &KeyFile::new(&home.root, &home.root.secret_key_file()),
+        std::sync::Arc::new(crate::sessions::SystemClock),
+    )
+    .await
+    .unwrap();
+    secrets
+        .put(
+            &SecretPath::new(format!("plugins/{kind}/{name}/bearer-token")).unwrap(),
+            &crate::config::Secret::new("tok-1"),
+            None,
+        )
+        .await
+        .unwrap();
+    home.store
+        .plugin_set(kind, name, r#"{"auth":"bearer"}"#, Timestamp::now())
+        .await
+        .unwrap();
+    secrets
+}
+
+async fn secret_paths(secrets: &crate::secrets::LocalSecrets) -> Vec<String> {
+    use crate::secrets::SecretProvider;
+    secrets
+        .list(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|secret| secret.path.to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_remote_plugins_connection_credentials_move_with_its_name() {
+    let doozers =
+        DOOZERS_TOML.to_owned() + "\n[environment.docker]\naddress = \"http://127.0.0.1:1\"\n";
+    let home = Home::new(&doozers).await;
+    home.write("agents/jeeves/agent.toml", JEEVES);
+    home.write("agents/bunter/agent.toml", BUNTER);
+    let secrets = seed_credentials(&home, Kind::Channel, "libera").await;
+    seed_credentials(&home, Kind::Environment, "docker").await;
+    // Another plugin's, and the other kind's of the same name, stay.
+    home.store
+        .plugin_set(Kind::Environment, "libera", "{}", Timestamp::now())
+        .await
+        .unwrap();
+
+    let report = home
+        .rename(Kind::Channel, "libera", "libera-chat")
+        .await
+        .unwrap();
+    assert!(report.plugin_credentials);
+    assert!(
+        home.store
+            .plugin(Kind::Channel, "libera")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let moved = home
+        .store
+        .plugin(Kind::Channel, "libera-chat")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.connection, r#"{"auth":"bearer"}"#);
+    assert!(
+        home.store
+            .plugin(Kind::Environment, "libera")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        secret_paths(&secrets).await,
+        [
+            "plugins/channel/libera-chat/bearer-token",
+            "plugins/environment/docker/bearer-token"
+        ]
+    );
+
+    let report = home
+        .rename(Kind::Environment, "docker", "sandbox")
+        .await
+        .unwrap();
+    assert!(report.plugin_credentials);
+    assert!(
+        home.store
+            .plugin(Kind::Environment, "sandbox")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        secret_paths(&secrets).await,
+        [
+            "plugins/channel/libera-chat/bearer-token",
+            "plugins/environment/sandbox/bearer-token"
+        ]
+    );
+    use crate::secrets::{SecretPath, SecretProvider};
+    let value = secrets
+        .get(&SecretPath::new("plugins/environment/sandbox/bearer-token").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value.expose(), "tok-1");
+}
+
+#[tokio::test]
+async fn a_rename_that_fails_puts_the_credentials_back() {
+    let home = Home::populated().await;
+    let secrets = seed_credentials(&home, Kind::Channel, "libera").await;
+    // `doozers.toml` is rewritten after the credentials moved; a read-only data root makes that
+    // fail.
+    fs::set_permissions(home.dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::File::create(home.path("probe")).is_ok() {
+        fs::set_permissions(home.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let err = home
+        .rename(Kind::Channel, "libera", "libera-chat")
+        .await
+        .unwrap_err();
+    fs::set_permissions(home.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(err, RenameError::Failed { .. }), "{err}");
+    assert!(
+        home.store
+            .plugin(Kind::Channel, "libera")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        home.store
+            .plugin(Kind::Channel, "libera-chat")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        secret_paths(&secrets).await,
+        ["plugins/channel/libera/bearer-token"]
+    );
+}
+
+#[tokio::test]
+async fn a_rename_never_merges_two_plugins_credentials() {
+    let home = Home::populated().await;
+    seed_credentials(&home, Kind::Channel, "libera").await;
+    home.store
+        .plugin_set(Kind::Channel, "libera-chat", "{}", Timestamp::now())
+        .await
+        .unwrap();
+    let err = home
+        .rename(Kind::Channel, "libera", "libera-chat")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("connection credentials"), "{err}");
+    assert!(
+        home.store
+            .plugin(Kind::Channel, "libera")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn a_stored_toolset_cannot_take_the_name_of_another_toolset() {
     let home = Home::populated().await;

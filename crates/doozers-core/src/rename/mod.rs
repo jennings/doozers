@@ -40,6 +40,9 @@ pub struct RenameReport {
     /// Whether the `[<kind>.<old>]` table of `doozers.toml` was renamed. `false` when the operator
     /// had already renamed it by hand.
     pub config_table: bool,
+    /// Whether the plugin's connection credentials (its `plugins` row and its secrets) moved to
+    /// the new name. Only a remote channel or environment has them.
+    pub plugin_credentials: bool,
     /// Whether the instance is a toolset stored in the database: its row was renamed (or
     /// already was, by a run that stopped early), and `doozers.toml` has no table to rename.
     pub stored_toolset: bool,
@@ -476,6 +479,12 @@ pub async fn rename_instance(
     crate::memory_dbs::migrate_all(root, store, None)
         .await
         .map_err(RenameError::Store)?;
+    // A remote plugin's connection credentials move with its name, after the stored toolset's row
+    // (a plugin is never both).
+    let credentials = PluginCredentials::plan(root, &config_text, store, kind, old, new).await?;
+    if let Some(credentials) = &credentials {
+        credentials.apply(store).await?;
+    }
     let journal = Journal::default();
     let hook = {
         let (plan, journal) = (plan.clone(), journal.clone());
@@ -496,6 +505,7 @@ pub async fn rename_instance(
         Ok(rows) => Ok(RenameReport {
             kind,
             rows,
+            plugin_credentials: credentials.is_some(),
             config_table: plan.config_table,
             stored_toolset,
             legacy_routes: plan.routes,
@@ -552,12 +562,186 @@ pub async fn rename_instance(
             }
         }
     }
-    if result.is_ok()
-        && let Some(secrets) = &secrets
-    {
-        secrets.delete_originals().await;
+    if let (Some(credentials), Err(error)) = (&credentials, &mut result) {
+        let notes = credentials.undo(store).await;
+        if !notes.is_empty() {
+            match error {
+                RenameError::Failed { undo_errors, .. } => undo_errors.extend(notes),
+                other => {
+                    *other = RenameError::Failed {
+                        step: "renaming the database rows".to_owned(),
+                        error: other.to_string(),
+                        undo_errors: notes,
+                    };
+                }
+            }
+        }
+    }
+    if result.is_ok() {
+        if let Some(secrets) = &secrets {
+            secrets.delete_originals().await;
+        }
+        if let Some(credentials) = &credentials {
+            credentials.delete_originals().await;
+        }
     }
     result
+}
+
+/// Opens the local secret store with the key file `doozers.toml` (`config_text`) names.
+async fn open_secrets(
+    root: &DataRoot,
+    config_text: &str,
+    store: &Store,
+) -> Result<LocalSecrets, RenameError> {
+    let configured = toml::from_str::<toml::Table>(config_text)
+        .ok()
+        .and_then(|table| {
+            table
+                .get("core")?
+                .get("secret_key_file")?
+                .as_str()
+                .map(PathBuf::from)
+        });
+    let key_file = KeyFile::new(root, &resolve_secret_key_file(root, configured.as_deref()));
+    LocalSecrets::open(store.clone(), &key_file, Arc::new(SystemClock))
+        .await
+        .map_err(|error| RenameError::Secrets(error.to_string()))
+}
+
+/// What renaming a remote plugin does to its connection credentials ([`crate::plugins`]): the
+/// `plugins` row and the secrets at `plugins/<kind>/<name>/...` are keyed by the plugin's name, so
+/// they move with it. The secrets are copied to the new name's paths, the row is renamed, and the
+/// old secrets are deleted once the whole rename is done; a failure puts the row back and deletes
+/// the copies, as for a stored toolset's secrets.
+struct PluginCredentials {
+    kind: Kind,
+    old: String,
+    new: String,
+    /// `None` until the secret store is opened: only a plugin with a row needs it.
+    secrets: LocalSecrets,
+    moves: Vec<(SecretPath, SecretPath)>,
+}
+
+impl PluginCredentials {
+    /// The move for renaming the `kind` plugin `old` to `new`, or `None` if `old` has no stored
+    /// credentials (or a run that stopped early already moved them).
+    async fn plan(
+        root: &DataRoot,
+        config_text: &str,
+        store: &Store,
+        kind: Kind,
+        old: &str,
+        new: &str,
+    ) -> Result<Option<Self>, RenameError> {
+        if !matches!(kind, Kind::Channel | Kind::Environment) {
+            return Ok(None);
+        }
+        let row = store.plugin(kind, old).await.map_err(RenameError::Store)?;
+        if row.is_none() {
+            return Ok(None);
+        }
+        // A name that differs only in case is the same plugin: the row only changes its spelling.
+        if !old.eq_ignore_ascii_case(new)
+            && store
+                .plugin(kind, new)
+                .await
+                .map_err(RenameError::Store)?
+                .is_some()
+        {
+            return Err(RenameError::Secrets(format!(
+                "the {kind} plugin {new:?} has connection credentials already; a rename never \
+                 merges two plugins"
+            )));
+        }
+        let path = |name: &str, leaf: &str| {
+            crate::plugins::secret_path(kind, name, leaf).map_err(RenameError::Secrets)
+        };
+        let secrets = open_secrets(root, config_text, store).await?;
+        let mut moves = Vec::new();
+        for leaf in crate::plugins::SECRET_LEAVES {
+            let (from, to) = (path(old, leaf)?, path(new, leaf)?);
+            if from != to {
+                moves.push((from, to));
+            }
+        }
+        Ok(Some(Self {
+            kind,
+            old: old.to_owned(),
+            new: new.to_owned(),
+            secrets,
+            moves,
+        }))
+    }
+
+    /// Copies each secret to its new path, then renames the row. A failure undoes what was done.
+    async fn apply(&self, store: &Store) -> Result<(), RenameError> {
+        let mut failure = None;
+        for (from, to) in &self.moves {
+            let copied = async {
+                if let Some(value) = self.secrets.get(from).await? {
+                    self.secrets.put(to, &value, None).await?;
+                }
+                Ok::<_, crate::secrets::SecretError>(())
+            };
+            if let Err(error) = copied.await {
+                failure = Some(error.to_string());
+                break;
+            }
+        }
+        if failure.is_none()
+            && let Err(error) = store
+                .plugin_rename(self.kind, &self.old, &self.new, Timestamp::now())
+                .await
+        {
+            failure = Some(error.to_string());
+        }
+        let Some(error) = failure else {
+            return Ok(());
+        };
+        let undo_errors = self.delete_copies().await;
+        Err(if undo_errors.is_empty() {
+            RenameError::Secrets(error)
+        } else {
+            RenameError::Failed {
+                step: "moving the plugin's connection credentials".to_owned(),
+                error,
+                undo_errors,
+            }
+        })
+    }
+
+    /// Puts the row back under the old name and deletes the copies. Returns what couldn't be undone.
+    async fn undo(&self, store: &Store) -> Vec<String> {
+        let mut errors: Vec<String> = store
+            .plugin_rename(self.kind, &self.new, &self.old, Timestamp::now())
+            .await
+            .err()
+            .map(|e| format!("put the plugin's connection credentials back: {e}"))
+            .into_iter()
+            .collect();
+        errors.extend(self.delete_copies().await);
+        errors
+    }
+
+    async fn delete_copies(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (_, to) in &self.moves {
+            if let Err(error) = self.secrets.delete(to).await {
+                errors.push(format!("delete the copied secret {to}: {error}"));
+            }
+        }
+        errors
+    }
+
+    /// Deletes the secrets at the old paths, once the rename is done.
+    async fn delete_originals(&self) {
+        for (from, _) in &self.moves {
+            if let Err(error) = self.secrets.delete(from).await {
+                tracing::warn!(secret = %from, %error, "cannot delete a renamed plugin's old secret");
+            }
+        }
+    }
 }
 
 /// What renaming a stored toolset does to its secrets: where each one it owns moves, and the spec
@@ -617,19 +801,7 @@ impl StoredSecrets {
         if moves.is_empty() && spec.is_none() {
             return Ok(None);
         }
-        let configured = toml::from_str::<toml::Table>(config_text)
-            .ok()
-            .and_then(|table| {
-                table
-                    .get("core")?
-                    .get("secret_key_file")?
-                    .as_str()
-                    .map(PathBuf::from)
-            });
-        let key_file = KeyFile::new(root, &resolve_secret_key_file(root, configured.as_deref()));
-        let secrets = LocalSecrets::open(store.clone(), &key_file, Arc::new(SystemClock))
-            .await
-            .map_err(|error| RenameError::Secrets(error.to_string()))?;
+        let secrets = open_secrets(root, config_text, store).await?;
         Ok(Some(Self {
             secrets,
             moves,

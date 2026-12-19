@@ -26,6 +26,8 @@ rename must change each of them, or must not need to.
 | `sessions.channel_instance_id`, `inbox.instance_id`, `outbox.instance_id`, `workspaces.channel_instance_id`, `routes.channel_instance_id`, `archived_conversations.channel_instance_id`, `conversation_titles.channel_instance_id`, `jobs.channel_instance_id` | The channel instance, by id | Nothing: the id doesn't change |
 | `workspaces.environment_instance_id`, `ssh_known_hosts.environment_instance_id` | The environment instance, by id | Nothing |
 | `usage.provider_instance_id`, `messages.provider_instance_id` | The provider instance, by id | Nothing |
+| `plugins.name`                               | A remote plugin's connection settings (channels and environments) | Renames the row, before the transaction; put back on failure |
+| `plugins/<kind>/<name>/…` in the secret store | The plugin's bearer token and OAuth client secret | Copies them to the new name, and deletes the originals once the rename is done |
 | `data/<kind>/<name>/`                        | The plugin's only writable directory           | Moves (`rename(2)`)            |
 | `agents/<agent>/groups/<name>/`              | Per-group `MEMORY.md` files of the old memory design | Moves (channels)        |
 | `agents/<agent>/memory.db`, `memories.owner_instance` | The channel instance of a group that owns a memory (also a shared memory's author), by id | Nothing |
@@ -151,6 +153,12 @@ comes from the command (`doozers channel rename`, `doozers environment rename`,
    the file's own journal mode), and the core does the same when it starts; a rename in between
    would otherwise leave the groups' memories under the old name. A file that can't be opened ends
    the command here too. Any parse error or conflict ends the command here with nothing changed.
+   **Connection credentials.** For a channel or environment with a `plugins` row
+   (`PluginCredentials`, like a stored toolset's secrets), the secrets at `plugins/<kind>/<old>/…`
+   are copied to the new name and the row is renamed, after the memory databases are migrated and
+   before the transaction. A `new` that has a row already is refused. If a later step fails, the row
+   is put back and the copies are deleted. Once the rename is done, the originals are deleted (a
+   failure is logged). `RenameReport` says whether they moved.
 3. **One database transaction** (`Store::rename_instance`): update the instance's row, then run a
    hook, then commit. The hook does the file system work, in this order, recording each completed
    step in a journal:

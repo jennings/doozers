@@ -106,6 +106,10 @@ struct Env {
     jobs: crate::scheduler::JobChanges,
     app: WebApp,
     shutdown: CancellationToken,
+    /// The remote plugins' credentials, over the database and a secret store of the test root.
+    plugins: crate::plugins::Plugins,
+    /// The secret store `plugins` keeps secrets in.
+    secrets: Arc<dyn crate::secrets::SecretProvider>,
 }
 
 async fn env() -> Env {
@@ -190,6 +194,29 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
     let shutdown = CancellationToken::new();
     let root = crate::paths::DataRoot::new(dir.path(), &dir.path().join("tmp")).unwrap();
     let config = Arc::new(load_config(dir.path(), identities, extra));
+    let secrets: Arc<dyn crate::secrets::SecretProvider> = Arc::new(
+        crate::secrets::LocalSecrets::open(
+            store.clone(),
+            &crate::secrets::KeyFile::new(&root, &root.secret_key_file()),
+            Arc::new(SystemClock),
+        )
+        .await
+        .unwrap(),
+    );
+    // The import of `doozers.toml`'s `auth` has run (a table with none is "no authentication"), so
+    // a remote plugin of a test configuration has no credentials until a test sets them.
+    store
+        .plugins_import(Vec::new(), Timestamp::now())
+        .await
+        .unwrap();
+    let plugins = crate::plugins::Plugins::open(
+        store.clone(),
+        secrets.clone(),
+        config.clone(),
+        Arc::new(SystemClock),
+    )
+    .await
+    .unwrap();
     let registry = Arc::new(crate::registry::Registry::new(root, config));
     let jobs = crate::scheduler::JobChanges::default();
     let route_list = RouteList::new(vec![Route {
@@ -224,6 +251,8 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
         jobs,
         app,
         shutdown,
+        plugins,
+        secrets,
     }
 }
 
@@ -3072,6 +3101,8 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
         jobs: runtime.jobs.clone(),
         app: WebApp::from_runtime(&runtime, shutdown.clone()).unwrap(),
         shutdown,
+        plugins: runtime.plugins.clone(),
+        secrets: runtime.secrets.clone(),
         _dir: dir,
     };
     (env, sessions)

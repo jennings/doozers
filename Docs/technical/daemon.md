@@ -63,13 +63,15 @@ logged under these spans with target `doozers_core::plugin_host::stderr` or
    plugin host refuses sandboxed instances with it. Find the `doozers` binary itself, the sandbox
    trampoline (`std::env::current_exe`).
 6. Start the core runtime (`doozers_core::runtime::Runtime::start`, [Registry](registry.md)): open
-   the database, then open the blob store and build the registry from the configuration. Any error
-   ends the process. Then register every toolset (`ToolsetHost::start`, [Toolsets](toolsets.md)),
-   each offering its cached tools, with its first start running in the background. Then load the
-   stored toolsets (`ToolsetManager::start`, [Toolsets](toolsets.md#stored-toolsets)): each is
-   validated and added beside them, one that fails is logged and kept as failed, and only a database
-   error ends the process. Log what is registered (`registry ready`) and each instance still
-   pending.
+   the database, then open the blob store and build the registry from the configuration, and open
+   the remote plugins' credentials, importing the `auth` of the `doozers.toml` tables on the first
+   start ([Secret store](secret-store.md#plugin-credentials)). Any error ends the process. Then
+   register every toolset (`ToolsetHost::start`, [Toolsets](toolsets.md)), each offering its cached
+   tools, with its first start running in the background. Then load the stored toolsets
+   (`ToolsetManager::start`, [Toolsets](toolsets.md#stored-toolsets)): each is validated and added
+   beside them, one that fails is logged and kept as failed, and only a database error ends the
+   process. Log a warning for each remote plugin's `auth` that `doozers.toml` still has (ignored
+   since the import), then what is registered (`registry ready`) and each instance still pending.
 7. Bind the HTTP listener on `core.http_listen` (a busy address fails startup here). Then write a
    fresh admin token and bind the admin socket (`AdminListener::bind`, removing one a crash left).
 8. Start the outbox's sender (`Runtime::start_outbox`, [Outbox](outbox.md)): drop the approval
