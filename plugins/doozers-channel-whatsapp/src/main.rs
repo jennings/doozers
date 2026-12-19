@@ -50,6 +50,7 @@ async fn main() -> ExitCode {
     let code = ChannelPlugin::new("whatsapp", env!("CARGO_PKG_VERSION"))
         .output(OutputMode::Blocks)
         .can_initiate(true)
+        .instance_fields(config::instance_fields())
         .run(move |ctx| {
             let slot = configure_slot.clone();
             async move { channel::configure(ctx, &slot).await }

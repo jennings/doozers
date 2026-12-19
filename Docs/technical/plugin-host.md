@@ -600,8 +600,8 @@ withdrawals.
   after a failed `Describe`, and orphan cleanup that spares an unrelated process.
 - `plugins/doozers-channel-echo/tests/host.rs`: the echo plugin end to end, unsandboxed: `Describe`,
   `Configure` with a resolved secret, the data directory and pid file, health over the connection,
-  `stop`, a rejected config (scrubbed), a binary installed under another name, and stdin
-  end-of-file.
+  `stop`, the fields the plugin declares, an unknown config key refused before `Configure`, a
+  rejected config (scrubbed), a binary installed under another name, and stdin end-of-file.
 - `plugins/doozers-channel-echo/tests/remote_channel.rs`: the echo plugin as a channel of a running
   core (runtime, sessions with a recording turn runner, `PluginHost`): an injected message becomes a
   turn, is acked (the SDK's spool empties), and the reply reaches `Send`; a status event is

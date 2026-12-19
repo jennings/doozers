@@ -23,7 +23,7 @@ crate: see [Alignment](#alignment).
 
 | Module         | Does                                                                                |
 | -------------- | ----------------------------------------------------------------------------------- |
-| `config`       | Parses and validates the `config` table; errors are `invalid config: <key>: ...`    |
+| `config`       | Parses and validates the `config` table; errors are `invalid config: <key>: ...`; `instance_fields` declares its keys, the `imap` and `smtp` tables as dotted keys |
 | `channel`      | `EmailChannel` (the `Channel`), the event stream's state machine, sending           |
 | `imap`         | Connect, log in, select; UIDs after the cursor; fetch; wait with IDLE or polling    |
 | `smtp`         | One connection per message; maps SMTP failures to `doozers_types::Error`            |

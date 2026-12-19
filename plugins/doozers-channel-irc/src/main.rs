@@ -20,6 +20,7 @@ async fn main() -> ExitCode {
     ChannelPlugin::new("irc", env!("CARGO_PKG_VERSION"))
         .output(OutputMode::Blocks)
         .can_initiate(true)
+        .instance_fields(doozers_channel_irc::config::instance_fields())
         .run(doozers_channel_irc::configure)
         .await
 }

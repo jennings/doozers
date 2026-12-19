@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use doozers_plugin_sdk::doozers_types::{Error, Result};
+use doozers_plugin_sdk::doozers_types::{Error, InstanceField, Result};
 use doozers_plugin_sdk::tls::rustls::pki_types::pem::PemObject as _;
 use doozers_plugin_sdk::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use doozers_plugin_sdk::tls::rustls::{self, ClientConfig, RootCertStore};
@@ -216,6 +216,93 @@ impl fmt::Debug for ClientIdentity {
             .field("certificates", &self.chain.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The settings of an instance, as `Describe` declares them: the keys of [`Config`], with the
+/// `sasl` table as dotted keys.
+pub fn instance_fields() -> Vec<InstanceField> {
+    vec![
+        InstanceField::string("server")
+            .label("Server")
+            .help("The server's host name or IP address, optionally with `:<port>`.")
+            .required(),
+        InstanceField::integer("port")
+            .label("Port")
+            .help("Unless the server has one. 6697 with TLS, 6667 without."),
+        InstanceField::boolean("tls")
+            .label("Use TLS")
+            .default_value(true),
+        InstanceField::boolean("insecure")
+            .label("Allow plain text to another machine")
+            .help("Allows turning TLS off for a server that isn't on this machine.")
+            .default_value(false),
+        InstanceField::string("nick")
+            .label("Nick")
+            .help("The nick to register.")
+            .required(),
+        InstanceField::string("username")
+            .label("User name")
+            .help("The ident user name. Default: the nick."),
+        InstanceField::string("realname")
+            .label("Real name")
+            .default_value("Doozers"),
+        InstanceField::string("password")
+            .label("Server password")
+            .help("The server password (`PASS`), e.g. for a bouncer.")
+            .secret(),
+        InstanceField::choice("sasl.mechanism", ["plain", "external"])
+            .label("SASL mechanism")
+            .help(
+                "Set it to log in with SASL. `plain` uses an account and password, `external` the \
+                 TLS client certificate. Leave it empty for no SASL.",
+            ),
+        InstanceField::string("sasl.username")
+            .label("SASL account")
+            .help("The account to log in as (`plain`). Default: the nick."),
+        InstanceField::string("sasl.password")
+            .label("SASL password")
+            .help("The account password (`plain`).")
+            .secret(),
+        InstanceField::string("client_cert")
+            .label("Client certificate")
+            .help("A PEM certificate chain to present (CertFP, SASL `external`).")
+            .secret()
+            .multiline(),
+        InstanceField::string("client_key")
+            .label("Client key")
+            .help("The PEM private key of the client certificate.")
+            .secret()
+            .multiline(),
+        InstanceField::string("network")
+            .label("Network name")
+            .help(
+                "The name of the network, which makes the identity namespace `irc:<network>`. \
+                 Without `:` or spaces.",
+            )
+            .required(),
+        InstanceField::boolean("mask_identities")
+            .label("Count masks as verified")
+            .help("Whether `mask:<nick>!<user>@<host>` identities count as verified.")
+            .default_value(false),
+        InstanceField::string_list("channels")
+            .label("Channels")
+            .help("The channels to join, e.g. `#doozers`."),
+        InstanceField::integer("max_line_bytes")
+            .label("Longest line")
+            .help("An upper limit on the text bytes of a message line, at least 16."),
+        InstanceField::integer("max_lines")
+            .label("Most lines per message")
+            .help("The rest of a longer message is replaced by a note.")
+            .default_value(DEFAULT_MAX_LINES),
+        InstanceField::integer("send_burst")
+            .label("Burst")
+            .help("Lines sent at once before the rate limit applies.")
+            .default_value(DEFAULT_SEND_BURST),
+        InstanceField::integer("send_interval_ms")
+            .label("Interval")
+            .help("Milliseconds between lines once the burst is used up.")
+            .default_value(DEFAULT_SEND_INTERVAL_MS),
+    ]
 }
 
 /// A config error naming `key`, in the SDK's format. Never includes the value: it may be a secret.

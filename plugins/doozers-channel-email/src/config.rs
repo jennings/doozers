@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use doozers_plugin_sdk::config::{ByteSize, HumanDuration};
-use doozers_plugin_sdk::doozers_types::{Error, Result};
+use doozers_plugin_sdk::doozers_types::{Error, InstanceField, Result};
 use serde::Deserialize;
 
 use crate::address;
@@ -134,6 +134,89 @@ pub(crate) struct Imap {
 pub(crate) struct Smtp {
     pub server: Server,
     pub credentials: Option<(String, Secret)>,
+}
+
+/// The settings of an instance, as `Describe` declares them: the keys of [`RawConfig`], with the
+/// `imap` and `smtp` tables as dotted keys.
+pub(crate) fn instance_fields() -> Vec<InstanceField> {
+    let tls = |key: &str, label: &str, default: &str| {
+        InstanceField::choice(key, ["implicit", "starttls", "none"])
+            .label(label)
+            .help(
+                "`implicit` is TLS from the first byte, `starttls` upgrades a plain connection \
+                 before logging in, and `none` is only for a server on this machine.",
+            )
+            .default_value(default)
+    };
+    vec![
+        InstanceField::string("address")
+            .label("Email address")
+            .help("The address the channel receives mail at and sends from.")
+            .required(),
+        InstanceField::string("name")
+            .label("Display name")
+            .help("The name shown in `From:` of everything the channel sends."),
+        InstanceField::string("authserv_id")
+            .label("Authentication server id")
+            .help(
+                "The receiving server's `authserv-id`, e.g. `mx.example.com`. Only the \
+                 `Authentication-Results` it adds are trusted.",
+            )
+            .required(),
+        InstanceField::byte_size("max_message_size")
+            .label("Largest message")
+            .help(
+                "Larger messages arrive as their headers and a note, without the body, e.g. \
+                 `20 MiB`.",
+            )
+            .default_value("50 MiB"),
+        InstanceField::string("imap.host")
+            .label("IMAP server")
+            .help("The host name of the IMAP server.")
+            .required(),
+        InstanceField::integer("imap.port")
+            .label("IMAP port")
+            .help("993 for `implicit`, 143 for the other modes."),
+        tls("imap.tls", "IMAP security", "implicit"),
+        InstanceField::string("imap.user")
+            .label("IMAP user")
+            .help("The login name.")
+            .required(),
+        InstanceField::string("imap.password")
+            .label("IMAP password")
+            .required()
+            .secret(),
+        InstanceField::string("imap.mailbox")
+            .label("Mailbox")
+            .help("The mailbox to watch.")
+            .default_value("INBOX"),
+        InstanceField::boolean("imap.idle")
+            .label("Use IDLE")
+            .help("Wait for new mail with IMAP IDLE when the server offers it, else poll.")
+            .default_value(true),
+        InstanceField::duration("imap.idle_timeout")
+            .label("IDLE restart interval")
+            .help("How long one IDLE lasts before it restarts, at most `29m`.")
+            .default_value("10m"),
+        InstanceField::duration("imap.poll_interval")
+            .label("Poll interval")
+            .help("How often to check for mail when the server has no IDLE.")
+            .default_value("1m"),
+        InstanceField::string("smtp.host")
+            .label("SMTP server")
+            .help("The host name of the SMTP server.")
+            .required(),
+        InstanceField::integer("smtp.port")
+            .label("SMTP port")
+            .help("465 for `implicit`, 587 for `starttls`, 25 for `none`."),
+        tls("smtp.tls", "SMTP security", "starttls"),
+        InstanceField::string("smtp.user")
+            .label("SMTP user")
+            .help("The login name. Set it with the password, or leave both empty."),
+        InstanceField::string("smtp.password")
+            .label("SMTP password")
+            .secret(),
+    ]
 }
 
 /// An `invalid config: <key>: <reason>` error.
@@ -286,6 +369,70 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn the_declared_fields_are_the_configs_keys() {
+        use doozers_plugin_sdk::doozers_types::{
+            check_fields, example_settings, validate_settings,
+        };
+
+        let fields = instance_fields();
+        check_fields(&fields).unwrap();
+        // Every declared key is one `RawConfig` accepts, with its default as the value.
+        let all = example_settings(&fields);
+        let raw: RawConfig = serde_json::from_value(all.clone()).unwrap();
+        assert_eq!(raw.imap.mailbox.as_deref(), Some("INBOX"));
+        // The minimal config fits, and so does one that sets every key.
+        assert_eq!(validate_settings(&fields, &minimal()), Ok(()));
+        assert_eq!(validate_settings(&fields, &all), Ok(()));
+        // Durations are text with units, as `HumanDuration` reads them.
+        let mut timed = minimal();
+        timed["imap"]["idle_timeout"] = json!("15m");
+        timed["imap"]["poll_interval"] = json!("90s");
+        assert_eq!(validate_settings(&fields, &timed), Ok(()));
+        timed["imap"]["poll_interval"] = json!(90);
+        assert!(validate_settings(&fields, &timed).is_err());
+        // A size is also a whole number of bytes, as `ByteSize` reads it.
+        let mut bytes = minimal();
+        bytes["max_message_size"] = json!(4096);
+        assert_eq!(validate_settings(&fields, &bytes), Ok(()));
+        assert_eq!(Config::from_json(&bytes).unwrap().max_message_size, 4096);
+        // The defaults are what the validation applies.
+        let config = Config::from_json(&minimal()).unwrap();
+        assert_eq!(config.imap.mailbox, "INBOX");
+        assert!(config.imap.idle);
+        assert_eq!(config.imap.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+        assert_eq!(config.imap.poll_interval, DEFAULT_POLL_INTERVAL);
+        assert_eq!(config.max_message_size, DEFAULT_MAX_MESSAGE_SIZE);
+        // Missing required fields, by their dotted keys.
+        let errors = validate_settings(&fields, &json!({})).unwrap_err();
+        let keys: Vec<&str> = errors.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "address",
+                "authserv_id",
+                "imap.host",
+                "imap.user",
+                "imap.password",
+                "smtp.host"
+            ]
+        );
+        // The password is a secret and a string.
+        let secrets: Vec<&str> = fields
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.key.as_str())
+            .collect();
+        assert_eq!(secrets, ["imap.password", "smtp.password"]);
+        // A misspelled key and a table of the wrong shape are refused.
+        let mut typo = minimal();
+        typo["imap"]["hostname"] = json!("x");
+        assert!(validate_settings(&fields, &typo).is_err());
+        let mut flat = minimal();
+        flat["smtp"] = json!("smtp.example.com");
+        assert!(validate_settings(&fields, &flat).is_err());
+    }
 
     fn minimal() -> Value {
         json!({

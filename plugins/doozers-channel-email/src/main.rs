@@ -38,6 +38,7 @@ async fn main() -> ExitCode {
     ChannelPlugin::new("email", env!("CARGO_PKG_VERSION"))
         .output(OutputMode::Blocks)
         .can_initiate(true)
+        .instance_fields(config::instance_fields())
         .run(EmailChannel::configure)
         .await
 }

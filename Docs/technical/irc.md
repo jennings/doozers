@@ -36,7 +36,7 @@ formatting itself.
 
 | Module     | Contents                                                                         |
 | ---------- | -------------------------------------------------------------------------------- |
-| `config`   | `Config` (serde, unknown keys refused) validated into `Settings`; TLS config     |
+| `config`   | `Config` (serde, unknown keys refused) validated into `Settings`; TLS config; `instance_fields` |
 | `casemap`  | `CaseMapping` from ISUPPORT `CASEMAPPING`: folding nicks, channels, accounts     |
 | `inbound`  | `PRIVMSG` to `ChannelEvent`: identities, conversations, text, event ids (pure)   |
 | `outbound` | Line budget, rendering with `max_lines`, `Throttle`, recipients, SASL PLAIN (pure) |

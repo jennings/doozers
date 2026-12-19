@@ -613,7 +613,9 @@ status carries the token, a user id, or message text.
 ## Configuration
 
 A `[channel.discord]` instance's `config` table, validated at `Configure` with the key named in the
-error (`invalid config: token: ...`), unknown keys refused like the other plugins:
+error (`invalid config: token: ...`), unknown keys refused like the other plugins.
+`config::instance_fields` declares the same three keys in `Describe` (`token` as a required secret),
+so the core refuses a config that doesn't fit before it calls `Configure`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |

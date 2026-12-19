@@ -34,6 +34,62 @@ fn error(extra: Value) -> String {
 }
 
 #[test]
+fn the_declared_fields_are_the_configs_keys() {
+    use doozers_plugin_sdk::doozers_types::{check_fields, example_settings, validate_settings};
+
+    let fields = instance_fields();
+    check_fields(&fields).unwrap();
+    // Every declared key is one `Config` accepts.
+    let all = example_settings(&fields);
+    serde_json::from_value::<Config>(all.clone()).unwrap();
+    assert_eq!(validate_settings(&fields, &all), Ok(()));
+    // The minimal config and one with a SASL table fit.
+    assert_eq!(validate_settings(&fields, &config(json!({}))), Ok(()));
+    let sasl = config(json!({
+        "sasl": { "mechanism": "plain", "username": "giles", "password": "hunter2" },
+        "channels": ["#a"],
+        "max_line_bytes": 400,
+    }));
+    assert_eq!(validate_settings(&fields, &sasl), Ok(()));
+    // The defaults are the ones the validation applies.
+    let settings = settings(json!({})).unwrap();
+    assert_eq!(settings.max_lines, DEFAULT_MAX_LINES);
+    assert_eq!(settings.send_burst, DEFAULT_SEND_BURST);
+    assert_eq!(
+        settings.send_interval,
+        Duration::from_millis(DEFAULT_SEND_INTERVAL_MS)
+    );
+    assert!(settings.tls);
+    // Secrets: the passwords and the client key and certificate.
+    let secrets: Vec<&str> = fields
+        .iter()
+        .filter(|f| f.secret)
+        .map(|f| f.key.as_str())
+        .collect();
+    assert_eq!(
+        secrets,
+        ["password", "sasl.password", "client_cert", "client_key"]
+    );
+    // No SASL without a table, so the mechanism has no default for a form to fill in.
+    let mechanism = fields.iter().find(|f| f.key == "sasl.mechanism").unwrap();
+    assert_eq!(mechanism.default, None);
+    assert!(settings.sasl.is_none());
+    // A PEM value spans lines.
+    let multiline: Vec<&str> = fields
+        .iter()
+        .filter(|f| f.multiline)
+        .map(|f| f.key.as_str())
+        .collect();
+    assert_eq!(multiline, ["client_cert", "client_key"]);
+    // A missing required field, an unknown key, and a SASL table of the wrong shape.
+    let errors = validate_settings(&fields, &json!({})).unwrap_err();
+    let keys: Vec<&str> = errors.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["server", "nick", "network"]);
+    assert!(validate_settings(&fields, &config(json!({ "nik": "x" }))).is_err());
+    assert!(validate_settings(&fields, &config(json!({ "sasl": "plain" }))).is_err());
+}
+
+#[test]
 fn defaults() {
     let settings = settings(json!({})).unwrap();
     assert_eq!(settings.host, "irc.example.net");

@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use doozers_plugin_sdk::config::{ByteSize, HumanDuration};
-use doozers_plugin_sdk::doozers_types::{Error, Result};
+use doozers_plugin_sdk::doozers_types::{Error, InstanceField, Result};
 use serde::Deserialize;
 
 /// The default for `max_blob`: the core's default limit for an attachment from a plugin.
@@ -58,6 +58,31 @@ pub struct Settings {
     pub max_blob: u64,
     /// The oldest message catch-up fetches, as an age. Zero turns catch-up off.
     pub catch_up_max_age: Duration,
+}
+
+/// The settings of an instance, as `Describe` declares them: the keys of [`Config`].
+pub fn instance_fields() -> Vec<InstanceField> {
+    vec![
+        InstanceField::string("token")
+            .label("Bot token")
+            .help(
+                "The token from the Bot page of the application in the Discord Developer \
+                 Portal, without the `Bot` prefix.",
+            )
+            .required()
+            .secret(),
+        InstanceField::byte_size("max_blob")
+            .label("Largest attachment")
+            .help("The largest attachment the plugin downloads or sends, e.g. `20 MiB`.")
+            .default_value("50 MiB"),
+        InstanceField::duration("catch_up_max_age")
+            .label("Catch-up window")
+            .help(
+                "How far back to fetch messages sent while Doozers was down, at most `30d`. \
+                 `0s` turns catch-up off.",
+            )
+            .default_value("24h"),
+    ]
 }
 
 /// An invalid-config error naming `key`.
@@ -137,6 +162,37 @@ mod tests {
 
     /// A token-shaped string for tests. Not a real credential.
     const TOKEN: &str = "MTIzNDU2.Gabcde.not-a-real-token-1234567890";
+
+    #[test]
+    fn the_declared_fields_are_the_configs_keys() {
+        use doozers_plugin_sdk::doozers_types::{
+            check_fields, example_settings, validate_settings,
+        };
+
+        let fields = instance_fields();
+        check_fields(&fields).unwrap();
+        // Every declared key is one `Config` accepts, with its default as the value.
+        let all: Config = serde_json::from_value(example_settings(&fields)).unwrap();
+        let defaults = Settings::new(all).unwrap();
+        assert_eq!(defaults.max_blob, DEFAULT_MAX_BLOB);
+        assert_eq!(defaults.catch_up_max_age, DEFAULT_CATCH_UP_MAX_AGE);
+        // What the docs show fits the fields, and so does the token alone.
+        let documented =
+            json!({ "token": TOKEN, "max_blob": "20 MiB", "catch_up_max_age": "2h30m" });
+        assert_eq!(validate_settings(&fields, &documented), Ok(()));
+        // A size is also a whole number of bytes, as `ByteSize` reads it.
+        let bytes = json!({ "token": TOKEN, "max_blob": 4096 });
+        assert_eq!(validate_settings(&fields, &bytes), Ok(()));
+        assert_eq!(settings(bytes).unwrap().max_blob, 4096);
+        assert_eq!(
+            validate_settings(&fields, &json!({ "token": TOKEN })),
+            Ok(())
+        );
+        let missing = validate_settings(&fields, &json!({})).unwrap_err();
+        assert_eq!(missing[0].to_string(), "token: is required");
+        // A key the plugin doesn't have is refused by the core before the plugin sees it.
+        assert!(validate_settings(&fields, &json!({ "token": TOKEN, "tokn": 1 })).is_err());
+    }
 
     fn settings(config: Value) -> Result<Settings> {
         let config: Config = serde_json::from_value(config).map_err(Error::other)?;
