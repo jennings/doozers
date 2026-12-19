@@ -15,7 +15,8 @@
 //! plugin's claim about the content: whether to trust it (rather than hashing what `GetBlob`
 //! returns) is the core's decision, not something these helpers settle.
 //!
-//! [`environment`] has the same conversions for the environment protocol.
+//! [`environment`] has the same conversions for the environment protocol, and [`fields`] for the
+//! instance settings in `Describe`.
 
 use doozers_proto::channel::v1 as pb;
 use doozers_proto::types::v1::{
@@ -29,6 +30,7 @@ use doozers_types::{
 use tonic::{Code, Status};
 
 pub mod environment;
+pub mod fields;
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 

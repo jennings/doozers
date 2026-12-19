@@ -190,6 +190,7 @@ mod tests {
                     can_initiate: true,
                 },
             )),
+            ..DescribeResponse::default()
         };
         assert_eq!(DescribeInfo::from_describe(&describe), info("2.1"));
         let mut bare = describe;

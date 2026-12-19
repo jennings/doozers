@@ -6,6 +6,8 @@
 //! - [`channel`]: the [`Channel`] trait and the messages channels exchange with the core.
 //! - [`toolset`]: the [`Toolset`] trait, tool calls, approvals, and skills.
 //! - [`environment`]: the [`Environment`] trait: workspaces, commands, and file calls.
+//! - [`fields`]: the settings an instance of a component has, and the check of an instance's
+//!   settings against them.
 //! - [`id`]: validated identifier newtypes.
 //! - [`Kind`]: the kinds of component instance.
 //!
@@ -15,11 +17,13 @@
 pub mod channel;
 pub mod environment;
 mod error;
+pub mod fields;
 pub mod id;
 mod kind;
 pub mod message;
 pub mod provider;
 pub mod toolset;
+mod units;
 
 pub use channel::{
     AuthChallenge, Channel, ChannelEvent, ChannelInfo, ChannelStatus, ConversationKind,
@@ -34,6 +38,10 @@ pub use environment::{
     WorkspaceState,
 };
 pub use error::{Error, Result};
+pub use fields::{
+    FieldType, InstanceField, SettingError, SettingProblem, check_fields, example_settings,
+    validate_settings, without_blank,
+};
 pub use id::{
     AgentId, ApprovalId, ConversationId, EventId, IdError, MediaId, MessageId, NativeId, UserId,
     WorkspaceId,
@@ -52,3 +60,4 @@ pub use toolset::{
     ApprovalAnswer, ApprovalDecision, CallContext, ChannelConversation, Skill, SkillSummary,
     ToolCall, ToolCallEvent, ToolCallHandle, Toolset,
 };
+pub use units::{parse_duration, parse_size};

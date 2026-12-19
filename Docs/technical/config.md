@@ -461,8 +461,10 @@ computed independently from this table, guard the algorithm; changing it needs a
 | Cron        | `croner`                   | five fields only (seconds and years disallowed)     |
 | Identities  | `Identity::new`            | `<namespace>:<id>`; the namespace may contain `:`, so matching compares the whole string |
 
-`parse_duration` and `parse_size` (and the serde types `HumanDuration` and `ByteSize`) live in
-`doozers_plugin_sdk::config`, so plugins parse their own `config` tables the same way.
+`parse_duration` and `parse_size` live in `doozers_types`, and the serde types `HumanDuration` and
+`ByteSize` built on them in `doozers_plugin_sdk::config` (which re-exports the two functions), so
+plugins parse their own `config` tables the same way. The `byte_size` and `duration` instance fields
+([Protocols](protocols.md)) accept what they accept.
 
 ## v1 choices
 

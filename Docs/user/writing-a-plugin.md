@@ -119,6 +119,7 @@ says that it's a Doozers plugin and exits. An operator can also run it as a
   jobs and login codes need it.
 - `requested_grants`: sandbox grants to suggest to the operator. They're shown in `doozers status`
   and never applied by themselves.
+- `instance_fields`: the settings an instance has ([Declare your settings](#declare-your-settings)).
 
 Call `run(configure)` first thing in `main` and return its exit code. `configure` runs when Doozers
 sends the instance config.
@@ -132,6 +133,43 @@ non-empty, without spaces. Instances in the same namespace share identities.
 
 Keep your state, such as session files and cursors, in `ctx.data_dir()`. It's the instance's own
 directory, kept across restarts and upgrades. The `doozers-sdk/` subdirectory belongs to the SDK.
+
+## Declare your settings
+
+List the settings your channel accepts with `instance_fields`. Each `InstanceField` has a key, a
+label and help text for a form, a type, whether it's required, a default, and whether it's a secret:
+
+```rust
+use doozers_plugin_sdk::doozers_types::InstanceField;
+
+ChannelPlugin::new("example", env!("CARGO_PKG_VERSION"))
+    .instance_fields([
+        InstanceField::string("server")
+            .label("Server")
+            .help("The chat server's host name.")
+            .required(),
+        InstanceField::integer("port").label("Port").default_value(6697),
+        InstanceField::choice("tls", ["implicit", "starttls"]).label("TLS"),
+        InstanceField::string_list("rooms").label("Rooms to join"),
+        InstanceField::string("password").label("Password").secret(),
+    ])
+```
+
+The types are:
+
+- `string`, `integer`, `boolean`, and `choice` (an enum, with its values)
+- `string_list`, a list of strings
+- `byte_size`, a whole number of bytes or text such as `"50 MiB"`, the way `ByteSize` reads it
+- `duration`, text such as `"30s"` or `"1h30m"`, the way `HumanDuration` reads it
+- `string_map`, a table of strings to strings, such as HTTP headers
+
+A key is a name in the instance's `config` table. Write `imap.host` for the `host` key of an `imap`
+table. A secret is a `string` or a `string_map`. Mark a value that spans lines, such as a PEM
+certificate, with `multiline`, so a form offers a text area.
+
+A setting left blank, an empty string or one of only spaces, counts as not set.
+
+Check your list with `doozers_types::check_fields` in a test.
 
 ## Inbound events
 

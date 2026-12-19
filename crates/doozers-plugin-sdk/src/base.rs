@@ -319,6 +319,7 @@ mod tests {
                 version: "1.2.3".into(),
                 requested_grants: Some(SandboxGrants::default()),
                 capabilities: None,
+                ..DescribeResponse::default()
             }
         }
 
