@@ -14,7 +14,7 @@ use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use doozers_core::config::Secret;
-use doozers_core::mcp::{HttpServer, McpToolset};
+use doozers_core::mcp::{HttpAuth, HttpServer, McpToolset};
 use doozers_types::{
     AgentId, ApprovalAnswer, ApprovalDecision, Block, CallContext, Error, MediaId, MediaRef,
     ToolCall, ToolCallEvent, ToolCallHandle, Toolset,
@@ -67,7 +67,7 @@ async fn require_bearer(request: Request, next: Next) -> Response {
 
 fn server(url: &str, token: Option<&str>) -> HttpServer {
     let mut server = HttpServer::new(url.parse().unwrap());
-    server.bearer = token.map(Secret::new);
+    server.auth = token.map(|token| HttpAuth::Bearer(Secret::new(token)));
     server
 }
 

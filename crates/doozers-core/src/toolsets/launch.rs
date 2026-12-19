@@ -16,7 +16,7 @@ use crate::config::{
     Auth, InstanceName, Kind, NetworkGrant, Remote, StdioServer, ToolsetInstance, ToolsetTransport,
     UserOAuth, find_program,
 };
-use crate::mcp::{HttpServer, McpMedia, McpToolset};
+use crate::mcp::{HttpAuth, HttpServer, McpMedia, McpToolset};
 use crate::paths::DataRoot;
 use crate::plugin_host::{prepare_data_dir, write_private};
 use crate::sandbox::{self, Network, Spec};
@@ -287,17 +287,17 @@ fn stdio_spec(data_dir: &Path, plan: &Plan, server: &StdioServer) -> Spec {
     spec
 }
 
-/// Connects to a remote server with its bearer token, if any, storing the media its tools return
-/// in `blobs`.
+/// Connects to a remote server with its credentials, if any, storing the media its tools return in
+/// `blobs`.
 async fn connect_remote(
     instance: &InstanceName,
     remote: &Remote,
     blobs: BlobStore,
 ) -> Result<McpToolset> {
     let mut server = HttpServer::new(remote.url.clone());
-    server.bearer = match &remote.auth {
+    server.auth = match &remote.auth {
         None => None,
-        Some(Auth::Bearer(token)) => Some(token.clone()),
+        Some(Auth::Bearer(token)) => Some(HttpAuth::Bearer(token.clone())),
         // A toolset that signs users in is connected by `connect_oauth`, and config loading
         // refuses client credentials for toolsets.
         Some(_) => {
