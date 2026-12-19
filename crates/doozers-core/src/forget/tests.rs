@@ -223,7 +223,8 @@ impl Harness {
             clock.clone(),
             ssh_keys.clone(),
         );
-        let memory_dbs = MemoryDbs::new(root.clone(), doozers_store::JournalMode::Wal);
+        let memory_dbs =
+            MemoryDbs::new(root.clone(), doozers_store::JournalMode::Wal, store.clone());
         let blobs = BlobStore::open(root.blobs_dir(), store.clone())
             .await
             .unwrap();

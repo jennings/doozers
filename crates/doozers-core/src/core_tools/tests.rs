@@ -96,8 +96,8 @@ impl Setup {
             _dir: dir,
             config: LiveConfig::new(Arc::new(config)),
             users,
+            memory_dbs: MemoryDbs::new(root, JournalMode::Wal, store.clone()),
             store,
-            memory_dbs: MemoryDbs::new(root, JournalMode::Wal),
             clock: Arc::default(),
         }
     }

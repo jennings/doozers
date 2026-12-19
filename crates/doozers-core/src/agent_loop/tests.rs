@@ -350,7 +350,8 @@ impl Harness {
             &mut config,
             [("github", "url = \"https://example.com/mcp\"\n")],
         );
-        let memory_dbs = MemoryDbs::new(root.clone(), JournalMode::Wal);
+        let store = Store::open(dir.path().join("doozers.db")).await.unwrap();
+        let memory_dbs = MemoryDbs::new(root.clone(), JournalMode::Wal, store.clone());
         let config = Arc::new(config);
         let registry = Arc::new(Registry::new(root, config.clone()));
         registry
@@ -383,7 +384,6 @@ impl Harness {
                 }),
             )
             .unwrap();
-        let store = Store::open(dir.path().join("doozers.db")).await.unwrap();
         let (session, _) = store
             .open_session(
                 SessionKey {

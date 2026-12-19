@@ -174,7 +174,8 @@ fn create_private(path: &Path) -> Result<(), BackupError> {
 /// Each database is opened by path, in the journal mode it is already in (so the daemon's choice
 /// stands, and a running core or another process can have it open), and written with
 /// `VACUUM INTO`, which is consistent while the database is written to. Copying the file isn't:
-/// in WAL mode the main file is behind the WAL. The staged files are removed when this value is
+/// in WAL mode the main file is behind the WAL. A database is not migrated for this, so the
+/// snapshot has the schema version of the file. The staged files are removed when this value is
 /// dropped, whether or not the backup succeeded.
 ///
 /// Only a regular `memory.db` in a real directory under `agents/` is snapshotted. Symbolic links
@@ -214,15 +215,12 @@ impl MemorySnapshots {
         for (i, live) in databases.into_iter().enumerate() {
             let staged = stage.path().join(format!("{i}.db"));
             create_private(&staged)?;
-            let source = |source| BackupError::MemoryDatabase {
-                path: live.clone(),
-                source,
-            };
-            let options = doozers_store::OpenOptions::new()
-                .keep_journal_mode()
-                .readers(1);
-            let store = MemoryStore::open(&live, options).await.map_err(source)?;
-            store.vacuum_into(staged.clone()).await.map_err(source)?;
+            MemoryStore::snapshot(live.clone(), staged.clone())
+                .await
+                .map_err(|source| BackupError::MemoryDatabase {
+                    path: live.clone(),
+                    source,
+                })?;
             files.insert(live, staged);
         }
         Ok(Self {
@@ -360,8 +358,10 @@ async fn create_with(
     let _hold = blobs.hold_off_sweep().await;
     let snapshot = Snapshot::reserve(dir, &manual_stem(now))?;
     let written = async {
-        store.vacuum_into(snapshot.database.clone()).await?;
+        // The memory databases first: they hold ids of `doozers.db`'s instances, which only grow, so
+        // a database snapshotted later has every instance a memory database refers to.
         let memory = MemorySnapshots::take(root).await?;
+        store.vacuum_into(snapshot.database.clone()).await?;
         between.await;
         let (root, snapshot) = (root.clone(), snapshot.clone());
         tokio::task::spawn_blocking(move || snapshot.write_archive(&root, &memory)).await?
@@ -423,11 +423,13 @@ pub fn write_before_migration(
 ) -> Result<Snapshot, BackupError> {
     let dir = root.backups_dir();
     let snapshot = Snapshot::reserve(&dir, &pre_migration_stem(now, plan.from_version()))?;
-    let written = plan
-        .vacuum_into(&snapshot.database)
-        .map_err(BackupError::from)
-        .and_then(|()| tokio::runtime::Handle::current().block_on(MemorySnapshots::take(root)))
-        .and_then(|memory| snapshot.write_archive(root, &memory));
+    let written = tokio::runtime::Handle::current()
+        .block_on(MemorySnapshots::take(root))
+        .and_then(|memory| {
+            plan.vacuum_into(&snapshot.database)
+                .map_err(BackupError::from)
+                .and_then(|()| snapshot.write_archive(root, &memory))
+        });
     if let Err(err) = written {
         snapshot.discard();
         return Err(err);

@@ -920,6 +920,7 @@ async fn open_memory(root: &DataRoot, agent: &str) -> MemoryStore {
     MemoryStore::open(
         root.agent_memory_db(agent).unwrap(),
         doozers_store::OpenOptions::new(),
+        &Store::open(root.database_file()).await.unwrap(),
     )
     .await
     .unwrap()
@@ -1040,6 +1041,8 @@ async fn a_backup_and_restore_keep_every_agents_memories() {
 
     // Restoring is unpacking the archive: every database opens with what it held.
     let (_fresh_dir, fresh) = restore(&snapshot.archive);
+    // With the database snapshot, which has the instances the groups' memories belong to.
+    fs::copy(&snapshot.database, fresh.database_file()).unwrap();
     let main_restored = open_memory(&fresh, "main").await;
     let helper_restored = open_memory(&fresh, "helper").await;
     for memory in [&main_user, &main_shared, &main_group] {
@@ -1089,6 +1092,7 @@ async fn memory_databases_in_a_rollback_journal_mode_are_backed_up_too() {
         let main = MemoryStore::open(
             root.agent_memory_db("main").unwrap(),
             doozers_store::OpenOptions::new().journal_mode(mode),
+            &Store::open(root.database_file()).await.unwrap(),
         )
         .await
         .unwrap();
@@ -1200,6 +1204,7 @@ async fn a_symlinked_memory_database_is_left_out_with_a_warning() {
     let linked_db = MemoryStore::open(
         elsewhere.path().join("memory.db"),
         doozers_store::OpenOptions::new(),
+        &Store::open(root.database_file()).await.unwrap(),
     )
     .await
     .unwrap();

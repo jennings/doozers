@@ -145,10 +145,16 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Every migration of the per-agent memory database (`memory.db`), oldest first. It has its own
 /// `user_version`, independent of [`MIGRATIONS`].
-pub(crate) const MEMORY_MIGRATIONS: &[Migration] = &[Migration {
-    name: "memory_0001_initial",
-    sql: include_str!("memory_migrations/0001_initial.sql"),
-}];
+pub(crate) const MEMORY_MIGRATIONS: &[Migration] = &[
+    Migration {
+        name: "memory_0001_initial",
+        sql: include_str!("memory_migrations/0001_initial.sql"),
+    },
+    Migration {
+        name: "memory_0002_instance_ids",
+        sql: include_str!("memory_migrations/0002_instance_ids.sql"),
+    },
+];
 
 /// The schema version of the memory database this binary writes.
 pub const MEMORY_SCHEMA_VERSION: i64 = MEMORY_MIGRATIONS.len() as i64;

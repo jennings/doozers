@@ -1,6 +1,7 @@
 //! An instance name is how the config, commands, and routes refer to an instance, and it can
-//! change (PLAN section 7.2). Sessions, the inbox, memory paths, and the plugin's data directory
-//! are stored under it. This module renames one and moves all of them ([`rename_instance`], behind
+//! change (PLAN section 7.2). The plugin's data directory and the config are stored under it; the
+//! database refers to the instance by id, so its rows, and the group memories in the agents'
+//! memory databases, don't need to move. This module renames one ([`rename_instance`], behind
 //! `doozers channel rename`, `doozers provider rename`, and `doozers toolset rename <old> <new>`).
 //!
 //! Docs/technical/instance-rename.md describes what a name keys, the order of the steps, and what
@@ -15,9 +16,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use doozers_store::{
-    BoxError, InstanceRows, MemoryStore, OpenOptions, RenamedRows, Store, StoredToolset,
-};
+use doozers_store::{BoxError, InstanceRows, RenamedRows, Store, StoredToolset};
 use doozers_types::Timestamp;
 
 use crate::admin::InstanceLock;
@@ -53,10 +52,6 @@ pub struct RenameReport {
     pub agent_files: Vec<(PathBuf, usize)>,
     /// The directories and files moved, `(from, to)`.
     pub moved: Vec<(PathBuf, PathBuf)>,
-    /// The agents' memory databases (`agents/<agent>/memory.db`) whose group owners moved to the
-    /// new instance name, with the number of memories changed in each. Databases with nothing
-    /// under the old name, including every one an interrupted run already did, aren't listed.
-    pub memory_dbs: Vec<(PathBuf, usize)>,
 }
 
 /// A rename didn't happen.
@@ -258,10 +253,9 @@ fn unknown_instance_message(kind: Kind, old: &str, elsewhere: &[Kind]) -> String
 /// kind. A toolset stored in the database (made in the web UI) is renamed too, when `kind` is
 /// [`Kind::Toolset`] and `doozers.toml` doesn't configure `old`: its row is renamed instead of a
 /// table, `old` may differ from the stored name in case, and `new` may differ from it in case
-/// only. The database rows move in one transaction, and the file changes happen inside it before
-/// it commits, ending, for a channel, with the group owners in each agent's memory database
-/// (`agents/<agent>/memory.db`, if it has one). A failure at any step undoes the earlier ones and
-/// changes nothing.
+/// only. The database changes in one transaction (the instance's row gets the new name; nothing
+/// else in it or in the memory databases names the instance), and the file changes happen inside
+/// it before it commits. A failure at any step undoes the earlier ones and changes nothing.
 ///
 /// Only `kind`'s rows, directories and references are looked at or changed. Another kind's
 /// instance of the same name is a different instance and is left alone.
@@ -431,13 +425,6 @@ pub async fn rename_instance(
         }
     }
 
-    // Only a channel's groups own memories.
-    let memory_dbs = if kind == Kind::Channel {
-        memory_databases(root)?
-    } else {
-        Vec::new()
-    };
-
     // `new` must have no data. The one exception is a rename that stopped part-way and is run
     // again: the database still has rows under `old`, and some directories already moved.
     if rows.contains_key(new) {
@@ -484,37 +471,28 @@ pub async fn rename_instance(
     if let Some(row) = stored_old {
         rename_stored_toolset(store, row, new, secrets.as_ref()).await?;
     }
+    // A memory database from before the groups' instances were ids names them, and is migrated
+    // against the instance table as it is now: do it before the name changes.
+    crate::memory_dbs::migrate_all(root, store, None)
+        .await
+        .map_err(RenameError::Store)?;
     let journal = Journal::default();
-    let memory = MemoryJournal::default();
     let hook = {
-        let (plan, journal, memory) = (plan.clone(), journal.clone(), memory.clone());
-        let (handle, old, new) = (
-            tokio::runtime::Handle::current(),
-            old.to_owned(),
-            new.to_owned(),
-        );
-        // The hook runs on the blocking pool, where the memory databases (async) can be driven
-        // with the runtime's handle.
+        let (plan, journal) = (plan.clone(), journal.clone());
         move |_: &RenamedRows| -> Result<(), BoxError> {
-            let fail = |step: String, error: String| {
-                let mut undo_errors = handle.block_on(memory.undo(&old, &new));
-                undo_errors.extend(journal.undo());
+            plan.apply(&journal).map_err(|(step, error)| {
                 Box::new(Failure {
                     step,
                     error,
-                    undo_errors,
+                    undo_errors: journal.undo(),
                 }) as BoxError
-            };
-            plan.apply(&journal)
-                .map_err(|(step, error)| fail(step, error))?;
-            // The memory databases come last: each commits by itself, so they are the one step
-            // that can only be taken back by writing again.
-            handle
-                .block_on(memory.apply(&memory_dbs, &old, &new))
-                .map_err(|(step, error)| fail(step, error))
+            })
         }
     };
-    let mut result = match store.rename_instance(kind, old, new, Timestamp::now(), hook).await {
+    let mut result = match store
+        .rename_instance(kind, old, new, Timestamp::now(), hook)
+        .await
+    {
         Ok(rows) => Ok(RenameReport {
             kind,
             rows,
@@ -527,7 +505,6 @@ pub async fn rename_instance(
                 .iter()
                 .map(|m| (m.from.clone(), m.to.clone()))
                 .collect(),
-            memory_dbs: memory.changed(),
         }),
         Err(doozers_store::Error::Hook(error)) => match error.downcast::<Failure>() {
             Ok(failure) => Err(RenameError::Failed {
@@ -538,7 +515,7 @@ pub async fn rename_instance(
             Err(other) => Err(RenameError::Failed {
                 step: "renaming".to_owned(),
                 error: other.to_string(),
-                undo_errors: undo_all(&memory, &journal, old, new).await,
+                undo_errors: journal.undo(),
             }),
         },
         Err(doozers_store::Error::Conflict(what)) => Err(RenameError::NewHasData {
@@ -547,12 +524,8 @@ pub async fn rename_instance(
         }),
         // A failure of the commit itself comes after the hook did its work.
         Err(error) => {
-            let touched = !journal.is_untouched() || !memory.is_untouched();
-            Err(store_failure(
-                error,
-                touched,
-                undo_all(&memory, &journal, old, new).await,
-            ))
+            let touched = !journal.is_untouched();
+            Err(store_failure(error, touched, journal.undo()))
         }
     };
     if let (Some(row), Err(error)) = (stored_old, &mut result) {
@@ -1024,96 +997,6 @@ impl Journal {
         }
         errors
     }
-}
-
-/// The agents' memory databases a rename updates: every `agents/<agent>/memory.db` that exists.
-/// An agent without one is skipped (the rename never creates one), and an agent removed in the
-/// web UI lives in `trash/`, outside `agents/`, so its database is left as it is.
-fn memory_databases(root: &DataRoot) -> Result<Vec<PathBuf>, RenameError> {
-    Ok(sorted_dirs(&root.agents_dir())?
-        .into_iter()
-        .map(|(_, dir)| dir.join("memory.db"))
-        .filter(|path| path.is_file())
-        .collect())
-}
-
-/// The memory databases whose group owners were renamed, with how many memories changed in
-/// each, shared between the hook that renames them and the code that undoes them. Each database
-/// commits by itself, so taking one back means renaming the owners back in it.
-#[derive(Debug, Clone, Default)]
-struct MemoryJournal(Arc<Mutex<Vec<(PathBuf, usize)>>>);
-
-impl MemoryJournal {
-    fn push(&self, path: PathBuf, changed: usize) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((path, changed));
-    }
-
-    fn is_untouched(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    }
-
-    /// The databases changed so far, with the memories changed in each.
-    fn changed(&self) -> Vec<(PathBuf, usize)> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Renames the group owners of `old` to `new` in each database in turn, recording the ones
-    /// that changed. A database is opened in the journal mode it has: the core is stopped, and
-    /// the rename must not undo the daemon's choice. On failure returns the step's description
-    /// and the error; that database is unchanged (one transaction), the caller undoes the rest.
-    async fn apply(&self, dbs: &[PathBuf], old: &str, new: &str) -> Result<(), (String, String)> {
-        for path in dbs {
-            let step = || format!("renaming the group owners in {}", path.display());
-            let store = MemoryStore::open(path.clone(), OpenOptions::new().keep_journal_mode())
-                .await
-                .map_err(|e| (step(), e.to_string()))?;
-            let changed = store
-                .rename_instance(old, new)
-                .await
-                .map_err(|e| (step(), e.to_string()))?;
-            if changed > 0 {
-                self.push(path.clone(), changed);
-            }
-        }
-        Ok(())
-    }
-
-    /// Renames the group owners back, newest database first, and returns what couldn't be taken
-    /// back.
-    async fn undo(&self, old: &str, new: &str) -> Vec<String> {
-        let done = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut errors = Vec::new();
-        for (path, _) in done.into_iter().rev() {
-            let back = async {
-                let store =
-                    MemoryStore::open(path.clone(), OpenOptions::new().keep_journal_mode()).await?;
-                store.rename_instance(new, old).await
-            };
-            if let Err(e) = back.await {
-                errors.push(format!(
-                    "rename the group owners back in {}: {e}",
-                    path.display()
-                ));
-            }
-        }
-        errors
-    }
-}
-
-/// Takes every step back: the memory databases, which came last, then the files and moves.
-async fn undo_all(memory: &MemoryJournal, journal: &Journal, old: &str, new: &str) -> Vec<String> {
-    let mut errors = memory.undo(old, new).await;
-    errors.extend(journal.undo());
-    errors
 }
 
 /// Replaces `path` with `contents` all at once (a temporary file in the same directory, renamed

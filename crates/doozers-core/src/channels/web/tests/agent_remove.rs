@@ -250,7 +250,7 @@ async fn the_memory_database_is_closed_moves_to_the_trash_and_comes_back_when_re
 
     // Restoring is moving the directory back; the memories are all there.
     std::fs::rename(&moved, &live).unwrap();
-    let restored = MemoryStore::open(live.join("memory.db"), OpenOptions::new())
+    let restored = MemoryStore::open(live.join("memory.db"), OpenOptions::new(), &env.store)
         .await
         .unwrap();
     let memories = restored.core_memories(&user).await.unwrap();
