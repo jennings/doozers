@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use doozers_store::{BlobStore, JournalMode, Store};
+use doozers_types::Kind;
 use tokio_util::sync::CancellationToken;
 
 use crate::backup;
 use crate::blobs::{BlobMedia, BlobSweep, SweepSchedule};
-use crate::config::Config;
+use crate::config::{Config, InstanceName};
 use crate::core_tools;
 use crate::links::Links;
 use crate::memory_dbs::MemoryDbs;
@@ -159,6 +160,16 @@ impl Runtime {
                     }
                     source => StartError::Store { path, source },
                 })?;
+        // Rows that belong to an instance refer to its id, so every configured instance needs a row
+        // before anything is written for it.
+        let configured = configured_instances(&config);
+        store
+            .ensure_instances(configured)
+            .await
+            .map_err(|source| StartError::Store {
+                path: root.database_file(),
+                source,
+            })?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let secrets = LocalSecrets::open(
             store.clone(),
@@ -329,6 +340,19 @@ impl Runtime {
     }
 }
 
+/// Every provider, channel, and environment `config` defines: the instances that rows in the
+/// database can belong to. Toolsets own no rows.
+fn configured_instances(config: &Config) -> Vec<(Kind, String)> {
+    let named = |kind: Kind, name: &InstanceName| (kind, name.as_str().to_owned());
+    let providers = config.providers.keys().map(|n| named(Kind::Provider, n));
+    let channels = config.channels.keys().map(|n| named(Kind::Channel, n));
+    let environments = config
+        .environments
+        .keys()
+        .map(|n| named(Kind::Environment, n));
+    providers.chain(channels).chain(environments).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -402,6 +426,39 @@ mod tests {
         std::fs::write(root.config_file(), "").unwrap();
         let runtime = start(&root).await.unwrap();
         assert!(runtime.registry.users().get().users().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_gives_every_configured_instance_a_row() {
+        let (_dir, root) = data_root("");
+        std::fs::write(
+            root.config_file(),
+            "[owner]\nidentities = [\"web:owner\"]\n\
+             [provider.ollama]\ncomponent = \"openai\"\n\
+             [channel.web]\n\
+             [environment.box]\ncomponent = \"docker\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&root).unwrap();
+        let expected = configured_instances(&config);
+        assert!(expected.contains(&(Kind::Provider, "ollama".to_owned())));
+        assert!(expected.contains(&(Kind::Channel, "web".to_owned())));
+        assert!(expected.contains(&(Kind::Environment, "box".to_owned())));
+
+        let runtime = Runtime::start(root.clone(), Arc::new(config))
+            .await
+            .unwrap();
+        let rows = runtime.store.instances().await.unwrap();
+        let mut found: Vec<_> = rows.iter().map(|i| (i.kind, i.name.clone())).collect();
+        let mut expected = expected;
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected);
+        drop(runtime);
+
+        // A second start finds the same rows; none is added.
+        let runtime = start(&root).await.unwrap();
+        assert_eq!(runtime.store.instances().await.unwrap(), rows);
     }
 
     #[tokio::test]
