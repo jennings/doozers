@@ -94,6 +94,14 @@ by default). The deprecated HTTP+SSE transport isn't supported (PLAN section 7.1
   the server's event stream can be quiet for a long time.
 - Sessions, the `GET` event stream, and session re-creation after an expired session (HTTP 404) are
   `rmcp`'s defaults.
+- **Instance settings.** `mcp::instance_fields()` declares the settings of a remote server for the
+  forms that create instances and for the check of an instance's settings (PLAN section 8.2). The
+  keys are those of a remote `ToolsetSpec`, dotted where the spec nests them, so a settings object
+  is a spec as it is: `url` (required), `insecure`, `auth.bearer` (a secret), `auth.basic.username`,
+  `auth.basic.password` (a secret), `auth.oauth.client_id`, `auth.oauth.client_secret` (a secret),
+  `auth.oauth.scopes`, `deadline`, and `parallel`. Which of none, bearer, basic, and OAuth an
+  instance uses follows from which `auth` keys are set, because `auth` is the group they live in and
+  can't also be a field.
 
 ## Mapping MCP to the toolset trait
 

@@ -7,6 +7,7 @@
 mod client;
 mod convert;
 mod elicitation;
+mod fields;
 mod files;
 mod http;
 mod media;
@@ -40,6 +41,7 @@ use tracing::Instrument;
 use self::client::{ClientState, ProgressSubscription};
 use self::convert::Origin;
 use self::elicitation::{CallSlot, Pending};
+pub use self::fields::instance_fields;
 use self::files::HandedFiles;
 pub use self::http::{HttpAuth, HttpServer};
 pub use self::media::{MAX_RESULT_MEDIA_BYTES, McpMedia};
