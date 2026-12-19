@@ -1,8 +1,12 @@
 //! Remote MCP servers over streamable HTTP.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use doozers_types::{Error, Result};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::{AuthClient, AuthorizationManager};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -17,6 +21,18 @@ use crate::config::Secret;
 pub enum HttpAuth {
     /// `Authorization: Bearer <token>` (`auth = { bearer = ... }`).
     Bearer(Secret),
+    /// `Authorization: Basic <base64 of username:password>` (`auth = { basic = ... }`).
+    Basic {
+        /// The user name, which can't contain `:`.
+        username: String,
+        /// The password.
+        password: Secret,
+    },
+}
+
+/// `username:password` in base64, as HTTP basic authentication sends it.
+fn basic_credentials(username: &str, password: &Secret) -> String {
+    BASE64.encode(format!("{username}:{}", password.expose()))
 }
 
 /// A remote MCP server: a streamable HTTP endpoint (PLAN section 7.10). The deprecated HTTP+SSE
@@ -45,6 +61,11 @@ impl HttpServer {
     pub(crate) fn secrets(&self) -> Vec<Secret> {
         match &self.auth {
             Some(HttpAuth::Bearer(token)) => vec![token.clone()],
+            // A server may echo the header, which holds the password only in base64.
+            Some(HttpAuth::Basic { username, password }) => vec![
+                password.clone(),
+                Secret::new(basic_credentials(username, password)),
+            ],
             None => Vec::new(),
         }
     }
@@ -63,6 +84,15 @@ impl HttpServer {
             Some(HttpAuth::Bearer(token)) => {
                 // `reqwest` sends it with `bearer_auth`, which marks the header sensitive.
                 config = config.auth_header(token.expose());
+            }
+            Some(HttpAuth::Basic { username, password }) => {
+                let mut value = HeaderValue::from_str(&format!(
+                    "Basic {}",
+                    basic_credentials(username, password)
+                ))
+                .map_err(Error::other)?;
+                value.set_sensitive(true);
+                config = config.custom_headers(HashMap::from([(AUTHORIZATION, value)]));
             }
             None => {}
         }

@@ -192,10 +192,15 @@ impl super::Launcher {
                         LaunchError::Auth("the bearer token is not a valid header value".into())
                     })?
                 }
-                // Config loading allows it only for remote toolsets.
+                // Config loading allows these only for remote toolsets.
                 Some(Auth::UserOAuth(_)) => {
                     return Err(LaunchError::Auth(
                         "a remote plugin can't use each user's OAuth sign-in".into(),
+                    ));
+                }
+                Some(Auth::Basic { .. }) => {
+                    return Err(LaunchError::Auth(
+                        "a remote plugin can't use basic authentication".into(),
                     ));
                 }
                 Some(Auth::OAuth(credentials)) => {

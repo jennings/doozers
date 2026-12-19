@@ -1718,19 +1718,20 @@ for what `ListPlugins` knows (state, last error, and tool count, built by the pl
   call as on the plugins page. The route looks the name up in the manager first (any case) and
   answers 404 for a name that isn't a toolset, so it can't restart a channel or a provider.
 - **The form** is one template for add and edit, and it describes a remote server only, because the
-  manager stores nothing else: name, `url`, `insecure`, the bearer token (none, or the name of a
-  secret in `secrets.toml`), `deadline`, `parallel`, and `skills` (one per line). The `insecure` box
-  ("Allow insecure connections") applies only to a URL that starts with `http:` (ASCII case
-  ignored): the page renders it `hidden` for any other URL, `mcp-server-form.js` shows and hides it
-  as the owner types, and `ToolsetForm::spec` drops it for any other URL, so a box left ticked
-  behind a changed URL stores nothing. `auth` works the same way: `ToolsetForm::spec` reads the
-  bearer token only for `token` and the OAuth fields only for `oauth`, and ignores the others, so a
-  token typed before the choice changed stores nothing. The token field and the OAuth fields carry
-  `data-show-when="auth=…"`, and `choice-fields.js` hides and disables the ones the choice doesn't
-  use, so the browser doesn't submit them (they all show without the script). The posted form is
-  read as a map of names to text, and names the form doesn't have are ignored, so a post shaped like
-  a stdio server has no `url` and the manager refuses it at `url`. `ToolsetForm::spec` turns the
-  text into JSON with the keys of a `[toolset.<name>]` table and parses it with
+  manager stores nothing else: name, `url`, `insecure`, `auth` (none, a bearer token, basic
+  authentication with a user name and a password, or OAuth), `deadline`, `parallel`, and `skills`
+  (one per line). The `insecure` box ("Allow insecure connections") applies only to a URL that
+  starts with `http:` (ASCII case ignored): the page renders it `hidden` for any other URL,
+  `mcp-server-form.js` shows and hides it as the owner types, and `ToolsetForm::spec` drops it for
+  any other URL, so a box left ticked behind a changed URL stores nothing. `auth` works the same
+  way: `ToolsetForm::spec` reads the bearer token only for `token`, the user name and password only
+  for `basic`, and the OAuth fields only for `oauth`, and ignores the others, so a token typed
+  before the choice changed stores nothing. The token field, the basic fields, and the OAuth fields
+  carry `data-show-when="auth=…"`, and `choice-fields.js` hides and disables the ones the choice
+  doesn't use, so the browser doesn't submit them (they all show without the script). The posted
+  form is read as a map of names to text, and names the form doesn't have are ignored, so a post
+  shaped like a stdio server has no `url` and the manager refuses it at `url`. `ToolsetForm::spec`
+  turns the text into JSON with the keys of a `[toolset.<name>]` table and parses it with
   `ToolsetSpec::from_json`, so a value of the wrong type comes back with the key, as does everything
   the manager and `validate_toolset` find. The manager refuses `new` as a toolset's name, because it
   is the address of the form.
@@ -1742,9 +1743,14 @@ for what `ListPlugins` knows (state, last error, and tool count, built by the pl
   The post gives it to `ToolsetManager::update` as `expected_updated_at`. A toolset changed
   meanwhile gives `Stale`, shown as a 409 with the typed values, the old `updated_at`, and a link
   that reloads the form, so submitting the same form again can't overwrite the change.
-- **Credentials.** A bearer token is the name of a secret, shown by name; nothing reads a secret's
-  value. A stored spec whose token isn't a secret reference (only an older database can hold one)
-  fills the form with no token, and its token is never shown.
+- **Credentials.** A bearer token and a basic password are write-only fields. The form posts the
+  value typed, or a hidden `bearer_stored` or `basic_stored` flag that turns into a reference to the
+  toolset's own secret (`toolsets/<name>/bearer-token` or `toolsets/<name>/basic-password`), so a
+  blank field keeps the stored secret; the manager refuses that reference once the URL points at
+  another server. The password isn't trimmed. The page only says that one is stored, and the user
+  name is shown, because it isn't a secret. Nothing reads a secret's value. A stored spec whose
+  token isn't a secret reference (only an older database can hold one) fills the form with no token,
+  and its token is never shown.
 - **Removal.** The confirmation lists the agents whose `tools` or `ask` have an entry that starts
   with `<name>__`. The manager leaves them alone, and the page says so. A stored toolset has no data
   directory, so nothing else is removed.

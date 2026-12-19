@@ -1,5 +1,5 @@
 //! The MCP client over streamable HTTP, against the `rmcp` test server served on 127.0.0.1 behind a
-//! bearer token check.
+//! bearer token or basic authentication check.
 #![allow(missing_docs)]
 
 #[path = "support/mcp_server.rs"]
@@ -8,11 +8,13 @@ mod mcp_server;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use doozers_core::config::Secret;
 use doozers_core::mcp::{HttpAuth, HttpServer, McpToolset};
 use doozers_types::{
@@ -30,10 +32,47 @@ const TOKEN: &str = "s3cret-token";
 /// Gets a 403 whose body echoes the `Authorization` header, as some servers do.
 const FORBIDDEN_TOKEN: &str = "forbidden-token-123";
 const WRONG_TOKEN: &str = "wrong-token-456";
+const USER: &str = "doozers";
+const PASSWORD: &str = "p4ss:w0rd-123";
+const FORBIDDEN_PASSWORD: &str = "forbidden-pass-789";
+const WRONG_PASSWORD: &str = "wrong-pass-456";
 const WAIT: Duration = Duration::from_secs(10);
 
-/// Serves a fresh test server at `http://127.0.0.1:<port>/mcp`, requiring `Bearer TOKEN`.
-async fn serve() -> (String, Arc<Shared>) {
+/// What the test server accepts in the `Authorization` header. Other requests are rejected the
+/// ways real servers do: no header gets a bare 401, `forbidden` a 403 without `WWW-Authenticate`
+/// that echoes the header, and any other value a 401 with `WWW-Authenticate`.
+#[derive(Clone)]
+struct Gate {
+    accept: String,
+    forbidden: String,
+    challenge: &'static str,
+}
+
+impl Gate {
+    fn bearer() -> Self {
+        Self {
+            accept: format!("Bearer {TOKEN}"),
+            forbidden: format!("Bearer {FORBIDDEN_TOKEN}"),
+            challenge: "Bearer",
+        }
+    }
+
+    fn basic() -> Self {
+        Self {
+            accept: basic_header(USER, PASSWORD),
+            forbidden: basic_header(USER, FORBIDDEN_PASSWORD),
+            challenge: "Basic realm=\"mcp\"",
+        }
+    }
+}
+
+/// `Basic <base64 of user:password>`.
+fn basic_header(user: &str, password: &str) -> String {
+    format!("Basic {}", BASE64.encode(format!("{user}:{password}")))
+}
+
+/// Serves a fresh test server at `http://127.0.0.1:<port>/mcp`, requiring the header `gate` takes.
+async fn serve(gate: Gate) -> (String, Arc<Shared>) {
     let server = TestServer::default();
     let shared = server.shared.clone();
     let service = StreamableHttpService::new(
@@ -43,25 +82,26 @@ async fn serve() -> (String, Arc<Shared>) {
     );
     let router = axum::Router::new()
         .nest_service("/mcp", service)
-        .layer(middleware::from_fn(require_bearer));
+        .layer(middleware::from_fn_with_state(gate, require));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await });
     (url, shared)
 }
 
-/// Passes `Bearer TOKEN`. Rejects other requests the ways real servers do: no token gets a bare
-/// 401, [`FORBIDDEN_TOKEN`] a 403 without `WWW-Authenticate` that echoes the header, and any other
-/// token a 401 with `WWW-Authenticate`.
-async fn require_bearer(request: Request, next: Next) -> Response {
+async fn require(State(gate): State<Gate>, request: Request, next: Next) -> Response {
     let authorization = request.headers().get(AUTHORIZATION);
     match authorization.and_then(|value| value.to_str().ok()) {
-        Some(value) if value == format!("Bearer {TOKEN}") => next.run(request).await,
+        Some(value) if value == gate.accept => next.run(request).await,
         None => StatusCode::UNAUTHORIZED.into_response(),
-        Some(value) if value == format!("Bearer {FORBIDDEN_TOKEN}") => {
+        Some(value) if value == gate.forbidden => {
             (StatusCode::FORBIDDEN, format!("you sent {value}")).into_response()
         }
-        Some(_) => (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response(),
+        Some(_) => (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, gate.challenge)],
+        )
+            .into_response(),
     }
 }
 
@@ -94,7 +134,7 @@ async fn next(handle: &mut ToolCallHandle) -> Option<doozers_types::Result<ToolC
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_right_token_lists_calls_and_cancels() {
-    let (url, shared) = serve().await;
+    let (url, shared) = serve(Gate::bearer()).await;
     let (_dir, blobs) = blob_store().await;
     let toolset = McpToolset::connect_http("remote", &server(&url, Some(TOKEN)), blobs)
         .await
@@ -152,7 +192,7 @@ async fn the_right_token_lists_calls_and_cancels() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_reaches_the_call_whose_stream_it_came_on() {
-    let (url, _shared) = serve().await;
+    let (url, _shared) = serve(Gate::bearer()).await;
     let (_dir, blobs) = blob_store().await;
     let toolset = McpToolset::connect_http("remote", &server(&url, Some(TOKEN)), blobs)
         .await
@@ -189,7 +229,7 @@ async fn a_question_reaches_the_call_whose_stream_it_came_on() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remote_server_takes_no_media_inputs() {
-    let (url, _shared) = serve().await;
+    let (url, _shared) = serve(Gate::bearer()).await;
     let (_dir, blobs) = blob_store().await;
     let toolset = McpToolset::connect_http("remote", &server(&url, Some(TOKEN)), blobs)
         .await
@@ -222,7 +262,7 @@ async fn a_remote_server_takes_no_media_inputs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrong_or_missing_token_is_rejected() {
-    let (url, _shared) = serve().await;
+    let (url, _shared) = serve(Gate::bearer()).await;
     let (_dir, blobs) = blob_store().await;
     for token in [Some(WRONG_TOKEN), Some(FORBIDDEN_TOKEN), None] {
         match McpToolset::connect_http("remote", &server(&url, token), blobs.clone()).await {
@@ -240,6 +280,65 @@ async fn a_wrong_or_missing_token_is_rejected() {
                 }
             }
             other => panic!("expected InvalidRequest for {token:?}, got {other:?}"),
+        }
+    }
+}
+
+fn basic_server(url: &str, password: Option<&str>) -> HttpServer {
+    let mut server = HttpServer::new(url.parse().unwrap());
+    server.auth = password.map(|password| HttpAuth::Basic {
+        username: USER.to_owned(),
+        password: Secret::new(password),
+    });
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn basic_authentication_sends_the_authorization_header() {
+    let (url, _shared) = serve(Gate::basic()).await;
+    let (_dir, blobs) = blob_store().await;
+    // The password holds a `:`, which only the user name may not.
+    let toolset = McpToolset::connect_http("remote", &basic_server(&url, Some(PASSWORD)), blobs)
+        .await
+        .unwrap();
+    let tools = toolset.list_tools().await.unwrap();
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, TOOLS);
+    let mut echo = call(&toolset, "echo", json!({"text": "hi"})).await;
+    assert!(
+        matches!(
+            next(&mut echo).await,
+            Some(Ok(ToolCallEvent::Result { .. }))
+        ),
+        "the call finishes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_or_missing_password_is_rejected() {
+    let (url, _shared) = serve(Gate::basic()).await;
+    let (_dir, blobs) = blob_store().await;
+    for password in [Some(WRONG_PASSWORD), Some(FORBIDDEN_PASSWORD), None] {
+        match McpToolset::connect_http("remote", &basic_server(&url, password), blobs.clone()).await
+        {
+            Err(Error::InvalidRequest(message)) => {
+                assert!(
+                    message.starts_with("MCP server remote rejected the credentials"),
+                    "{message}"
+                );
+                if let Some(password) = password {
+                    assert!(!message.contains(password), "{message}");
+                    assert!(
+                        !message.contains(&BASE64.encode(format!("{USER}:{password}"))),
+                        "{message}"
+                    );
+                }
+                if password == Some(FORBIDDEN_PASSWORD) {
+                    // The echoed header was in the response body, and was scrubbed.
+                    assert!(message.contains("you sent Basic <redacted>"), "{message}");
+                }
+            }
+            other => panic!("expected InvalidRequest for {password:?}, got {other:?}"),
         }
     }
 }

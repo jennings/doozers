@@ -481,6 +481,7 @@ async fn creating_a_toolset_stores_it_starts_it_and_gives_agents_a_box_for_it() 
         r#"id="url" name="url""#,
         r#"<option value="none" selected>No authentication</option>"#,
         r#"<option value="token">Bearer token</option>"#,
+        r#"<option value="basic">Basic: user name and password</option>"#,
         r#"<label for="bearer_token">Bearer token</label>"#,
         r#"<input type="password" id="bearer_token" name="bearer_token" autocomplete="off""#,
         "Leave it empty if the app has no secret.",
@@ -494,6 +495,9 @@ async fn creating_a_toolset_stores_it_starts_it_and_gives_agents_a_box_for_it() 
         // show, and nothing is hidden by the server.
         "/static/choice-fields-",
         r#"<div class="field" data-show-when="auth=token">"#,
+        r#"<div class="field-row" data-show-when="auth=basic">"#,
+        r#"<label for="basic_username">User name</label>"#,
+        r#"<input type="password" id="basic_password" name="basic_password" autocomplete="off""#,
         r#"<div class="field-row" data-show-when="auth=oauth">"#,
         r#"<div class="field" data-show-when="auth=oauth">"#,
     ] {
@@ -1090,6 +1094,186 @@ async fn a_token_never_appears_in_the_html() {
             r#"{ "url": "https://mcp.example.com/plain",
                  "auth": { "bearer": { "secret": "toolsets/plain/bearer-token" } } }"#
         )
+    );
+}
+
+/// The stored basic authentication password of the toolset `name`.
+async fn basic_password(t: &Toolsets, name: &str) -> Option<String> {
+    let path = crate::secrets::SecretPath::new(format!("toolsets/{name}/basic-password")).unwrap();
+    t.secrets
+        .get(&path)
+        .await
+        .unwrap()
+        .map(|secret| secret.expose().to_owned())
+}
+
+#[tokio::test]
+async fn basic_authentication_is_a_choice_with_a_write_only_password() {
+    let env = env().await;
+    let t = env.toolsets("").await;
+    let url = "https://mcp.example.com/mcp";
+
+    // The password goes in the secret store; the spec holds the user name and a reference. The
+    // bearer field of another choice is ignored.
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[
+                ("name", "wiki"),
+                ("url", url),
+                ("auth", "basic"),
+                ("basic_username", " alice "),
+                ("basic_password", "pw:9f8e7d"),
+                ("bearer_token", "ignored"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(
+        stored_spec(&env, "wiki").await,
+        spec(
+            r#"{ "url": "https://mcp.example.com/mcp",
+                 "auth": { "basic": { "username": "alice",
+                   "password": { "secret": "toolsets/wiki/basic-password" } } } }"#
+        )
+    );
+    assert_eq!(
+        basic_password(&t, "wiki").await.as_deref(),
+        Some("pw:9f8e7d")
+    );
+    assert_eq!(t.token("wiki").await, None);
+
+    // A bearer token chosen, with the basic fields filled in, stores no password.
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[
+                ("name", "bearer"),
+                ("url", url),
+                ("auth", "token"),
+                ("bearer_token", "tok-1"),
+                ("basic_username", "alice"),
+                ("basic_password", "pw-ignored"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(basic_password(&t, "bearer").await, None);
+
+    // Basic chosen without a password, or with a user name that can't be one, is refused and
+    // keeps what was typed, except the password.
+    for (user, password, error) in [
+        ("alice", "", "auth.basic.password: enter the password"),
+        ("", "pw-typed-77", "auth.basic.username: must not be empty"),
+        (
+            "a:b",
+            "pw-typed-77",
+            "auth.basic.username: must not contain",
+        ),
+    ] {
+        let (status, html, _) = t
+            .post(
+                "/admin/mcp-servers",
+                &[
+                    ("name", "bad"),
+                    ("url", url),
+                    ("auth", "basic"),
+                    ("basic_username", user),
+                    ("basic_password", password),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{user}");
+        assert!(html.contains(error), "{error}\n{html}");
+        assert!(
+            html.contains(r#"<option value="basic" selected>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"id="basic_username" name="basic_username" value="{user}""#
+            )),
+            "{html}"
+        );
+        assert!(!html.contains("pw-typed-77"), "{html}");
+    }
+    assert!(!stored(&env).await.contains(&"bad".to_owned()));
+
+    // The pages say there is a password, and never show it.
+    let mut pages = vec!["/admin/mcp-servers".to_owned()];
+    for suffix in ["", "/edit", "/remove"] {
+        pages.push(format!("/admin/mcp-servers/wiki{suffix}"));
+    }
+    for path in &pages {
+        let (status, html) = t.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(!html.contains("pw:9f8e7d"), "{path}\n{html}");
+    }
+    let (_, html) = t.get("/admin/mcp-servers/wiki").await;
+    assert!(
+        html.contains("<code>basic, user name alice (password stored)</code>"),
+        "{html}"
+    );
+    let (_, html) = t.get("/admin/mcp-servers/wiki/edit").await;
+    for expected in [
+        r#"<option value="basic" selected>"#,
+        r#"id="basic_username" name="basic_username" value="alice""#,
+        r#"placeholder="stored; leave blank to keep it""#,
+        r#"name="basic_stored" value="1""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+
+    // Saving with the password blank keeps it, as for another user name; typing one replaces it.
+    let edit = |user: &'static str, url: &'static str, password: &'static str| {
+        let t = &t;
+        async move {
+            let updated = updated_at(&t.manager.get("wiki").await.unwrap()).to_string();
+            t.post(
+                "/admin/mcp-servers/wiki/edit",
+                &[
+                    ("updated_at", updated.as_str()),
+                    ("url", url),
+                    ("auth", "basic"),
+                    ("basic_username", user),
+                    ("basic_stored", "1"),
+                    ("basic_password", password),
+                ],
+            )
+            .await
+        }
+    };
+    let (status, html, _) = edit("bob", "https://mcp.example.com/v2/mcp", "").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(
+        basic_password(&t, "wiki").await.as_deref(),
+        Some("pw:9f8e7d")
+    );
+    let json = serde_json::to_string(&stored_spec(&env, "wiki").await).unwrap();
+    assert!(json.contains("bob"), "{json}");
+
+    // Another scheme, host, or port takes the password typed again.
+    for other in [
+        "https://evil.example/mcp",
+        "http://mcp.example.com/mcp",
+        "https://mcp.example.com:8443/mcp",
+    ] {
+        let (status, html, _) = edit("bob", other, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{other}");
+        assert!(
+            html.contains("auth.basic.password: the URL now points at another server"),
+            "{other}\n{html}"
+        );
+    }
+    assert_eq!(
+        basic_password(&t, "wiki").await.as_deref(),
+        Some("pw:9f8e7d")
+    );
+    let (status, html, _) = edit("bob", "https://other.example/mcp", "pw-new-55").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(
+        basic_password(&t, "wiki").await.as_deref(),
+        Some("pw-new-55")
     );
 }
 

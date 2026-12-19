@@ -527,6 +527,97 @@ mod tests {
     }
 
     #[test]
+    fn basic_authentication_takes_a_user_name_and_a_password_credential() {
+        let fixture = Fixture::new("", "files = \"s3cret\"\n");
+        let basic = |password: serde_json::Value| {
+            fixture.assert_valid(
+                "files",
+                json!({ "url": "https://x",
+                        "auth": { "basic": { "username": "alice", "password": password } } }),
+            )
+        };
+        for (password, expected) in [
+            (json!("literal-pw"), "literal-pw"),
+            (json!({ "secret": "files" }), "s3cret"),
+            (json!({ "env": "GITHUB_TOKEN" }), "env-github-token"),
+        ] {
+            let instance = basic(password);
+            let ToolsetTransport::Http(remote) = &instance.transport else {
+                panic!("{instance:?}");
+            };
+            let Some(Auth::Basic { username, password }) = &remote.auth else {
+                panic!("{remote:?}");
+            };
+            assert_eq!(username, "alice");
+            assert_eq!(password.expose(), expected);
+        }
+    }
+
+    #[test]
+    fn basic_authentication_errors_name_the_key_and_never_show_values() {
+        let fixture = Fixture::new("", "files = \"s3cret\"\n");
+        let url = "https://x";
+        let cases = [
+            (
+                json!({ "url": url, "auth": { "basic": "98765432" } }),
+                "auth.basic",
+                "must be a table",
+            ),
+            (
+                json!({ "url": url, "auth": { "basic": { "password": "p" } } }),
+                "auth.basic",
+                "missing field `username`",
+            ),
+            (
+                json!({ "url": url, "auth": { "basic": { "username": "alice" } } }),
+                "auth.basic",
+                "missing field `password`",
+            ),
+            (
+                json!({ "url": url, "auth": { "basic": { "username": "", "password": "p" } } }),
+                "auth.basic.username",
+                "must not be empty",
+            ),
+            (
+                json!({ "url": url, "auth": { "basic": { "username": "a:b", "password": "p" } } }),
+                "auth.basic.username",
+                "must not contain `:`",
+            ),
+            (
+                json!({ "url": url, "auth": { "basic": { "username": 98765432, "password": "p" } } }),
+                "auth.basic.username",
+                "must be a string",
+            ),
+            (
+                json!({ "url": url,
+                        "auth": { "basic": { "username": "a", "password": { "secret": "nope" } } } }),
+                "auth.basic.password",
+                "no secret \"nope\" in",
+            ),
+            (
+                json!({ "url": url, "auth": { "basic": { "username": "a", "password": [] } } }),
+                "auth.basic.password",
+                "not array",
+            ),
+            (
+                json!({ "url": url,
+                        "auth": { "basic": { "username": "a", "password": "p" },
+                                  "bearer": "t" } }),
+                "auth",
+                "must be { bearer = ... }, { basic = { ... } }, or { oauth",
+            ),
+        ];
+        for (spec, key, reason) in cases {
+            let shown = spec.to_string();
+            fixture.assert_invalid("t", spec, key, reason);
+            let err = fixture
+                .validate("t", serde_json::from_str(&shown).unwrap())
+                .unwrap_err();
+            assert!(!format!("{err} {err:?}").contains("98765432"), "{err}");
+        }
+    }
+
+    #[test]
     fn credential_errors_name_the_key_and_never_show_values() {
         let fixture = Fixture::new("", "files = \"s3cret\"\n");
         let cases = [

@@ -9,7 +9,7 @@ server and implements the `doozers_types::Toolset` trait, so the rest of the cor
 | Constructor                                                            | Transport                                       |
 | ---------------------------------------------------------------------- | ----------------------------------------------- |
 | `McpToolset::connect_stdio(instance, cmd, secrets, trampoline, media)` | Spawns a `tokio::process::Command`, stdio pipes |
-| `McpToolset::connect_http(instance, &server, blobs)`                   | Streamable HTTP, optional bearer token          |
+| `McpToolset::connect_http(instance, &server, blobs)`                   | Streamable HTTP, optional bearer or basic auth  |
 | `McpToolset::connect_io(instance, rd, wr, media)`                      | An open byte stream pair (in-process servers)   |
 
 `media` (`McpMedia::new(blobs)`) and `blobs` name the blob store that keeps the media the server's
@@ -75,15 +75,19 @@ instance's `env` values ([Toolsets](toolsets.md)).
 ### Streamable HTTP
 
 `HttpServer { url, auth, connect_timeout }` describes a remote server: an `http` or `https`
-`url::Url` (any other scheme is `InvalidRequest`), optional credentials (`HttpAuth::Bearer`, with a
-`config::Secret`), and a connect timeout (10 s by default). The deprecated HTTP+SSE transport isn't
-supported (PLAN section 7.10).
+`url::Url` (any other scheme is `InvalidRequest`), optional credentials (`HttpAuth::Bearer` with a
+`config::Secret`, or `HttpAuth::Basic` with a user name and a password), and a connect timeout (10 s
+by default). The deprecated HTTP+SSE transport isn't supported (PLAN section 7.10).
 
-- **Auth.** The token is sent as `Authorization: Bearer <token>` on every request; `reqwest` marks
-  the header sensitive so its own logging hides it, and the token is scrubbed from error messages
-  (an HTTP error body can echo it). A 401 or 403 during the handshake, with or without
-  `WWW-Authenticate`, is `InvalidRequest` ("rejected the credentials"), not `Unavailable`: retrying
-  the same token won't help. OAuth is not supported.
+- **Auth.** A bearer token is sent as `Authorization: Bearer <token>` on every request, through
+  `rmcp`'s `auth_header`; `reqwest` marks the header sensitive so its own logging hides it. Basic
+  credentials are sent as `Authorization: Basic <base64 of user:password>`, which `rmcp` has no
+  setting for, so the transport sets the header as a custom header, marked sensitive too. The
+  secrets are scrubbed from error messages (an HTTP error body can echo the header): the bearer
+  token, or the password and the base64 form of `user:password`. A 401 or 403 during the handshake,
+  with or without `WWW-Authenticate`, is `InvalidRequest` ("rejected the credentials"), not
+  `Unavailable`: retrying the same credentials won't help. A user's OAuth sign-in is a separate
+  transport (`connect_http_oauth`).
 - **HTTP client.** `net::tls_client_builder()`, shared with the built-in providers: rustls trusting
   only the bundled Mozilla roots (`webpki-root-certs`), no native-tls or OpenSSL, and no redirects,
   so the token can't be forwarded to another host. MCP adds the connect timeout and no read timeout:
@@ -256,11 +260,12 @@ runs:
   that ignores stdin closing, and that the server's own child dies with it, whether the toolset is
   dropped or the server crashes.
 - over streamable HTTP (`tests/mcp_http.rs`): `rmcp`'s `StreamableHttpService` in `axum` on
-  `127.0.0.1`, behind a middleware that requires the bearer token. It checks listing, progress, and
-  cancellation with the right token; rejection of a wrong, missing, or forbidden one (the 403 body
-  echoes the token, which must come back scrubbed); an unreachable server; that a call with media is
-  refused; and that with two calls running, a question reaches the one whose response stream it came
-  on.
+  `127.0.0.1`, behind a middleware that requires the bearer token, or the `Authorization: Basic`
+  header of a user name and a password that holds a `:`. It checks listing, progress, and
+  cancellation with the right token; rejection of a wrong, missing, or forbidden token or password
+  (the 403 body echoes the header, which must come back scrubbed, in base64 too for basic); that
+  basic authentication sends the header; an unreachable server; that a call with media is refused;
+  and that with two calls running, a question reaches the one whose response stream it came on.
 
 `mcp/files.rs` unit tests cover the copy (contents, mode 0600, gone on drop, nothing left after a
 missing blob), a link in place of the directory (refused, nothing written where it points), the
