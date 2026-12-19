@@ -185,6 +185,31 @@ default = "whatsapp:+15551234567"
 timezone = "America/Los_Angeles"
 ```
 
+### Plugins
+
+A plugin provides one kind of component: a provider, a channel, an environment, or a toolset. A
+`[<kind>.<name>]` table defines the plugin `<name>`:
+
+- `[provider.<name>]`
+- `[channel.<name>]`
+- `[environment.<name>]`
+- `[toolset.<name>]`
+
+The table's `component` says what the plugin runs and defaults to the table name. It is a built-in
+component, or the binary `doozers-<kind>-<component>`. A table can reuse a built-in under another
+name, such as `[provider.ollama]` with `component = "openai"`.
+
+These built-in plugins are always available under their own names, with no table:
+
+- Provider `anthropic`.
+- Provider `openai`, for any OpenAI-compatible API.
+- Channel `web`.
+- Toolset `mcp`, a remote MCP server.
+
+The [Plugins page](web.md#plugins) of the web UI lists every plugin with the component or address it
+runs and whether it's connected. Until you can create instances in the web UI, each table also holds
+the settings of its one instance, as described below.
+
 ### Instances
 
 Providers, channels, environments, and toolsets are configured as instances, one table each:

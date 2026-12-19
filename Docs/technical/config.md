@@ -138,6 +138,28 @@ there, so a typo isn't stored silently.
 The hash of an instance's table (`ConfigHash`) covers the table as written, unknown keys included,
 so editing one only refreshes the toolset's cached tool list.
 
+## Plugins
+
+A `[<kind>.<name>]` table defines the plugin `<name>` (PLAN sections 7.1 and 11.2), and
+`Config::plugins()` lists them as `Plugin { kind, name, component, source, location }`. The list is
+the built-ins this core has (`Builtins::names`: the providers and channels in `LoadOptions`, plus
+the `mcp` toolset, which is always there) with each replaced by the table of the same name, if there
+is one, and every other table:
+
+| Kind        | Location                                                                  |
+| ----------- | ------------------------------------------------------------------------- |
+| Provider    | `BuiltIn`                                                                 |
+| Channel     | `BuiltIn`, `Binary(doozers-channel-<component>)`, or `Remote(address)`    |
+| Environment | `Binary(doozers-environment-<component>)`, or `Remote(address)`           |
+| Toolset     | `Command(command)` for each `[toolset.<name>]`, and `BuiltIn` for `mcp`   |
+
+A stored toolset is an instance of the `mcp` plugin, so it adds no plugin. `Config` keeps the
+`Builtins` it was loaded with for this. Names are compared ignoring ASCII case, as the instance
+names already are, so a table named like a built-in replaces its entry.
+
+Until instances are stored in the database, a table also carries the settings of its one instance,
+so the maps of instances below are still how the rest of the core finds a plugin's settings.
+
 ## Instances
 
 Each instance kind has a raw struct with every core-owned key as an `Option`, so validation can tell

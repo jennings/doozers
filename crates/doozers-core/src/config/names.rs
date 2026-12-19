@@ -19,6 +19,9 @@ pub(crate) fn invalid_name_reason(what: &str, name: &str) -> String {
     format!("invalid {what} name {name:?}: use only letters, digits, and `-`")
 }
 
+/// The built-in toolset plugin: a remote MCP server.
+pub const MCP_TOOLSET: &str = "mcp";
+
 /// The name of a configured component instance: the `<instance>` in `[<kind>.<instance>]`.
 ///
 /// An instance name is how the config, commands, and routes refer to an instance, and it can
@@ -88,18 +91,21 @@ pub struct Builtins {
 
 impl Builtins {
     /// Every built-in component v1 has (PLAN section 4.2): the `anthropic` and `openai`
-    /// providers and the `web` channel. Toolsets have no components.
+    /// providers and the `web` channel. A toolset has no component, but the `mcp` plugin (a
+    /// remote MCP server) is always there ([`Builtins::names`]).
     pub const V1: Builtins = Builtins {
         providers: &["anthropic", "openai"],
         channels: &["web"],
     };
 
-    /// The built-in names for `kind`.
+    /// The names of the built-in plugins of `kind`. Providers and channels are the components this
+    /// core was built with; the `mcp` toolset is always available.
     pub fn names(&self, kind: Kind) -> &'static [&'static str] {
         match kind {
             Kind::Provider => self.providers,
             Kind::Channel => self.channels,
-            Kind::Toolset | Kind::Environment => &[],
+            Kind::Toolset => &[MCP_TOOLSET],
+            Kind::Environment => &[],
         }
     }
 

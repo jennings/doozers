@@ -4,8 +4,23 @@
 
 {% block content %}
 <h1>Plugins</h1>
+<section class="section">
+<h2>Plugins</h2>
+<div class="table-wrap">
+<table class="table">
+<thead><tr><th>Plugin</th><th>Kind</th><th>Defined in</th><th>Component</th><th>Runs</th><th>State</th></tr></thead>
+<tbody>
+{%- for plugin in definitions %}
+<tr id="def-{{ plugin.route_kind }}-{{ plugin.name }}"><td data-label="Plugin" class="m-title">{{ plugin.name }}</td><td data-label="Kind" class="secondary m-meta">{{ plugin.kind }}</td><td data-label="Defined in" class="secondary m-meta">{{ plugin.source }}</td><td data-label="Component" class="secondary m-meta">{{ plugin.component }}</td><td data-label="Runs" class="secondary m-meta"><code>{{ plugin.location }}</code></td><td data-label="State" class="m-aside"><span class="pill pill-{{ plugin.class }}">{{ plugin.state_word }}</span>{% if !plugin.detail.is_empty() %} <span class="muted">({{ plugin.detail }})</span>{% endif %}</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+</div>
+</section>
+<section class="section">
+<h2>Instances</h2>
 {%- if plugins.is_empty() %}
-<p>No plugins are configured.</p>
+<p>No plugin instances are running.</p>
 {%- else %}
 <div class="card-grid">
 {%- for plugin in plugins %}
@@ -55,4 +70,5 @@
 {%- endfor %}
 </div>
 {%- endif %}
+</section>
 {% endblock %}

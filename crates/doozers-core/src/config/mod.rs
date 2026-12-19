@@ -23,6 +23,7 @@ mod live;
 mod model;
 mod names;
 mod plugin_config;
+mod plugins;
 mod sandbox;
 mod secrets;
 #[cfg(test)]
@@ -61,8 +62,9 @@ pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,
 };
 pub use model::ModelRef;
-pub use names::{Builtins, Component, InstanceName, is_valid_name, plugin_binary};
+pub use names::{Builtins, Component, InstanceName, MCP_TOOLSET, is_valid_name, plugin_binary};
 pub use plugin_config::PluginConfig;
+pub use plugins::{Plugin, PluginLocation, PluginSource};
 pub use sandbox::{Grants, NetworkGrant, SandboxSpec, check_grant};
 pub use secrets::{MIN_SCRUB_LEN, REDACTED, Secret, Secrets, scrub};
 pub use toolset::{ToolsetContext, ToolsetError, validate_toolset};
@@ -127,6 +129,8 @@ pub struct Config {
     pub legacy_owner: Option<toml::Value>,
     /// Every `agents/<agent>/agent.toml`, by agent id.
     pub agents: BTreeMap<AgentId, AgentConfig>,
+    /// The built-in components this core has, which [`plugins`](Self::plugins) lists.
+    builtins: Builtins,
 }
 
 impl Config {
@@ -301,6 +305,7 @@ impl Config {
             legacy_routes: std::mem::take(&mut raw.routes),
             legacy_owner: raw.owner.take(),
             agents,
+            builtins: options.builtins,
         })
     }
 

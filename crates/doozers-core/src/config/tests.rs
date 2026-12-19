@@ -735,6 +735,107 @@ fn channels() {
 }
 
 #[test]
+fn plugins_are_the_built_ins_and_the_tables() {
+    let home = Home::new(&format!(
+        "{MINIMAL}\
+         [provider.ollama]\ncomponent = \"openai\"\n\
+         [channel.libera]\ncomponent = \"irc\"\nunsandboxed = true\n\
+         [channel.mail]\ncomponent = \"email\"\naddress = \"https://mail.example.com:7443\"\n\
+         [environment.docker]\n\
+         [toolset.files]\ncommand = \"/usr/bin/files\"\n"
+    ));
+    let plugins = home.load_ok().plugins();
+    let found: Vec<(Kind, &str, &str, PluginSource, PluginLocation)> = plugins
+        .iter()
+        .map(|p| {
+            (
+                p.kind,
+                p.name.as_str(),
+                p.component.as_str(),
+                p.source,
+                p.location.clone(),
+            )
+        })
+        .collect();
+    let url = |text: &str| PluginLocation::Remote(text.parse().unwrap());
+    let binary = |text: &str| PluginLocation::Binary(text.to_owned());
+    use PluginSource::{BuiltIn as Built, Table};
+    // Built-ins need no table. A table reuses a built-in under another name, or defines a plugin
+    // that is a binary, a stdio server, or a remote plugin. A stored toolset is no plugin.
+    assert_eq!(
+        found,
+        [
+            (
+                Kind::Provider,
+                "anthropic",
+                "anthropic",
+                Built,
+                PluginLocation::BuiltIn
+            ),
+            (
+                Kind::Provider,
+                "ollama",
+                "openai",
+                Table,
+                PluginLocation::BuiltIn
+            ),
+            (
+                Kind::Provider,
+                "openai",
+                "openai",
+                Built,
+                PluginLocation::BuiltIn
+            ),
+            (
+                Kind::Channel,
+                "libera",
+                "irc",
+                Table,
+                binary("doozers-channel-irc")
+            ),
+            (
+                Kind::Channel,
+                "mail",
+                "email",
+                Table,
+                url("https://mail.example.com:7443/")
+            ),
+            (Kind::Channel, "web", "web", Built, PluginLocation::BuiltIn),
+            (
+                Kind::Toolset,
+                "files",
+                "/usr/bin/files",
+                Table,
+                PluginLocation::Command("/usr/bin/files".into())
+            ),
+            (Kind::Toolset, "mcp", "mcp", Built, PluginLocation::BuiltIn),
+            (
+                Kind::Environment,
+                "docker",
+                "docker",
+                Table,
+                binary("doozers-environment-docker")
+            ),
+        ]
+    );
+    assert!(plugins.iter().filter(|p| p.is_remote()).count() == 1);
+
+    // A table named like a built-in replaces its entry, and a build without a built-in lacks it.
+    let home = Home::new(&format!("{MINIMAL}[provider.anthropic]\n[channel.web]\n"));
+    let config = home.load_ok();
+    let sources: Vec<_> = config
+        .plugins()
+        .into_iter()
+        .filter(|p| matches!(p.name.as_str(), "anthropic" | "web"))
+        .map(|p| (p.name.to_string(), p.source))
+        .collect();
+    assert_eq!(
+        sources,
+        [("anthropic".to_owned(), Table), ("web".to_owned(), Table)]
+    );
+}
+
+#[test]
 fn channel_rules() {
     let cases = [
         (
