@@ -304,6 +304,12 @@ mod tests {
         let blobs = BlobStore::open(dir.path().join("blobs"), db.clone())
             .await
             .unwrap();
+        // The channels the rows below belong to.
+        for name in ["wa", "c"] {
+            db.ensure_instance(doozers_types::Kind::Channel, name)
+                .await
+                .unwrap();
+        }
         Fixture {
             _dir: dir,
             db,
@@ -345,8 +351,9 @@ mod tests {
         /// A session, the parent of messages and summaries.
         async fn session(&self) {
             self.exec(
-                "INSERT INTO sessions (id, agent, kind, channel, conversation, started_at)
-                 VALUES (1, 'a', 'direct', 'c', 'x', 0)",
+                "INSERT INTO sessions
+                     (id, agent, kind, channel_instance_id, conversation, started_at)
+                 VALUES (1, 'a', 'direct', (SELECT id FROM instances WHERE name = 'c'), 'x', 0)",
                 vec![],
             )
             .await;
@@ -483,15 +490,15 @@ mod tests {
         let unused = f.put("unused", 0).await;
 
         f.exec(
-            "INSERT INTO inbox (instance, event_id, payload, state, received_at)
-             VALUES ('wa', 'e1', ?1, 'done', 0)",
+            "INSERT INTO inbox (instance_id, event_id, payload, state, received_at)
+             VALUES ((SELECT id FROM instances WHERE name = 'wa'), 'e1', ?1, 'done', 0)",
             vec![json!({"attachments": [inbound]}).to_string()],
         )
         .await;
         f.exec(
             "INSERT INTO outbox
-               (instance, recipient, kind, payload, created_at, next_attempt_at, expires_at)
-             VALUES ('wa', 'wa:1', 'job_reply', ?1, 0, 0, 0)",
+               (instance_id, recipient, kind, payload, created_at, next_attempt_at, expires_at)
+             VALUES ((SELECT id FROM instances WHERE name = 'wa'), 'wa:1', 'job_reply', ?1, 0, 0, 0)",
             vec![json!({"markdown": "hi", "attachments": [outbound]}).to_string()],
         )
         .await;
@@ -514,8 +521,8 @@ mod tests {
         let media = f.put("short lived", 0).await;
         f.exec(
             "INSERT INTO outbox
-               (instance, recipient, kind, payload, created_at, next_attempt_at, expires_at)
-             VALUES ('wa', 'wa:1', 'notice', ?1, 0, 0, 0)",
+               (instance_id, recipient, kind, payload, created_at, next_attempt_at, expires_at)
+             VALUES ((SELECT id FROM instances WHERE name = 'wa'), 'wa:1', 'notice', ?1, 0, 0, 0)",
             vec![json!({"attachments": [media]}).to_string()],
         )
         .await;
@@ -529,8 +536,8 @@ mod tests {
         let f = open().await;
         let media = f.put("glued", 0).await;
         f.exec(
-            "INSERT INTO inbox (instance, event_id, payload, state, received_at)
-             VALUES ('wa', 'e1', ?1, 'done', 0)",
+            "INSERT INTO inbox (instance_id, event_id, payload, state, received_at)
+             VALUES ((SELECT id FROM instances WHERE name = 'wa'), 'e1', ?1, 'done', 0)",
             vec![format!("\"ff{}ff\"", media.id)],
         )
         .await;
@@ -590,8 +597,8 @@ mod tests {
         let id = path.file_name().unwrap().to_str().unwrap().to_owned();
         f.exec(
             "INSERT INTO outbox
-               (instance, recipient, kind, payload, created_at, next_attempt_at, expires_at)
-             VALUES ('wa', 'wa:1', 'notice', ?1, 0, 0, 0)",
+               (instance_id, recipient, kind, payload, created_at, next_attempt_at, expires_at)
+             VALUES ((SELECT id FROM instances WHERE name = 'wa'), 'wa:1', 'notice', ?1, 0, 0, 0)",
             vec![json!({"attachments": [{"id": id}]}).to_string()],
         )
         .await;
@@ -610,8 +617,8 @@ mod tests {
         std::fs::remove_file(f.blobs.blob_path(&lost.id)).unwrap();
         std::fs::remove_file(f.blobs.blob_path(&kept.id)).unwrap();
         f.exec(
-            "INSERT INTO inbox (instance, event_id, payload, state, received_at)
-             VALUES ('wa', 'e1', ?1, 'done', 0)",
+            "INSERT INTO inbox (instance_id, event_id, payload, state, received_at)
+             VALUES ((SELECT id FROM instances WHERE name = 'wa'), 'e1', ?1, 'done', 0)",
             vec![json!({"attachments": [kept]}).to_string()],
         )
         .await;

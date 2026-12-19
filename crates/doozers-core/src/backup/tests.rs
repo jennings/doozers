@@ -376,11 +376,32 @@ fn pruning_keeps_the_newest_pre_migration_snapshots_and_nothing_else_is_touched(
     assert!(prune_pre_migration(dir.path(), 5).unwrap().is_empty());
 }
 
-/// Rewinds the database at `path` to schema version 1, as an older binary left it.
+/// Rewinds the database at `path` to schema version 1, as an older binary left it: the tables
+/// that came later are dropped, and the ones version 1 had are made again as version 1 made them
+/// (the rows of `job_runs` stay).
 fn downgrade_to_v1(path: &Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
-        "DROP TABLE conversation_titles; DROP TABLE web_sessions; CREATE TABLE web_sessions (token_hash BLOB PRIMARY KEY CHECK (length(token_hash) = 32), user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL) STRICT, WITHOUT ROWID; CREATE INDEX web_sessions_expires ON web_sessions (expires_at); DROP TABLE user_link_codes; DROP TABLE user_oidc_connections; DROP TABLE oidc_providers; DROP TABLE passkey_fake_key; DROP TABLE user_passkeys; DROP TABLE user_passwords; DROP TABLE user_invites; DROP INDEX inbox_user; DROP INDEX sessions_user; DROP TABLE users_imported; DROP TABLE user_identities; DROP TABLE users; DROP TABLE ssh_known_hosts; DROP TABLE ssh_keys; DROP TABLE archived_conversations; ALTER TABLE outbox DROP COLUMN target; DROP TABLE secret_key; DROP TABLE secrets; DROP TABLE workspaces; DROP TABLE toolsets; DROP TABLE routes_imported; DROP TABLE routes; DROP TABLE blobs;
+        "CREATE TEMP TABLE kept_job_runs AS SELECT * FROM job_runs;
+         DROP TABLE conversation_titles; DROP TABLE user_link_codes;
+         DROP TABLE user_oidc_connections; DROP TABLE oidc_providers;
+         DROP TABLE passkey_fake_key; DROP TABLE user_passkeys; DROP TABLE user_passwords;
+         DROP TABLE user_invites; DROP TABLE users_imported; DROP TABLE user_identities;
+         DROP TABLE users; DROP TABLE ssh_known_hosts; DROP TABLE ssh_keys;
+         DROP TABLE archived_conversations; DROP TABLE secret_key; DROP TABLE secrets;
+         DROP TABLE workspaces; DROP TABLE toolsets; DROP TABLE routes_imported;
+         DROP TABLE routes; DROP TABLE blobs; DROP TABLE instances;
+         DROP TABLE web_sessions; DROP TABLE usage; DROP TABLE job_runs; DROP TABLE jobs;
+         DROP TABLE outbox; DROP TABLE inbox; DROP TABLE search; DROP TABLE summaries;
+         DROP TABLE messages; DROP TABLE sessions;",
+    )
+    .unwrap();
+    conn.execute_batch(include_str!(
+        "../../../doozers-store/src/migrations/0001_initial.sql"
+    ))
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO job_runs SELECT * FROM kept_job_runs;
          PRAGMA user_version = 1;",
     )
     .unwrap();

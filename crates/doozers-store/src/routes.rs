@@ -7,9 +7,10 @@
 //! Ids are stable and never reused, so a page that names a route can't act on another one after
 //! the list changed.
 
-use doozers_types::{AgentId, ConversationKind, Timestamp};
+use doozers_types::{AgentId, ConversationKind, Kind, Timestamp};
 use rusqlite::{Connection, Row, params};
 
+use crate::instances::{InstanceId, ensure_id};
 use crate::time::to_millis;
 use crate::{Error, Result, Store, parse_id, query_all, row_id};
 
@@ -66,8 +67,9 @@ fn from_row(row: &Row<'_>) -> Result<StoredRoute> {
     })
 }
 
-const SELECT: &str =
-    "SELECT id, position, channel, kind, conversation, agent FROM routes ORDER BY position, id";
+const SELECT: &str = "SELECT id, position,
+        (SELECT i.name FROM instances i WHERE i.id = channel_instance_id), kind, conversation, agent
+    FROM routes ORDER BY position, id";
 
 fn list(conn: &Connection) -> Result<Vec<StoredRoute>> {
     let mut stmt = conn.prepare_cached(SELECT)?;
@@ -89,14 +91,24 @@ fn renumber(conn: &Connection, order: &[RouteId]) -> Result<()> {
     Ok(())
 }
 
+/// The id of the channel instance `route` names, if it names one.
+fn channel_id(conn: &Connection, route: &NewRoute) -> Result<Option<InstanceId>> {
+    route
+        .channel
+        .as_deref()
+        .map(|channel| ensure_id(conn, Kind::Channel, channel))
+        .transpose()
+}
+
 fn insert(conn: &Connection, route: &NewRoute) -> Result<RouteId> {
     let kind = route.kind.map(kind_text).transpose()?;
+    let channel = channel_id(conn, route)?;
     conn.prepare_cached(
-        "INSERT INTO routes (position, channel, kind, conversation, agent)
+        "INSERT INTO routes (position, channel_instance_id, kind, conversation, agent)
          VALUES ((SELECT coalesce(max(position) + 1, 0) FROM routes), ?1, ?2, ?3, ?4)",
     )?
     .execute(params![
-        route.channel,
+        channel,
         kind,
         route.conversation,
         route.agent.as_str()
@@ -129,14 +141,16 @@ impl Store {
     pub async fn route_update(&self, id: RouteId, route: NewRoute) -> Result<bool> {
         let kind = route.kind.map(kind_text).transpose()?;
         self.write(move |conn| {
+            let channel = channel_id(conn, &route)?;
             Ok(conn
                 .prepare_cached(
-                    "UPDATE routes SET channel = ?2, kind = ?3, conversation = ?4, agent = ?5
+                    "UPDATE routes SET channel_instance_id = ?2, kind = ?3, conversation = ?4,
+                         agent = ?5
                      WHERE id = ?1",
                 )?
                 .execute(params![
                     id,
-                    route.channel,
+                    channel,
                     kind,
                     route.conversation,
                     route.agent.as_str()
@@ -436,7 +450,7 @@ mod tests {
         let (_dir, store) = store().await;
         for sql in [
             "INSERT INTO routes (position, agent) VALUES (0, '')",
-            "INSERT INTO routes (position, channel, agent) VALUES (0, '', 'a')",
+            "INSERT INTO routes (position, channel_instance_id, agent) VALUES (0, 999, 'a')",
             "INSERT INTO routes (position, conversation, agent) VALUES (0, '', 'a')",
             "INSERT INTO routes (position, kind, agent) VALUES (0, 'channel', 'a')",
             "INSERT INTO routes (position, agent) VALUES (-1, 'a')",

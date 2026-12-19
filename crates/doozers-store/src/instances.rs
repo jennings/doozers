@@ -1,29 +1,33 @@
-//! Instance names in the database (PLAN 7.2): which names the rows use, and moving them all to a
-//! new name for `doozers <kind> rename`.
+//! Plugin instances in the database (PLAN 7.2): the `instances` table, which gives every instance
+//! an id that is never reused, and the rows that refer to it.
 //!
-//! The kinds of instance have separate namespaces, so every operation here takes the [`Kind`] and
-//! touches only the places that kind is named in. A provider and a channel that share a name
-//! don't share rows.
+//! Names are what people see, and they can change (`doozers <kind> rename`). Rows that belong to
+//! an instance refer to its id, so a rename is one update of one row, and a removed instance keeps
+//! a tombstone (`deleted_at`) so its history keeps its key and its name is free again. The store's
+//! methods still take and return names; a name means the live instance of that name.
 //!
-//! - A channel is named in `sessions.channel`, `inbox.instance`, `outbox.instance`,
-//!   `workspaces.channel` (the owner of a conversation's workspace), `routes.channel`,
-//!   `archived_conversations.channel` and `conversation_titles.channel` (the chats their user
-//!   archived or named), and the
-//!   `conversation.channel` field of a runtime job's `spec` JSON (the conversation it was
-//!   scheduled in).
-//! - A provider is named in `usage.provider` and in the `provider` field of each assistant
-//!   message's `meta` JSON.
-//! - An environment is named in `workspaces.environment` and `ssh_known_hosts.environment` (the
-//!   host keys its workspaces trust).
-//! - A toolset is named in none of them. A stored toolset is a row of its own
+//! The kinds of instance have separate namespaces, so every operation here takes the [`Kind`]. A
+//! provider and a channel that share a name are two instances with their own rows.
+//!
+//! - A channel is referred to by `sessions.channel_instance_id`, `inbox.instance_id`,
+//!   `outbox.instance_id`, `workspaces.channel_instance_id` (the owner of a conversation's
+//!   workspace), `routes.channel_instance_id`, `archived_conversations.channel_instance_id` and
+//!   `conversation_titles.channel_instance_id` (the chats their user archived or named), and
+//!   `jobs.channel_instance_id` (the conversation a runtime job was scheduled in).
+//! - A provider is referred to by `usage.provider_instance_id` and
+//!   `messages.provider_instance_id` (the provider of an assistant message).
+//! - An environment is referred to by `workspaces.environment_instance_id` and
+//!   `ssh_known_hosts.environment_instance_id` (the host keys its workspaces trust).
+//! - A toolset is referred to by none of them. A stored toolset is a row of its own
 //!   ([`Store::toolset_rename`]), and the agents' files that mention it aren't the database's.
 //!
-//! No other column or JSON payload holds an instance name (Docs/technical/instance-rename.md has
-//! the audit).
+//! A memory database refers to the channel instance of a group in `memories.owner_instance`
+//! ([`crate::MemoryStore`]). No other column or JSON payload holds an instance
+//! (Docs/technical/instance-rename.md has the audit).
 //!
-//! Routes name a channel instance but aren't data: [`Store::instance_rows`] doesn't count them, so
-//! a route to a removed instance (kept on purpose) doesn't count as data to merge in a rename. A
-//! rename still moves them ([`RenamedRows::routes`], [`Store::instance_routes`]).
+//! Routes refer to a channel instance but aren't data: [`Store::instance_rows`] doesn't count them,
+//! so a route to a removed instance (kept on purpose) doesn't count as data to merge in a rename.
+//! A rename keeps them with the instance ([`RenamedRows::routes`], [`Store::instance_routes`]).
 
 use std::collections::BTreeMap;
 
@@ -33,27 +37,30 @@ use rusqlite::{Connection, Row, params};
 use crate::time::to_millis;
 use crate::{BoxError, Error, Result, Store, get_opt_time, query_all, query_opt, row_id};
 
-/// Rows that use an instance name, for [`Store::instance_rows`]. Only the columns of the kind
+/// Rows that refer to an instance, for [`Store::instance_rows`]. Only the columns of the kind
 /// asked for are filled in; the others are zero. Messages are not counted: every assistant message
 /// with a provider has a `usage` row, so they add no information.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InstanceRows {
-    /// Sessions of the channel instance (`sessions.channel`).
+    /// Sessions of the channel instance (`sessions.channel_instance_id`).
     pub sessions: u64,
-    /// Inbound events of the channel instance (`inbox.instance`).
+    /// Inbound events of the channel instance (`inbox.instance_id`).
     pub inbox: u64,
-    /// Proactive sends through the channel instance (`outbox.instance`).
+    /// Proactive sends through the channel instance (`outbox.instance_id`).
     pub outbox: u64,
-    /// Workspaces of the environment instance (`workspaces.environment`), or owned by a
-    /// conversation on the channel instance (`workspaces.channel`), in any state.
+    /// Workspaces of the environment instance (`workspaces.environment_instance_id`), or owned
+    /// by a conversation on the channel instance (`workspaces.channel_instance_id`), in any
+    /// state.
     pub workspaces: u64,
-    /// Provider requests to the provider instance (`usage.provider`).
+    /// Provider requests to the provider instance (`usage.provider_instance_id`).
     pub usage: u64,
-    /// Host keys the environment instance's workspaces trust (`ssh_known_hosts.environment`).
+    /// Host keys the environment instance's workspaces trust
+    /// (`ssh_known_hosts.environment_instance_id`).
     pub known_hosts: u64,
 }
 
-/// What [`Store::rename_instance`] moved.
+/// What [`Store::rename_instance`] moved: the rows that refer to the renamed instance. They don't
+/// change; the instance's name does, in one update.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenamedRows {
     /// `sessions` rows.
@@ -68,9 +75,9 @@ pub struct RenamedRows {
     pub usage: u64,
     /// `ssh_known_hosts` rows.
     pub known_hosts: u64,
-    /// Assistant messages whose `meta` named the provider instance.
+    /// Assistant messages written by the provider instance.
     pub messages: u64,
-    /// Runtime jobs whose `spec` named the channel instance of their conversation.
+    /// Runtime jobs scheduled in a conversation on the channel instance.
     pub jobs: u64,
     /// `archived_conversations` rows of conversations on the channel instance.
     pub archived_conversations: u64,
@@ -112,51 +119,51 @@ impl From<InstanceRows> for RenamedRows {
     }
 }
 
-/// A column that holds an instance name, and the count it feeds.
-struct NameColumn {
+/// A column that refers to an instance, and the count it feeds.
+struct InstanceColumn {
     table: &'static str,
     column: &'static str,
     field: fn(&mut InstanceRows) -> &mut u64,
 }
 
-const CHANNEL_COLUMNS: [NameColumn; 4] = [
-    NameColumn {
+const CHANNEL_COLUMNS: [InstanceColumn; 4] = [
+    InstanceColumn {
         table: "sessions",
-        column: "channel",
+        column: "channel_instance_id",
         field: |rows| &mut rows.sessions,
     },
-    NameColumn {
+    InstanceColumn {
         table: "inbox",
-        column: "instance",
+        column: "instance_id",
         field: |rows| &mut rows.inbox,
     },
-    NameColumn {
+    InstanceColumn {
         table: "outbox",
-        column: "instance",
+        column: "instance_id",
         field: |rows| &mut rows.outbox,
     },
-    NameColumn {
+    InstanceColumn {
         table: "workspaces",
-        column: "channel",
+        column: "channel_instance_id",
         field: |rows| &mut rows.workspaces,
     },
 ];
 
-const PROVIDER_COLUMNS: [NameColumn; 1] = [NameColumn {
+const PROVIDER_COLUMNS: [InstanceColumn; 1] = [InstanceColumn {
     table: "usage",
-    column: "provider",
+    column: "provider_instance_id",
     field: |rows| &mut rows.usage,
 }];
 
-const ENVIRONMENT_COLUMNS: [NameColumn; 2] = [
-    NameColumn {
+const ENVIRONMENT_COLUMNS: [InstanceColumn; 2] = [
+    InstanceColumn {
         table: "workspaces",
-        column: "environment",
+        column: "environment_instance_id",
         field: |rows| &mut rows.workspaces,
     },
-    NameColumn {
+    InstanceColumn {
         table: "ssh_known_hosts",
-        column: "environment",
+        column: "environment_instance_id",
         field: |rows| &mut rows.known_hosts,
     },
 ];
@@ -164,66 +171,13 @@ const ENVIRONMENT_COLUMNS: [NameColumn; 2] = [
 /// The columns that count as data for `kind`: where a rename of it looks for rows to refuse a
 /// merge, and what [`Store::instance_rows`] lists. Routes, messages, jobs, archived chats, and
 /// chat titles aren't among them (an archived or named chat has sessions, which are).
-fn name_columns(kind: Kind) -> &'static [NameColumn] {
+fn data_columns(kind: Kind) -> &'static [InstanceColumn] {
     match kind {
         Kind::Channel => &CHANNEL_COLUMNS,
         Kind::Provider => &PROVIDER_COLUMNS,
         Kind::Environment => &ENVIRONMENT_COLUMNS,
         Kind::Toolset => &[],
     }
-}
-
-fn count(conn: &Connection, sql: &str, name: &str) -> Result<u64> {
-    let n: i64 = conn.query_row(sql, [name], |row| row.get(0))?;
-    u64::try_from(n).map_err(|_| Error::corrupt("a negative row count"))
-}
-
-/// The number of rows that use `name` as an instance of `kind`, by table. Provider messages are
-/// counted by their `meta`, a channel's runtime jobs by their `spec`, and its archived chats and
-/// chat titles by their own tables.
-fn rows_using(conn: &Connection, kind: Kind, name: &str) -> Result<RenamedRows> {
-    let mut counts = InstanceRows::default();
-    for NameColumn {
-        table,
-        column,
-        field,
-    } in name_columns(kind)
-    {
-        *field(&mut counts) = count(
-            conn,
-            &format!("SELECT count(*) FROM {table} WHERE {column} = ?1"),
-            name,
-        )?;
-    }
-    let mut rows = RenamedRows::from(counts);
-    match kind {
-        Kind::Provider => {
-            rows.messages = count(
-                conn,
-                "SELECT count(*) FROM messages WHERE meta ->> '$.provider' = ?1",
-                name,
-            )?;
-        }
-        Kind::Channel => {
-            rows.jobs = count(
-                conn,
-                "SELECT count(*) FROM jobs WHERE spec ->> '$.conversation.channel' = ?1",
-                name,
-            )?;
-            rows.archived_conversations = count(
-                conn,
-                "SELECT count(*) FROM archived_conversations WHERE channel = ?1",
-                name,
-            )?;
-            rows.titles = count(
-                conn,
-                "SELECT count(*) FROM conversation_titles WHERE channel = ?1",
-                name,
-            )?;
-        }
-        Kind::Toolset | Kind::Environment => {}
-    }
-    Ok(rows)
 }
 
 row_id!(
@@ -253,9 +207,9 @@ fn parse_kind(value: &str) -> Result<Kind> {
         .ok_or_else(|| Error::corrupt(format!("instance kind {value:?}")))
 }
 
-const SELECT_INSTANCE: &str = "SELECT id, kind, name, deleted_at FROM instances";
+pub(crate) const SELECT_INSTANCE: &str = "SELECT id, kind, name, deleted_at FROM instances";
 
-fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
+pub(crate) fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
     Ok(Instance {
         id: row.get(0)?,
         kind: parse_kind(&row.get::<_, String>(1)?)?,
@@ -272,15 +226,95 @@ fn find_live(conn: &Connection, kind: Kind, name: &str) -> Result<Option<Instanc
     query_opt(&mut stmt, params![kind.as_str(), name], instance_from_row)
 }
 
+/// The id of the live instance of `kind` called `name` (ignoring case), if there is one: what a
+/// query for the rows of that instance filters by. `None` matches no row, since no row refers to
+/// an instance that doesn't exist.
+pub(crate) fn live_id(conn: &Connection, kind: Kind, name: &str) -> Result<Option<InstanceId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM instances
+         WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL",
+    )?;
+    query_opt(&mut stmt, params![kind.as_str(), name], |row| {
+        Ok(row.get(0)?)
+    })
+}
+
 /// The live instance of `kind` called `name`, created if there is none.
 fn ensure_live(conn: &Connection, kind: Kind, name: &str) -> Result<Instance> {
     if let Some(found) = find_live(conn, kind, name)? {
         return Ok(found);
     }
+    if name.is_empty() {
+        return Err(Error::invalid("an instance needs a name"));
+    }
     conn.prepare_cached("INSERT INTO instances (kind, name) VALUES (?1, ?2)")?
         .execute(params![kind.as_str(), name])?;
     find_live(conn, kind, name)?
         .ok_or_else(|| Error::corrupt("an instance vanished after it was inserted"))
+}
+
+/// The id of the live instance of `kind` called `name`, created if there is none: what a row
+/// written for that instance refers to.
+pub(crate) fn ensure_id(conn: &Connection, kind: Kind, name: &str) -> Result<InstanceId> {
+    ensure_live(conn, kind, name).map(|instance| instance.id)
+}
+
+fn count(conn: &Connection, sql: &str, id: InstanceId) -> Result<u64> {
+    let n: i64 = conn.query_row(sql, [id], |row| row.get(0))?;
+    u64::try_from(n).map_err(|_| Error::corrupt("a negative row count"))
+}
+
+/// The number of rows that refer to instance `id` of `kind`, by table. Provider messages, a
+/// channel's runtime jobs, archived chats, chat titles, and routes are counted by their own
+/// tables.
+fn rows_using(conn: &Connection, kind: Kind, id: InstanceId) -> Result<RenamedRows> {
+    let mut counts = InstanceRows::default();
+    for InstanceColumn {
+        table,
+        column,
+        field,
+    } in data_columns(kind)
+    {
+        *field(&mut counts) = count(
+            conn,
+            &format!("SELECT count(*) FROM {table} WHERE {column} = ?1"),
+            id,
+        )?;
+    }
+    let mut rows = RenamedRows::from(counts);
+    match kind {
+        Kind::Provider => {
+            rows.messages = count(
+                conn,
+                "SELECT count(*) FROM messages WHERE provider_instance_id = ?1",
+                id,
+            )?;
+        }
+        Kind::Channel => {
+            rows.jobs = count(
+                conn,
+                "SELECT count(*) FROM jobs WHERE channel_instance_id = ?1",
+                id,
+            )?;
+            rows.archived_conversations = count(
+                conn,
+                "SELECT count(*) FROM archived_conversations WHERE channel_instance_id = ?1",
+                id,
+            )?;
+            rows.titles = count(
+                conn,
+                "SELECT count(*) FROM conversation_titles WHERE channel_instance_id = ?1",
+                id,
+            )?;
+            rows.routes = count(
+                conn,
+                "SELECT count(*) FROM routes WHERE channel_instance_id = ?1",
+                id,
+            )?;
+        }
+        Kind::Toolset | Kind::Environment => {}
+    }
+    Ok(rows)
 }
 
 impl Store {
@@ -318,9 +352,6 @@ impl Store {
     ///
     /// [`Error::InvalidRequest`] if a name is empty; nothing is created then.
     pub async fn ensure_instances(&self, instances: Vec<(Kind, String)>) -> Result<Vec<Instance>> {
-        if instances.iter().any(|(_, name)| name.is_empty()) {
-            return Err(Error::invalid("an instance needs a name"));
-        }
         self.write(move |conn| {
             instances
                 .iter()
@@ -346,25 +377,24 @@ impl Store {
         })
         .await
     }
-}
 
-impl Store {
-    /// Every name the rows use for an instance of `kind`, with how many rows use it, sorted by
-    /// name. Reads one snapshot. A toolset has no rows, so the result is empty.
+    /// Every name of a live instance of `kind` that rows refer to, with how many rows refer to
+    /// it, sorted by name. Reads one snapshot. A toolset has no rows, so the result is empty.
+    /// The rows of a removed instance don't count: its name is free.
     pub async fn instance_rows(&self, kind: Kind) -> Result<BTreeMap<String, InstanceRows>> {
         self.read(move |conn| {
             let mut names: BTreeMap<String, InstanceRows> = BTreeMap::new();
-            for NameColumn {
+            for InstanceColumn {
                 table,
                 column,
                 field,
-            } in name_columns(kind)
+            } in data_columns(kind)
             {
                 let mut stmt = conn.prepare(&format!(
-                    "SELECT {column}, count(*) FROM {table} WHERE {column} IS NOT NULL
-                     GROUP BY {column}"
+                    "SELECT i.name, count(*) FROM {table} t JOIN instances i ON i.id = t.{column}
+                     WHERE i.kind = ?1 AND i.deleted_at IS NULL GROUP BY i.id"
                 ))?;
-                let rows = query_all(&mut stmt, [], |row| {
+                let rows = query_all(&mut stmt, [kind.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?;
                 for (name, n) in rows {
@@ -378,12 +408,15 @@ impl Store {
         .await
     }
 
-    /// How many routes name each channel instance, by name, sorted. Routes with no channel (any)
-    /// aren't counted. This is separate from [`instance_rows`](Self::instance_rows) on purpose.
+    /// How many routes name each live channel instance, by name, sorted. Routes with no channel
+    /// (any) aren't counted. This is separate from [`instance_rows`](Self::instance_rows) on
+    /// purpose.
     pub async fn instance_routes(&self) -> Result<BTreeMap<String, u64>> {
         self.read(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT channel, count(*) FROM routes WHERE channel IS NOT NULL GROUP BY channel",
+                "SELECT i.name, count(*) FROM routes r
+                 JOIN instances i ON i.id = r.channel_instance_id
+                 WHERE i.deleted_at IS NULL GROUP BY i.id",
             )?;
             query_all(&mut stmt, [], |row| {
                 let n: i64 = row.get(1)?;
@@ -397,14 +430,18 @@ impl Store {
         .await
     }
 
-    /// Renames the instance `old` of `kind` to `new` everywhere the database names an instance of
-    /// that kind, in one transaction, and runs `hook` inside it before committing. Rows of another
-    /// kind with the same name stay as they are. If `hook` fails, or the commit does, no row
-    /// changes.
+    /// Renames the instance `old` of `kind` to `new`, and runs `hook` in the same transaction
+    /// before committing. Every row that refers to the instance refers to its id, so the rename is
+    /// one update of its `instances` row. If `hook` fails, or the commit does, nothing changes.
     ///
-    /// A toolset has no rows of this kind, so renaming one changes none and only runs `hook`.
+    /// The result says how many rows refer to the instance, for the report of the command. An
+    /// instance no row refers to, or one that has no row at all (a toolset has none), moves
+    /// nothing, and `hook` still runs.
     ///
-    /// `hook` is where the caller does the work that must succeed together with the rows (the
+    /// An instance of `kind` that already has the name `new` and no data is replaced: it becomes a
+    /// tombstone at `now`, and the routes that named it name the renamed instance.
+    ///
+    /// `hook` is where the caller does the work that must succeed together with the rename (the
     /// files and directories); an `Err` from it comes back as [`Error::Hook`] with the original
     /// error inside. The caller undoes its own work on any error: the hook may already have run
     /// when the commit fails.
@@ -412,12 +449,14 @@ impl Store {
     /// # Errors
     ///
     /// [`Error::InvalidRequest`] if the names are equal or empty; [`Error::Conflict`] if rows of
-    /// `kind` already use `new`: renaming never merges two instances' data.
+    /// `kind` already refer to an instance named `new`: renaming never merges two instances'
+    /// data.
     pub async fn rename_instance(
         &self,
         kind: Kind,
         old: &str,
         new: &str,
+        now: Timestamp,
         hook: impl FnOnce(&RenamedRows) -> std::result::Result<(), BoxError> + Send + 'static,
     ) -> Result<RenamedRows> {
         if old.is_empty() || new.is_empty() || old == new {
@@ -427,62 +466,50 @@ impl Store {
         }
         let (old, new) = (old.to_owned(), new.to_owned());
         self.write(move |conn| {
-            let existing = rows_using(conn, kind, &new)?;
-            if existing.total() > 0 {
-                return Err(Error::conflict(format!(
-                    "{new:?} already has data in the database ({} sessions, {} inbox rows, {} \
-                     outbox rows, {} workspaces, {} usage rows, {} known SSH hosts, {} messages, {} jobs, {} archived chats, {} chat titles); \
-                     renaming doesn't merge instances",
-                    existing.sessions,
-                    existing.inbox,
-                    existing.outbox,
-                    existing.workspaces,
-                    existing.usage,
-                    existing.known_hosts,
-                    existing.messages,
-                    existing.jobs,
-                    existing.archived_conversations,
-                    existing.titles,
-                )));
+            let old_id = live_id(conn, kind, &old)?;
+            let taken = live_id(conn, kind, &new)?.filter(|taken| Some(*taken) != old_id);
+            if let Some(taken) = taken {
+                let existing = rows_using(conn, kind, taken)?;
+                // Routes are settings, not data.
+                if existing.total() > existing.routes {
+                    return Err(Error::conflict(format!(
+                        "{new:?} already has data in the database ({} sessions, {} inbox rows, {} \
+                         outbox rows, {} workspaces, {} usage rows, {} known SSH hosts, {} \
+                         messages, {} jobs, {} archived chats, {} chat titles); renaming doesn't \
+                         merge instances",
+                        existing.sessions,
+                        existing.inbox,
+                        existing.outbox,
+                        existing.workspaces,
+                        existing.usage,
+                        existing.known_hosts,
+                        existing.messages,
+                        existing.jobs,
+                        existing.archived_conversations,
+                        existing.titles,
+                    )));
+                }
             }
-            let update = |table: &str, column: &str| -> Result<u64> {
-                let n = conn.execute(
-                    &format!("UPDATE {table} SET {column} = ?2 WHERE {column} = ?1"),
-                    params![old, new],
-                )?;
-                Ok(n as u64)
+            let moved = match old_id {
+                Some(old_id) => {
+                    let moved = rows_using(conn, kind, old_id)?;
+                    if let Some(taken) = taken {
+                        // An instance with no data of its own, such as a configured one that never
+                        // ran, gives up the name. What named it names the renamed instance.
+                        conn.prepare_cached(
+                            "UPDATE routes SET channel_instance_id = ?1
+                             WHERE channel_instance_id = ?2",
+                        )?
+                        .execute(params![old_id, taken])?;
+                        conn.prepare_cached("UPDATE instances SET deleted_at = ?2 WHERE id = ?1")?
+                            .execute(params![taken, to_millis(now)])?;
+                    }
+                    conn.prepare_cached("UPDATE instances SET name = ?2 WHERE id = ?1")?
+                        .execute(params![old_id, new])?;
+                    moved
+                }
+                None => RenamedRows::default(),
             };
-            let mut counts = InstanceRows::default();
-            for NameColumn {
-                table,
-                column,
-                field,
-            } in name_columns(kind)
-            {
-                *field(&mut counts) = update(table, column)?;
-            }
-            let mut moved = RenamedRows::from(counts);
-            match kind {
-                Kind::Channel => {
-                    moved.routes = update("routes", "channel")?;
-                    moved.jobs = conn.execute(
-                        "UPDATE jobs SET spec = json_set(spec, '$.conversation.channel', ?2)
-                         WHERE spec ->> '$.conversation.channel' = ?1",
-                        params![old, new],
-                    )? as u64;
-                    moved.archived_conversations = update("archived_conversations", "channel")?;
-                    moved.titles = update("conversation_titles", "channel")?;
-                }
-                Kind::Provider => {
-                    // `messages` has no trigger on `meta`, so the search index is untouched.
-                    moved.messages = conn.execute(
-                        "UPDATE messages SET meta = json_set(meta, '$.provider', ?2)
-                         WHERE meta ->> '$.provider' = ?1",
-                        params![old, new],
-                    )? as u64;
-                }
-                Kind::Toolset | Kind::Environment => {}
-            }
             hook(&moved).map_err(Error::Hook)?;
             Ok(moved)
         })
@@ -569,18 +596,22 @@ mod tests {
         let provider = provider.to_owned();
         store
             .write(move |conn| {
-                for (seq, role, meta) in [
-                    (1, "user", json!({"at": "2026-01-01T00:00:00Z"})),
+                let provider = ensure_id(conn, Kind::Provider, &provider)?;
+                for (seq, role, meta, provider) in [
+                    (1, "user", json!({"at": "2026-01-01T00:00:00Z"}), None),
                     (
                         2,
                         "assistant",
-                        json!({"at": "2026-01-01T00:00:01Z", "provider": provider, "model": "m"}),
+                        json!({"at": "2026-01-01T00:00:01Z", "model": "m"}),
+                        Some(provider),
                     ),
                 ] {
                     conn.execute(
-                        "INSERT INTO messages (session_id, seq, role, content, meta, created_at)
-                         VALUES (?1, ?2, ?3, '[]', ?4, 0)",
-                        params![session, seq, role, meta.to_string()],
+                        "INSERT INTO messages
+                             (session_id, seq, role, content, meta, created_at,
+                              provider_instance_id)
+                         VALUES (?1, ?2, ?3, '[]', ?4, 0, ?5)",
+                        params![session, seq, role, meta.to_string(), provider],
                     )?;
                 }
                 Ok(())
@@ -610,8 +641,10 @@ mod tests {
     async fn provider_of_messages(store: &Store) -> Vec<Option<String>> {
         store
             .read(|conn| {
-                let mut stmt =
-                    conn.prepare("SELECT meta ->> '$.provider' FROM messages ORDER BY id")?;
+                let mut stmt = conn.prepare(
+                    "SELECT (SELECT name FROM instances WHERE id = provider_instance_id)
+                     FROM messages ORDER BY id",
+                )?;
                 query_all(&mut stmt, [], |row| Ok(row.get(0)?))
             })
             .await
@@ -691,7 +724,7 @@ mod tests {
         let web_job = job(&store, None).await;
 
         let moved = store
-            .rename_instance(Kind::Channel, "libera", "libera-chat", |_| Ok(()))
+            .rename_instance(Kind::Channel, "libera", "libera-chat", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -772,7 +805,7 @@ mod tests {
         }
 
         let moved = store
-            .rename_instance(Kind::Channel, "libera", "libera-chat", |_| Ok(()))
+            .rename_instance(Kind::Channel, "libera", "libera-chat", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -830,7 +863,7 @@ mod tests {
         messages(&store, s, "ollama").await;
 
         let moved = store
-            .rename_instance(Kind::Provider, "ollama", "local", |_| Ok(()))
+            .rename_instance(Kind::Provider, "ollama", "local", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -888,7 +921,7 @@ mod tests {
         seed_every_kind(&store, "aperture").await;
 
         let moved = store
-            .rename_instance(Kind::Channel, "aperture", "lens", |_| Ok(()))
+            .rename_instance(Kind::Channel, "aperture", "lens", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -929,7 +962,7 @@ mod tests {
         seed_every_kind(&store, "aperture").await;
 
         let moved = store
-            .rename_instance(Kind::Provider, "aperture", "lens", |_| Ok(()))
+            .rename_instance(Kind::Provider, "aperture", "lens", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -969,7 +1002,7 @@ mod tests {
         let before = held_by(&store, "aperture").await;
 
         let moved = store
-            .rename_instance(Kind::Toolset, "aperture", "lens", |moved| {
+            .rename_instance(Kind::Toolset, "aperture", "lens", at(0), |moved| {
                 assert_eq!(moved.total(), 0);
                 Ok(())
             })
@@ -983,7 +1016,7 @@ mod tests {
         );
 
         let err = store
-            .rename_instance(Kind::Toolset, "aperture", "lens", |_| {
+            .rename_instance(Kind::Toolset, "aperture", "lens", at(0), |_| {
                 Err("disk on fire".into())
             })
             .await
@@ -997,7 +1030,7 @@ mod tests {
         session(&store, "libera", "c1").await;
         usage(&store, "oftc").await;
         let moved = store
-            .rename_instance(Kind::Channel, "libera", "oftc", |_| Ok(()))
+            .rename_instance(Kind::Channel, "libera", "oftc", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(moved.sessions, 1);
@@ -1010,7 +1043,7 @@ mod tests {
         // And the other way round: a channel's rows under the new name don't block a provider.
         usage(&store, "ollama").await;
         let moved = store
-            .rename_instance(Kind::Provider, "ollama", "libera", |_| Ok(()))
+            .rename_instance(Kind::Provider, "ollama", "libera", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(moved.usage, 1);
@@ -1034,7 +1067,7 @@ mod tests {
         ] {
             let (_dir, store) = store_with(kind, existing).await;
             let err = store
-                .rename_instance(kind, "old", "oftc", |_| Ok(()))
+                .rename_instance(kind, "old", "oftc", at(0), |_| Ok(()))
                 .await
                 .unwrap_err();
             assert!(matches!(err, Error::Conflict(_)), "{existing}: {err:?}");
@@ -1053,18 +1086,23 @@ mod tests {
         );
         store
             .write(move |conn| {
+                let environment = ensure_id(conn, Kind::Environment, &environment)?;
+                let channel = channel
+                    .as_deref()
+                    .map(|channel| ensure_id(conn, Kind::Channel, channel))
+                    .transpose()?;
                 conn.execute(
-                    "INSERT INTO workspaces (id, environment, agent, channel, conversation,
-                         job_session, options, state, created_at, last_used_at, deleted_at,
-                         delete_reason)
+                    "INSERT INTO workspaces (id, environment_instance_id, agent,
+                         channel_instance_id, conversation, job_session, options, state,
+                         created_at, last_used_at, deleted_at, delete_reason)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{}', 'deleted', 0, 0, 0, 'inactive')",
                     params![
                         id,
                         environment,
-                        channel.as_ref().map(|_| "jeeves"),
+                        channel.map(|_| "jeeves"),
                         channel,
-                        channel.as_ref().map(|_| "c1"),
-                        channel.as_ref().map_or(Some(1), |_| None::<i64>),
+                        channel.map(|_| "c1"),
+                        channel.map_or(Some(1), |_| None::<i64>),
                     ],
                 )?;
                 Ok(())
@@ -1105,7 +1143,7 @@ mod tests {
         usage(&store, "box").await;
 
         let moved = store
-            .rename_instance(Kind::Environment, "box", "sandbox", |_| Ok(()))
+            .rename_instance(Kind::Environment, "box", "sandbox", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -1148,7 +1186,7 @@ mod tests {
         workspace(&store, "w3", "box", Some("oftc")).await;
 
         let moved = store
-            .rename_instance(Kind::Channel, "libera", "libera-chat", |_| Ok(()))
+            .rename_instance(Kind::Channel, "libera", "libera-chat", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -1177,7 +1215,7 @@ mod tests {
         workspace(&store, "w1", "old", None).await;
         workspace(&store, "w2", "taken", Some("web")).await;
         let err = store
-            .rename_instance(Kind::Environment, "old", "taken", |_| Ok(()))
+            .rename_instance(Kind::Environment, "old", "taken", at(0), |_| Ok(()))
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err:?}");
@@ -1208,10 +1246,12 @@ mod tests {
             "title" => {
                 store
                     .write(|conn| {
+                        let oftc = ensure_id(conn, Kind::Channel, "oftc")?;
                         conn.execute(
-                            "INSERT INTO conversation_titles (channel, conversation, title)
-                             VALUES ('oftc', 'c3', 'Named')",
-                            [],
+                            "INSERT INTO conversation_titles
+                                 (channel_instance_id, conversation, title)
+                             VALUES (?1, 'c3', 'Named')",
+                            [oftc],
                         )?;
                         Ok(())
                     })
@@ -1222,10 +1262,12 @@ mod tests {
                 // The row of a chat whose sessions are gone, so only this table holds the name.
                 store
                     .write(|conn| {
+                        let oftc = ensure_id(conn, Kind::Channel, "oftc")?;
                         conn.execute(
-                            "INSERT INTO archived_conversations (channel, conversation, archived_at)
-                             VALUES ('oftc', 'c3', 0)",
-                            [],
+                            "INSERT INTO archived_conversations
+                                 (channel_instance_id, conversation, archived_at)
+                             VALUES (?1, 'c3', 0)",
+                            [oftc],
                         )?;
                         Ok(())
                     })
@@ -1244,7 +1286,7 @@ mod tests {
         for kind in Kind::ALL {
             for (old, new) in [("a", "a"), ("", "b"), ("a", "")] {
                 let err = store
-                    .rename_instance(kind, old, new, |_| Ok(()))
+                    .rename_instance(kind, old, new, at(0), |_| Ok(()))
                     .await
                     .unwrap_err();
                 assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
@@ -1264,7 +1306,7 @@ mod tests {
 
         for (kind, old) in [(Kind::Channel, "libera"), (Kind::Provider, "ollama")] {
             let err = store
-                .rename_instance(kind, old, "other", |moved| {
+                .rename_instance(kind, old, "other", at(0), |moved| {
                     assert_eq!(moved.total(), 2, "the hook runs after the updates");
                     Err("disk on fire".into())
                 })
@@ -1337,7 +1379,7 @@ mod tests {
         route(&store, Some("libera"), "d").await;
 
         let moved = store
-            .rename_instance(Kind::Channel, "libera", "libera-chat", |_| Ok(()))
+            .rename_instance(Kind::Channel, "libera", "libera-chat", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!((moved.sessions, moved.routes), (1, 2));
@@ -1358,7 +1400,7 @@ mod tests {
         let (_dir, store) = store().await;
         route(&store, Some("libera"), "a").await;
         let moved = store
-            .rename_instance(Kind::Channel, "libera", "oftc", |_| Ok(()))
+            .rename_instance(Kind::Channel, "libera", "oftc", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(moved.routes, 1);
@@ -1372,7 +1414,7 @@ mod tests {
         route(&store, Some("libera"), "a").await;
         route(&store, Some("oftc"), "b").await;
         store
-            .rename_instance(Kind::Channel, "libera", "oftc", |_| Ok(()))
+            .rename_instance(Kind::Channel, "libera", "oftc", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -1388,7 +1430,7 @@ mod tests {
         route(&store, Some("libera"), "a").await;
         let before = store.routes().await.unwrap();
         let err = store
-            .rename_instance(Kind::Channel, "libera", "oftc", |moved| {
+            .rename_instance(Kind::Channel, "libera", "oftc", at(0), |moved| {
                 assert_eq!(moved.routes, 1, "the hook runs after the updates");
                 Err("disk on fire".into())
             })
@@ -1539,5 +1581,237 @@ mod tests {
             .unwrap();
         let names: Vec<_> = made.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["anthropic", "web"]);
+    }
+
+    /// Every column that refers to an instance, with the ids it holds, row by row.
+    async fn references(store: &Store) -> Vec<(String, Vec<Option<i64>>)> {
+        let columns: Vec<String> = [
+            data_columns(Kind::Channel),
+            data_columns(Kind::Provider),
+            data_columns(Kind::Environment),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|c| format!("{}.{}", c.table, c.column))
+        .chain(
+            [
+                "routes.channel_instance_id",
+                "jobs.channel_instance_id",
+                "archived_conversations.channel_instance_id",
+                "conversation_titles.channel_instance_id",
+                "messages.provider_instance_id",
+            ]
+            .map(str::to_owned),
+        )
+        .collect();
+        let mut found = Vec::new();
+        for column in columns {
+            let (table, name) = column.split_once('.').unwrap();
+            let sql = format!("SELECT {name} FROM {table} ORDER BY 1");
+            let ids = store
+                .read(move |conn| {
+                    let mut stmt = conn.prepare(&sql)?;
+                    query_all(&mut stmt, [], |row| Ok(row.get(0)?))
+                })
+                .await
+                .unwrap();
+            found.push((column, ids));
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_rename_changes_the_instances_name_and_no_row_that_refers_to_it() {
+        let (_dir, store) = store().await;
+        let owner = UserId::new("owner").unwrap();
+        let conversation = ConversationId::new("c1").unwrap();
+        let s = session(&store, "libera", "c1").await;
+        inbox(&store, "libera", "e1").await;
+        outbox(&store, "libera").await;
+        route(&store, Some("libera"), "jeeves").await;
+        job(&store, Some("libera")).await;
+        workspace(&store, "w1", "box", Some("libera")).await;
+        store
+            .archive_conversation("libera", &conversation, &owner, at(3))
+            .await
+            .unwrap();
+        store
+            .set_conversation_title("libera", &conversation, &owner, Some("Chat"))
+            .await
+            .unwrap();
+        usage(&store, "ollama").await;
+        messages(&store, s, "ollama").await;
+        store
+            .known_host_pin(
+                crate::NewKnownHost {
+                    environment: "box".into(),
+                    host: "example.com".into(),
+                    port: 22,
+                    key_type: "ssh-ed25519".into(),
+                    public_key: "AAAA".into(),
+                    fingerprint: "SHA256:x".into(),
+                    first_workspace: None,
+                    first_agent: None,
+                    first_user: None,
+                    added_by: None,
+                },
+                at(4),
+            )
+            .await
+            .unwrap();
+
+        let before = references(&store).await;
+        // Every column holds an id, so the snapshot says something about each table.
+        assert!(
+            before
+                .iter()
+                .all(|(_, ids)| ids.iter().any(Option::is_some)),
+            "{before:?}"
+        );
+        let instances = store.instances().await.unwrap();
+
+        for (kind, old, new) in [
+            (Kind::Channel, "libera", "libera-chat"),
+            (Kind::Provider, "ollama", "local"),
+            (Kind::Environment, "box", "sandbox"),
+        ] {
+            let id = store.instance(kind, old).await.unwrap().unwrap().id;
+            store
+                .rename_instance(kind, old, new, at(0), |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(store.instance(kind, old).await.unwrap(), None);
+            assert_eq!(store.instance(kind, new).await.unwrap().unwrap().id, id);
+        }
+
+        // One row of `instances` per instance changed its name; the rows that refer to them are
+        // where they were.
+        assert_eq!(references(&store).await, before);
+        let renamed = store.instances().await.unwrap();
+        assert_eq!(renamed.len(), instances.len());
+        let names: Vec<_> = renamed.iter().map(|i| i.name.as_str()).collect();
+        for gone in ["libera", "ollama", "box"] {
+            assert!(!names.contains(&gone), "{gone}");
+        }
+        for new in ["libera-chat", "local", "sandbox"] {
+            assert!(names.contains(&new), "{new}");
+        }
+        // And by name the data reads as it did.
+        let found = store
+            .find_open_session(SessionKey {
+                agent: AgentId::new("jeeves").unwrap(),
+                channel: "libera-chat".into(),
+                conversation,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, s);
+        assert_eq!(
+            provider_of_messages(&store).await,
+            [None, Some("local".to_owned())]
+        );
+        assert_eq!(store.workspaces_of("sandbox").await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .known_hosts_for("sandbox", "example.com", 22)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_onto_an_instance_nothing_uses_replaces_it() {
+        let (_dir, store) = store().await;
+        // A configured instance that never ran has a row and no data.
+        let idle = store
+            .ensure_instance(Kind::Provider, "local")
+            .await
+            .unwrap();
+        usage(&store, "ollama").await;
+        let ollama = store
+            .instance(Kind::Provider, "ollama")
+            .await
+            .unwrap()
+            .unwrap();
+
+        store
+            .rename_instance(Kind::Provider, "ollama", "LOCAL", at(0), |_| Ok(()))
+            .await
+            .unwrap();
+
+        let local = store
+            .instance(Kind::Provider, "local")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(local.id, ollama.id);
+        assert_eq!(local.name, "LOCAL");
+        let rows = store.instances().await.unwrap();
+        let replaced = rows.iter().find(|i| i.id == idle.id).unwrap();
+        assert!(replaced.deleted_at.is_some(), "{replaced:?}");
+        assert_eq!(
+            store.instance_rows(Kind::Provider).await.unwrap()["LOCAL"].usage,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_history_of_a_removed_instance_stays_with_its_tombstone() {
+        let (_dir, store) = store().await;
+        let old = session(&store, "libera", "c1").await;
+        let removed = store
+            .instance(Kind::Channel, "libera")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .remove_instance(Kind::Channel, "libera", at(9))
+            .await
+            .unwrap();
+
+        // The name is free: nothing is under it, and a rename can take it.
+        assert!(store.instance_rows(Kind::Channel).await.unwrap().is_empty());
+        let key = SessionKey {
+            agent: AgentId::new("jeeves").unwrap(),
+            channel: "libera".into(),
+            conversation: ConversationId::new("c1").unwrap(),
+        };
+        assert_eq!(store.find_open_session(key.clone()).await.unwrap(), None);
+
+        // A new instance of the name starts its own history.
+        let (fresh, created) = store
+            .open_session(key, crate::SessionKind::Direct, None, at(10))
+            .await
+            .unwrap();
+        assert!(created);
+        assert_ne!(fresh.id, old);
+        let current = store
+            .instance(Kind::Channel, "libera")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(current.id > removed.id);
+        assert_eq!(
+            store.instance_rows(Kind::Channel).await.unwrap()["libera"].sessions,
+            1
+        );
+
+        // The old session still says where it was.
+        let old = store.session(old).await.unwrap().unwrap();
+        assert_eq!(old.channel.as_deref(), Some("libera"));
+        assert_eq!(
+            store
+                .read(move |conn| Ok(conn.query_row(
+                    "SELECT channel_instance_id FROM sessions WHERE id = ?1",
+                    [old.id],
+                    |row| row.get::<_, InstanceId>(0)
+                )?))
+                .await
+                .unwrap(),
+            removed.id
+        );
     }
 }

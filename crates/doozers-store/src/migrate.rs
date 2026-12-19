@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{BoxError, Error, Result};
 
@@ -134,6 +134,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0028_instances",
         sql: include_str!("migrations/0028_instances.sql"),
     },
+    Migration {
+        name: "0029_instance_ids",
+        sql: include_str!("migrations/0029_instance_ids.sql"),
+    },
 ];
 
 /// The schema version this binary writes.
@@ -223,6 +227,25 @@ pub(crate) fn migrate(
         before(&plan).map_err(Error::BeforeMigrate)?;
     }
 
+    // A migration that rebuilds a table (SQLite can't change most constraints in place) drops it,
+    // and with foreign keys on, dropping a table that others refer to deletes or clears their
+    // rows. SQLite's documented way to rebuild a table is to turn foreign keys off first. The
+    // setting can't change inside a transaction, so it is switched here, around the transaction,
+    // and the transaction checks the keys before it commits.
+    let foreign_keys: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if foreign_keys {
+        conn.pragma_update(None, "foreign_keys", false)?;
+    }
+    let applied = apply(conn, migrations, latest);
+    if foreign_keys {
+        conn.pragma_update(None, "foreign_keys", true)?;
+    }
+    applied?;
+    Ok(found)
+}
+
+/// Runs the pending `migrations` in one `IMMEDIATE` transaction, with foreign keys off.
+fn apply(conn: &mut Connection, migrations: &[Migration], latest: i64) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Another process may have migrated between the check and the lock; start from what's there.
     let current = user_version(&tx)?;
@@ -237,9 +260,21 @@ pub(crate) fn migrate(
         tracing::info!(migration = migration.name, "applying database migration");
         tx.execute_batch(migration.sql)?;
     }
+    let violation: Option<String> = tx
+        .query_row(
+            "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(table) = violation {
+        return Err(Error::corrupt(format!(
+            "the migrations left a row of {table} that refers to a row that doesn't exist"
+        )));
+    }
     tx.pragma_update(None, "user_version", latest)?;
     tx.commit()?;
-    Ok(found)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -456,6 +491,210 @@ mod tests {
                 pair("provider", "anthropic"),
             ]
         );
+    }
+
+    #[test]
+    fn names_that_differ_in_case_or_are_empty_keep_their_own_instances() {
+        let mut conn = database_with_named_instances();
+        conn.execute_batch(
+            r#"INSERT INTO sessions (id, agent, kind, channel, conversation, user_id, started_at)
+               VALUES (4, 'jeeves', 'direct', 'LIBERA', '#a', 'owner', 1),
+                      (5, 'jeeves', 'direct', '', '#e', 'owner', 1);
+               INSERT INTO inbox (instance, event_id, payload, state, received_at)
+               VALUES ('LIBERA', 'e1', '{}', 'done', 1), ('', 'e0', '{}', 'done', 1);
+               INSERT INTO usage (at, provider, model, agent, input_tokens, output_tokens,
+                                  cache_read_tokens, cache_write_tokens, fallback)
+               VALUES (3, 'Anthropic', 'm', 'jeeves', 1, 1, 0, 0, 0);
+               INSERT INTO ssh_known_hosts (environment, host, port, key_type, public_key,
+                                            fingerprint, first_seen_at)
+               VALUES ('BOX', 'example.com', 22, 'ssh-ed25519', 'AAAA', 'SHA256:x', 1);"#,
+        )
+        .unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, MIGRATIONS, None).unwrap();
+
+        // One row per spelling; the lowercase one is the live instance and the others are
+        // tombstones, which keep their rows.
+        let spellings = column(
+            &conn,
+            "SELECT kind || ':' || name || ':' || (deleted_at IS NOT NULL) FROM instances
+             ORDER BY id",
+        );
+        let expected: Vec<Option<String>> = [
+            "channel::0",
+            "channel:LIBERA:1",
+            "channel:libera:0",
+            "channel:oftc:0",
+            "channel:web:0",
+            "environment:BOX:1",
+            "environment:box:0",
+            "provider:Anthropic:1",
+            "provider:anthropic:0",
+        ]
+        .map(|s| Some(s.to_owned()))
+        .to_vec();
+        assert_eq!(spellings, expected);
+        // Nothing merged, so nothing clashed: both spellings have their own event e1.
+        assert_eq!(
+            column(
+                &conn,
+                "SELECT CAST(count(*) AS TEXT) FROM inbox WHERE event_id = 'e1'"
+            ),
+            [Some("2".to_owned())]
+        );
+        let channels = column(
+            &conn,
+            "SELECT i.name FROM sessions s JOIN instances i ON i.id = s.channel_instance_id
+             ORDER BY s.id",
+        );
+        assert_eq!(
+            channels,
+            ["libera", "oftc", "LIBERA", ""].map(|s| Some(s.to_owned()))
+        );
+        assert_eq!(
+            column(
+                &conn,
+                "SELECT i.name FROM ssh_known_hosts k
+                 JOIN instances i ON i.id = k.environment_instance_id ORDER BY k.id"
+            ),
+            ["box", "BOX"].map(|s| Some(s.to_owned()))
+        );
+    }
+
+    /// The first column of every row `sql` returns, as text (`None` for NULL).
+    fn column(conn: &Connection, sql: &str) -> Vec<Option<String>> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_instance_ids_migration_replaces_every_name_with_a_reference() {
+        let mut conn = database_with_named_instances();
+        // As in a store: foreign keys on, and the rebuilds must not cascade into other tables.
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, MIGRATIONS, None).unwrap();
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1, "foreign keys are on again");
+
+        let some = |names: &[&str]| -> Vec<Option<String>> {
+            names.iter().map(|n| Some((*n).to_owned())).collect()
+        };
+        // The name of the instance each row of `table` refers to through `reference`.
+        let name = |table: &str, reference: &str| {
+            // The two tables without a rowid have one row each.
+            let order = if table.ends_with("_conversations") || table.ends_with("_titles") {
+                "t.conversation"
+            } else {
+                "t.rowid"
+            };
+            column(
+                &conn,
+                &format!(
+                    "SELECT i.name FROM {table} t LEFT JOIN instances i ON i.id = t.{reference}
+                     ORDER BY {order}"
+                ),
+            )
+        };
+        assert_eq!(
+            name("sessions", "channel_instance_id"),
+            [Some("libera".to_owned()), Some("oftc".to_owned()), None]
+        );
+        assert_eq!(name("inbox", "instance_id"), some(&["libera"]));
+        assert_eq!(name("outbox", "instance_id"), some(&["web"]));
+        assert_eq!(
+            name("workspaces", "channel_instance_id"),
+            [Some("libera".to_owned()), None]
+        );
+        assert_eq!(
+            name("workspaces", "environment_instance_id"),
+            some(&["box", "box"])
+        );
+        assert_eq!(
+            name("routes", "channel_instance_id"),
+            [Some("libera".to_owned()), None]
+        );
+        assert_eq!(
+            name("archived_conversations", "channel_instance_id"),
+            some(&["libera"])
+        );
+        assert_eq!(
+            name("conversation_titles", "channel_instance_id"),
+            some(&["oftc"])
+        );
+        assert_eq!(name("usage", "provider_instance_id"), some(&["anthropic"]));
+        assert_eq!(
+            name("ssh_known_hosts", "environment_instance_id"),
+            some(&["box"])
+        );
+        assert_eq!(
+            name("messages", "provider_instance_id"),
+            [None, Some("anthropic".to_owned())]
+        );
+        assert_eq!(
+            name("jobs", "channel_instance_id"),
+            [Some("libera".to_owned()), None]
+        );
+
+        // The name left the JSON it was in.
+        assert_eq!(
+            column(&conn, "SELECT meta FROM messages ORDER BY id"),
+            some(&[
+                r#"{"at":"2026-01-01T00:00:00Z"}"#,
+                r#"{"at":"2026-01-01T00:00:01Z","model":"m"}"#
+            ])
+        );
+        assert_eq!(
+            column(&conn, "SELECT spec FROM jobs ORDER BY id"),
+            some(&[
+                r##"{"cron":"0 9 * * *","prompt":"p","conversation":{"id":"#a"}}"##,
+                r#"{"cron":"0 9 * * *","prompt":"p"}"#
+            ])
+        );
+
+        // The tables that refer to `sessions` kept their rows, and the references to it work.
+        assert_eq!(
+            column(&conn, "SELECT CAST(count(*) AS TEXT) FROM messages"),
+            some(&["2"])
+        );
+        assert_eq!(
+            column(&conn, "SELECT CAST(session_id AS TEXT) FROM usage"),
+            some(&["1"])
+        );
+        assert_eq!(
+            column(&conn, "SELECT CAST(session_id AS TEXT) FROM inbox"),
+            some(&["1"])
+        );
+        conn.execute("DELETE FROM sessions WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(
+            column(&conn, "SELECT CAST(count(*) AS TEXT) FROM messages"),
+            some(&["0"])
+        );
+        assert_eq!(
+            column(&conn, "SELECT CAST(session_id AS TEXT) FROM usage"),
+            [None::<String>]
+        );
+
+        // Rows of the rebuilt tables must name an instance that exists.
+        let dangling = conn.execute(
+            "INSERT INTO inbox (instance_id, event_id, payload, state, received_at)
+             VALUES (999, 'e9', '{}', 'done', 1)",
+            [],
+        );
+        assert!(dangling.is_err(), "an instance id is a foreign key");
+        // And an instance's rows are unique per instance, not per name.
+        let again = conn.execute(
+            "INSERT INTO inbox (instance_id, event_id, payload, state, received_at)
+             SELECT instance_id, event_id, payload, state, received_at FROM inbox",
+            [],
+        );
+        assert!(again.is_err(), "an event is unique per instance");
     }
 
     #[test]
@@ -823,11 +1062,19 @@ mod tests {
         );
 
         // The one-active-workspace index now allows one per user, and still one per group.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO instances (kind, name)
+             VALUES ('environment', 'box'), ('channel', 'web'), ('channel', 'chat');",
+        )
+        .unwrap();
         let insert = |id: &str, channel: &str, user: Option<&str>| {
             conn.execute(
-                "INSERT INTO workspaces (id, environment, agent, channel, conversation, options,
-                     description, state, created_at, last_used_at, user_id)
-                 VALUES (?1, 'box', 'jeeves', ?2, 'c1', '{}', 'a box', 'active', 6, 6, ?3)",
+                "INSERT INTO workspaces
+                     (id, environment_instance_id, agent, channel_instance_id, conversation,
+                      options, description, state, created_at, last_used_at, user_id)
+                 VALUES (?1, (SELECT id FROM instances WHERE name = 'box'), 'jeeves',
+                         (SELECT id FROM instances WHERE name = ?2), 'c1', '{}', 'a box',
+                         'active', 6, 6, ?3)",
                 rusqlite::params![id, channel, user],
             )
         };
@@ -835,10 +1082,12 @@ mod tests {
         insert("ws-bob", "web", Some("bob")).unwrap();
         assert!(
             conn.execute(
-                "INSERT INTO workspaces (id, environment, agent, channel, conversation, options,
-                     description, state, created_at, last_used_at)
-                 VALUES ('ws-group-twice', 'box', 'jeeves', 'chat', 'g1', '{}', 'a box', 'active',
-                     6, 6)",
+                "INSERT INTO workspaces
+                     (id, environment_instance_id, agent, channel_instance_id, conversation,
+                      options, description, state, created_at, last_used_at)
+                 VALUES ('ws-group-twice', (SELECT id FROM instances WHERE name = 'box'), 'jeeves',
+                         (SELECT id FROM instances WHERE name = 'chat'), 'g1', '{}', 'a box',
+                         'active', 6, 6)",
                 [],
             )
             .is_err(),

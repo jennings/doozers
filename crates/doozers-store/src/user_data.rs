@@ -37,6 +37,7 @@ use doozers_types::{ConversationId, UserId};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
+use crate::instances::InstanceId;
 use crate::{Error, Result, Store, parse_id, query_all};
 
 /// The text a group message of a forgotten user is replaced with.
@@ -143,8 +144,10 @@ fn count(conn: &Connection, user: &str) -> Result<UserData> {
     let n = |sql: &str| number(conn, sql, user);
     Ok(UserData {
         direct_sessions: n("SELECT count(*) FROM sessions WHERE user_id = ?1 AND kind = 'direct'")?,
-        conversations: n("SELECT count(*) FROM (SELECT DISTINCT channel, conversation
-                 FROM sessions WHERE user_id = ?1 AND kind = 'direct')")?,
+        conversations: n(
+            "SELECT count(*) FROM (SELECT DISTINCT channel_instance_id, conversation
+                 FROM sessions WHERE user_id = ?1 AND kind = 'direct')",
+        )?,
         job_sessions: n("SELECT count(*) FROM sessions WHERE user_id = ?1 AND kind = 'job'")?,
         messages: n(&format!(
             "SELECT count(*) FROM messages WHERE session_id IN ({OWN_SESSIONS})"
@@ -214,11 +217,19 @@ impl Store {
             let data = count(conn, user)?;
             let conversations = {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT DISTINCT channel, conversation FROM sessions
-                     WHERE user_id = ?1 AND kind = 'direct' ORDER BY channel, conversation",
+                    "SELECT DISTINCT s.channel_instance_id,
+                            (SELECT i.name FROM instances i WHERE i.id = s.channel_instance_id)
+                                AS channel,
+                            s.conversation
+                     FROM sessions s WHERE s.user_id = ?1 AND s.kind = 'direct'
+                     ORDER BY channel, s.conversation",
                 )?;
                 query_all(&mut stmt, [user], |row| {
-                    Ok((row.get::<_, String>(0)?, parse_id(row.get(1)?, ConversationId::new)?))
+                    Ok((
+                        row.get::<_, InstanceId>(0)?,
+                        row.get::<_, String>(1)?,
+                        parse_id(row.get(2)?, ConversationId::new)?,
+                    ))
                 })?
             };
             let group_sessions = {
@@ -252,7 +263,9 @@ impl Store {
             run(&format!("DELETE FROM outbox WHERE {OUTBOX_ROWS}"))?;
 
             // Group sessions: summaries first, since they're found by the senders still there.
-            run(&format!("DELETE FROM summaries WHERE id IN (SELECT u.id {GROUP_SUMMARIES})"))?;
+            run(&format!(
+                "DELETE FROM summaries WHERE id IN (SELECT u.id {GROUP_SUMMARIES})"
+            ))?;
             // The token counts the assistant's messages in those sessions recorded were measured
             // against the summaries just deleted, so they no longer say how big the history is.
             for session in &group_sessions {
@@ -273,17 +286,23 @@ impl Store {
 
             // The rest of the sessions: messages and summaries cascade, inbox and usage rows lose
             // the session. A group session the user is the recorded user of keeps its rows.
-            run(&format!("DELETE FROM sessions WHERE id IN ({OWN_SESSIONS})"))?;
+            run(&format!(
+                "DELETE FROM sessions WHERE id IN ({OWN_SESSIONS})"
+            ))?;
             run("UPDATE sessions SET user_id = NULL WHERE user_id = ?1")?;
-            for (channel, conversation) in &conversations {
+            for (channel, _, conversation) in &conversations {
                 conn.prepare_cached(
-                    "DELETE FROM archived_conversations WHERE channel = ?1 AND conversation = ?2
-                     AND NOT EXISTS (SELECT 1 FROM sessions WHERE channel = ?1 AND conversation = ?2)",
+                    "DELETE FROM archived_conversations
+                     WHERE channel_instance_id = ?1 AND conversation = ?2
+                     AND NOT EXISTS (SELECT 1 FROM sessions
+                                     WHERE channel_instance_id = ?1 AND conversation = ?2)",
                 )?
                 .execute(params![channel, conversation.as_str()])?;
                 conn.prepare_cached(
-                    "DELETE FROM conversation_titles WHERE channel = ?1 AND conversation = ?2
-                     AND NOT EXISTS (SELECT 1 FROM sessions WHERE channel = ?1 AND conversation = ?2)",
+                    "DELETE FROM conversation_titles
+                     WHERE channel_instance_id = ?1 AND conversation = ?2
+                     AND NOT EXISTS (SELECT 1 FROM sessions
+                                     WHERE channel_instance_id = ?1 AND conversation = ?2)",
                 )?
                 .execute(params![channel, conversation.as_str()])?;
             }
@@ -298,7 +317,10 @@ impl Store {
             Ok(UserDataDeletion::Done {
                 data: Box::new(data),
                 group_sessions,
-                conversations,
+                conversations: conversations
+                    .into_iter()
+                    .map(|(_, channel, conversation)| (channel, conversation))
+                    .collect(),
             })
         })
         .await

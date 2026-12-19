@@ -385,8 +385,8 @@ Every lookup is workspace input, so each side bounds what it holds:
 
 `ssh_known_hosts` has a row for each key of each host ([Storage](storage.md#known-ssh-hosts)):
 
-- `environment` is the environment instance. Instances can sit on different networks, where one name
-  means different servers, so each has its own hosts.
+- `environment_instance_id` is the environment instance, by its id in `instances`. Instances can sit
+  on different networks, where one name means different servers, so each has its own hosts.
 - `host` is lowercased, without brackets or port, and `port` is the port, so the same name on
   another port is another host.
 - `key_type`, `public_key` (the base64 of the key blob) and `fingerprint` (`SHA256:...`) describe
@@ -398,12 +398,13 @@ Every lookup is workspace input, so each side bounds what it holds:
   use has a null `added_by`.
 - `last_used_at` is null until a connection is checked against the key. Each such connection stamps
   it.
-- `UNIQUE (environment, host, port, public_key)`: a host has several keys, one for each type, and
-  never the same key twice.
+- `UNIQUE (environment_instance_id, host, port, public_key)`: a host has several keys, one for each
+  type, and never the same key twice.
 
 The id is `AUTOINCREMENT`, so a page that was open before a delete can't delete the next key that is
-recorded. The rows move with `doozers environment rename` ([Instance rename](instance-rename.md)).
-[Backups](backups.md) include the table, since they take `doozers.db` whole.
+recorded. The rows belong to the instance by id, so `doozers environment rename`
+([Instance rename](instance-rename.md)) leaves them alone. [Backups](backups.md) include the table,
+since they take `doozers.db` whole.
 
 ### Admin page and pinning
 

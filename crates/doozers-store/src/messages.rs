@@ -1,9 +1,10 @@
 //! `messages` and `summaries`: session transcripts, tool-result slots, and compaction summaries
 //! (PLAN 6.3, 6.8).
 
-use doozers_types::{Block, Message, MessageMeta, Role, Timestamp};
+use doozers_types::{Block, Kind, Message, MessageMeta, Role, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::instances::ensure_id;
 use crate::sessions::SessionId;
 use crate::time::to_millis;
 use crate::{Error, Result, Store, get_time, query_all, query_opt, row_id};
@@ -113,7 +114,10 @@ pub(crate) fn parse_role(value: &str) -> Result<Role> {
 struct Prepared {
     role: &'static str,
     content: String,
+    /// The JSON `meta` without the provider, which is a column.
     meta: String,
+    /// The provider instance that wrote the message.
+    provider: Option<String>,
     at: i64,
     /// `ToolUse` ids of an assistant message: one slot each.
     tool_uses: Vec<String>,
@@ -135,10 +139,13 @@ impl Prepared {
         } else {
             Vec::new()
         };
+        let mut meta = message.meta.clone();
+        let provider = meta.provider.take();
         Ok(Self {
             role: role_str(message.role)?,
             content: serde_json::to_string(&message.content)?,
-            meta: serde_json::to_string(&message.meta)?,
+            meta: serde_json::to_string(&meta)?,
+            provider,
             at: to_millis(message.meta.at),
             tool_uses,
             slot_meta: serde_json::to_string(&MessageMeta::new(message.meta.at))?,
@@ -146,17 +153,26 @@ impl Prepared {
     }
 }
 
-const SELECT: &str = "SELECT id, seq, role, content, meta, tool_use_id FROM messages";
+/// The columns [`from_row`] reads, of `messages m`: the provider instance's name replaces its id.
+pub(crate) const MESSAGE_COLUMNS: &str = "m.id, m.seq, m.role, m.content, m.meta, m.tool_use_id,
+        (SELECT i.name FROM instances i WHERE i.id = m.provider_instance_id)";
 
-/// Maps a row whose first six columns are those of [`SELECT`].
+const SELECT: &str = "SELECT id, seq, role, content, meta, tool_use_id,
+        (SELECT i.name FROM instances i WHERE i.id = provider_instance_id) FROM messages";
+
+/// Maps a row whose first seven columns are those of [`SELECT`].
 pub(crate) fn from_row(row: &Row<'_>) -> Result<StoredMessage> {
     let content: Option<String> = row.get(3)?;
     let entry = match content {
-        Some(content) => Entry::Message(Message {
-            role: parse_role(&row.get::<_, String>(2)?)?,
-            content: serde_json::from_str(&content)?,
-            meta: serde_json::from_str(&row.get::<_, String>(4)?)?,
-        }),
+        Some(content) => {
+            let mut meta: MessageMeta = serde_json::from_str(&row.get::<_, String>(4)?)?;
+            meta.provider = row.get(6)?;
+            Entry::Message(Message {
+                role: parse_role(&row.get::<_, String>(2)?)?,
+                content: serde_json::from_str(&content)?,
+                meta,
+            })
+        }
         None => Entry::EmptySlot {
             tool_use_id: row
                 .get::<_, Option<String>>(5)?
@@ -274,12 +290,18 @@ impl Store {
             let mut seq = last_seq(conn, session)?;
             let mut insert = conn.prepare_cached(
                 "INSERT INTO messages
-                    (session_id, seq, role, content, meta, tool_use_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    (session_id, seq, role, content, meta, tool_use_id, created_at,
+                     provider_instance_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             let mut out = Vec::with_capacity(prepared.len());
             for message in prepared {
                 seq += 1;
+                let provider = message
+                    .provider
+                    .as_deref()
+                    .map(|provider| ensure_id(conn, Kind::Provider, provider))
+                    .transpose()?;
                 insert.execute(params![
                     session,
                     seq,
@@ -287,7 +309,8 @@ impl Store {
                     message.content,
                     message.meta,
                     None::<String>,
-                    message.at
+                    message.at,
+                    provider
                 ])?;
                 let id = StoredMessageId(conn.last_insert_rowid());
                 let message_seq = seq;
@@ -301,7 +324,8 @@ impl Store {
                         None::<String>,
                         message.slot_meta,
                         tool_use_id,
-                        message.at
+                        message.at,
+                        None::<i64>
                     ])?;
                     slots.push(Slot {
                         id: StoredMessageId(conn.last_insert_rowid()),

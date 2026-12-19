@@ -2,12 +2,15 @@
 //!
 //! Config jobs live in `agent.toml`; only their last run time is stored here. Runtime jobs, made
 //! by the `schedule` tool, are rows in `jobs` whose `spec` is the scheduler's JSON definition
-//! (cron or time, prompt, options); the store keeps it opaque.
+//! (cron or time, prompt, options); the store keeps it opaque, except for the channel instance of
+//! the conversation it was scheduled in (`conversation.channel`): that is a column, a reference to
+//! the instance, and the spec reads back with it in place.
 
-use doozers_types::{AgentId, Timestamp, UserId};
-use rusqlite::{OptionalExtension, Row, params};
+use doozers_types::{AgentId, Kind, Timestamp, UserId};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
+use crate::instances::{InstanceId, ensure_id};
 use crate::time::{from_millis, to_millis};
 use crate::{Result, Store, get_time, parse_id, query_all, query_opt, row_id};
 
@@ -51,16 +54,40 @@ impl JobKey {
     }
 }
 
-const SELECT: &str = "SELECT id, agent, creator, spec, created_at FROM jobs";
+const SELECT: &str = "SELECT id, agent, creator, spec, created_at,
+        (SELECT i.name FROM instances i WHERE i.id = channel_instance_id) FROM jobs";
 
 fn from_row(row: &Row<'_>) -> Result<RuntimeJob> {
+    let mut spec: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+    if let Some(channel) = row.get::<_, Option<String>>(5)? {
+        spec["conversation"]["channel"] = Value::String(channel);
+    }
     Ok(RuntimeJob {
         id: row.get(0)?,
         agent: parse_id(row.get(1)?, AgentId::new)?,
         creator: parse_id(row.get(2)?, UserId::new)?,
-        spec: serde_json::from_str(&row.get::<_, String>(3)?)?,
+        spec,
         created_at: get_time(row, 4)?,
     })
+}
+
+/// What a spec is stored as: its JSON without the channel instance of its conversation, and that
+/// instance's id.
+fn split_spec(conn: &Connection, spec: &Value) -> Result<(String, Option<InstanceId>)> {
+    let channel = spec
+        .pointer("/conversation/channel")
+        .and_then(Value::as_str)
+        .map(|channel| ensure_id(conn, Kind::Channel, channel))
+        .transpose()?;
+    let mut stored = spec.clone();
+    if channel.is_some()
+        && let Some(conversation) = stored
+            .get_mut("conversation")
+            .and_then(Value::as_object_mut)
+    {
+        conversation.remove("channel");
+    }
+    Ok((serde_json::to_string(&stored)?, channel))
 }
 
 impl Store {
@@ -72,15 +99,17 @@ impl Store {
         spec: Value,
         now: Timestamp,
     ) -> Result<RuntimeJob> {
-        let spec_json = serde_json::to_string(&spec)?;
         self.write(move |conn| {
+            let (spec_json, channel) = split_spec(conn, &spec)?;
             conn.prepare_cached(
-                "INSERT INTO jobs (agent, creator, spec, created_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO jobs (agent, creator, spec, channel_instance_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
             .execute(params![
                 agent.as_str(),
                 creator.as_str(),
                 spec_json,
+                channel,
                 to_millis(now)
             ])?;
             Ok(RuntimeJob {
@@ -125,11 +154,13 @@ impl Store {
 
     /// Replaces a job's spec. Returns `false` if the job doesn't exist.
     pub async fn job_update_spec(&self, id: RuntimeJobId, spec: Value) -> Result<bool> {
-        let spec = serde_json::to_string(&spec)?;
         self.write(move |conn| {
+            let (spec, channel) = split_spec(conn, &spec)?;
             Ok(conn
-                .prepare_cached("UPDATE jobs SET spec = ?2 WHERE id = ?1")?
-                .execute(params![id, spec])?
+                .prepare_cached(
+                    "UPDATE jobs SET spec = ?2, channel_instance_id = ?3 WHERE id = ?1",
+                )?
+                .execute(params![id, spec, channel])?
                 == 1)
         })
         .await
