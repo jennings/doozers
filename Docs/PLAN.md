@@ -1617,11 +1617,11 @@ providers `anthropic` and `openai`, the channel `web`, the toolset `mcp`) need n
 instance level belong to the core: `component` (providers, channels, and environments), `address`,
 `insecure`, `sandbox`, `unknown_senders`, `deadline`, `idle_stop`, `max_blob`, `unsandboxed`, for
 environments `description`, `stop_after`, and `delete_after`, and for toolsets `command` (required),
-`args`, `env`, `skills`, `parallel`. Only the `config` table goes to a provider, channel, or
-launched environment component. A `[toolset.<instance>]` table with `url` is ignored whatever else
-it holds, and each start logs a warning naming it. `component` in any other `[toolset.<instance>]`
-table is an error. `auth` of a remote channel or environment is read once, for the import above, and
-ignored afterwards.
+`args`, `env`, `fields`, `skills`, `parallel`. Only the `config` table goes to a provider, channel,
+or launched environment component. A `[toolset.<instance>]` table with `url` is ignored whatever
+else it holds, and each start logs a warning naming it. `component` in any other
+`[toolset.<instance>]` table is an error. `auth` of a remote channel or environment is read once,
+for the import above, and ignored afterwards.
 
 A key in `doozers.toml` or `agent.toml` that the core doesn't know is ignored with a startup
 warning, wherever it is (`sandbox` tables, the web channel's `proxy` table, and `[[routes]]` rules

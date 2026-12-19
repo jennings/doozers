@@ -708,6 +708,229 @@ mod tests {
         fixture.assert_valid("t", json!({ "command": "/x", "env": { "A_B": "c" } }));
     }
 
+    /// The environment a stdio instance's server gets from `env`, by name, as plain text.
+    fn server_env(instance: &ToolsetInstance) -> Vec<(String, String)> {
+        let ToolsetTransport::Stdio(stdio) = &instance.transport else {
+            panic!("{instance:?}");
+        };
+        stdio
+            .env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.expose().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn fields_are_the_settings_an_instance_fills_in_as_environment_variables() {
+        let fixture = Fixture::new("", "");
+        let instance = fixture.assert_valid(
+            "github",
+            json!({
+                "command": "/bin/github",
+                "fields": {
+                    "GITHUB_TOKEN": { "label": "GitHub token", "help": "A classic token.",
+                                      "secret": true },
+                    "GITHUB_HOST": { "default": "github.com" },
+                    "GITHUB_ORG": { "required": false },
+                },
+                "env": { "GITHUB_TOKEN": "ghp_secret", "LOG": "debug" },
+            }),
+        );
+        // By name, a field labelled by its name unless it says otherwise.
+        let declared: Vec<_> = instance
+            .fields
+            .iter()
+            .map(|f| (f.key.as_str(), f.label.as_str(), f.required, f.secret))
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                ("GITHUB_HOST", "GITHUB_HOST", false, false),
+                ("GITHUB_ORG", "GITHUB_ORG", false, false),
+                ("GITHUB_TOKEN", "GitHub token", true, true),
+            ]
+        );
+        assert_eq!(instance.fields[2].help, "A classic token.");
+        assert_eq!(
+            instance.fields[0].default,
+            Some(Value::from("github.com")),
+            "{:?}",
+            instance.fields
+        );
+        // The server gets what `env` sets, and a default for a field `env` leaves out. An optional
+        // field with neither isn't in its environment.
+        assert_eq!(
+            server_env(&instance),
+            [
+                ("GITHUB_HOST".to_owned(), "github.com".to_owned()),
+                ("GITHUB_TOKEN".to_owned(), "ghp_secret".to_owned()),
+                ("LOG".to_owned(), "debug".to_owned()),
+            ]
+        );
+        // `env` wins over a default.
+        let set = fixture.assert_valid(
+            "github",
+            json!({
+                "command": "/bin/github",
+                "fields": { "GITHUB_HOST": { "default": "github.com" } },
+                "env": { "GITHUB_HOST": "ghe.example.com" },
+            }),
+        );
+        assert_eq!(
+            server_env(&set),
+            [("GITHUB_HOST".to_owned(), "ghe.example.com".to_owned())]
+        );
+        // A blank value is unset: an optional variable is left out, and one with a default gets it.
+        let blank = fixture.assert_valid(
+            "github",
+            json!({
+                "command": "/bin/github",
+                "fields": { "GITHUB_HOST": { "default": "github.com" }, "GITHUB_ORG": { "required": false } },
+                "env": { "GITHUB_HOST": " ", "GITHUB_ORG": "", "LOG": "" },
+            }),
+        );
+        assert_eq!(
+            server_env(&blank),
+            [
+                ("GITHUB_HOST".to_owned(), "github.com".to_owned()),
+                // Not a declared field, so it is the server's to read as it likes.
+                ("LOG".to_owned(), String::new()),
+            ]
+        );
+        // A server that declares none has none.
+        let none = fixture.assert_valid("shell", json!({ "command": "/bin/shell" }));
+        assert!(none.fields.is_empty());
+    }
+
+    #[test]
+    fn a_required_field_without_a_value_is_refused_at_its_env_key() {
+        let fixture = Fixture::new("", "");
+        let fields = json!({ "GITHUB_TOKEN": { "label": "GitHub token", "secret": true } });
+        fixture.assert_invalid(
+            "github",
+            json!({ "command": "/x", "fields": fields }),
+            "env.GITHUB_TOKEN",
+            "is required (declared in `fields`)",
+        );
+        // A blank value is no value, as it is for the settings of a plugin.
+        for blank in ["", "  "] {
+            fixture.assert_invalid(
+                "github",
+                json!({ "command": "/x", "fields": fields, "env": { "GITHUB_TOKEN": blank } }),
+                "env.GITHUB_TOKEN",
+                "is required",
+            );
+        }
+        // A secret set through a reference counts, and so does one from the environment.
+        let from_env = fixture.assert_valid(
+            "github",
+            json!({ "command": "/x", "fields": fields,
+                    "env": { "GITHUB_TOKEN": { "env": "GITHUB_TOKEN" } } }),
+        );
+        assert_eq!(
+            server_env(&from_env),
+            [("GITHUB_TOKEN".to_owned(), "env-github-token".to_owned())]
+        );
+        // The refusal names the key and never a value of the instance.
+        let err = fixture
+            .validate(
+                "github",
+                json!({ "command": "/x", "fields": fields, "env": { "OTHER": "hunter2-secret" } }),
+            )
+            .unwrap_err();
+        assert!(
+            !format!("{err} {err:?}").contains("hunter2-secret"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bad_fields_are_refused_at_their_key() {
+        let fixture = Fixture::new("", "");
+        let cases = [
+            (
+                json!({ "A=B": {} }),
+                "fields.\"A=B\"",
+                "must be an environment variable name",
+            ),
+            (
+                json!({ "1ST": {} }),
+                "fields.1ST",
+                "must be an environment variable name",
+            ),
+            (json!({ "PATH": {} }), "fields.PATH", "is set by Doozers"),
+            (
+                json!({ "TOKEN": { "secret": true, "default": "x" } }),
+                "fields.TOKEN.default",
+                "a secret has no default",
+            ),
+            (
+                json!({ "TOKEN": { "required": true, "default": "x" } }),
+                "fields.TOKEN.default",
+                "a required field has no default",
+            ),
+        ];
+        for (fields, key, reason) in cases {
+            fixture.assert_invalid(
+                "t",
+                json!({ "command": "/x", "fields": fields, "env": { "TOKEN": "t" } }),
+                key,
+                reason,
+            );
+        }
+        // A remote toolset has no environment to fill in.
+        fixture.assert_invalid(
+            "t",
+            json!({ "url": "https://x", "fields": { "TOKEN": {} } }),
+            "fields",
+            "remote toolset",
+        );
+    }
+
+    #[test]
+    fn fields_read_from_a_table_and_round_trip() {
+        let spec = ToolsetSpec::from_toml(
+            "command = \"/bin/github\"\n\
+             [fields]\nGITHUB_TOKEN = { label = \"GitHub token\", secret = true }\n\
+             [fields.GITHUB_HOST]\nhelp = \"The server.\"\ndefault = \"github.com\"\n",
+        )
+        .unwrap();
+        let fields = spec.fields.as_ref().unwrap();
+        assert_eq!(
+            fields["GITHUB_TOKEN"].label.as_deref(),
+            Some("GitHub token")
+        );
+        assert_eq!(fields["GITHUB_TOKEN"].secret, Some(true));
+        assert_eq!(fields["GITHUB_HOST"].default.as_deref(), Some("github.com"));
+        assert_eq!(
+            ToolsetSpec::from_toml(&spec.to_toml().unwrap()).unwrap(),
+            spec
+        );
+        let json = serde_json::to_string(&spec).unwrap();
+        assert_eq!(ToolsetSpec::from_json(&json).unwrap(), spec);
+        // The hash sees the fields.
+        let mut without = spec.clone();
+        without.fields = None;
+        assert_ne!(spec.config_hash(), without.config_hash());
+    }
+
+    #[test]
+    fn a_doozers_toml_table_declares_fields_and_the_instance_fills_them() {
+        let fixture = Fixture::new(
+            "\n[toolset.github]\ncommand = \"/bin/github\"\n\
+             fields = { GITHUB_TOKEN = { label = \"GitHub token\", secret = true } }\n\
+             env = { GITHUB_TOKEN = { env = \"GITHUB_TOKEN\" } }\n",
+            "",
+        );
+        let github = &fixture.config.toolsets["github"];
+        assert_eq!(github.fields.len(), 1);
+        assert_eq!(github.fields[0].key, "GITHUB_TOKEN");
+        assert_eq!(
+            server_env(github),
+            [("GITHUB_TOKEN".to_owned(), "env-github-token".to_owned())]
+        );
+    }
+
     #[test]
     fn rules_name_the_key_they_apply_to() {
         let fixture = Fixture::new("", "");

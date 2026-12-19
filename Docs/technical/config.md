@@ -263,7 +263,7 @@ that comes from elsewhere, such as a spec stored as JSON, against the configurat
 now. The pieces, all in `doozers_core::config`:
 
 - `ToolsetSpec`: one toolset as written, with the keys of a `[toolset.<name>]` table (`command`,
-  `args`, `env`, `url`, `auth`, `insecure`, `deadline`, `idle_stop`, `parallel`, `skills`,
+  `args`, `env`, `fields`, `url`, `auth`, `insecure`, `deadline`, `idle_stop`, `parallel`, `skills`,
   `sandbox`, `unsandboxed`). Loading deserializes each `[toolset.<name>]` table without `url` into
   it, and `ToolsetSpec::from_json` reads the same keys from JSON; it also serializes. Nothing is
   checked beyond each value's type. Credentials stay unresolved: `env` and `auth` are raw values
@@ -281,6 +281,16 @@ now. The pieces, all in `doozers_core::config`:
   the name is a clash. The toolset's own name edits it. Its old name renames it: the new name must
   be free, and a change only in case (`github` to `GitHub`) is allowed because the old instance is
   left out.
+- `fields` (stdio only): a stdio MCP server has no `Describe`, so its table declares the settings an
+  instance has, as `ToolsetField`s keyed by environment variable name (`label`, `help`, `required`,
+  `default`, `secret`). `Ctx::fields` turns them into `doozers_types::InstanceField` strings
+  (`ToolsetInstance::fields`), refusing a name that isn't a variable name or that Doozers sets, a
+  secret with a default, and a required field with one. `Ctx::fill_fields` then drops a declared
+  variable whose value is blank (empty, or only whitespace: no value, as in
+  `doozers_types::validate_settings`), adds each default that `env` leaves out, and runs
+  `validate_settings` over the declared variables in `env`, so a required field with no value is an
+  error at `env.<NAME>`. The server gets the variables through its `env` like any other. A remote
+  toolset can't have `fields`.
 - `ToolsetContext { root, secrets, options, config, replacing }`: the data root (with its socket
   directory), a `Secrets` loaded from `secrets.toml` by the caller (so a new secret needs no
   restart), the `LoadOptions` (built-ins, the environment for `{ env = ... }` references and `PATH`,

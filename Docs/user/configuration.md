@@ -381,6 +381,7 @@ that has `url`, and logs a warning naming it at every start.
 | `command`     | required  | The program to run                                            |
 | `args`        | `[]`      | Arguments                                                     |
 | `env`         | `{}`      | Environment variables to set, name to credential              |
+| `fields`      | `{}`      | The environment variables an instance fills in ([Fields](#toolset-fields)) |
 | `idle_stop`   | off       | Stop the server after this long without calls (a duration); its tools stay offered and it restarts on the next call |
 | `sandbox`     |           | Extra sandbox grants ([Sandbox](#sandbox))                    |
 | `unsandboxed` | `false`   | Run without a sandbox (logged as a warning at every launch)   |
@@ -389,6 +390,31 @@ that has `url`, and logs a warning naming it at every start.
 | `skills`      | `[]`      | Absolute paths of skill directories the toolset offers        |
 
 Toolsets have no `config` table. Configure a server through its `args`.
+
+##### Toolset fields
+
+A server that needs settings, such as an access token, declares them in `fields`. Each field is an
+environment variable, and you set its value in `env`. A field has these keys, all optional:
+
+| Key        | Default                         | Meaning                                              |
+| ---------- | ------------------------------- | ---------------------------------------------------- |
+| `label`    | the variable's name             | A short name                                         |
+| `help`     |                                 | What the variable does and what to enter             |
+| `secret`   | `false`                         | The value is a credential                            |
+| `default`  |                                 | The value the server gets when `env` doesn't set one |
+| `required` | `true`, or `false` with a `default` | `env` must set it                                |
+
+Doozers refuses to start when `env` doesn't set a required field, and names the variable. A value of
+only spaces counts as not set, and the server doesn't get the variable. A secret has no `default`. A
+field can't use a name Doozers sets for the server, such as `HOME`.
+
+```toml
+[toolset.github]
+command = "/opt/homebrew/bin/github-mcp-server"
+fields = { GITHUB_TOKEN = { label = "GitHub token", secret = true } }
+env = { GITHUB_TOKEN = { secret = "github" } }
+sandbox = { network = ["tcp:443"] }
+```
 
 No plugin may write to a `skills` directory. Doozers refuses a `skills` path inside the plugins'
 data directories, and any `write` or `unix` sandbox grant that overlaps one.

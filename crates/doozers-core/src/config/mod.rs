@@ -29,6 +29,7 @@ mod secrets;
 #[cfg(test)]
 pub(crate) mod test_toolsets;
 mod toolset;
+mod toolset_fields;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

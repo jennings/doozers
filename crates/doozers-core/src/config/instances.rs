@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use doozers_plugin_sdk::config::{ByteSize, HumanDuration};
-use doozers_types::Kind;
+use doozers_types::{InstanceField, Kind, check_fields, validate_settings};
 use serde::Deserialize;
 use serde::Serialize;
 use serde::ser::Serializer;
@@ -26,6 +26,7 @@ use super::plugin_config::PluginConfig;
 use super::sandbox::{self, Grants, Protected, SandboxSpec};
 use super::secrets::{REDACTED, Resolver, Secret};
 use super::toolset::ToolsetError;
+use super::toolset_fields::ToolsetField;
 use crate::paths::DataRoot;
 use crate::sandbox::DERIVED_ENV;
 
@@ -251,6 +252,10 @@ pub struct ToolsetInstance {
     pub parallel: bool,
     /// Skill directories the toolset offers (absolute paths).
     pub skills: Vec<PathBuf>,
+    /// The settings an instance of a stdio server fills in, from `fields`: each an environment
+    /// variable the server gets, set in `env` or by the field's default. Empty for a remote
+    /// toolset and for a server that declares none.
+    pub fields: Vec<InstanceField>,
     /// The hash of the instance's table as written, for the tool-list cache (PLAN section 7.9).
     pub config_hash: ConfigHash,
 }
@@ -338,6 +343,10 @@ pub struct ToolsetSpec {
     /// `env`: a table of environment variable names to credentials, for the stdio server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<toml::Value>,
+    /// `fields`: the environment variables each instance of the stdio server fills in, by name.
+    /// The instance sets them in `env`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, ToolsetField>>,
     /// `url`: the address of a remote server, which makes the toolset remote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -475,6 +484,7 @@ impl fmt::Debug for ToolsetSpec {
             .field("command", &self.command)
             .field("args", &self.args)
             .field("env", &self.env.as_ref().map(|_| REDACTED))
+            .field("fields", &self.fields)
             .field("url", &self.url)
             .field("auth", &self.auth.as_ref().map(|_| REDACTED))
             .field("insecure", &self.insecure)
@@ -737,11 +747,13 @@ impl Ctx<'_> {
         config_hash: ConfigHash,
     ) -> Result<ToolsetInstance, ConfigError> {
         let (name, path) = self.name(Kind::Toolset, name)?;
+        let mut fields = Vec::new();
         let transport = if let Some(url) = raw.url {
             let why = "on a remote toolset (one with `url`)";
             self.forbid(&path, "command", raw.command.is_some(), why)?;
             self.forbid(&path, "args", raw.args.is_some(), why)?;
             self.forbid(&path, "env", raw.env.is_some(), why)?;
+            self.forbid(&path, "fields", raw.fields.is_some(), why)?;
             self.forbid(&path, "idle_stop", raw.idle_stop.is_some(), why)?;
             self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
             self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
@@ -762,10 +774,13 @@ impl Ctx<'_> {
             if idle_stop == Some(Duration::ZERO) {
                 return Err(self.err(path.key("idle_stop"), "must be longer than 0s"));
             }
+            fields = self.fields(&path.key("fields"), raw.fields)?;
+            let mut env = self.env(&path.key("env"), raw.env)?;
+            self.fill_fields(&path.key("env"), &fields, &mut env)?;
             ToolsetTransport::Stdio(StdioServer {
                 command,
                 args: raw.args.unwrap_or_default(),
-                env: self.env(&path.key("env"), raw.env)?,
+                env,
                 idle_stop,
                 sandbox: self.sandbox(Kind::Toolset, &path, &name, raw.sandbox, raw.unsandboxed)?,
             })
@@ -786,8 +801,104 @@ impl Ctx<'_> {
             deadline,
             parallel: raw.parallel.unwrap_or(false),
             skills,
+            fields,
             config_hash,
         })
+    }
+
+    /// A stdio toolset's `fields` as the settings an instance has: each is a string setting named
+    /// by an environment variable (valid, and not one Doozers sets), labelled by its name unless
+    /// it says otherwise. A field is required unless it has a default or says `required = false`.
+    fn fields(
+        &self,
+        path: &KeyPath,
+        raw: Option<BTreeMap<String, ToolsetField>>,
+    ) -> Result<Vec<InstanceField>, ConfigError> {
+        let mut fields = Vec::new();
+        for (name, field) in raw.unwrap_or_default() {
+            let at = path.key(&name);
+            let valid = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && !name.is_empty();
+            if !valid {
+                return Err(self.err(
+                    at,
+                    "must be an environment variable name: ASCII letters, digits, and `_`, not \
+                     starting with a digit",
+                ));
+            }
+            if DERIVED_ENV.contains(&name.as_str()) {
+                return Err(self.err(
+                    at,
+                    format!("{name} is set by Doozers (the server's data directory or PATH)"),
+                ));
+            }
+            let secret = field.secret.unwrap_or(false);
+            let required = match (field.required, &field.default) {
+                (Some(true), Some(_)) => {
+                    return Err(self.err(at.key("default"), "a required field has no default"));
+                }
+                (required, default) => required.unwrap_or(default.is_none()),
+            };
+            if secret && field.default.is_some() {
+                return Err(self.err(at.key("default"), "a secret has no default"));
+            }
+            let label = field.label.filter(|label| !label.trim().is_empty());
+            let mut declared = InstanceField::string(&name)
+                .label(label.unwrap_or_else(|| name.clone()))
+                .help(field.help.unwrap_or_default());
+            declared.required = required;
+            declared.default = field.default.map(serde_json::Value::from);
+            declared.secret = secret;
+            fields.push(declared);
+        }
+        check_fields(&fields).map_err(|reason| self.err(path.clone(), reason))?;
+        Ok(fields)
+    }
+
+    /// Fills the declared `fields` into the server's `env` and checks them. A blank value (empty,
+    /// or only whitespace) is no value, the rule of [`validate_settings`]: the variable is left
+    /// out of the server's environment, so a field left blank gets its default, and a required
+    /// one is an error at the variable's key in `env`.
+    fn fill_fields(
+        &self,
+        env_path: &KeyPath,
+        fields: &[InstanceField],
+        env: &mut BTreeMap<String, Secret>,
+    ) -> Result<(), ConfigError> {
+        for field in fields {
+            if env
+                .get(&field.key)
+                .is_some_and(|value| value.expose().trim().is_empty())
+            {
+                env.remove(&field.key);
+            }
+            if let Some(serde_json::Value::String(default)) = &field.default {
+                env.entry(field.key.clone())
+                    .or_insert_with(|| Secret::new(default.clone()));
+            }
+        }
+        let settings = serde_json::Value::Object(
+            fields
+                .iter()
+                .filter_map(|field| {
+                    let value = env.get(&field.key)?.expose();
+                    Some((field.key.clone(), serde_json::Value::from(value)))
+                })
+                .collect(),
+        );
+        match validate_settings(fields, &settings) {
+            Ok(()) => Ok(()),
+            Err(errors) => {
+                // The settings hold only declared keys, so each error is a field's, and none has a
+                // value in it.
+                let error = &errors[0];
+                Err(self.err(
+                    env_path.key(&error.key),
+                    format!("{} (declared in `fields`): set it in `env`", error.problem),
+                ))
+            }
+        }
     }
 
     /// A launched instance's `sandbox` and `unsandboxed`. Grants may not overlap the data root
