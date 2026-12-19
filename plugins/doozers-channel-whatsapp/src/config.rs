@@ -3,7 +3,7 @@
 use std::fmt;
 
 use doozers_plugin_sdk::config::ByteSize;
-use doozers_plugin_sdk::doozers_types::{Error, Result};
+use doozers_plugin_sdk::doozers_types::{Error, InstanceField, Result};
 use serde::Deserialize;
 
 use crate::identity::parse_phone;
@@ -89,6 +89,33 @@ pub(crate) struct Settings {
     pub max_blob: u64,
 }
 
+/// The settings of an instance, as `Describe` declares them: the keys of [`Config`].
+pub(crate) fn instance_fields() -> Vec<InstanceField> {
+    vec![
+        InstanceField::choice("link", ["qr", "pair_code"])
+            .label("How to link")
+            .help(
+                "`qr` shows a QR code to scan in WhatsApp under Linked devices. `pair_code` shows \
+                 a code to enter in WhatsApp instead, and needs the phone number.",
+            )
+            .default_value("qr"),
+        InstanceField::string("phone_number")
+            .label("Phone number")
+            .help(
+                "The number of the account to link, with country code. Only for `pair_code`; \
+                 leave it empty for a QR code.",
+            ),
+        InstanceField::string("device_name")
+            .label("Device name")
+            .help("The name WhatsApp shows for this device under Linked devices.")
+            .default_value(DEFAULT_DEVICE_NAME),
+        InstanceField::byte_size("max_blob")
+            .label("Largest attachment")
+            .help("The largest attachment the plugin downloads or sends, e.g. `20 MiB`.")
+            .default_value("50 MiB"),
+    ]
+}
+
 /// An invalid-config error naming `key`.
 fn invalid(key: &str, reason: &str) -> Error {
     Error::InvalidRequest(format!("invalid config: {key}: {reason}"))
@@ -158,6 +185,33 @@ mod tests {
             Err(other) => panic!("not InvalidRequest: {other}"),
             Ok(settings) => panic!("accepted: {settings:?}"),
         }
+    }
+
+    #[test]
+    fn the_declared_fields_are_the_configs_keys() {
+        use doozers_plugin_sdk::doozers_types::{
+            check_fields, example_settings, validate_settings,
+        };
+
+        let fields = instance_fields();
+        check_fields(&fields).unwrap();
+        // Every declared key is one `Config` accepts.
+        let all = example_settings(&fields);
+        serde_json::from_value::<Config>(all).unwrap();
+        assert_eq!(validate_settings(&fields, &json!({})), Ok(()));
+        let pair_code = json!({
+            "link": "pair_code",
+            "phone_number": "+1 555 0100",
+            "device_name": "Home",
+            "max_blob": "20 MiB",
+        });
+        assert_eq!(validate_settings(&fields, &pair_code), Ok(()));
+        // A size is also a whole number of bytes, as `ByteSize` reads it.
+        let bytes = json!({ "max_blob": 4096 });
+        assert_eq!(validate_settings(&fields, &bytes), Ok(()));
+        assert_eq!(settings(bytes).unwrap().max_blob, 4096);
+        assert!(validate_settings(&fields, &json!({ "link": "sms" })).is_err());
+        assert!(validate_settings(&fields, &json!({ "phone": "1" })).is_err());
     }
 
     #[test]

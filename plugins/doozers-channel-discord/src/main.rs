@@ -29,6 +29,7 @@ async fn main() -> ExitCode {
     let code = ChannelPlugin::new("discord", env!("CARGO_PKG_VERSION"))
         .output(OutputMode::Blocks)
         .can_initiate(true)
+        .instance_fields(doozers_channel_discord::config::instance_fields())
         .run(move |ctx| {
             let slot = configure_slot.clone();
             async move { channel::configure(ctx, &slot).await }
