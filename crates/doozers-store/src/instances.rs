@@ -27,10 +27,11 @@
 
 use std::collections::BTreeMap;
 
-use doozers_types::Kind;
-use rusqlite::{Connection, params};
+use doozers_types::{Kind, Timestamp};
+use rusqlite::{Connection, Row, params};
 
-use crate::{BoxError, Error, Result, Store, query_all};
+use crate::time::to_millis;
+use crate::{BoxError, Error, Result, Store, get_opt_time, query_all, query_opt, row_id};
 
 /// Rows that use an instance name, for [`Store::instance_rows`]. Only the columns of the kind
 /// asked for are filled in; the others are zero. Messages are not counted: every assistant message
@@ -223,6 +224,128 @@ fn rows_using(conn: &Connection, kind: Kind, name: &str) -> Result<RenamedRows> 
         Kind::Toolset | Kind::Environment => {}
     }
     Ok(rows)
+}
+
+row_id!(
+    /// A row in `instances`. Never reused, so it names the same instance for as long as the
+    /// database exists, even after the instance is removed.
+    InstanceId
+);
+
+/// A row in `instances`: one plugin instance of a [`Kind`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance {
+    /// The row id, the key rows that belong to the instance refer to.
+    pub id: InstanceId,
+    /// The kind of instance.
+    pub kind: Kind,
+    /// The name people see.
+    pub name: String,
+    /// When the instance was removed. A removed instance is a tombstone: it keeps its row so the
+    /// rows that refer to it still resolve, and its name is free again.
+    pub deleted_at: Option<Timestamp>,
+}
+
+fn parse_kind(value: &str) -> Result<Kind> {
+    Kind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == value)
+        .ok_or_else(|| Error::corrupt(format!("instance kind {value:?}")))
+}
+
+const SELECT_INSTANCE: &str = "SELECT id, kind, name, deleted_at FROM instances";
+
+fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
+    Ok(Instance {
+        id: row.get(0)?,
+        kind: parse_kind(&row.get::<_, String>(1)?)?,
+        name: row.get(2)?,
+        deleted_at: get_opt_time(row, 3)?,
+    })
+}
+
+/// The live instance of `kind` called `name` (ignoring case), if there is one.
+fn find_live(conn: &Connection, kind: Kind, name: &str) -> Result<Option<Instance>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{SELECT_INSTANCE} WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL"
+    ))?;
+    query_opt(&mut stmt, params![kind.as_str(), name], instance_from_row)
+}
+
+/// The live instance of `kind` called `name`, created if there is none.
+fn ensure_live(conn: &Connection, kind: Kind, name: &str) -> Result<Instance> {
+    if let Some(found) = find_live(conn, kind, name)? {
+        return Ok(found);
+    }
+    conn.prepare_cached("INSERT INTO instances (kind, name) VALUES (?1, ?2)")?
+        .execute(params![kind.as_str(), name])?;
+    find_live(conn, kind, name)?
+        .ok_or_else(|| Error::corrupt("an instance vanished after it was inserted"))
+}
+
+impl Store {
+    /// The live instance of `kind` called `name` (ignoring case): the one rows by that name belong
+    /// to. `None` if there is none, or only a tombstone.
+    pub async fn instance(&self, kind: Kind, name: &str) -> Result<Option<Instance>> {
+        let name = name.to_owned();
+        self.read(move |conn| find_live(conn, kind, &name)).await
+    }
+
+    /// Every instance, tombstones included, by id.
+    pub async fn instances(&self) -> Result<Vec<Instance>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(&format!("{SELECT_INSTANCE} ORDER BY id"))?;
+            query_all(&mut stmt, [], instance_from_row)
+        })
+        .await
+    }
+
+    /// The live instance of `kind` called `name`, created if there is none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] if `name` is empty.
+    pub async fn ensure_instance(&self, kind: Kind, name: &str) -> Result<Instance> {
+        let mut all = self.ensure_instances(vec![(kind, name.to_owned())]).await?;
+        Ok(all.remove(0))
+    }
+
+    /// [`ensure_instance`](Self::ensure_instance) for each of `instances`, in one transaction.
+    /// Returns them in the same order. This is how Doozers gives every configured instance a row
+    /// when it starts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] if a name is empty; nothing is created then.
+    pub async fn ensure_instances(&self, instances: Vec<(Kind, String)>) -> Result<Vec<Instance>> {
+        if instances.iter().any(|(_, name)| name.is_empty()) {
+            return Err(Error::invalid("an instance needs a name"));
+        }
+        self.write(move |conn| {
+            instances
+                .iter()
+                .map(|(kind, name)| ensure_live(conn, *kind, name))
+                .collect()
+        })
+        .await
+    }
+
+    /// Removes the live instance of `kind` called `name` at `at`: its row stays as a tombstone, so
+    /// the rows that refer to it keep their key, and the name can be given to a new instance.
+    /// Returns `false` if there is no such instance.
+    pub async fn remove_instance(&self, kind: Kind, name: &str, at: Timestamp) -> Result<bool> {
+        let name = name.to_owned();
+        self.write(move |conn| {
+            let removed = conn
+                .prepare_cached(
+                    "UPDATE instances SET deleted_at = ?3
+                     WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL",
+                )?
+                .execute(params![kind.as_str(), name, to_millis(at)])?;
+            Ok(removed == 1)
+        })
+        .await
+    }
 }
 
 impl Store {
@@ -1273,5 +1396,148 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Hook(_)), "{err:?}");
         assert_eq!(store.routes().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn ensuring_an_instance_returns_the_same_row_every_time() {
+        let (_dir, store) = store().await;
+        let first = store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        assert_eq!(first.name, "libera");
+        assert_eq!(first.kind, Kind::Channel);
+        assert_eq!(first.deleted_at, None);
+        assert_eq!(
+            store
+                .ensure_instance(Kind::Channel, "libera")
+                .await
+                .unwrap(),
+            first
+        );
+        // Another kind with the same name is another instance.
+        let provider = store
+            .ensure_instance(Kind::Provider, "libera")
+            .await
+            .unwrap();
+        assert_ne!(provider.id, first.id);
+        assert_eq!(store.instances().await.unwrap(), [first, provider]);
+        let err = store.ensure_instance(Kind::Channel, "").await.unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn instance_names_are_unique_per_kind_ignoring_case() {
+        let (_dir, store) = store().await;
+        let libera = store
+            .ensure_instance(Kind::Channel, "Libera")
+            .await
+            .unwrap();
+        // The same instance, whatever the case of the name asked for; the stored case stays.
+        let again = store
+            .ensure_instance(Kind::Channel, "LIBERA")
+            .await
+            .unwrap();
+        assert_eq!(again, libera);
+        assert_eq!(again.name, "Libera");
+        assert_eq!(
+            store.instance(Kind::Channel, "libera").await.unwrap(),
+            Some(libera.clone())
+        );
+        assert_eq!(
+            store.instance(Kind::Provider, "libera").await.unwrap(),
+            None
+        );
+
+        // The table refuses a second live row, however it is written.
+        let duplicate = store
+            .write(|conn| {
+                conn.execute(
+                    "INSERT INTO instances (kind, name) VALUES ('channel', 'lIbErA')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await;
+        assert!(
+            matches!(duplicate, Err(Error::Database(_))),
+            "{duplicate:?}"
+        );
+        assert_eq!(store.instances().await.unwrap(), [libera]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_instance_keeps_its_row_and_frees_its_name() {
+        let (_dir, store) = store().await;
+        let old = store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .remove_instance(Kind::Channel, "LIBERA", at(5))
+                .await
+                .unwrap()
+        );
+        // Nothing to remove twice, and the name now names nothing.
+        assert!(
+            !store
+                .remove_instance(Kind::Channel, "libera", at(6))
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.instance(Kind::Channel, "libera").await.unwrap(), None);
+
+        // A new instance takes the name, with an id the old one never had.
+        let new = store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        assert!(new.id > old.id);
+        assert_eq!(new.deleted_at, None);
+        assert_eq!(
+            store.instances().await.unwrap(),
+            [
+                Instance {
+                    deleted_at: Some(at(5)),
+                    ..old.clone()
+                },
+                new.clone()
+            ]
+        );
+
+        // Ids are never reused, even by the highest one's replacement.
+        store
+            .remove_instance(Kind::Channel, "libera", at(7))
+            .await
+            .unwrap();
+        let newest = store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        assert!(newest.id > new.id);
+    }
+
+    #[tokio::test]
+    async fn ensuring_a_batch_is_all_or_nothing() {
+        let (_dir, store) = store().await;
+        let err = store
+            .ensure_instances(vec![
+                (Kind::Channel, "libera".to_owned()),
+                (Kind::Provider, String::new()),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        assert!(store.instances().await.unwrap().is_empty());
+        let made = store
+            .ensure_instances(vec![
+                (Kind::Provider, "anthropic".to_owned()),
+                (Kind::Channel, "web".to_owned()),
+            ])
+            .await
+            .unwrap();
+        let names: Vec<_> = made.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["anthropic", "web"]);
     }
 }

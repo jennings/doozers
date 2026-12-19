@@ -130,6 +130,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0027_user_language_locale",
         sql: include_str!("migrations/0027_user_language_locale.sql"),
     },
+    Migration {
+        name: "0028_instances",
+        sql: include_str!("migrations/0028_instances.sql"),
+    },
 ];
 
 /// The schema version this binary writes.
@@ -369,9 +373,89 @@ mod tests {
             "oidc_providers",
             "user_oidc_connections",
             "user_link_codes",
+            "instances",
         ] {
             assert!(tables(&conn).iter().any(|t| t == table), "missing {table}");
         }
+    }
+
+    /// The last migration before instances got ids.
+    const BEFORE_INSTANCES: &str = "0027_user_language_locale";
+
+    /// A database as it was before instances got ids, with rows that name channels (`libera`,
+    /// `oftc`, `web`), a provider (`anthropic`), and an environment (`box`) in every place.
+    fn database_with_named_instances() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let end = MIGRATIONS
+            .iter()
+            .position(|m| m.name == BEFORE_INSTANCES)
+            .unwrap()
+            + 1;
+        migrate(&mut conn, &MIGRATIONS[..end], None).unwrap();
+        conn.execute_batch(
+            r##"INSERT INTO sessions (id, agent, kind, channel, conversation, user_id, started_at)
+               VALUES (1, 'jeeves', 'direct', 'libera', '#a', 'owner', 1),
+                      (2, 'jeeves', 'direct', 'oftc', '#b', 'owner', 1),
+                      (3, 'jeeves', 'job', NULL, NULL, 'owner', 1);
+               INSERT INTO messages (session_id, seq, role, content, meta, created_at)
+               VALUES (1, 1, 'user', '[]', '{"at":"2026-01-01T00:00:00Z"}', 1),
+                      (1, 2, 'assistant', '[]',
+                       '{"at":"2026-01-01T00:00:01Z","provider":"anthropic","model":"m"}', 2);
+               INSERT INTO inbox (instance, event_id, session_id, payload, state, received_at)
+               VALUES ('libera', 'e1', 1, '{}', 'done', 1);
+               INSERT INTO outbox (instance, recipient, kind, payload, created_at,
+                                   next_attempt_at, expires_at)
+               VALUES ('web', 'irc:libera:account:me', 'notice', '{}', 1, 1, 9);
+               INSERT INTO workspaces (id, environment, agent, channel, conversation, job_session,
+                                       options, description, state, created_at, last_used_at)
+               VALUES ('w1', 'box', 'jeeves', 'libera', '#a', NULL, '{}', 'd', 'active', 1, 1),
+                      ('w2', 'box', NULL, NULL, NULL, 3, '{}', 'd', 'active', 1, 1);
+               INSERT INTO routes (position, channel, agent)
+               VALUES (0, 'libera', 'jeeves'), (1, NULL, 'jeeves');
+               INSERT INTO archived_conversations (channel, conversation, archived_at)
+               VALUES ('libera', '#a', 5);
+               INSERT INTO conversation_titles (channel, conversation, title)
+               VALUES ('oftc', '#b', 'Named');
+               INSERT INTO jobs (agent, creator, spec, created_at)
+               VALUES ('jeeves', 'owner',
+                       '{"cron":"0 9 * * *","prompt":"p","conversation":{"channel":"libera","id":"#a"}}',
+                       1),
+                      ('jeeves', 'owner', '{"cron":"0 9 * * *","prompt":"p"}', 1);
+               INSERT INTO usage (at, provider, model, agent, session_id, input_tokens,
+                                  output_tokens, cache_read_tokens, cache_write_tokens, fallback)
+               VALUES (2, 'anthropic', 'm', 'jeeves', 1, 1, 1, 0, 0, 0);
+               INSERT INTO ssh_known_hosts (environment, host, port, key_type, public_key,
+                                            fingerprint, first_seen_at)
+               VALUES ('box', 'example.com', 22, 'ssh-ed25519', 'AAAA', 'SHA256:x', 1);"##,
+        )
+        .unwrap();
+        conn
+    }
+
+    fn instances(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare("SELECT kind, name FROM instances ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_instances_migration_gives_every_name_in_use_a_row() {
+        let mut conn = database_with_named_instances();
+        migrate(&mut conn, MIGRATIONS, None).unwrap();
+        let pair = |kind: &str, name: &str| (kind.to_owned(), name.to_owned());
+        assert_eq!(
+            instances(&conn),
+            [
+                pair("channel", "libera"),
+                pair("channel", "oftc"),
+                pair("channel", "web"),
+                pair("environment", "box"),
+                pair("provider", "anthropic"),
+            ]
+        );
     }
 
     #[test]

@@ -137,7 +137,7 @@ rules apply, and `before_migrate` receives that file's plan.
 - Row ids are opaque newtypes (`SessionId`, ...) over SQLite rowids.
 - Agent, user, channel instance, and conversation ids are stored as their string forms.
 
-## Schema (version 27)
+## Schema (version 28)
 
 The files in `crates/doozers-store/src/migrations/` are the authority. `0001_initial.sql` has every
 table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
@@ -152,8 +152,8 @@ table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 `workspaces.user_id`, `0018_user_invites.sql` adds `web_sessions.method`,
 `0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`, and `reverified_at`,
 `0024_user_last_sign_in.sql` adds `users.last_sign_in_at`, `0025_user_date_time_formats.sql` adds
-`users.date_format` and `users.time_format`, and `0027_user_language_locale.sql` adds
-`users.language` and `users.locale`). This is their outline.
+`users.date_format` and `users.time_format`, `0027_user_language_locale.sql` adds `users.language`
+and `users.locale`, and `0028_instances.sql` adds `instances`). This is their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
@@ -188,6 +188,7 @@ table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 | `oidc_providers` | The OpenID Connect identity providers admins configure: `id` (a slug, primary key), `display_name`, `issuer`, `client_id`, `client_secret` (the name of the secret in the secret store, or null), `scopes` (space-separated, `openid` among them), `enabled`, `created_at`, `updated_at`. See [OpenID Connect providers](#openid-connect-providers). |
 | `user_oidc_connections` | Which provider account signs in as which user: (`provider_id`, `issuer`, `subject`) as the primary key, `user_id`, `connected_at`. `UNIQUE (provider_id, user_id)`. Both foreign keys cascade. |
 | `user_link_codes` | The codes users send from a channel identity to link it: (`user_id` (cascades), `namespace`) as the primary key, `salt`, `code_hash` (SHA-256 of the salt and the code), `created_at`, `expires_at`, `attempts`. See [User link codes](#user-link-codes). |
+| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone). A unique index on (`kind`, `name`, ignoring case) covers the rows that aren't deleted. See [Instances](#instances). |
 
 `pairings` is deferred with multi-user support (PLAN 1.1, D49) and doesn't exist yet.
 
@@ -466,6 +467,24 @@ exclusive; the admin `UsageReport`). The prompt cache hit rate,
 `doozers_types::Usage::cache_hit_rate`, is cache-read tokens over all input tokens (uncached input +
 cache reads + cache writes), since `input_tokens` excludes cached tokens. Token counts above
 `i64::MAX` are rejected, not truncated.
+
+## Instances
+
+`instances` gives each plugin instance an id that is never reused. Names are what people see, and
+they won't stay unique across the install, so rows that belong to an instance will refer to its id
+(the next step). A name is unique per kind ignoring case, among the instances that aren't deleted.
+
+A removed instance keeps its row with `deleted_at` set, a tombstone. Rows that refer to it keep
+their key, and its name is free for a new instance, which gets a new id.
+
+- `ensure_instance(kind, name)` and `ensure_instances(...)` return the live instance of that name
+  and create it if there is none. Doozers calls the second for every configured instance when it
+  starts.
+- `instance(kind, name)` finds a live instance, and `instances()` lists every row, tombstones
+  included.
+- `remove_instance(kind, name, at)` leaves a tombstone.
+
+Migration 0028 creates the table and fills it with every name the existing rows use.
 
 ## Instance names
 

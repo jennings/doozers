@@ -58,7 +58,7 @@ pub use conversations::{
 pub use db::{OpenOptions, Store};
 pub use error::{BoxError, Error, Result};
 pub use inbox::{InboxEntry, InboxId, InboxState, NewInboxEvent};
-pub use instances::{InstanceRows, RenamedRows};
+pub use instances::{Instance, InstanceId, InstanceRows, RenamedRows};
 pub use jobs::{JobKey, RuntimeJob, RuntimeJobId};
 pub use journal_mode::{JournalMode, ParseJournalModeError};
 pub use memory::{
