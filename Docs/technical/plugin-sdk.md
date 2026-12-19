@@ -264,9 +264,10 @@ path, e.g. `invalid config: tls.verify: invalid type: string "yes", expected a b
 
 `instance_fields` makes `Describe` report the fields (`DescribeResponse.instance_fields`) and set
 `declares_instance_fields`. The SDK doesn't check the fields or the config: a plugin tests its list
-with `doozers_types::check_fields`. A plugin that never calls `instance_fields` leaves
-`declares_instance_fields` unset and the list empty. `convert::fields` converts a field in both
-directions.
+with `doozers_types::check_fields`, and the core runs `check_fields` and then `validate_settings` on
+every launch ([Plugin host](plugin-host.md#instance-settings)). A plugin that never calls
+`instance_fields` leaves `declares_instance_fields` unset and the list empty, which tells the core
+to skip its check. `convert::fields` converts a field in both directions.
 
 ### Events and persistence
 

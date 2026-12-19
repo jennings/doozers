@@ -980,7 +980,8 @@ write-only: a page says whether one is set and never shows it, and a blank field
 
 - The core sends the instance's `config` table (section 11.2) to the plugin, as JSON, in
   `Configure`. The plugin validates it and returns an error naming the bad key; the core logs it and
-  doesn't start the instance. Built-ins validate their own config types the same way.
+  doesn't start the instance. Built-ins validate their own config types the same way. Before that,
+  the core checks the config against the fields the plugin declares in `Describe` (section 8.2).
 - Secrets live in `<root>/secrets.toml` and are referenced from config as `{ secret = "name" }`, or
   come from the environment with `{ env = "NAME" }`. The core resolves references before
   `Configure`; plugins receive plain values and never read either source.
@@ -1162,13 +1163,19 @@ UI (the plan for runtime instances is issue #219), so a form is built from the l
   secret, and whether it's multiline. A secret is a string or a string map with no default. A
   required field has no default. A byte size is a whole number of bytes or text such as `"50 MiB"`,
   and a duration is text such as `"1h30m"`, as in `doozers.toml` (section 11.2).
-- A blank value (`null`, or a string of only whitespace) means the setting is unset.
+- A blank value (`null`, or a string of only whitespace) means the setting is unset: it fails
+  `required`, isn't type-checked, and is left out of the config the plugin gets.
 - A receiver reads a type it doesn't know as unchecked: the field is kept and can be required, but
   its value isn't type-checked.
 - A key is a name in the instance's config object, or a dotted path to a name in nested objects
   (`imap.host`), so a plugin keeps a config table that groups settings.
-- `declares_instance_fields` announces the list. With it and an empty list, the plugin has no
-  settings.
+- `declares_instance_fields` announces the list, though a non-empty list counts as declared without
+  it. Without either the core doesn't check the settings, as for a plugin built before the field
+  existed. With the announcement and an empty list, any setting is refused.
+- The core checks that a list is well formed, then that the settings have every required field, that
+  each value has its field's type, and that every key is a field. Its errors name keys and never
+  values. The plugin's own validation in `Configure` still runs after that, for what a field can't
+  say.
 - Built-in components and stdio toolsets declare the same fields in Rust and in `doozers.toml`
   (section 11.2), since they have no `Describe`.
 

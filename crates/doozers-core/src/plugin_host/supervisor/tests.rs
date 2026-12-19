@@ -103,6 +103,7 @@ fn info(version: &str) -> DescribeInfo {
     DescribeInfo {
         version: version.into(),
         requested_grants: RequestedGrants::default(),
+        instance_fields: None,
     }
 }
 

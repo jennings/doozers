@@ -39,7 +39,9 @@ is described in [Admin service](admin.md).
 `DescribeResponse` also has `instance_fields = 6`, the settings an instance of the plugin has, and
 `declares_instance_fields = 7`, which announces that the plugin fills the list in. An empty list
 with the announcement means the plugin has no settings, and without it an empty list says nothing,
-as for a plugin built before the field existed. A non-empty list counts as declared either way.
+as for a plugin built before the field existed. A non-empty list counts as declared either way. The
+core checks an instance's settings against the list only for a plugin that declared one, so a plugin
+built before the field existed isn't refused for settings it never declared.
 
 An `InstanceField` has a `key`, a `label`, `help`, a `type`, `required`, `default_json`, `secret`,
 `choices`, and `multiline`:

@@ -5,10 +5,13 @@
 //! remote connection, the pid files, the `Describe` cache, and supervision work on a
 //! [`PluginInstance`], which each kind's configuration converts to.
 
+use doozers_plugin_sdk::convert::fields::instance_fields_from_proto;
 use doozers_plugin_sdk::convert::output_mode_from_proto;
 use doozers_proto::channel::v1::channel_service_server::SERVICE_NAME as CHANNEL_SERVICE;
 use doozers_proto::environment::v1::environment_service_server::SERVICE_NAME as ENVIRONMENT_SERVICE;
 use doozers_proto::plugin::v1::{DescribeResponse, PluginKind, describe_response};
+
+use doozers_types::{InstanceField, check_fields};
 
 use crate::config::{
     ChannelInstance, ChannelRuntime, ConfigHash, EnvironmentInstance, EnvironmentRuntime,
@@ -91,6 +94,29 @@ pub(crate) fn check_describe(
         ));
     }
     (spec.capabilities)(describe)
+}
+
+/// The instance settings `describe` declares: `None` for a plugin that says nothing about them (one
+/// that predates `instance_fields`), where the core can't check an instance's settings. A plugin
+/// declares them by setting `declares_instance_fields`, or by listing some: a plugin that fills in
+/// the list and forgets the announcement means to declare them.
+///
+/// A field of a type this version doesn't know is kept (`FieldType::Unknown`): its value goes
+/// unchecked.
+///
+/// # Errors
+///
+/// The reason a declaration is malformed ([`check_fields`]).
+pub(crate) fn declared_fields(
+    describe: &DescribeResponse,
+) -> Result<Option<Vec<InstanceField>>, String> {
+    if !describe.declares_instance_fields && describe.instance_fields.is_empty() {
+        return Ok(None);
+    }
+    let fields = instance_fields_from_proto(describe.instance_fields.clone())
+        .map_err(|error| error.to_string())?;
+    check_fields(&fields)?;
+    Ok(Some(fields))
 }
 
 /// Where an instance runs.
