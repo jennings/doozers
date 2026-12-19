@@ -98,6 +98,12 @@ already resolved, and returns `Error::InvalidRequest` naming the bad key (never 
 keys are in [Providers](../user/providers.md); `api_key` is an `http::ApiKey`. The connect and read
 timeouts (`HttpOptions`) are fields of the struct, not config keys.
 
+`anthropic::instance_fields()` declares the settings an instance has, for the forms that create
+instances and for the check of an instance's settings (PLAN section 8.2): every key of the config,
+with `api_key` required and a secret. A built-in has no `Describe`, so it declares the list in Rust,
+and `providers::instance_fields(component)` returns the list of a built-in by name. A test checks
+that the declared keys are the config's `KEYS`.
+
 ### Media
 
 Request bodies carry images and PDFs inline as base64. The provider reads them through a
@@ -281,12 +287,13 @@ segments: `claude-opus-4-5` matches `claude-opus-4-5-20251101` but not `claude-o
 ### Tests
 
 Unit tests next to each module cover the pure parts: SSE parsing at every chunk boundary, config
-validation, request bodies, the stream state machine, and model mapping. `tests/anthropic.rs` runs
-the provider against a local HTTP server on 127.0.0.1 (`tests/support/`, shared by the provider
-tests) that records requests and replays hand-written responses in the documented wire format
-(`tests/fixtures/anthropic/*.sse`, `models_page*.json`) in 7-byte chunks. It checks exact request
-bodies and headers, exact event sequences, that the stored blocks of a response reproduce the API's
-blocks when sent back, and the error mapping. Nothing calls the real API.
+validation (and that the declared instance fields are keys the config accepts), request bodies, the
+stream state machine, and model mapping. `tests/anthropic.rs` runs the provider against a local HTTP
+server on 127.0.0.1 (`tests/support/`, shared by the provider tests) that records requests and
+replays hand-written responses in the documented wire format (`tests/fixtures/anthropic/*.sse`,
+`models_page*.json`) in 7-byte chunks. It checks exact request bodies and headers, exact event
+sequences, that the stored blocks of a response reproduce the API's blocks when sent back, and the
+error mapping. Nothing calls the real API.
 
 ## OpenAI-compatible
 
@@ -307,7 +314,12 @@ configured extra headers.
 ### Configuration
 
 `OpenAiConfig::from_json` validates the instance's `config` table like the Anthropic one; the keys
-are in [Providers](../user/providers.md). The struct:
+are in [Providers](../user/providers.md). `openai::instance_fields()` declares the settings an
+instance has as `anthropic`'s does: every key of the config but `models`, with `base_url` defaulting
+to `https://api.openai.com/v1`, `dialect` an enum with no default (it follows the `base_url` host),
+and `api_key` and `headers` (a string map) secret. `models` is a table of model ids to tables of
+settings, which no field type holds, so it isn't declared and can't be set through a form yet. The
+struct:
 
 - `api_key: Option<http::ApiKey>`: optional, since local servers need none.
 - `base_url`: the API root including its version path (`https://api.openai.com/v1`,

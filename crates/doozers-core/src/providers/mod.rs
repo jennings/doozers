@@ -30,6 +30,18 @@ pub trait MediaSource: Send + Sync {
     async fn read(&self, media: &MediaRef) -> Result<Bytes>;
 }
 
+/// The settings an instance of the built-in provider `component` has (`anthropic` or `openai`),
+/// as the web forms list them. `None` for another name, or a provider left out of the build.
+pub fn instance_fields(component: &str) -> Option<Vec<doozers_types::InstanceField>> {
+    match component {
+        #[cfg(feature = "provider-anthropic")]
+        "anthropic" => Some(anthropic::instance_fields()),
+        #[cfg(feature = "provider-openai")]
+        "openai" => Some(openai::instance_fields()),
+        _ => None,
+    }
+}
+
 /// The context window `instance`'s configuration sets for `model`, in tokens. For when the
 /// provider's model list doesn't report one: the server lists the model under another id (Ollama's
 /// `:latest`), not at all, or listing failed. Only the OpenAI-compatible provider has the setting
@@ -46,5 +58,24 @@ pub fn configured_context_window(instance: &ProviderInstance, model: &str) -> Op
                 .context_window
         }
         _ => None,
+    }
+}
+
+#[cfg(all(test, feature = "provider-anthropic", feature = "provider-openai"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_builtin_provider_declares_its_settings_by_name() {
+        let keys = |component| {
+            instance_fields(component)
+                .map(|fields| fields.into_iter().map(|f| f.key).collect::<Vec<_>>())
+        };
+        let anthropic = keys("anthropic").unwrap();
+        assert_eq!(anthropic[0], "api_key");
+        assert!(anthropic.contains(&"base_url".to_owned()));
+        let openai = keys("openai").unwrap();
+        assert!(openai.contains(&"base_url".to_owned()) && openai.contains(&"headers".to_owned()));
+        assert_eq!(keys("ollama"), None);
     }
 }

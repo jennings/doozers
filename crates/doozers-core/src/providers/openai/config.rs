@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use doozers_types::Error;
+use doozers_types::{Error, InstanceField};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 
@@ -87,6 +87,52 @@ impl ModelSettings {
             reasoning: self.reasoning.or(fallback.reasoning),
         }
     }
+}
+
+/// The settings of an OpenAI-compatible instance, as a form lists them: every key of
+/// [`OpenAiConfig::from_json`] that fits a field, with `api_key` and `headers` secrets.
+///
+/// `models`, a table of model ids to settings of their own, isn't a field: no field type holds a
+/// table of tables yet, so it can't be set through a form.
+pub fn instance_fields() -> Vec<InstanceField> {
+    vec![
+        InstanceField::string("base_url")
+            .label("Base URL")
+            .help(
+                "The API root including its version path, e.g. `http://localhost:11434/v1` for \
+                 Ollama.",
+            )
+            .default_value(DEFAULT_BASE_URL),
+        InstanceField::string("api_key")
+            .label("API key")
+            .help("Leave it empty for a local server that needs none.")
+            .secret(),
+        InstanceField::choice("dialect", ["openai", "openrouter", "generic"])
+            .label("Dialect")
+            .help(
+                "Which server this is, for the few request fields that differ. Leave it empty to \
+                 take it from the base URL's host.",
+            ),
+        InstanceField::string_map("headers")
+            .label("Extra headers")
+            .help(
+                "Headers sent with every request, e.g. OpenRouter's `HTTP-Referer` and `X-Title`. \
+                 Values are kept secret, since some gateways authenticate with a header.",
+            )
+            .secret(),
+        InstanceField::integer("max_tokens")
+            .label("Output limit")
+            .help("The output limit for a request that doesn't set one, for every model."),
+        InstanceField::string_list("media_types")
+            .label("Media types")
+            .help("The media types the models accept as input, e.g. `image/png`."),
+        InstanceField::integer("context_window")
+            .label("Context window")
+            .help("The context window in tokens, for models whose API doesn't report one."),
+        InstanceField::boolean("reasoning")
+            .label("Models reason")
+            .help("Whether the models produce reasoning, so reasoning parameters are sent."),
+    ]
 }
 
 /// Settings of one OpenAI-compatible provider instance.
@@ -384,6 +430,78 @@ mod tests {
             Err(Error::InvalidRequest(message)) => message,
             other => panic!("expected InvalidRequest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_declared_fields_are_the_keys_the_config_accepts() {
+        use doozers_types::{check_fields, validate_settings};
+
+        let fields = instance_fields();
+        check_fields(&fields).unwrap();
+        // Every key of the config is declared but `models`, which no field type can hold.
+        let mut declared: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
+        declared.sort_unstable();
+        let mut keys: Vec<&str> = KEYS
+            .iter()
+            .copied()
+            .filter(|key| *key != "models")
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(declared, keys);
+        let secrets: Vec<&str> = fields
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.key.as_str())
+            .collect();
+        assert_eq!(secrets, ["api_key", "headers"]);
+        assert!(fields.iter().all(|f| !f.required));
+
+        // A config that sets every declared key fits the fields and is read without an unknown
+        // key.
+        let all = json!({
+            "api_key": "sk-1",
+            "base_url": "https://openrouter.ai/api/v1",
+            "dialect": "openrouter",
+            "headers": { "HTTP-Referer": "https://example.com", "X-Title": "Doozers" },
+            "max_tokens": 4096,
+            "media_types": ["image/png"],
+            "context_window": 128_000,
+            "reasoning": true,
+        });
+        assert_eq!(validate_settings(&fields, &all), Ok(()));
+        let config = OpenAiConfig::from_json(&all).unwrap();
+        assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
+        assert_eq!(config.dialect, Dialect::OpenRouter);
+        assert_eq!(config.headers.len(), 2);
+        // The dialect has no default, since it follows the base URL; the base URL's is the config's.
+        assert_eq!(
+            fields.iter().find(|f| f.key == "dialect").unwrap().default,
+            None
+        );
+        let none = OpenAiConfig::from_json(&json!({})).unwrap();
+        let base_url = fields.iter().find(|f| f.key == "base_url").unwrap();
+        assert_eq!(base_url.default, Some(none.base_url.into()));
+        // Every key is optional, and an Ollama instance sets only the URL.
+        assert_eq!(validate_settings(&fields, &json!({})), Ok(()));
+        let ollama = json!({"base_url": "http://127.0.0.1:11434/v1"});
+        assert_eq!(validate_settings(&fields, &ollama), Ok(()));
+        assert!(OpenAiConfig::from_json(&ollama).is_ok());
+        // A blank dialect is unset, and a header value that isn't a string is refused.
+        assert_eq!(validate_settings(&fields, &json!({"dialect": ""})), Ok(()));
+        let wrong = validate_settings(&fields, &json!({"headers": {"X": 1}, "api_key": ["k"]}));
+        let wrong: Vec<String> = wrong.unwrap_err().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            wrong,
+            [
+                "api_key: must be a string",
+                "headers: must be a table of strings"
+            ]
+        );
+        let dialect = validate_settings(&fields, &json!({"dialect": "azure"}));
+        assert_eq!(
+            dialect.unwrap_err()[0].to_string(),
+            "dialect: must be one of \"openai\", \"openrouter\", \"generic\""
+        );
     }
 
     #[test]
