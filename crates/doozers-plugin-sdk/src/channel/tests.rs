@@ -8,7 +8,8 @@ use doozers_proto::channel::v1::{EventAck, send_request};
 use doozers_proto::plugin::v1::plugin_service_client::PluginServiceClient;
 use doozers_proto::plugin::v1::plugin_service_server::PluginServiceServer;
 use doozers_proto::plugin::v1::{
-    BlobChunk, ConfigureRequest, DescribeRequest, PutBlobRequest, ShutdownRequest, blob_chunk,
+    BlobChunk, ConfigureRequest, DescribeRequest, DescribeResponse, PutBlobRequest,
+    ShutdownRequest, blob_chunk,
 };
 use doozers_proto::types::v1::BlobRef;
 use doozers_types::{
@@ -314,6 +315,68 @@ async fn describe_reports_the_channel_capabilities() {
         doozers_proto::channel::v1::OutputMode::Blocks
     );
     assert!(capabilities.can_initiate);
+}
+
+/// What a plugin built as `plugin` says in `Describe`.
+fn described(plugin: ChannelPlugin) -> DescribeResponse {
+    let data = tempfile::tempdir().unwrap();
+    let dirs = Arc::new(SdkDirs::open(data.path()).unwrap());
+    let (health, _service) = tonic_health::server::health_reporter();
+    let context = Context {
+        data_dir: data.path().to_owned(),
+        blobs: Blobs::new(Arc::clone(&dirs)),
+        dirs: Arc::clone(&dirs),
+        health,
+        shutdown: CancellationToken::new(),
+    };
+    let configure = configure_fn(|_: Configure| async { Err::<Fake, _>(Error::other("unused")) });
+    let spool = Spool::open(dirs, context.blobs.clone()).unwrap();
+    let (kind, _routes) = plugin.services(configure, spool, &context);
+    kind.describe()
+}
+
+#[tokio::test]
+async fn describe_reports_the_declared_instance_fields() {
+    use doozers_proto::plugin::v1::InstanceFieldType;
+    use doozers_types::InstanceField;
+
+    let fields = vec![
+        InstanceField::string("server").label("Server").required(),
+        InstanceField::choice("mode", ["plain", "external"])
+            .label("Mode")
+            .help("How to log in.")
+            .default_value("plain"),
+        InstanceField::string("password").label("Password").secret(),
+    ];
+    let described = described(ChannelPlugin::new("fake", "0.0.1").instance_fields(fields));
+    assert!(described.declares_instance_fields);
+    let wire = &described.instance_fields;
+    assert_eq!(
+        wire.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
+        ["server", "mode", "password"]
+    );
+    assert!(wire[0].required);
+    assert_eq!(wire[1].r#type(), InstanceFieldType::Enum);
+    assert_eq!(wire[1].choices, ["plain", "external"]);
+    assert_eq!(wire[1].default_json, "\"plain\"");
+    assert_eq!(wire[1].help, "How to log in.");
+    assert!(wire[2].secret);
+
+    // Declaring an empty list says there are no settings, which isn't saying nothing.
+    let none = described_empty();
+    assert!(none.declares_instance_fields);
+    assert!(none.instance_fields.is_empty());
+}
+
+fn described_empty() -> DescribeResponse {
+    described(ChannelPlugin::new("fake", "0.0.1").instance_fields([]))
+}
+
+#[tokio::test]
+async fn describe_declares_nothing_by_default() {
+    let described = described(ChannelPlugin::new("fake", "0.0.1"));
+    assert!(!described.declares_instance_fields);
+    assert!(described.instance_fields.is_empty());
 }
 
 #[tokio::test]

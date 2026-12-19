@@ -225,6 +225,7 @@ impl Harness {
                     can_initiate: true,
                 },
             )),
+            ..DescribeResponse::default()
         };
         let parts = Parts {
             instance: &InstanceName::new("fake").unwrap(),

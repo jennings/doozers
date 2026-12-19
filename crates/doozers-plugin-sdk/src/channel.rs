@@ -17,7 +17,9 @@ use doozers_proto::channel::v1::{
     ChannelCapabilities, EventsRequest, EventsResponse, SendRequest, SendResponse, events_request,
 };
 use doozers_proto::plugin::v1::{DescribeResponse, PluginKind, describe_response};
-use doozers_types::{Channel, ChannelEvent, MediaId, OutputMode, Result, SendTarget};
+use doozers_types::{
+    Channel, ChannelEvent, InstanceField, MediaId, OutputMode, Result, SendTarget,
+};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
 use tokio::task::JoinHandle;
@@ -30,6 +32,7 @@ use tonic_health::server::HealthReporter;
 use crate::base::{Grants, Kind, internal};
 use crate::blobs::Blobs;
 use crate::configure::Configure;
+use crate::convert::fields::instance_field_to_proto;
 use crate::convert::{
     event_to_proto, outbound_from_proto, output_mode_to_proto, status_from_error,
 };
@@ -104,6 +107,7 @@ pub struct ChannelPlugin {
     output: OutputMode,
     can_initiate: bool,
     requested_grants: Grants,
+    instance_fields: Option<Vec<InstanceField>>,
 }
 
 impl ChannelPlugin {
@@ -117,6 +121,7 @@ impl ChannelPlugin {
             output: OutputMode::Blocks,
             can_initiate: false,
             requested_grants: Grants::default(),
+            instance_fields: None,
         }
     }
 
@@ -138,6 +143,26 @@ impl ChannelPlugin {
     /// Sandbox grants to suggest to the operator. Advisory only.
     pub fn requested_grants(mut self, grants: Grants) -> Self {
         self.requested_grants = grants;
+        self
+    }
+
+    /// Declares the settings an instance of the channel has, reported in `Describe`: the web forms
+    /// that create instances are built from them, and the core checks an instance's settings
+    /// against them before it calls `configure` (PLAN section 8.2).
+    ///
+    /// The settings are the instance's `config` as a JSON object. A field's key is a name in it,
+    /// or a dotted path to a name in a nested table (`imap.host`). The core refuses a setting that
+    /// no field declares, a required field with no value, and a value of the wrong type, so the
+    /// list must cover every key `configure` accepts. `configure` still validates what the fields
+    /// can't say, such as a port range or a combination of settings.
+    ///
+    /// A plugin that never calls this declares nothing: the core then passes `configure` whatever
+    /// the config holds. Declaring an empty list says the channel has no settings.
+    ///
+    /// Check the list with [`doozers_types::check_fields`] in a test: the core refuses to run a
+    /// plugin whose declarations are malformed.
+    pub fn instance_fields(mut self, fields: impl IntoIterator<Item = InstanceField>) -> Self {
+        self.instance_fields = Some(fields.into_iter().collect());
         self
     }
 
@@ -486,6 +511,13 @@ impl Kind for ChannelKind {
             name: meta.name.clone(),
             version: meta.version.clone(),
             requested_grants: Some(meta.requested_grants.clone().into()),
+            instance_fields: meta
+                .instance_fields
+                .iter()
+                .flatten()
+                .map(instance_field_to_proto)
+                .collect(),
+            declares_instance_fields: meta.instance_fields.is_some(),
             capabilities: Some(describe_response::Capabilities::Channel(
                 ChannelCapabilities {
                     output: output_mode_to_proto(meta.output)

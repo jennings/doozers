@@ -174,6 +174,7 @@ mod tests {
             } else {
                 describe_response::Capabilities::Provider(ProviderCapabilities::default())
             }),
+            ..DescribeResponse::default()
         }
     }
 
@@ -209,6 +210,7 @@ mod tests {
             capabilities: Some(describe_response::Capabilities::Environment(
                 EnvironmentCapabilities::default(),
             )),
+            ..DescribeResponse::default()
         };
         let check = |describe: &DescribeResponse| check_describe(describe, &ENVIRONMENT, "docker");
         assert_eq!(

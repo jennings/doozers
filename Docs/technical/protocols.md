@@ -36,6 +36,37 @@ is described in [Admin service](admin.md).
 `InstanceKind` in the admin package has `INSTANCE_KIND_ENVIRONMENT = 4`. `SandboxGrants` also has
 `unix` (field 5), the Unix sockets a plugin wants to connect to, such as a container engine's.
 
+`DescribeResponse` also has `instance_fields = 6`, the settings an instance of the plugin has, and
+`declares_instance_fields = 7`, which announces that the plugin fills the list in. An empty list
+with the announcement means the plugin has no settings, and without it an empty list says nothing,
+as for a plugin built before the field existed. A non-empty list counts as declared either way.
+
+An `InstanceField` has a `key`, a `label`, `help`, a `type`, `required`, `default_json`, `secret`,
+`choices`, and `multiline`:
+
+| `doozers_types::FieldType` | `InstanceFieldType`                  | A value is                                |
+| -------------------------- | ------------------------------------ | ----------------------------------------- |
+| `String`                   | `INSTANCE_FIELD_TYPE_STRING`         | a JSON string                             |
+| `Integer`                  | `INSTANCE_FIELD_TYPE_INTEGER`        | a JSON integer that fits 64 signed bits   |
+| `Boolean`                  | `INSTANCE_FIELD_TYPE_BOOLEAN`        | a JSON boolean                            |
+| `Enum { choices }`         | `INSTANCE_FIELD_TYPE_ENUM`           | a JSON string, one of `choices`           |
+| `StringList`               | `INSTANCE_FIELD_TYPE_STRING_LIST`    | a JSON array of strings                   |
+| `ByteSize`                 | `INSTANCE_FIELD_TYPE_BYTE_SIZE`      | a non-negative JSON integer, or a string `parse_size` reads (`"50 MiB"`) |
+| `Duration`                 | `INSTANCE_FIELD_TYPE_DURATION`       | a string `parse_duration` reads (`"1h30m"`) |
+| `StringMap`                | `INSTANCE_FIELD_TYPE_STRING_MAP`     | a JSON object whose values are strings    |
+| `Unknown`                  | any other number, or unspecified     | not checked                               |
+
+`default_json` is empty for no default, and otherwise JSON of the field's type. A key is a name in
+the instance's config object, or a dotted path to a name in nested objects. A secret is a string or
+a string map. `multiline` says a string can span lines, such as a PEM certificate, so a form offers
+a text area. The rules a list of fields must follow are in `doozers_types::check_fields`.
+
+A receiver that doesn't know a field's type (a type added after it was built) reads it as `Unknown`
+and doesn't check the value's type. The field is kept, can still be required, and its key isn't
+unknown. A new type is therefore an additive change like any other.
+
+A blank value, `null` or a string of only whitespace, means the setting is unset, for every type.
+
 ## Conventions
 
 - `buf` `STANDARD` lint, with no exceptions:
@@ -216,7 +247,8 @@ only, and `buf breaking` enforces it:
 - Add fields, messages, enum values, `oneof` variants, and RPCs. Never renumber, rename, retype, or
   remove one, and never move a field into or out of a `oneof`.
 - A removed field's number (and name) is `reserved`. Numbers that the design set aside are reserved
-  already, e.g. `DescribeResponse` 4 (config schema) and 12 (toolsets).
+  already, e.g. `DescribeResponse` 4 (an earlier config schema, replaced by `instance_fields`) and
+  12 (toolsets).
 - Receivers ignore unknown fields. An unknown `oneof` variant decodes as no variant set: the core
   acks such a `ChannelEvent` by id and ignores it, so the plugin doesn't resend it forever.
 - More generally, a `ChannelEvent` that fails conversion on the `Events` stream (an unknown nested

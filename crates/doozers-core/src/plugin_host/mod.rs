@@ -1467,6 +1467,7 @@ mod tests {
             version: "1.0".into(),
             requested_grants: None,
             capabilities,
+            ..DescribeResponse::default()
         };
         let environment = |ssh_relay| {
             Some(describe_response::Capabilities::Environment(Reported {

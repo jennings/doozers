@@ -980,8 +980,7 @@ write-only: a page says whether one is set and never shows it, and a blank field
 
 - The core sends the instance's `config` table (section 11.2) to the plugin, as JSON, in
   `Configure`. The plugin validates it and returns an error naming the bad key; the core logs it and
-  doesn't start the instance. Built-ins validate their own config types the same way. (A config
-  schema published in `Describe`, for a registry or a config UI, is deferred.)
+  doesn't start the instance. Built-ins validate their own config types the same way.
 - Secrets live in `<root>/secrets.toml` and are referenced from config as `{ secret = "name" }`, or
   come from the environment with `{ env = "NAME" }`. The core resolves references before
   `Configure`; plugins receive plain values and never read either source.
@@ -1127,10 +1126,23 @@ message DescribeResponse {
   string name = 2;               // <name> from doozers-<type>-<name>
   string version = 3;            // the plugin's own version
   SandboxGrants requested_grants = 5; // section 12.4; advisory, shown in `doozers status`, never applied
+  repeated InstanceField instance_fields = 6; // the settings an instance has (see below)
+  bool declares_instance_fields = 7;          // announces that instance_fields is filled in
   oneof capabilities {
     doozers.provider.v1.ProviderCapabilities provider = 10;
     doozers.channel.v1.ChannelCapabilities channel = 11;
   }
+}
+
+message InstanceField {
+  string key = 1;                 // a name in the instance's config, or a dotted path ("imap.host")
+  string label = 2;               // for a form
+  string help = 3;
+  InstanceFieldType type = 4;     // STRING, INTEGER, BOOLEAN, ENUM, STRING_LIST
+  bool required = 5;              // a required field has no default
+  string default_json = 6;        // empty for none; a secret has none
+  bool secret = 7;                // a string only
+  repeated string choices = 8;    // for ENUM
 }
 
 message ConfigureRequest {
@@ -1141,6 +1153,24 @@ message ConfigureResponse {
   string identity_namespace = 1; // channels only, e.g. "whatsapp", "irc:libera.chat" (section 3.2)
 }
 ```
+
+`instance_fields` lists the settings an instance of the plugin has. Instances are created in the web
+UI (the plan for runtime instances is issue #219), so a form is built from the list.
+
+- A field has a key, a label, help text, a type (string, integer, boolean, enum with `choices`, list
+  of strings, byte size, duration, or string map), whether it's required, a default, whether it's a
+  secret, and whether it's multiline. A secret is a string or a string map with no default. A
+  required field has no default. A byte size is a whole number of bytes or text such as `"50 MiB"`,
+  and a duration is text such as `"1h30m"`, as in `doozers.toml` (section 11.2).
+- A blank value (`null`, or a string of only whitespace) means the setting is unset.
+- A receiver reads a type it doesn't know as unchecked: the field is kept and can be required, but
+  its value isn't type-checked.
+- A key is a name in the instance's config object, or a dotted path to a name in nested objects
+  (`imap.host`), so a plugin keeps a config table that groups settings.
+- `declares_instance_fields` announces the list. With it and an empty list, the plugin has no
+  settings.
+- Built-in components and stdio toolsets declare the same fields in Rust and in `doozers.toml`
+  (section 11.2), since they have no `Describe`.
 
 ### 8.3 Blobs
 

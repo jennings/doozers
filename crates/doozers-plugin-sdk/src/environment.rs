@@ -398,6 +398,8 @@ impl Kind for EnvironmentKind {
             name: meta.name.clone(),
             version: meta.version.clone(),
             requested_grants: Some(meta.requested_grants.clone().into()),
+            instance_fields: Vec::new(),
+            declares_instance_fields: false,
             capabilities: Some(describe_response::Capabilities::Environment(
                 EnvironmentCapabilities {
                     ssh_relay: meta.ssh_relay,

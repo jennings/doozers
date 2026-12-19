@@ -194,9 +194,10 @@ async fn main() -> ExitCode {
 }
 ```
 
-- `ChannelPlugin::new(name, version)` with builder methods `output`, `can_initiate`, and
+- `ChannelPlugin::new(name, version)` with builder methods `output`, `can_initiate`,
   `requested_grants` (a `Grants { network_all, network_ports, read, write, unix }`, mirroring
-  `SandboxGrants`). These answer `Describe` before the channel exists.
+  `SandboxGrants`), and `instance_fields` (a list of `doozers_types::InstanceField`, see
+  [Instance settings](#instance-settings)). These answer `Describe` before the channel exists.
 - `run(configure)` takes `Fn(Configure) -> impl Future<Output = Result<impl Channel>>` and returns
   the process's `ExitCode`. It parses the [command line](#command-line) and runs `serve` or a remote
   plugin. It uses the ambient tokio runtime; `#[tokio::main]` is enough. `serve(configure)` is its
@@ -214,10 +215,10 @@ async fn main() -> ExitCode {
 - `Blobs`: `put`, `put_reader`, `open`, `read`, `path`.
 - `convert`: the `doozers-types` and wire conversions in both directions, plus the `Error` and
   `Status` mapping (below), public so the core's adapters and tests can share them.
-- `config`: `parse_duration` and `parse_size`, and the serde field types `HumanDuration` and
-  `ByteSize` built on them, so a plugin's `config` table writes durations (`"10m"`) and sizes
-  (`"50 MiB"`) like `doozers.toml` does. The core's own config uses the same functions
-  ([Configuration](config.md#values)).
+- `config`: `parse_duration` and `parse_size` (re-exported from `doozers_types`), and the serde
+  field types `HumanDuration` and `ByteSize` built on them, so a plugin's `config` table writes
+  durations (`"10m"`) and sizes (`"50 MiB"`) like `doozers.toml` does. The core's own config uses
+  the same functions ([Configuration](config.md#values)).
 - Re-exports `doozers_types` and `async_trait`, so a plugin uses the same versions as the SDK.
 
 ## Lifecycle
@@ -258,6 +259,14 @@ same namespace without calling `configure`, and any other is refused with `FAILE
 
 `Configure::parse_config` deserializes through `serde_path_to_error`, so every error names the key
 path, e.g. `invalid config: tls.verify: invalid type: string "yes", expected a boolean`.
+
+### Instance settings
+
+`instance_fields` makes `Describe` report the fields (`DescribeResponse.instance_fields`) and set
+`declares_instance_fields`. The SDK doesn't check the fields or the config: a plugin tests its list
+with `doozers_types::check_fields`. A plugin that never calls `instance_fields` leaves
+`declares_instance_fields` unset and the list empty. `convert::fields` converts a field in both
+directions.
 
 ### Events and persistence
 
