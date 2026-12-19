@@ -43,7 +43,10 @@ The steps:
    `DataRoot::secret_key_file()`, and may not be empty. It's the
    [secret store](secret-store.md#key-file)'s key file. `core.timezone` is looked up with
    `parse_timezone` and is `None` unless set: `message_timezone` uses it for users who set no time
-   zone ([Identity and routing](identity-and-routing.md#stored-users)).
+   zone ([Identity and routing](identity-and-routing.md#stored-users)). `core.user_networks` is a
+   list of CIDR ranges, each parsed into a `net::Cidr` (an error at `core.user_networks[<index>]`),
+   and `CoreConfig::user_addresses()` makes the [address policy](address-policy.md) of instances
+   that users create from it.
 3. Load `secrets.toml` ([Secrets](#secrets)).
 4. Check that instance names are unique within each kind, ignoring ASCII case (macOS file systems
    are case-insensitive by default, so `Libera` and `libera` would share a directory). A provider, a

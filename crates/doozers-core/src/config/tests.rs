@@ -262,6 +262,67 @@ fn the_default_time_zone_is_unset_unless_core_names_a_known_one() {
 }
 
 #[test]
+fn user_networks_are_empty_unless_core_lists_ip_ranges() {
+    let home = Home::new(MINIMAL);
+    let config = home.load_ok();
+    assert!(config.core.user_networks.is_empty());
+    assert!(config.core.user_addresses().is_restricted());
+    assert!(
+        !config
+            .core
+            .user_addresses()
+            .allows("10.0.0.1".parse().unwrap())
+    );
+
+    home.write(
+        "doozers.toml",
+        &format!(
+            "{MINIMAL}[core]\nuser_networks = [\"10.20.0.0/16\", \"fd00::/8\", \"192.168.1.7\"]\n"
+        ),
+    );
+    let config = home.load_ok();
+    let networks: Vec<String> = config
+        .core
+        .user_networks
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(networks, ["10.20.0.0/16", "fd00::/8", "192.168.1.7/32"]);
+    let addresses = config.core.user_addresses();
+    assert!(addresses.allows("10.20.3.4".parse().unwrap()));
+    assert!(addresses.allows("fd12::1".parse().unwrap()));
+    assert!(!addresses.allows("10.21.0.1".parse().unwrap()));
+    assert!(!addresses.allows("127.0.0.1".parse().unwrap()));
+    // An instance's owner picks the policy: none for a global instance.
+    let owner = doozers_types::UserId::new("alice").unwrap();
+    assert_eq!(config.core.addresses_for(Some(&owner)), addresses);
+    let global = config.core.addresses_for(None);
+    assert!(!global.is_restricted());
+    assert!(global.allows("10.21.0.1".parse().unwrap()));
+
+    home.write(
+        "doozers.toml",
+        &format!("{MINIMAL}[core]\nuser_networks = [\"10.0.0.0/8\", \"10.0.0.0/33\"]\n"),
+    );
+    assert_error(
+        &home,
+        "doozers.toml",
+        "core.user_networks[1]",
+        "is not an IP range",
+    );
+    home.write(
+        "doozers.toml",
+        &format!("{MINIMAL}[core]\nuser_networks = [\"my-lan\"]\n"),
+    );
+    assert_error(
+        &home,
+        "doozers.toml",
+        "core.user_networks[0]",
+        "is not an IP range",
+    );
+}
+
+#[test]
 fn no_grant_may_reach_a_secret_key_file_outside_the_data_root() {
     let outside = tempfile::tempdir().unwrap();
     let key_dir = outside.path().join("credentials");
