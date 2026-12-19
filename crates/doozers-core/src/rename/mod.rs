@@ -514,7 +514,7 @@ pub async fn rename_instance(
                 .map_err(|(step, error)| fail(step, error))
         }
     };
-    let mut result = match store.rename_instance(kind, old, new, hook).await {
+    let mut result = match store.rename_instance(kind, old, new, Timestamp::now(), hook).await {
         Ok(rows) => Ok(RenameReport {
             kind,
             rows,

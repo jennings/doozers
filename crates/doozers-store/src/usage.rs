@@ -1,8 +1,9 @@
 //! `usage`: one row per provider request (PLAN 11.7). Recorded only; v1 has no budgets.
 
-use doozers_types::{AgentId, Timestamp, Usage, UserId};
+use doozers_types::{AgentId, Kind, Timestamp, Usage, UserId};
 use rusqlite::params;
 
+use crate::instances::ensure_id;
 use crate::sessions::SessionId;
 use crate::time::to_millis;
 use crate::{Error, Result, Store, parse_id, query_all};
@@ -87,14 +88,16 @@ impl Store {
             to_i64(u.cache_write_tokens, "cache_write_tokens")?,
         ];
         self.write(move |conn| {
+            let provider = ensure_id(conn, Kind::Provider, &record.provider)?;
             conn.prepare_cached(
-                "INSERT INTO usage (at, provider, model, agent, user_id, session_id, input_tokens,
+                "INSERT INTO usage (at, provider_instance_id, model, agent, user_id, session_id,
+                    input_tokens,
                     output_tokens, cache_read_tokens, cache_write_tokens, fallback)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?
             .execute(params![
                 to_millis(record.at),
-                record.provider,
+                provider,
                 record.model,
                 record.agent.as_str(),
                 record.user.as_ref().map(UserId::as_str),
@@ -142,10 +145,12 @@ impl Store {
         let (since, until) = (since.map(to_millis), until.map(to_millis));
         self.read(move |conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT agent, provider, model, count(*), sum(fallback), sum(input_tokens),
-                        sum(output_tokens), sum(cache_read_tokens), sum(cache_write_tokens)
-                 FROM usage WHERE (?1 IS NULL OR at >= ?1) AND (?2 IS NULL OR at < ?2)
-                 GROUP BY agent, provider, model ORDER BY agent, provider, model",
+                "SELECT u.agent, i.name, u.model, count(*), sum(u.fallback), sum(u.input_tokens),
+                        sum(u.output_tokens), sum(u.cache_read_tokens), sum(u.cache_write_tokens)
+                 FROM usage u JOIN instances i ON i.id = u.provider_instance_id
+                 WHERE (?1 IS NULL OR u.at >= ?1) AND (?2 IS NULL OR u.at < ?2)
+                 GROUP BY u.agent, u.provider_instance_id, u.model
+                 ORDER BY u.agent, i.name, u.model",
             )?;
             query_all(&mut stmt, [since, until], |row| {
                 Ok(ModelUsage {

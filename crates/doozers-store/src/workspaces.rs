@@ -12,9 +12,10 @@
 
 use std::fmt;
 
-use doozers_types::{AgentId, ConversationId, Timestamp, UserId, WorkspaceId};
+use doozers_types::{AgentId, ConversationId, Kind, Timestamp, UserId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::instances::{InstanceId, ensure_id, live_id};
 use crate::time::to_millis;
 use crate::{
     Error, Result, Session, SessionId, SessionKind, Store, get_opt_time, get_time, parse_id,
@@ -281,15 +282,17 @@ pub struct NewWorkspace {
     pub now: Timestamp,
 }
 
-const COLUMNS: &str = "id, environment, agent, channel, conversation, job_session, options, \
-                       description, working_directory, persistence, state, created_at, \
+const COLUMNS: &str = "id, (SELECT i.name FROM instances i WHERE i.id = environment_instance_id), \
+                       agent, (SELECT i.name FROM instances i WHERE i.id = channel_instance_id), \
+                       conversation, job_session, options, description, working_directory, \
+                       persistence, state, created_at, \
                        last_used_at, deleted_at, delete_reason, key_user, user_id";
 
 /// The workspaces a user owns (`?1`): a direct conversation's, or a job run's with their keys.
 const USER_OWNS: &str = "(user_id = ?1 OR (job_session IS NOT NULL AND key_user = ?1))";
 
-const OWNER_IS: &str = "agent IS ?1 AND channel IS ?2 AND conversation IS ?3 AND job_session IS ?4 \
-                        AND user_id IS ?5";
+const OWNER_IS: &str = "agent IS ?1 AND channel_instance_id IS ?2 AND conversation IS ?3 \
+                        AND job_session IS ?4 AND user_id IS ?5";
 
 fn from_row(row: &Row<'_>) -> Result<WorkspaceRecord> {
     let job_session: Option<i64> = row.get(5)?;
@@ -338,8 +341,36 @@ fn require(conn: &Connection, id: &WorkspaceId) -> Result<WorkspaceRecord> {
     find(conn, id)?.ok_or_else(|| Error::not_found(format!("workspace {id}")))
 }
 
-fn current(conn: &Connection, owner: &WorkspaceOwner) -> Result<Option<WorkspaceRecord>> {
+/// The columns an owner is stored in, with the channel as the id of its live instance. `None` if
+/// the owner's channel has no live instance, so no workspace belongs to the owner.
+fn lookup_columns<'a>(
+    conn: &Connection,
+    owner: &'a WorkspaceOwner,
+) -> Result<Option<LookupColumns<'a>>> {
     let (agent, channel, conversation, job, user) = owner.columns();
+    let channel = match channel {
+        Some(name) => match live_id(conn, Kind::Channel, name)? {
+            Some(id) => Some(id),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    Ok(Some((agent, channel, conversation, job, user)))
+}
+
+/// [`OwnerColumns`] with the channel looked up.
+type LookupColumns<'a> = (
+    Option<&'a str>,
+    Option<InstanceId>,
+    Option<&'a str>,
+    Option<i64>,
+    Option<&'a str>,
+);
+
+fn current(conn: &Connection, owner: &WorkspaceOwner) -> Result<Option<WorkspaceRecord>> {
+    let Some((agent, channel, conversation, job, user)) = lookup_columns(conn, owner)? else {
+        return Ok(None);
+    };
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM workspaces
          WHERE {OWNER_IS} AND state IN ('creating', 'active')"
@@ -390,15 +421,20 @@ impl Store {
                 return Err(Error::conflict(format!("workspace id {} is taken", new.id)));
             }
             let (agent, channel, conversation, job, user) = new.owner.columns();
+            let channel = channel
+                .map(|channel| ensure_id(conn, Kind::Channel, channel))
+                .transpose()?;
+            let environment = ensure_id(conn, Kind::Environment, &new.environment)?;
             let now = to_millis(new.now);
             conn.prepare_cached(
-                "INSERT INTO workspaces (id, environment, agent, channel, conversation,
-                     job_session, user_id, options, key_user, state, created_at, last_used_at)
+                "INSERT INTO workspaces (id, environment_instance_id, agent, channel_instance_id,
+                     conversation, job_session, user_id, options, key_user, state, created_at,
+                     last_used_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?10, ?7, ?9, 'creating', ?8, ?8)",
             )?
             .execute(params![
                 new.id.as_str(),
-                new.environment,
+                environment,
                 agent,
                 channel,
                 conversation,
@@ -480,7 +516,10 @@ impl Store {
     ) -> Result<Option<WorkspaceRecord>> {
         let owner = owner.clone();
         self.read(move |conn| {
-            let (agent, channel, conversation, job, user) = owner.columns();
+            let Some((agent, channel, conversation, job, user)) = lookup_columns(conn, &owner)?
+            else {
+                return Ok(None);
+            };
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM workspaces
                  WHERE {OWNER_IS} AND state IN ('deleting', 'deleted')
@@ -500,8 +539,11 @@ impl Store {
     pub async fn workspaces_of(&self, environment: &str) -> Result<Vec<WorkspaceRecord>> {
         let environment = environment.to_owned();
         self.read(move |conn| {
+            let Some(environment) = live_id(conn, Kind::Environment, &environment)? else {
+                return Ok(Vec::new());
+            };
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM workspaces WHERE environment = ?1
+                "SELECT {COLUMNS} FROM workspaces WHERE environment_instance_id = ?1
                  ORDER BY created_at, id"
             ))?;
             query_all(&mut stmt, [environment], from_row)
@@ -696,10 +738,14 @@ impl Store {
     pub async fn workspaces_prune(&self, environment: &str, before: Timestamp) -> Result<u64> {
         let environment = environment.to_owned();
         self.write(move |conn| {
+            let Some(environment) = live_id(conn, Kind::Environment, &environment)? else {
+                return Ok(0);
+            };
             let removed = conn
                 .prepare_cached(
                     "DELETE FROM workspaces
-                     WHERE environment = ?1 AND state = 'deleted' AND deleted_at < ?2",
+                     WHERE environment_instance_id = ?1 AND state = 'deleted'
+                       AND deleted_at < ?2",
                 )?
                 .execute(params![environment, to_millis(before)])?;
             Ok(removed as u64)
@@ -732,6 +778,9 @@ impl Store {
             user.as_ref().map(ToString::to_string),
         );
         self.read(move |conn| {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(None);
+            };
             let millis: Option<i64> = conn
                 .prepare_cached(
                     "SELECT max(coalesce(
@@ -739,7 +788,7 @@ impl Store {
                           WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1),
                          s.started_at))
                      FROM sessions s
-                     WHERE s.agent = ?1 AND s.channel = ?2 AND s.conversation = ?3
+                     WHERE s.agent = ?1 AND s.channel_instance_id = ?2 AND s.conversation = ?3
                        AND s.user_id IS ?4",
                 )?
                 .query_row(params![agent, channel, conversation, user], |row| {
@@ -1130,11 +1179,12 @@ mod tests {
         // Another instance's deleted row, and a `deleting` one, are kept.
         store
             .write(|conn| {
+                let other = ensure_id(conn, Kind::Environment, "other")?;
                 conn.execute(
-                    "INSERT INTO workspaces (id, environment, job_session, options, state,
-                         created_at, last_used_at, deleted_at, delete_reason)
-                     VALUES ('elsewhere', 'other', 1, '{}', 'deleted', 0, 0, 0, 'inactive')",
-                    [],
+                    "INSERT INTO workspaces (id, environment_instance_id, job_session, options,
+                         state, created_at, last_used_at, deleted_at, delete_reason)
+                     VALUES ('elsewhere', ?1, 1, '{}', 'deleted', 0, 0, 0, 'inactive')",
+                    [other],
                 )?;
                 Ok(())
             })
@@ -1393,12 +1443,16 @@ mod tests {
             async move {
                 store
                     .write(move |conn| {
+                        // `c` is the channel the owner forms below name.
+                        let environment = ensure_id(conn, Kind::Environment, "box")?;
+                        let channel = ensure_id(conn, Kind::Channel, "c")?;
                         conn.execute(
                             &format!(
-                                "INSERT INTO workspaces (id, environment, options, created_at,
-                                     last_used_at, {columns})
-                                 VALUES ('w', 'box', '{{}}', 0, 0, {values})"
-                            ),
+                                "INSERT INTO workspaces (id, environment_instance_id, options,
+                                     created_at, last_used_at, {columns})
+                                 VALUES ('w', {environment}, '{{}}', 0, 0, {values})"
+                            )
+                            .replace("{channel}", &channel.to_string()),
                             [],
                         )?;
                         Ok(())
@@ -1409,8 +1463,8 @@ mod tests {
         let none = insert("state", "'creating'").await.unwrap_err();
         assert!(matches!(none, Error::Database(_)), "{none}");
         let both = insert(
-            "state, agent, channel, conversation, job_session",
-            "'creating', 'a', 'c', 'x', 1",
+            "state, agent, channel_instance_id, conversation, job_session",
+            "'creating', 'a', {channel}, 'x', 1",
         )
         .await
         .unwrap_err();

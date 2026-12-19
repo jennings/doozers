@@ -816,16 +816,19 @@ with its own config and sandbox grants. RPCs carry no instance id. Instance conf
 section 11.2.
 
 An instance name is how you refer to an instance of a plugin: in its config, commands, routes, tool
-prefixes, and the web UI. It isn't a permanent id, and `doozers <kind> rename` changes it. Sessions,
-the inbox, group memories, and the plugin's data directory are stored under the name. Providers,
-channels, environments, and toolsets have separate namespaces: one of each can be named `aperture`,
-and the kinds keep their rows, directories, pid files, and sandbox specs apart. A name is unique
-within its kind, ignoring case, so a case-insensitive file system never gives two instances of a
-kind one directory. Renaming one in its config alone would orphan all of that, so
+prefixes, and the web UI. It isn't a permanent id, and `doozers <kind> rename` changes it. Every
+instance has a row in the `instances` table, with an id that is never reused, and the database
+refers to the instance by that id: sessions, the inbox, usage, and the rest keep their rows when the
+name changes. A removed instance keeps its row as a tombstone, so its history keeps its key and its
+name is free again. Group memories and the plugin's data directory are stored under the name.
+Providers, channels, environments, and toolsets have separate namespaces: one of each can be named
+`aperture`, and the kinds keep their rows, directories, pid files, and sandbox specs apart. A name
+is unique within its kind, ignoring case, so a case-insensitive file system never gives two
+instances of a kind one directory. Renaming one in its config alone would orphan the directories, so
 `doozers <kind> rename <old> <new>` does it (`channel`, `environment`, `provider`, or `toolset`),
-with the core stopped: it migrates the database rows, renames the directories, and renames the
-instance's config (in the current layout, the `[<kind>.<old>]` table in `doozers.toml`, section
-11.2). The command's kind says which instance is renamed; it only touches that kind's rows,
+with the core stopped: it renames the instance in the database, renames the directories, and renames
+the instance's config (in the current layout, the `[<kind>.<old>]` table in `doozers.toml`, section
+11.2). The command's kind says which instance is renamed; it only touches that kind's instance,
 directories, and table. `doozers toolset rename` also works with the core running, for a toolset
 stored in the database. Doozers doesn't check for a rename done in the config alone: the renamed
 instance starts with no data, and the old name's rows and directories stay where they are, unused.

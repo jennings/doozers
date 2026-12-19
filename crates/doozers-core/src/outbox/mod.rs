@@ -256,8 +256,8 @@ impl Outbox {
     /// [`remove`](Self::remove).
     ///
     /// For an identity, the row records the channel instance it routes to now (logged when the
-    /// row is sent, dropped, or expires); the sender routes again at each attempt. A
-    /// conversation's row is sent through its instance.
+    /// row is sent, dropped, or expires), none if several could send it; the sender routes again
+    /// at each attempt. A conversation's row is sent through its instance.
     ///
     /// # Errors
     ///
@@ -282,7 +282,12 @@ impl Outbox {
             Destination::Identity(identity) => {
                 let instance = match route(identity.as_str(), &slots(&channels)) {
                     Route::Send { instance, .. } => instance.to_string(),
-                    Route::Wait { instances } => join(&instances),
+                    // No one instance owns the row until the channel that will is up, so a
+                    // row that several instances could send names none.
+                    Route::Wait { instances } => match instances.as_slice() {
+                        [only] => only.to_string(),
+                        _ => String::new(),
+                    },
                     Route::CannotInitiate { instance } => {
                         return Err(OutboxError::CannotInitiate {
                             instance: instance.clone(),

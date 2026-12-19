@@ -235,8 +235,9 @@ impl Harness {
         let conn = rusqlite::Connection::open(&self.db).unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, instance, target, recipient, kind, user_id, attempts, last_error,
-                    created_at, next_attempt_at, expires_at FROM outbox ORDER BY id",
+                "SELECT id, coalesce((SELECT name FROM instances WHERE id = instance_id), ''),
+                    target, recipient, kind, user_id, attempts, last_error, created_at,
+                    next_attempt_at, expires_at FROM outbox ORDER BY id",
             )
             .unwrap();
         stmt.query_map([], |r| {
@@ -714,7 +715,8 @@ async fn an_identity_of_several_stopped_instances_waits_for_its_channel() {
     harness.start().await;
     let item = Harness::to("irc:oftc:account:stephen", OutboxKind::Notice, "hello");
     harness.outbox.enqueue(item).await.unwrap();
-    assert_eq!(harness.rows()[0].instance, "libera,oftc");
+    // Either instance could send it, so the row belongs to neither.
+    assert_eq!(harness.rows()[0].instance, "");
     tokio::time::sleep(secs(5)).await;
     // `libera` comes up with another namespace; `oftc` then gets it.
     let mut libera = harness.register("libera", "irc:libera.chat", true);
