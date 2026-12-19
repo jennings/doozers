@@ -12,11 +12,13 @@
 //! Hosts of proxies set in the environment (`HTTPS_PROXY` and the rest) aren't filtered: a
 //! proxied request resolves only the proxy, and the proxy resolves the target.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
+
+use crate::net::address::{AddressKind, is_localhost, normalize_host};
 
 const PROXY_VARIABLES: [&str; 6] = [
     "HTTP_PROXY",
@@ -27,85 +29,11 @@ const PROXY_VARIABLES: [&str; 6] = [
     "all_proxy",
 ];
 
-/// What kind of network an address is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Class {
-    Public,
-    Loopback,
-    Private,
-    Blocked,
-}
-
-impl Class {
-    pub(super) fn of(addr: IpAddr) -> Self {
-        match addr {
-            IpAddr::V4(v4) => Self::of_v4(v4),
-            IpAddr::V6(v6) => match embedded_v4(v6) {
-                Some(v4) => Self::of_v4(v4),
-                None => Self::of_v6(v6),
-            },
-        }
-    }
-
-    fn of_v4(addr: Ipv4Addr) -> Self {
-        let [a, b, ..] = addr.octets();
-        if addr.is_loopback() {
-            Self::Loopback
-        } else if addr.is_private() || (a == 100 && (64..=127).contains(&b)) {
-            Self::Private
-        } else if addr.is_link_local()
-            || addr.is_unspecified()
-            || addr.is_broadcast()
-            || addr.is_multicast()
-            || addr.is_documentation()
-            || a == 0
-            || a >= 240
-            || (a == 198 && matches!(b, 18 | 19))
-            || (a == 192 && b == 0 && addr.octets()[2] == 0)
-        {
-            Self::Blocked
-        } else {
-            Self::Public
-        }
-    }
-
-    fn of_v6(addr: Ipv6Addr) -> Self {
-        let segments = addr.segments();
-        if addr.is_loopback() {
-            Self::Loopback
-        } else if (segments[0] & 0xfe00) == 0xfc00 {
-            Self::Private
-        } else if addr.is_unspecified()
-            || addr.is_multicast()
-            || (segments[0] & 0xffc0) == 0xfe80
-            || segments[..2] == [0x2001, 0x0db8]
-            || segments[..2] == [0x2001, 0]
-            || segments[..3] == [0x64, 0xff9b, 1]
-        {
-            Self::Blocked
-        } else {
-            Self::Public
-        }
-    }
-}
-
-/// The IPv4 address an IPv6 address carries (mapped, NAT64, compatible, 6to4), if any.
-fn embedded_v4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
-    let [a, b, c, d, e, f, g, h] = addr.segments();
-    let low = Ipv4Addr::from((u32::from(g) << 16) | u32::from(h));
-    match [a, b, c, d, e, f] {
-        [0, 0, 0, 0, 0, 0xffff] | [0x64, 0xff9b, 0, 0, 0, 0] => Some(low),
-        [0, 0, 0, 0, 0, 0] if !addr.is_loopback() && !addr.is_unspecified() => Some(low),
-        [0x2002, ..] => Some(Ipv4Addr::from((u32::from(b) << 16) | u32::from(c))),
-        _ => None,
-    }
-}
-
 /// The addresses OAuth requests for the MCP server at one URL may reach.
 #[derive(Debug, Clone)]
 pub(super) struct Policy {
     /// The classes beyond public that the server's URL allows.
-    allowed: Vec<Class>,
+    allowed: Vec<AddressKind>,
     /// Proxy hosts, lower case, which aren't filtered.
     proxies: Arc<[String]>,
 }
@@ -123,7 +51,7 @@ impl Policy {
                 } else {
                     format!("http://{proxy}")
                 };
-                Url::parse(&proxy).ok()?.host_str().map(normalize)
+                Url::parse(&proxy).ok()?.host_str().map(normalize_host)
             })
             .collect();
         Self::with_proxies(server, proxies)
@@ -131,19 +59,19 @@ impl Policy {
 
     fn with_proxies(server: &Url, proxies: Arc<[String]>) -> Self {
         let allowed = match server.host() {
-            Some(Host::Ipv4(v4)) => vec![Class::of(IpAddr::V4(v4))],
-            Some(Host::Ipv6(v6)) => vec![Class::of(IpAddr::V6(v6))],
-            Some(Host::Domain(domain)) if is_localhost(domain) => vec![Class::Loopback],
+            Some(Host::Ipv4(v4)) => vec![AddressKind::of(IpAddr::V4(v4))],
+            Some(Host::Ipv6(v6)) => vec![AddressKind::of(IpAddr::V6(v6))],
+            Some(Host::Domain(domain)) if is_localhost(domain) => vec![AddressKind::Loopback],
             _ => Vec::new(),
         };
         Self { allowed, proxies }
     }
 
     fn allows(&self, addr: IpAddr) -> bool {
-        match Class::of(addr) {
-            Class::Public => true,
-            class @ (Class::Loopback | Class::Private) => self.allowed.contains(&class),
-            Class::Blocked => false,
+        match AddressKind::of(addr) {
+            AddressKind::Public => true,
+            kind @ (AddressKind::Loopback | AddressKind::Private) => self.allowed.contains(&kind),
+            _ => false,
         }
     }
 
@@ -155,21 +83,12 @@ impl Policy {
             Some(Host::Ipv4(v4)) => self.allows(IpAddr::V4(v4)),
             Some(Host::Ipv6(v6)) => self.allows(IpAddr::V6(v6)),
             Some(Host::Domain(domain)) if is_localhost(domain) => {
-                self.allowed.contains(&Class::Loopback)
+                self.allowed.contains(&AddressKind::Loopback)
             }
             Some(Host::Domain(_)) => true,
             None => false,
         }
     }
-}
-
-fn normalize(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn is_localhost(domain: &str) -> bool {
-    let domain = normalize(domain);
-    domain == "localhost" || domain.ends_with(".localhost")
 }
 
 /// Resolves names with the system resolver and keeps only the addresses the policy allows.
@@ -179,7 +98,7 @@ impl Resolve for Resolver {
     fn resolve(&self, name: Name) -> Resolving {
         let policy = self.0.clone();
         Box::pin(async move {
-            let host = normalize(name.as_str());
+            let host = normalize_host(name.as_str());
             let resolved: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
             if policy.proxies.contains(&host) {

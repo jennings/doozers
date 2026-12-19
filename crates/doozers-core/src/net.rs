@@ -1,7 +1,9 @@
-//! Outbound HTTP shared by the parts of the core that call remote services: the built-in providers
-//! and, later, remote MCP servers.
+//! Outbound HTTP shared by the parts of the core that call remote services (the built-in
+//! providers and remote MCP servers), and what kind of network an address is on ([`address`]).
 
 use doozers_types::Error;
+
+pub mod address;
 
 /// A `reqwest` client builder with the core's fixed outbound settings:
 ///
