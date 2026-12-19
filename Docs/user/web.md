@@ -722,6 +722,10 @@ A server that Doozers runs on this machine, a stdio server, is a `[toolset.<name
 too, but you can only change it in the file. Doozers ignores a `[toolset.<name>]` table with `url`
 and logs a warning at every start. Add that server here instead.
 
+The remote servers you add here can be at any address, including `localhost` and your LAN. A server
+that a user creates can reach only public addresses, over `https`.
+[`[core] user_networks`](configuration.md#user_networks) allows more networks.
+
 ### Adding a remote server
 
 A remote server is one you reach over the network. Doozers doesn't run or sandbox it.

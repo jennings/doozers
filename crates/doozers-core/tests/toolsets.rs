@@ -29,6 +29,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use doozers_core::config::{Builtins, Config, Kind, LoadOptions};
+use doozers_core::net::AddressPolicy;
 use doozers_core::paths::DataRoot;
 use doozers_core::sandbox::{self, SandboxError, Spec};
 use doozers_core::secrets::{KeyFile, LocalSecrets};
@@ -362,7 +363,10 @@ async fn sandboxed_stdio_server(log: &Log) {
 
     if let Err(reason) = host {
         // No sandbox on this host (a Linux kernel without Landlock): nothing runs.
-        match launcher.connect(&config.toolsets["probe"]).await {
+        match launcher
+            .connect(&config.toolsets["probe"], &AddressPolicy::unrestricted())
+            .await
+        {
             Err(Error::InvalidRequest(message)) => {
                 assert!(message.contains("this host can't sandbox it"), "{message}");
                 assert!(message.contains(&reason), "{message}");
@@ -374,7 +378,7 @@ async fn sandboxed_stdio_server(log: &Log) {
     }
 
     let toolset = launcher
-        .connect(&config.toolsets["probe"])
+        .connect(&config.toolsets["probe"], &AddressPolicy::unrestricted())
         .await
         .unwrap_or_else(|e| panic!("{e}\nlog:\n{}", log.contents()));
     assert_eq!(tool_names(&toolset).await, TOOLS);
@@ -424,7 +428,7 @@ async fn sandboxed_stdio_server(log: &Log) {
 
     // A port grant lets it connect.
     let toolset = launcher
-        .connect(&config.toolsets["netprobe"])
+        .connect(&config.toolsets["netprobe"], &AddressPolicy::unrestricted())
         .await
         .unwrap_or_else(|e| panic!("{e}\nlog:\n{}", log.contents()));
     assert_eq!(log.report("netprobe", "network").await, "connected");
@@ -442,7 +446,10 @@ async fn unsandboxed_stdio_server(log: &Log) {
     let launcher = home
         .launcher(Err("no sandbox here".to_owned()), blobs.clone())
         .await;
-    let toolset = launcher.connect(&config.toolsets["loose"]).await.unwrap();
+    let toolset = launcher
+        .connect(&config.toolsets["loose"], &AddressPolicy::unrestricted())
+        .await
+        .unwrap();
     assert_eq!(tool_names(&toolset).await, TOOLS);
     media_reaches_the_server(&home, "loose", &toolset, &blobs).await;
     // The same scrubbed environment and working directory, without the sandbox.
@@ -469,7 +476,10 @@ async fn unsandboxed_stdio_server(log: &Log) {
         .join("tmp");
     fs::write(tmp.join("doozers-media-0123-left.txt"), "left").unwrap();
     fs::write(tmp.join("server.txt"), "mine").unwrap();
-    let toolset = launcher.connect(&config.toolsets["loose"]).await.unwrap();
+    let toolset = launcher
+        .connect(&config.toolsets["loose"], &AddressPolicy::unrestricted())
+        .await
+        .unwrap();
     let mut left: Vec<_> = fs::read_dir(&tmp)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -530,10 +540,28 @@ async fn remote_server_with_a_bearer_token(_log: &Log) {
     );
     let no_sandbox = Err("remote servers need no sandbox".to_owned());
     let launcher = home.launcher(no_sandbox, home.blobs().await).await;
-    let toolset = launcher.connect(&config.toolsets["remote"]).await.unwrap();
+    let toolset = launcher
+        .connect(&config.toolsets["remote"], &AddressPolicy::unrestricted())
+        .await
+        .unwrap();
     assert_eq!(tool_names(&toolset).await, TOOLS);
-    match launcher.connect(&config.toolsets["wrong"]).await {
+    match launcher
+        .connect(&config.toolsets["wrong"], &AddressPolicy::unrestricted())
+        .await
+    {
         Err(error @ Error::InvalidRequest(_)) => assert!(!error.is_retryable()),
         other => panic!("expected rejected credentials, got {other:?}"),
+    }
+    // The same remote server under the user policy is refused before any connection: it's http,
+    // and on loopback.
+    match launcher
+        .connect(&config.toolsets["remote"], &AddressPolicy::user([]))
+        .await
+    {
+        Err(error @ Error::InvalidRequest(_)) => {
+            assert!(!error.is_retryable());
+            assert!(error.to_string().contains("must use `https://`"), "{error}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
     }
 }

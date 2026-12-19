@@ -14,6 +14,7 @@ use super::config::OpenAiConfig;
 use super::models::{ModelList, model_info};
 use super::request;
 use super::stream::{ApiError, StreamMapper};
+use crate::net::AddressPolicy;
 use crate::providers::{MediaSource, http, sse, wire};
 
 /// A [`Provider`] for an OpenAI-compatible Chat Completions API: OpenAI, OpenRouter, Ollama, and
@@ -35,10 +36,16 @@ impl std::fmt::Debug for OpenAiProvider {
 }
 
 impl OpenAiProvider {
-    /// A provider for `config` that reads attachment bytes from `media`. Builds the HTTP client
-    /// and the request headers; sends nothing. [`Error::InvalidRequest`] if the API key isn't a
-    /// valid header value (the message never includes it).
-    pub fn new(config: OpenAiConfig, media: Arc<dyn MediaSource>) -> Result<Self> {
+    /// A provider for `config` that reads attachment bytes from `media`, whose connections
+    /// `addresses` limits: [`AddressPolicy::unrestricted`] for a provider an admin created, and
+    /// the user policy for one a user created. Builds the HTTP client and the request headers;
+    /// sends nothing. [`Error::InvalidRequest`] if the API key isn't a valid header value (the
+    /// message never includes it), or `base_url` isn't allowed by `addresses`.
+    pub fn new(
+        config: OpenAiConfig,
+        media: Arc<dyn MediaSource>,
+        addresses: &AddressPolicy,
+    ) -> Result<Self> {
         let mut headers = config.headers.clone();
         if let Some(api_key) = &config.api_key {
             let mut value = HeaderValue::from_str(&format!("Bearer {}", api_key.expose()))
@@ -51,7 +58,7 @@ impl OpenAiProvider {
             value.set_sensitive(true);
             headers.insert(AUTHORIZATION, value);
         }
-        let client = http::client(&config.http)?;
+        let client = http::client(&config.http, &config.base_url, addresses)?;
         Ok(Self {
             config,
             client,
@@ -160,7 +167,7 @@ mod tests {
     }
 
     fn provider(config: OpenAiConfig) -> Result<OpenAiProvider> {
-        OpenAiProvider::new(config, Arc::new(NoMedia))
+        OpenAiProvider::new(config, Arc::new(NoMedia), &AddressPolicy::unrestricted())
     }
 
     #[test]

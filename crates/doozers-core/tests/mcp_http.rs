@@ -17,6 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use doozers_core::config::Secret;
 use doozers_core::mcp::{HttpAuth, HttpServer, McpToolset};
+use doozers_core::net::{AddressPolicy, Cidr};
 use doozers_types::{
     AgentId, ApprovalAnswer, ApprovalDecision, Block, CallContext, Error, MediaId, MediaRef,
     ToolCall, ToolCallEvent, ToolCallHandle, Toolset,
@@ -106,7 +107,7 @@ async fn require(State(gate): State<Gate>, request: Request, next: Next) -> Resp
 }
 
 fn server(url: &str, token: Option<&str>) -> HttpServer {
-    let mut server = HttpServer::new(url.parse().unwrap());
+    let mut server = HttpServer::new(url.parse().unwrap(), AddressPolicy::unrestricted());
     server.auth = token.map(|token| HttpAuth::Bearer(Secret::new(token)));
     server
 }
@@ -285,7 +286,7 @@ async fn a_wrong_or_missing_token_is_rejected() {
 }
 
 fn basic_server(url: &str, password: Option<&str>) -> HttpServer {
-    let mut server = HttpServer::new(url.parse().unwrap());
+    let mut server = HttpServer::new(url.parse().unwrap(), AddressPolicy::unrestricted());
     server.auth = password.map(|password| HttpAuth::Basic {
         username: USER.to_owned(),
         password: Secret::new(password),
@@ -363,4 +364,42 @@ async fn an_unreachable_server_is_unavailable() {
         Err(error @ Error::Unavailable { .. }) => assert!(error.is_retryable()),
         other => panic!("expected Unavailable, got {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_server_cannot_connect_to_loopback_but_a_global_one_can() {
+    let (url, _shared) = serve(Gate::bearer()).await;
+    let (_dir, blobs) = blob_store().await;
+    let message = |result: doozers_types::Result<McpToolset>| match result {
+        Err(Error::InvalidRequest(message)) => message,
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    };
+
+    // The same server, over plain http, is refused for a user: it must use https.
+    let mut user = server(&url, Some(TOKEN));
+    user.addresses = AddressPolicy::user([]);
+    let refused = message(McpToolset::connect_http("remote", &user, blobs.clone()).await);
+    assert!(refused.contains("must use `https://`"), "{refused}");
+
+    // Over https, the address is what is refused, and the message says how to allow it.
+    let mut user = server(&url.replacen("http://", "https://", 1), Some(TOKEN));
+    user.addresses = AddressPolicy::user([]);
+    let refused = message(McpToolset::connect_http("remote", &user, blobs.clone()).await);
+    assert!(
+        refused.contains("127.0.0.1 is a loopback address"),
+        "{refused}"
+    );
+    assert!(refused.contains("`[core] user_networks`"), "{refused}");
+
+    // Allowing the network doesn't allow http.
+    let mut user = server(&url, Some(TOKEN));
+    user.addresses = AddressPolicy::user(["127.0.0.0/8".parse::<Cidr>().unwrap()]);
+    let refused = message(McpToolset::connect_http("remote", &user, blobs.clone()).await);
+    assert!(refused.contains("must use `https://`"), "{refused}");
+
+    // A global server, with no policy, reaches it.
+    let toolset = McpToolset::connect_http("remote", &server(&url, Some(TOKEN)), blobs)
+        .await
+        .unwrap();
+    assert_eq!(toolset.list_tools().await.unwrap().len(), TOOLS.len());
 }

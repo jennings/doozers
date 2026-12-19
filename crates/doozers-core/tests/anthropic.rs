@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
+use doozers_core::net::AddressPolicy;
 use doozers_core::providers::anthropic::{AnthropicConfig, AnthropicProvider};
 use doozers_core::providers::http::ApiKey;
 use doozers_types::{
@@ -35,7 +36,12 @@ fn provider_with(
     let mut config = AnthropicConfig::new(ApiKey::new("sk-ant-test"));
     config.base_url = server.url.clone();
     configure(&mut config);
-    AnthropicProvider::new(config, Arc::new(Media::default())).unwrap()
+    AnthropicProvider::new(
+        config,
+        Arc::new(Media::default()),
+        &AddressPolicy::unrestricted(),
+    )
+    .unwrap()
 }
 
 fn request(model: &str, messages: Vec<Message>) -> CompletionRequest {
@@ -350,7 +356,8 @@ async fn media_is_sent_inline_from_the_media_source() {
     )]));
     let mut config = AnthropicConfig::new(ApiKey::new("k"));
     config.base_url = server.url.clone();
-    let provider = AnthropicProvider::new(config, Arc::new(media)).unwrap();
+    let provider =
+        AnthropicProvider::new(config, Arc::new(media), &AddressPolicy::unrestricted()).unwrap();
     let req = request(
         "claude-opus-5-5",
         vec![message(
@@ -491,7 +498,12 @@ async fn connection_refused_is_unavailable() {
     let url = format!("http://{addr}");
     let mut config = AnthropicConfig::new(ApiKey::new("k"));
     config.base_url = url;
-    let provider = AnthropicProvider::new(config, Arc::new(Media::default())).unwrap();
+    let provider = AnthropicProvider::new(
+        config,
+        Arc::new(Media::default()),
+        &AddressPolicy::unrestricted(),
+    )
+    .unwrap();
     let error = complete_error(&provider, request("m", hello())).await;
     assert!(error.is_retryable(), "{error:?}");
     let models_error = provider.list_models().await.unwrap_err();

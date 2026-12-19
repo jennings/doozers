@@ -83,6 +83,10 @@ Settings under `models."<model id>"` override the instance's settings for that m
 The dialect is `openai` for `api.openai.com`, `openrouter` for `openrouter.ai`, and `generic`
 otherwise. Set `dialect` when a proxy sits in front of OpenAI or OpenRouter.
 
+A provider that you set up has no limit on its `base_url`: it can be `localhost` or an address on
+your LAN, as in the Ollama example. A provider that a user creates can reach only public addresses,
+over `https`. [`[core] user_networks`](configuration.md#user_networks) allows more networks.
+
 Without a reasoning budget, Doozers sends no reasoning settings, and each model reasons as it does
 by default.
 

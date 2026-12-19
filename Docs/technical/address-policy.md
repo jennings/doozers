@@ -13,13 +13,13 @@ for the setting is [Configuration](../user/configuration.md#user_networks).
   Admins often run Ollama or an MCP server on the same host or LAN. Launched plugins have their
   sandbox grants, and remote plugins connect from their own host, so neither goes through the
   policy.
-- **User instances** get `AddressPolicy::user(networks)`, usually from
-  `CoreConfig::user_addresses()`. It allows public addresses and the addresses in `networks`
-  (`[core] user_networks`, a list of `net::Cidr`), over HTTPS.
+- **User instances** get `AddressPolicy::user(networks)`, from
+  `CoreConfig::addresses_for(Some(owner))`. It allows public addresses and the addresses in
+  `networks` (`[core] user_networks`, a list of `net::Cidr`), over HTTPS.
 
-The policy is a value that the code creating a client holds. Nothing looks up who owns an instance.
-An instance's owner decides which policy its connections get, so a code path that connects for a
-user instance and forgets the policy is the only way to bypass it.
+The policy is a value that the code creating a client holds, and it has no default: every
+constructor that makes a connection takes it, so a caller that passes the wrong one does so in plain
+sight. An instance's owner decides which policy its connections get.
 
 ## Which addresses are public
 
@@ -72,6 +72,26 @@ No single check carries the rule, because each one misses a way in:
   already done. The core's clients don't follow redirects at all (`tls_client_builder`), so a caller
   that sets `redirect_policy` chooses to.
 
+## Where instances use it
+
+There is no default policy. Code that builds a connection takes an `AddressPolicy`, and each caller
+writes `AddressPolicy::unrestricted()` for an instance an admin created or gets the policy from the
+instance's owner with `CoreConfig::addresses_for(owner)`: `None` is unrestricted, and an owner is
+the user policy.
+
+- **Remote MCP servers.** `mcp::HttpServer::new(url, addresses)`, and
+  `ToolsetLauncher::connect(instance, addresses)` for the servers of toolset instances.
+  `McpToolset::connect_http` and `connect_http_oauth` call `check_saved` first
+  ([MCP client](mcp.md#streamable-http)).
+- **OpenAI-compatible and Anthropic providers.** `AnthropicProvider::new` and `OpenAiProvider::new`
+  take the policy, and `providers::http::client` refuses a `base_url` with `check_url`
+  ([Providers](providers.md#http)).
+
+A new kind of connection that a user's settings can aim, such as a user instance's own `base_url` or
+`url`, builds its client with `net::tls_client_builder_for(&policy)`, checks its URL with
+`check_url` before it connects, and calls `check_saved` when it saves the settings so the user hears
+about it right away.
+
 ## Errors
 
 A refusal is a `net::Refusal`. Its text names the address, says what kind of address it is, and
@@ -82,8 +102,12 @@ names `[core] user_networks` as the way to allow it:
 
 A host name says what it resolved to (`intranet.example.com is 10.0.0.5, a private address`). A
 redirect begins "a redirect is refused". A plain `http://` URL is refused with "instances that users
-create must use `https://`". `Refusal` converts to `Error::InvalidRequest`, so nothing retries a
-refused connection.
+create must use `https://`". `Refusal` converts to `Error::InvalidRequest`.
+
+The resolver's and the redirect policy's refusals happen inside the HTTP client, so they reach the
+caller as a source of its error. `Refusal::in_chain(error)` finds one. A provider's
+`transport_error` and an MCP server's `init_error` use it to report `InvalidRequest` instead of
+`Unavailable`, so a refused address isn't retried.
 
 ## Tests
 
@@ -96,4 +120,6 @@ and `net::policy`:
 - a name that resolves only to an address that isn't allowed, as a filtered list of addresses and as
   a request through a real client against a server on loopback;
 - a redirect to a private address, to the metadata address, to `::1`, and to `http://`;
-- a global instance's address policy allowing a private address and plain `http://`.
+- a global instance's address policy allowing a private address and plain `http://`;
+- a user MCP server and a user provider `base_url` refused for each of those addresses, for plain
+  `http://`, and for `http://` on an allowed network, and a global one connecting to loopback.

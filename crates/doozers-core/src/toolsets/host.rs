@@ -17,6 +17,7 @@ use super::launch::ToolsetLauncher;
 use super::lifecycle::{Connection, Connector, Control, Managed, Report};
 use crate::admin::{PluginControl, PluginRuntime};
 use crate::config::{Auth, InstanceName, Kind, ToolsetInstance, ToolsetTransport};
+use crate::net::AddressPolicy;
 use crate::registry::{Registry, RegistryError};
 
 /// The configured toolsets of a running core (PLAN section 7.5): each is registered at boot
@@ -378,7 +379,10 @@ impl Connector for LaunchConnector {
                     });
                 }
                 (
-                    self.launcher.connect(instance).await?,
+                    // Every toolset the host connects is one an admin created.
+                    self.launcher
+                        .connect(instance, &AddressPolicy::unrestricted())
+                        .await?,
                     remote.url.to_string(),
                     None,
                 )

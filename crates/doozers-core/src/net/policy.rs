@@ -369,6 +369,22 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+impl Refusal {
+    /// The refusal that `error` is or has among its sources. The resolver's refusal and a
+    /// redirect's reach the caller inside the HTTP client's error, so a caller that maps errors
+    /// looks here to tell them from a failure to connect.
+    pub fn in_chain<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
+        let mut current = Some(error);
+        while let Some(error) = current {
+            if let Some(refusal) = error.downcast_ref::<Self>() {
+                return Some(refusal);
+            }
+            current = error.source();
+        }
+        None
+    }
+}
+
 impl From<Refusal> for Error {
     fn from(refusal: Refusal) -> Self {
         Self::InvalidRequest(refusal.to_string())
@@ -736,6 +752,10 @@ mod tests {
         let text = chain(&error);
         assert!(text.contains("loopback"), "{text}");
         assert!(text.contains("`[core] user_networks`"), "{text}");
+        assert!(matches!(
+            Refusal::in_chain(&error),
+            Some(Refusal::Address { .. })
+        ));
 
         let response = plain_client(&["127.0.0.0/8", "::1/128"], false)
             .get(format!("http://localhost:{port}/"))
@@ -788,6 +808,7 @@ mod tests {
         let text = chain(&error);
         assert!(text.contains("loopback"), "{text}");
         assert!(text.contains("`[core] user_networks`"), "{text}");
+        assert!(Refusal::in_chain(&error).is_some(), "{text}");
 
         // Left as `apply` sets it, the client refuses `http` itself.
         let client = user(&["127.0.0.0/8", "::1/128"])

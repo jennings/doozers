@@ -10,6 +10,7 @@ use rmcp::service::{ClientInitializeError, ServiceError};
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 
 use crate::config::{Secret, scrub};
+use crate::net::Refusal;
 
 /// Where an error message comes from: the instance it names, and the secrets it must not show.
 /// Server error messages, transport errors (an HTTP error carries the response body), and stderr
@@ -261,15 +262,19 @@ pub(crate) fn rpc_error(origin: &Origin, error: ErrorData) -> Error {
     }
 }
 
-/// Maps a failed `initialize` handshake. Rejected credentials (HTTP 401 or 403) and an unsupported
-/// protocol version are [`Error::InvalidRequest`] (retrying won't help); the server being
-/// unreachable or closing the connection is [`Error::Unavailable`].
+/// Maps a failed `initialize` handshake. Rejected credentials (HTTP 401 or 403), an address the
+/// server's [address policy](crate::net::AddressPolicy) refuses, and an unsupported protocol
+/// version are [`Error::InvalidRequest`] (retrying won't help); the server being unreachable or
+/// closing the connection is [`Error::Unavailable`].
 pub(crate) fn init_error(origin: &Origin, error: ClientInitializeError) -> Error {
     if credentials_rejected(&error) {
         return Error::InvalidRequest(origin.scrub(&format!(
             "MCP server {} rejected the credentials: {error}",
             origin.instance
         )));
+    }
+    if let Some(refusal) = address_refusal(&error) {
+        return Error::InvalidRequest(origin.message(refusal));
     }
     match error {
         ClientInitializeError::JsonRpcError(error) => rpc_error(origin, error),
@@ -283,6 +288,29 @@ pub(crate) fn init_error(origin: &Origin, error: ClientInitializeError) -> Error
         }
         other => Error::other(origin.message(format_args!("initialization failed: {other}"))),
     }
+}
+
+/// The address policy's refusal that made the handshake fail, if one did: the filtering resolver's
+/// refusal of a name (or a redirect's) comes up inside the HTTP client's error, which `rmcp` wraps
+/// without keeping it as a source.
+fn address_refusal(error: &ClientInitializeError) -> Option<&Refusal> {
+    let ClientInitializeError::TransportError { error, .. } = error else {
+        return None;
+    };
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.error.as_ref());
+    while let Some(current) = source {
+        if let Some(refusal) = Refusal::in_chain(current) {
+            return Some(refusal);
+        }
+        if let Some(StreamableHttpError::Client(client)) =
+            current.downcast_ref::<StreamableHttpError<reqwest::Error>>()
+            && let Some(refusal) = Refusal::in_chain(client)
+        {
+            return Some(refusal);
+        }
+        source = current.source();
+    }
+    None
 }
 
 /// Whether the handshake failed on HTTP 401 or 403. `rmcp` classifies these only when the server
@@ -601,5 +629,51 @@ mod tests {
             },
         );
         assert!(!error.to_string().contains("ghp_secret_token"), "{error}");
+    }
+
+    /// The handshake error of a request that failed with `error`, as `rmcp`'s HTTP transport
+    /// reports it.
+    fn handshake_failure(error: reqwest::Error) -> ClientInitializeError {
+        use rmcp::RoleClient;
+        use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport};
+
+        ClientInitializeError::TransportError {
+            error: DynamicTransportError::new::<
+                StreamableHttpClientTransport<reqwest::Client>,
+                RoleClient,
+            >(StreamableHttpError::Client(error)),
+            context: Cow::Borrowed("send initialize request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_the_policy_refuses_is_not_retryable_but_a_failed_connection_is() {
+        let user = crate::net::AddressPolicy::user([]);
+        let client = user
+            .apply(crate::net::tls_client_builder().unwrap())
+            .https_only(false)
+            .build()
+            .unwrap();
+        // The filtering resolver refuses `localhost`, inside the client's error.
+        let refused = client.get("http://localhost:9/").send().await.unwrap_err();
+        let error = init_error(&gh(), handshake_failure(refused));
+        match &error {
+            Error::InvalidRequest(message) => {
+                assert!(message.starts_with("MCP server gh: "), "{message}");
+                assert!(message.contains("loopback"), "{message}");
+                assert!(message.contains("`[core] user_networks`"), "{message}");
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+        assert!(!error.is_retryable());
+
+        // Nothing listens on port 1: that is only a failed connection.
+        let unreachable = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        let error = init_error(&gh(), handshake_failure(unreachable));
+        assert!(error.is_retryable(), "{error:?}");
     }
 }

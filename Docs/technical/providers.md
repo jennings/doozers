@@ -20,13 +20,17 @@ builds with no provider, either one, or both (`--no-default-features --features 
 
 `providers::http` holds what every HTTP provider needs:
 
-- `client(&HttpOptions)` builds a `reqwest` client from `net::tls_client_builder()`, the core's
-  ungated outbound HTTP setup (also used by the MCP client): rustls trusting only the Mozilla roots
-  bundled by `webpki-root-certs` (`tls_certs_only`), never the OS trust store. The binary behaves
-  the same on every host and container, and never consults the macOS trust daemon. Redirects are not
-  followed, so an API key header can't be forwarded to another host. `HttpOptions` has a connect
-  timeout (default 10 s) and a read timeout (default 5 min) that applies to each read, so a stream
-  stays open while data keeps coming but a silent connection fails.
+- `client(&HttpOptions, base_url, &AddressPolicy)` builds a `reqwest` client from
+  `net::tls_client_builder_for`, the core's ungated outbound HTTP setup (also used by the MCP
+  client): rustls trusting only the Mozilla roots bundled by `webpki-root-certs` (`tls_certs_only`),
+  never the OS trust store. The binary behaves the same on every host and container, and never
+  consults the macOS trust daemon. Redirects are not followed, so an API key header can't be
+  forwarded to another host. `HttpOptions` has a connect timeout (default 10 s) and a read timeout
+  (default 5 min) that applies to each read, so a stream stays open while data keeps coming but a
+  silent connection fails. The [address policy](address-policy.md) is an argument of `client` and of
+  each provider's `new`, with no default. For a user's provider, `client` refuses a `base_url` that
+  isn't `https` or names an address the policy refuses (`InvalidRequest`, "`base_url` is refused:
+  ..."), and the client filters what every host name resolves to on each connection.
 - `status_error(status, retry_after, message)` classifies a failed response: 408, 429, and 5xx
   (including Anthropic's 529 "overloaded") become `Error::Unavailable` with the server's retry hint,
   which the core treats as retryable and a reason to fall back to the next model (PLAN section
@@ -43,7 +47,8 @@ builds with no provider, either one, or both (`--no-default-features --features 
   local servers and proxies.
 
 The `reqwest` feature set is `rustls` (aws-lc-rs), `http2`, and `stream`, without `system-proxy`.
-Proxies from `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` still apply.
+Proxies from `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` still apply, except to a user's provider, whose
+client uses no proxy ([address policy](address-policy.md#where-its-enforced)).
 
 ### Server-sent events
 

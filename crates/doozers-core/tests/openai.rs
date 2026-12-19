@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
+use doozers_core::net::AddressPolicy;
 use doozers_core::providers::http::ApiKey;
 use doozers_core::providers::openai::{OpenAiConfig, OpenAiProvider};
 use doozers_types::{
@@ -28,14 +29,24 @@ fn fixture(name: &str) -> Vec<u8> {
 fn openai(server: &Server) -> OpenAiProvider {
     let mut config = OpenAiConfig::new(Some(ApiKey::new("sk-test")));
     config.base_url = format!("{}/v1", server.url);
-    OpenAiProvider::new(config, Arc::new(Media::default())).unwrap()
+    OpenAiProvider::new(
+        config,
+        Arc::new(Media::default()),
+        &AddressPolicy::unrestricted(),
+    )
+    .unwrap()
 }
 
 /// A provider from an instance's `config` table, with `base_url` pointing at `server`.
 fn from_config(server: &Server, path: &str, mut config: Value) -> OpenAiProvider {
     config["base_url"] = format!("{}{path}", server.url).into();
     let config = OpenAiConfig::from_json(&config).unwrap();
-    OpenAiProvider::new(config, Arc::new(Media::default())).unwrap()
+    OpenAiProvider::new(
+        config,
+        Arc::new(Media::default()),
+        &AddressPolicy::unrestricted(),
+    )
+    .unwrap()
 }
 
 fn request(model: &str, messages: Vec<Message>) -> CompletionRequest {
@@ -89,7 +100,12 @@ async fn text_completion_request_and_events() {
     let mut config = OpenAiConfig::new(Some(ApiKey::new("sk-test")));
     config.base_url = format!("{}/v1", server.url);
     config.defaults.max_tokens = Some(8192);
-    let provider = OpenAiProvider::new(config, Arc::new(Media::default())).unwrap();
+    let provider = OpenAiProvider::new(
+        config,
+        Arc::new(Media::default()),
+        &AddressPolicy::unrestricted(),
+    )
+    .unwrap();
     let mut req = request(
         "gpt-5.1",
         vec![
@@ -160,7 +176,8 @@ async fn parallel_tool_calls_round_trip_with_image_relocation() {
     )]));
     let mut config = OpenAiConfig::new(Some(ApiKey::new("sk-test")));
     config.base_url = format!("{}/v1", server.url);
-    let provider = OpenAiProvider::new(config, Arc::new(media)).unwrap();
+    let provider =
+        OpenAiProvider::new(config, Arc::new(media), &AddressPolicy::unrestricted()).unwrap();
     let mut req = request("gpt-5.1", hello());
     req.tools = vec![weather_tool()];
 
@@ -558,7 +575,12 @@ async fn connection_refused_is_unavailable() {
     let url = format!("http://{addr}/v1");
     let mut config = OpenAiConfig::new(None);
     config.base_url = url;
-    let provider = OpenAiProvider::new(config, Arc::new(Media::default())).unwrap();
+    let provider = OpenAiProvider::new(
+        config,
+        Arc::new(Media::default()),
+        &AddressPolicy::unrestricted(),
+    )
+    .unwrap();
     let error = complete_error(&provider, request("m", hello())).await;
     assert!(error.is_retryable(), "{error:?}");
     let models_error = provider.list_models().await.unwrap_err();
@@ -580,7 +602,12 @@ async fn list_models_from_openai_with_configured_capabilities() {
         json!({"models": {"gpt-5.1": {"reasoning": true, "context_window": 400_000}}});
     let configured = OpenAiConfig::from_json(&config_json).unwrap();
     config.models = configured.models;
-    let provider = OpenAiProvider::new(config, Arc::new(Media::default())).unwrap();
+    let provider = OpenAiProvider::new(
+        config,
+        Arc::new(Media::default()),
+        &AddressPolicy::unrestricted(),
+    )
+    .unwrap();
 
     assert_eq!(
         provider.list_models().await.unwrap(),

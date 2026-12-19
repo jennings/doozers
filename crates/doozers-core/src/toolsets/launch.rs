@@ -17,6 +17,7 @@ use crate::config::{
     UserOAuth, find_program,
 };
 use crate::mcp::{HttpAuth, HttpServer, McpMedia, McpToolset};
+use crate::net::AddressPolicy;
 use crate::paths::DataRoot;
 use crate::plugin_host::{prepare_data_dir, write_private};
 use crate::sandbox::{self, Network, Spec};
@@ -126,21 +127,28 @@ impl ToolsetLauncher {
     }
 
     /// Connects to `instance`: launches its stdio server (sandboxed unless `unsandboxed = true`)
-    /// or connects to its remote server. Returns once the server has answered `initialize`.
+    /// or connects to its remote server, whose connections `addresses` limits
+    /// ([`AddressPolicy::unrestricted`] for a toolset an admin created, and the user policy for one
+    /// a user created). Returns once the server has answered `initialize`.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidRequest`] for what retrying won't fix: the host can't sandbox, an invalid
-    /// sandbox spec, rejected credentials. [`Error::Unavailable`] for the rest: the program isn't
-    /// found, the server failed to start or answer, a remote server is unreachable.
-    pub async fn connect(&self, instance: &ToolsetInstance) -> Result<McpToolset> {
+    /// sandbox spec, rejected credentials, a remote address `addresses` refuses.
+    /// [`Error::Unavailable`] for the rest: the program isn't found, the server failed to start or
+    /// answer, a remote server is unreachable.
+    pub async fn connect(
+        &self,
+        instance: &ToolsetInstance,
+        addresses: &AddressPolicy,
+    ) -> Result<McpToolset> {
         match &instance.transport {
             ToolsetTransport::Stdio(server) => {
                 let resolved = self.resolve(&instance.name, server)?;
                 self.launch(&instance.name, server, &resolved).await
             }
             ToolsetTransport::Http(remote) => {
-                connect_remote(&instance.name, remote, self.blobs.clone()).await
+                connect_remote(&instance.name, remote, addresses, self.blobs.clone()).await
             }
         }
     }
@@ -287,14 +295,15 @@ fn stdio_spec(data_dir: &Path, plan: &Plan, server: &StdioServer) -> Spec {
     spec
 }
 
-/// Connects to a remote server with its credentials, if any, storing the media its tools return in
-/// `blobs`.
+/// Connects to a remote server with its credentials, if any, under the limits of `addresses`,
+/// storing the media its tools return in `blobs`.
 async fn connect_remote(
     instance: &InstanceName,
     remote: &Remote,
+    addresses: &AddressPolicy,
     blobs: BlobStore,
 ) -> Result<McpToolset> {
-    let mut server = HttpServer::new(remote.url.clone());
+    let mut server = HttpServer::new(remote.url.clone(), addresses.clone());
     server.auth = match &remote.auth {
         None => None,
         Some(Auth::Bearer(token)) => Some(HttpAuth::Bearer(token.clone())),
