@@ -11,6 +11,8 @@ use futures::{Stream, TryStreamExt};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Response, StatusCode};
 
+use crate::net::{AddressPolicy, Refusal};
+
 /// How much of an error response body is read to find the error message.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
@@ -74,11 +76,29 @@ pub fn base_url(text: &str) -> Result<String, String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// Builds a provider client: [`tls_client_builder`](crate::net::tls_client_builder) (bundled
-/// roots only, no redirects, so an API key header can't be forwarded to another host) with the
-/// provider's timeouts.
-pub fn client(options: &HttpOptions) -> Result<reqwest::Client, Error> {
-    crate::net::tls_client_builder()?
+/// Builds a provider client for the API at `base_url`:
+/// [`tls_client_builder_for`](crate::net::tls_client_builder_for) (bundled roots only, no
+/// redirects, so an API key header can't be forwarded to another host, and the limits of
+/// `addresses`) with the provider's timeouts. `addresses` is
+/// [`AddressPolicy::unrestricted`] for a provider an admin created, and the user policy for one a
+/// user created.
+///
+/// # Errors
+///
+/// [`Error::InvalidRequest`] if `base_url` isn't a URL that `addresses` allows.
+pub fn client(
+    options: &HttpOptions,
+    base_url: &str,
+    addresses: &AddressPolicy,
+) -> Result<reqwest::Client, Error> {
+    if addresses.is_restricted() {
+        let url = reqwest::Url::parse(base_url)
+            .map_err(|error| Error::InvalidRequest(format!("`base_url` is not a URL: {error}")))?;
+        addresses.check_url(&url).map_err(|refusal| {
+            Error::InvalidRequest(format!("`base_url` is refused: {refusal}"))
+        })?;
+    }
+    crate::net::tls_client_builder_for(addresses)?
         .connect_timeout(options.connect_timeout)
         .read_timeout(options.read_timeout)
         .build()
@@ -110,10 +130,15 @@ pub fn status_error(status: StatusCode, retry_after: Option<Duration>, message: 
 }
 
 /// Maps a transport failure (connect, TLS, timeout, reset) to [`Error::Unavailable`]. The message
-/// includes the error's sources, which say what actually went wrong.
+/// includes the error's sources, which say what actually went wrong. An address that the
+/// provider's [address policy](AddressPolicy) refuses, which the filtering resolver reports as a
+/// source, is [`Error::InvalidRequest`]: retrying it won't help.
 pub fn transport_error(error: reqwest::Error) -> Error {
     if error.is_builder() {
         return Error::other(error);
+    }
+    if let Some(refusal) = Refusal::in_chain(&error) {
+        return Error::InvalidRequest(format!("`base_url` is refused: {refusal}"));
     }
     Error::unavailable(error_chain(&error))
 }
@@ -207,7 +232,91 @@ mod tests {
 
     #[test]
     fn client_builds_with_bundled_roots() {
-        client(&HttpOptions::default()).unwrap();
+        client(
+            &HttpOptions::default(),
+            "https://api.example.com",
+            &AddressPolicy::unrestricted(),
+        )
+        .unwrap();
+    }
+
+    fn user(networks: &[&str]) -> AddressPolicy {
+        AddressPolicy::user(networks.iter().map(|network| network.parse().unwrap()))
+    }
+
+    #[test]
+    fn a_user_provider_may_reach_only_public_https_addresses() {
+        let options = HttpOptions::default();
+        let public = user(&[]);
+        client(&options, "https://api.example.com/v1", &public).unwrap();
+        client(&options, "https://8.8.8.8/v1", &public).unwrap();
+        for (base_url, reason) in [
+            (
+                "https://127.0.0.1:11434/v1",
+                "127.0.0.1 is a loopback address",
+            ),
+            (
+                "https://localhost:11434/v1",
+                "localhost is 127.0.0.1, a loopback address",
+            ),
+            ("https://10.0.0.7/v1", "10.0.0.7 is a private address"),
+            (
+                "https://169.254.169.254/v1",
+                "169.254.169.254 is a link-local address",
+            ),
+            ("https://[fd00::1]/v1", "fd00::1 is a private address"),
+            ("http://api.example.com/v1", "must use `https://`"),
+        ] {
+            let error = client(&options, base_url, &public).unwrap_err();
+            let Error::InvalidRequest(message) = error else {
+                panic!("{base_url}: {error:?}");
+            };
+            assert!(message.starts_with("`base_url` is refused: "), "{message}");
+            assert!(message.contains(reason), "{base_url}: {message}");
+        }
+        // An allowed network is reachable, but not over http.
+        let lan = user(&["10.0.0.0/24"]);
+        client(&options, "https://10.0.0.7/v1", &lan).unwrap();
+        assert!(client(&options, "https://10.0.1.7/v1", &lan).is_err());
+        assert!(client(&options, "http://10.0.0.7/v1", &lan).is_err());
+    }
+
+    #[test]
+    fn a_global_provider_may_reach_any_address_over_http() {
+        let global = AddressPolicy::unrestricted();
+        for base_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://10.0.0.7/v1",
+            "http://169.254.169.254/v1",
+        ] {
+            client(&HttpOptions::default(), base_url, &global).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_the_resolver_refuses_is_invalid_not_unavailable() {
+        // The user policy's resolver refuses `localhost`, inside the client's error.
+        let client = user(&[])
+            .apply(crate::net::tls_client_builder().unwrap())
+            .https_only(false)
+            .build()
+            .unwrap();
+        let error = transport_error(client.get("http://localhost:9/").send().await.unwrap_err());
+        let Error::InvalidRequest(message) = &error else {
+            panic!("expected InvalidRequest, got {error:?}");
+        };
+        assert!(message.contains("loopback"), "{message}");
+        assert!(message.contains("`[core] user_networks`"), "{message}");
+        assert!(!error.is_retryable());
+
+        // A connection that fails for another reason is still retryable.
+        let unreachable = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(transport_error(unreachable).is_retryable());
     }
 
     #[test]

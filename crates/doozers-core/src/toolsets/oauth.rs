@@ -42,6 +42,7 @@ use self::address::{Policy, Resolver};
 use super::credentials;
 use crate::config::{InstanceName, Remote, Secret, UserOAuth};
 use crate::mcp::{HttpServer, McpToolset};
+use crate::net::AddressPolicy;
 use crate::secrets::{SecretError, SecretPath, SecretProvider};
 
 /// How long one OAuth request (discovery, registration, token) may take.
@@ -518,7 +519,7 @@ impl UserOAuthToolset {
         context: Arc<OAuthContext>,
         blobs: BlobStore,
     ) -> Result<Self> {
-        let server = HttpServer::new(remote.url.clone());
+        let server = HttpServer::new(remote.url.clone(), AddressPolicy::unrestricted());
         let users = context
             .signed_in(name.as_str())
             .await

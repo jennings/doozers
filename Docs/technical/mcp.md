@@ -74,10 +74,12 @@ instance's `env` values ([Toolsets](toolsets.md)).
 
 ### Streamable HTTP
 
-`HttpServer { url, auth, connect_timeout }` describes a remote server: an `http` or `https`
-`url::Url` (any other scheme is `InvalidRequest`), optional credentials (`HttpAuth::Bearer` with a
-`config::Secret`, or `HttpAuth::Basic` with a user name and a password), and a connect timeout (10 s
-by default). The deprecated HTTP+SSE transport isn't supported (PLAN section 7.10).
+`HttpServer { url, auth, connect_timeout, addresses }` describes a remote server: an `http` or
+`https` `url::Url` (any other scheme is `InvalidRequest`), optional credentials (`HttpAuth::Bearer`
+with a `config::Secret`, or `HttpAuth::Basic` with a user name and a password), a connect timeout
+(10 s by default), and the [address policy](address-policy.md) of its connections, which
+`HttpServer::new(url, addresses)` requires. The deprecated HTTP+SSE transport isn't supported (PLAN
+section 7.10).
 
 - **Auth.** A bearer token is sent as `Authorization: Bearer <token>` on every request, through
   `rmcp`'s `auth_header`; `reqwest` marks the header sensitive so its own logging hides it. Basic
@@ -88,10 +90,18 @@ by default). The deprecated HTTP+SSE transport isn't supported (PLAN section 7.1
   with or without `WWW-Authenticate`, is `InvalidRequest` ("rejected the credentials"), not
   `Unavailable`: retrying the same credentials won't help. A user's OAuth sign-in is a separate
   transport (`connect_http_oauth`).
-- **HTTP client.** `net::tls_client_builder()`, shared with the built-in providers: rustls trusting
-  only the bundled Mozilla roots (`webpki-root-certs`), no native-tls or OpenSSL, and no redirects,
-  so the token can't be forwarded to another host. MCP adds the connect timeout and no read timeout:
-  the server's event stream can be quiet for a long time.
+- **HTTP client.** `net::tls_client_builder_for(&addresses)`, shared with the built-in providers:
+  rustls trusting only the bundled Mozilla roots (`webpki-root-certs`), no native-tls or OpenSSL,
+  and no redirects, so the token can't be forwarded to another host. MCP adds the connect timeout
+  and no read timeout: the server's event stream can be quiet for a long time.
+- **Addresses.** For a server a user created, `addresses` is the user policy. `connect_http` and
+  `connect_http_oauth` first check the URL and what its host name resolves to
+  (`AddressPolicy::check_saved`), so a refused server fails with `InvalidRequest` naming the address
+  and `[core] user_networks`, not with a connect error from inside the HTTP client. The client then
+  filters what the name resolves to on the connection itself, which is what stops a name that
+  changes after the check. If the filter refuses during the handshake, `init_error` finds the
+  refusal in the transport error (`rmcp` keeps the HTTP client's error out of the source chain, so
+  it looks inside `StreamableHttpError::Client`) and reports `InvalidRequest`.
 - Sessions, the `GET` event stream, and session re-creation after an expired session (HTTP 404) are
   `rmcp`'s defaults.
 - **Instance settings.** `mcp::instance_fields()` declares the settings of a remote server for the

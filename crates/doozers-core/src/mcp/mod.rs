@@ -154,8 +154,9 @@ impl McpToolset {
     /// any; they are scrubbed from error messages. Returns once the server has answered
     /// `initialize`. Media in tool results is stored in `blobs`.
     ///
-    /// A non-HTTP url and rejected credentials (HTTP 401 or 403) are [`Error::InvalidRequest`]; an
-    /// unreachable server is [`Error::Unavailable`].
+    /// A non-HTTP url, a url a restricted server ([`HttpServer::addresses`]) may not reach, and
+    /// rejected credentials (HTTP 401 or 403) are [`Error::InvalidRequest`]; an unreachable server
+    /// is [`Error::Unavailable`].
     pub async fn connect_http(
         instance: impl Into<String>,
         server: &HttpServer,
@@ -166,6 +167,7 @@ impl McpToolset {
             secrets: server.secrets(),
         });
         let span = span(&origin.instance);
+        server.check_addresses(&origin).await?;
         let transport = server.transport(&origin)?;
         connect(origin, span, transport, None, McpMedia::new(blobs)).await
     }
@@ -184,6 +186,7 @@ impl McpToolset {
             secrets: Vec::new(),
         });
         let span = span(&origin.instance);
+        server.check_addresses(&origin).await?;
         let transport = server.oauth_transport(&origin, auth)?;
         connect(origin, span, transport, None, McpMedia::new(blobs)).await
     }

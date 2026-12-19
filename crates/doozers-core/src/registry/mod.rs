@@ -827,7 +827,10 @@ fn build_provider(
             use crate::providers::anthropic::{AnthropicConfig, AnthropicProvider};
             let config = AnthropicConfig::from_json(&instance.config.to_json()).map_err(invalid)?;
             let unknown = config.unknown_keys.clone();
-            let provider = AnthropicProvider::new(config, media.clone()).map_err(invalid)?;
+            // Every provider the registry builds is one an admin created.
+            let addresses = crate::net::AddressPolicy::unrestricted();
+            let provider =
+                AnthropicProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
             Ok((Arc::new(provider), unknown))
         }
         #[cfg(not(feature = "provider-anthropic"))]
@@ -840,7 +843,10 @@ fn build_provider(
             use crate::providers::openai::{OpenAiConfig, OpenAiProvider};
             let config = OpenAiConfig::from_json(&instance.config.to_json()).map_err(invalid)?;
             let unknown = config.unknown_keys.clone();
-            let provider = OpenAiProvider::new(config, media.clone()).map_err(invalid)?;
+            // Every provider the registry builds is one an admin created.
+            let addresses = crate::net::AddressPolicy::unrestricted();
+            let provider =
+                OpenAiProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
             Ok((Arc::new(provider), unknown))
         }
         #[cfg(not(feature = "provider-openai"))]
