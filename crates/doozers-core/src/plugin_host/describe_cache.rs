@@ -1,5 +1,6 @@
 //! The `Describe` cache (PLAN section 7.9): what a plugin binary reported, so `doozers status` can
-//! show a plugin's capabilities and requested grants while it isn't running.
+//! show a plugin's capabilities, requested grants, and the instance settings it declares while it
+//! isn't running.
 //!
 //! One file per instance, `<root>/cache/describe/<kind>/<instance>.json`, rewritten at every
 //! launch. Its key is the binary's SHA-256, the version the plugin reported, and the instance's
@@ -11,9 +12,11 @@ use std::io;
 use std::path::PathBuf;
 
 use doozers_proto::plugin::v1::DescribeResponse;
+use doozers_types::InstanceField;
 use serde::{Deserialize, Serialize};
 
 use super::grpc::hex;
+use super::instance::declared_fields;
 use super::write_private;
 use crate::config::{ConfigHash, InstanceName, Kind};
 use crate::paths::DataRoot;
@@ -26,6 +29,11 @@ pub struct DescribeInfo {
     pub version: String,
     /// The sandbox grants it asked for. Advisory only: never applied.
     pub requested_grants: RequestedGrants,
+    /// The settings an instance of it has, for forms and for checking an instance's settings.
+    /// `None` for a plugin that doesn't declare them, which an entry written before they existed
+    /// also reads as.
+    #[serde(default)]
+    pub instance_fields: Option<Vec<InstanceField>>,
 }
 
 /// Sandbox grants a plugin asked for in `Describe` (PLAN section 12.4). Advisory only.
@@ -58,6 +66,8 @@ impl DescribeInfo {
                 write: grants.write,
                 unix: grants.unix,
             },
+            // The launch has refused malformed declarations.
+            instance_fields: declared_fields(describe).ok().flatten(),
         }
     }
 }
@@ -151,6 +161,7 @@ impl DescribeCache {
 
 #[cfg(test)]
 mod tests {
+    use doozers_plugin_sdk::convert::fields::instance_field_to_proto;
     use doozers_proto::channel::v1::{ChannelCapabilities, OutputMode as PbOutputMode};
     use doozers_proto::plugin::v1::{PluginKind, SandboxGrants, describe_response};
 
@@ -168,6 +179,7 @@ mod tests {
                 unix: vec!["/run/irc.sock".into()],
                 ..RequestedGrants::default()
             },
+            instance_fields: None,
         }
     }
 
@@ -200,7 +212,87 @@ mod tests {
             DescribeInfo {
                 version: "2.1".into(),
                 requested_grants: RequestedGrants::default(),
+                instance_fields: None,
             }
+        );
+    }
+
+    fn fields() -> Vec<InstanceField> {
+        vec![
+            InstanceField::string("server")
+                .label("Server")
+                .help("The host.")
+                .required(),
+            InstanceField::choice("mode", ["plain", "external"])
+                .label("Mode")
+                .default_value("plain"),
+            InstanceField::string("password").label("Password").secret(),
+        ]
+    }
+
+    #[test]
+    fn declared_fields_become_part_of_the_info() {
+        let wire = fields().iter().map(instance_field_to_proto).collect();
+        let describe = DescribeResponse {
+            version: "2.1".into(),
+            instance_fields: wire,
+            declares_instance_fields: true,
+            ..DescribeResponse::default()
+        };
+        assert_eq!(
+            DescribeInfo::from_describe(&describe).instance_fields,
+            Some(fields())
+        );
+        // Declaring none is different from not declaring.
+        let mut none = describe.clone();
+        none.instance_fields.clear();
+        assert_eq!(
+            DescribeInfo::from_describe(&none).instance_fields,
+            Some(Vec::new())
+        );
+        // A list without the announcement still declares them, and no list and no announcement
+        // says nothing.
+        let mut unannounced = describe;
+        unannounced.declares_instance_fields = false;
+        assert_eq!(
+            DescribeInfo::from_describe(&unannounced).instance_fields,
+            Some(fields())
+        );
+        unannounced.instance_fields.clear();
+        assert_eq!(
+            DescribeInfo::from_describe(&unannounced).instance_fields,
+            None
+        );
+    }
+
+    #[test]
+    fn the_cache_keeps_the_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DataRoot::new(dir.path().join("home"), dir.path()).unwrap();
+        let cache = DescribeCache::new(&root, Kind::Channel);
+        let instance = InstanceName::new("libera").unwrap();
+        let (binary, config) = ([1; 32], config_hash("network = \"libera\""));
+        let mut with_fields = info("1.0");
+        with_fields.instance_fields = Some(fields());
+        cache
+            .store(&instance, &binary, &config, &with_fields)
+            .unwrap();
+        let loaded = cache.load(&instance, &binary, &config).unwrap();
+        assert_eq!(loaded.instance_fields, Some(fields()));
+        assert_eq!(loaded, with_fields);
+
+        // An entry written before fields existed has none.
+        let path = root.cache_dir().join("describe/channel/libera.json");
+        let mut entry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        entry["describe"]
+            .as_object_mut()
+            .unwrap()
+            .remove("instance_fields");
+        fs::write(&path, entry.to_string()).unwrap();
+        assert_eq!(
+            cache.load(&instance, &binary, &config).unwrap(),
+            info("1.0")
         );
     }
 

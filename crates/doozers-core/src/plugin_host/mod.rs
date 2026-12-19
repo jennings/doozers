@@ -52,7 +52,7 @@ use doozers_proto::plugin::v1::{
     describe_response,
 };
 use doozers_store::BlobStore;
-use doozers_types::{Channel, Environment as _};
+use doozers_types::{Channel, Environment as _, validate_settings, without_blank};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::process::ChildStdout;
 use tonic_health::pb::HealthCheckRequest;
@@ -61,7 +61,7 @@ use tracing::{Instrument as _, info, warn};
 
 pub use self::describe_cache::{DescribeCache, DescribeInfo, RequestedGrants};
 pub use self::grpc::{CallMetadata, PluginConnection, PluginTransport};
-use self::instance::{InstanceRuntime, PluginInstance, check_describe};
+use self::instance::{InstanceRuntime, PluginInstance, check_describe, declared_fields};
 pub use self::process::{PluginProcess, STDERR_TARGET};
 pub use self::remote::{REMOTE_CONNECT_TIMEOUT, REMOTE_SHUTDOWN_TIMEOUT, RemotePlugin, Secrets};
 pub use self::remote_channel::{BLOB_CHUNK_TIMEOUT, RemoteChannel};
@@ -228,6 +228,20 @@ pub enum LaunchError {
         /// What doesn't match.
         reason: String,
     },
+    /// The instance settings `Describe` declares are malformed (a repeated key, an enum without
+    /// choices, a default of the wrong type).
+    #[error("the plugin declares invalid instance settings: {reason}")]
+    InvalidFields {
+        /// What is wrong.
+        reason: String,
+    },
+    /// The instance's settings don't fit the fields the plugin declares. The core found it, so
+    /// `Configure` wasn't called.
+    #[error("the instance's settings don't fit what the plugin declares: {}", .problems.join("; "))]
+    Settings {
+        /// One entry per problem: the key and what is wrong. Never a value.
+        problems: Vec<String>,
+    },
     /// The identity namespace from `Configure` isn't the plugin's own.
     #[error(transparent)]
     Namespace(#[from] NamespaceError),
@@ -236,7 +250,8 @@ pub enum LaunchError {
 impl LaunchError {
     /// Whether relaunching with backoff may help. `false` means not until the binary or the
     /// configuration changes: the sandbox trampoline failed, no shared protocol, a `Describe`
-    /// mismatch, a config the plugin rejects, a bad namespace, or no binary at all.
+    /// mismatch, instance settings that are malformed or don't fit the declared ones, a config the
+    /// plugin rejects, a bad namespace, or no binary at all.
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Prepare { .. }
@@ -653,9 +668,25 @@ async fn describe_and_configure(
         }
     })?;
 
+    // The core checks the settings against the fields the plugin declared, and the plugin's own
+    // validation in `Configure` covers the rest. A plugin that declares none isn't checked. One
+    // that does gets the settings without the blank ones, so a setting left blank is as good as
+    // one left out, whatever the plugin's own parser makes of an empty string.
+    let mut config = instance.config.to_json();
+    if let Some(fields) =
+        declared_fields(&describe).map_err(|reason| LaunchError::InvalidFields {
+            reason: scrub(&reason, &secrets),
+        })?
+    {
+        validate_settings(&fields, &config).map_err(|errors| LaunchError::Settings {
+            problems: errors.iter().map(ToString::to_string).collect(),
+        })?;
+        config = without_blank(&config);
+    }
+
     let request = ConfigureRequest {
         instance: instance.name.as_str().to_owned(),
-        config_json: instance.config.to_json().to_string(),
+        config_json: config.to_string(),
     };
     let configured =
         tokio::time::timeout(CONFIGURE_TIMEOUT, connection.plugin().configure(request))
@@ -1428,6 +1459,9 @@ fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
 }
 
 #[cfg(test)]
+mod settings_tests;
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
 
@@ -1539,6 +1573,7 @@ mod tests {
                     write: vec!["/var/irc".into()],
                     unix: vec!["/run/irc.sock".into()],
                 },
+                instance_fields: None,
             }),
             describe_cached: true,
         };

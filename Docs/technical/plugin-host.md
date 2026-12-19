@@ -45,9 +45,35 @@ process group before the error returns.
     yet; they announce additions within `v1`). The kind must be `PLUGIN_KIND_CHANNEL`, the name must
     be the binary's `<name>`, and the channel capabilities must be present with an output mode the
     core knows.
-11. `Configure` (60 s, since plugins connect to their service in it) with the instance name and
+11. The instance settings ([below](#instance-settings)): when `Describe` announces
+    `declares_instance_fields`, the declared fields must be well formed and the instance's config
+    must fit them.
+12. `Configure` (60 s, since plugins connect to their service in it) with the instance name and
     `PluginConfig::to_json()`, secrets resolved.
-12. The returned identity namespace must pass `identity::validate_namespace(component, namespace)`.
+13. The returned identity namespace must pass `identity::validate_namespace(component, namespace)`.
+
+## Instance settings
+
+A plugin that sets `declares_instance_fields` in `Describe` lists the settings an instance has in
+`instance_fields` ([Protocols](protocols.md)). After `Describe` and before `Configure`,
+`describe_and_configure` converts the list (`doozers_plugin_sdk::convert::fields`), runs
+`doozers_types::check_fields` on it, and runs `doozers_types::validate_settings` on
+`PluginConfig::to_json()`, so a secret reference has already become the string the plugin will get.
+The two failures are `LaunchError::InvalidFields` and `LaunchError::Settings`. `Settings` holds one
+entry per problem: a required field with no value, a value of the wrong type, or a key no field
+declares (a key inside a table counts by its dotted path). The entries name keys and never contain a
+value, so a secret can't leak through them. `Configure` isn't called after either failure.
+
+A plugin that doesn't declare its fields isn't checked, and the plugin's own validation in
+`Configure` is all there is. A plugin declares them by setting `declares_instance_fields` or by
+listing some, so one that fills in the list and forgets the announcement is still checked. An
+announced empty list means the plugin has no settings, and any key in the config is refused.
+
+A field of a type the core doesn't know (`FieldType::Unknown`) is kept, and only its value goes
+unchecked: it can still be required, and its key isn't unknown. A blank value (`null`, or a string
+of only whitespace) is no value: it fails `required`, and `without_blank` leaves it out of the
+`config_json` the plugin gets, so the plugin applies its default. The plugin's own validation still
+runs after the core's check, for what a field can't say.
 
 ## Failures
 
@@ -73,6 +99,8 @@ namespace, stderr) has the instance's secret values and the token replaced by `<
 | `Describe` fails or times out | `Rpc` | yes |
 | `Configure` fails | `Rpc` | no for `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `INTERNAL`, `UNIMPLEMENTED`; else yes |
 | Wrong kind or name, no channel capabilities, unknown output mode | `Mismatch` | no |
+| Declared instance settings that are malformed | `InvalidFields` | no |
+| An instance config that doesn't fit the declared settings | `Settings` | no |
 | A namespace that isn't the plugin's own | `Namespace` | no |
 | `connect_remote` on an instance without `address` (or `launch_channel` on one with it) | `NotRemote` (`NotLaunched`) | no |
 
@@ -447,7 +475,7 @@ pub struct PluginStatus {
                                           // BackingOff { until } | Failed | Stopped
     pub restarts: u32,                    // relaunches since the core started
     pub last_error: Option<String>,       // last launch failure, crash, or failed check; kept
-    pub describe: Option<DescribeInfo>,   // version, requested_grants
+    pub describe: Option<DescribeInfo>,   // version, requested_grants, instance_fields
     pub describe_cached: bool,            // describe came from the cache
 }
 ```
@@ -467,10 +495,12 @@ channel (`false` for any other kind: the host supervises channels only). `serve`
 `DescribeCache` (PLAN section 7.9) keeps what each instance's binary reported in `Describe`, as
 `DescribeInfo`, in `<root>/cache/describe/channel/<instance>.json` (mode 0600, written atomically):
 the binary's SHA-256, the instance's config hash (`ChannelInstance::config_hash`, taken before
-secrets are resolved), and the answer with its version. Each launch rewrites it. Before each launch,
-and at each binary check, supervision looks up the entry for the binary and config at hand and shows
-it in `PluginStatus::describe` (with `describe_cached`) until the plugin is up, so `doozers status`
-can show the requested grants of a plugin that is failing or backing off. The lookup can't know the
+secrets are resolved), and the answer with its version, requested grants, and declared instance
+fields (`None` for a plugin that doesn't declare them, which is also how an entry written before the
+fields existed reads). Each launch rewrites it. Before each launch, and at each binary check,
+supervision looks up the entry for the binary and config at hand and shows it in
+`PluginStatus::describe` (with `describe_cached`) until the plugin is up, so `doozers status` can
+show the requested grants of a plugin that is failing or backing off. The lookup can't know the
 version before a launch, so it matches the binary and the config and returns the version recorded
 with them. A damaged file is a miss. The cache keeps one directory per kind, so instances of
 different kinds with one name never share a file.
@@ -548,6 +578,13 @@ withdrawals.
   ack (also when two events share a handle), `max_blob` on the event's and the header's size, lying
   and malformed transfers refused and nothing stored, `NOT_FOUND` notes, a transient `GetBlob`
   failure leaving the event unacked, `PutBlob` before `Send`, and `Send` errors mapped and scrubbed.
+- `plugin_host/settings_tests.rs`: the check of an instance's config against the declared fields,
+  against a fake plugin served in-process over a socket pair: settings that fit reach `Configure`
+  with secrets resolved; a missing required field, a value of the wrong type, and an unknown key are
+  refused before `Configure`, and a refusal never contains a secret; sizes (a whole number of bytes
+  or text) and durations; blank settings left out of `Configure`; a plugin that declares nothing
+  isn't checked, and a list without the announcement is; an empty list means no settings; a field of
+  an unknown type is unchecked but still required; a malformed declaration is refused.
 - `plugin_host/supervisor/tests.rs`: supervision against fake launches in paused Tokio time: backoff
   1 s doubling to 5 min after crashes and failed launches, the reset after 10 minutes up (and none
   after 9), health checks every 30 s and a failed one stopping and relaunching the plugin, a failure

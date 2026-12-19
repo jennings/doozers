@@ -167,7 +167,15 @@ A key is a name in the instance's `config` table. Write `imap.host` for the `hos
 table. A secret is a `string` or a `string_map`. Mark a value that spans lines, such as a PEM
 certificate, with `multiline`, so a form offers a text area.
 
-A setting left blank, an empty string or one of only spaces, counts as not set.
+Doozers checks an instance's `config` against the fields before it calls your `configure`. It
+refuses a key that no field declares, a required field that isn't set, and a value of the wrong
+type. List every key your `configure` accepts. Your own validation still runs afterwards, for what a
+field can't say, such as a port range.
+
+A setting left blank, an empty string or one of only spaces, counts as not set. Your `configure`
+doesn't see it at all, so it applies the default as it does for a key that isn't there.
+
+A plugin that declares no fields isn't checked, and declaring an empty list says it has no settings.
 
 Check your list with `doozers_types::check_fields` in a test.
 
