@@ -207,6 +207,7 @@ their outline.
 | `instances_imported` | One row per kind, once the `[<kind>.<name>]` tables of `doozers.toml` were imported as instances: `kind`, `at`. |
 | `instances_awaiting_import` | The instances imported before their settings could be: `instance_id`. A row ends when the settings are stored or an admin saves the instance. |
 | `instance_access` | The users a listed global instance is open to: (`instance_id`, `user_id`) as the primary key. `user_id` has no foreign key: forgetting a user deletes their rows ([`instance_access_forget_user`](#forgetting-a-user)), and removing an instance deletes its rows. |
+| `user_channel_identities` | The identities users linked through one of their own channel instances: (`channel_instance_id`, `namespace`, `native_id`) as the primary key, `user_id` (cascades), `verified_at`. They act as the user on that channel only, so `user_identities` never has them and only the router's per-channel lookup reads them. Removing the instance deletes the rows, as does forgetting the user. See [User link codes](#user-link-codes). |
 
 `pairings` is deferred with multi-user support (PLAN 1.1, D49) and doesn't exist yet.
 
@@ -786,11 +787,30 @@ pending code in the sender's namespace, because a wrong code can't be told apart
 of them, and a code for another namespace can't be what the sender guessed at. So two messages with
 one code can't both link, and a code is never used up by a link that failed.
 
+With `channel`, the `<owner>:<name>` of a user's own channel instance, which a message through that
+channel sets, the redemption is scoped to the channel. The owner of a channel decides which sender
+it reports (an IRC server of their own, a mailbox they can write into), so what they link through it
+is theirs on that channel and nowhere else.
+
+- Only the owner's codes are read, and a wrong code is counted against the owner's code alone. A
+  code of another user sent through the channel is a wrong code.
+- The identity goes into `user_channel_identities`, not `user_identities`. It is never one of the
+  user's identities, and no other channel, outbox lookup, or admin page reads it.
+- Whether another user has the same identity elsewhere doesn't matter. `Error::IdentityTaken` is for
+  an identity that is linked on the same channel already.
+- A channel that isn't live refuses the link (`LinkRedeemed::Refused`), and the name of a global
+  instance is `Error::InvalidRequest`.
+- Removing the channel instance and forgetting the user delete the rows, and so does revoking one
+  link, which the owner does on the channel's page.
+
 | Method                                                                 | Contract                                                         |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | `user_link_code_create(user, namespace, code, salt, now, expires_at)`  | Stores a code, replacing the user's code for the namespace. `Error::NoSuchUser`, or `Error::InvalidRequest` for an empty namespace or code or an `expires_at` that isn't after `now`. |
 | `user_link_codes(user)`                                                | The user's codes (namespace, created, expires, attempts), expired ones included, by namespace. |
-| `user_link_code_redeem(namespace, native_id, code, now, max_attempts)` | Links the identity or counts a wrong guess, as above. Returns `LinkRedeemed::Linked(user)` or `LinkRedeemed::Refused`. |
+| `user_link_code_redeem(namespace, native_id, code, now, max_attempts, channel)` | Links the identity or counts a wrong guess, as above. Returns `LinkRedeemed::Linked(user)` or `LinkRedeemed::Refused`. |
+| `user_channel_identities()`                                            | Every identity linked through a live channel instance, as (`channel`, `identity`, `user`, `verified_at`), with the channel as `<owner>:<name>`. |
+| `user_channel_identities_of(channel)`                                  | The same for one channel instance, by id. The channel's page lists them. |
+| `user_channel_identity_remove(channel, identity)`                      | Deletes one link of a channel instance (`identity` is the joined `<namespace>:<native id>`); `false` if there was none. The owner revokes a link this way. |
 | `user_link_codes_prune(cutoff)`                                        | Deletes the codes that expired at or before `cutoff`.            |
 
 ## User passwords

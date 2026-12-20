@@ -51,8 +51,12 @@ pub struct LinkRequest {
     pub conversation: ConversationId,
     /// The code as typed; `None` for `/link` alone.
     pub code: Option<String>,
-    /// Whether the sender (or an alias) is the identity of a user already.
+    /// Whether the sender (or an alias) is already the identity of a user on this channel: one of
+    /// the owner's, on a user's own channel, and anyone's on a global one.
     pub linked: bool,
+    /// The channel the message came through, if it is a user's own: the identity is linked on
+    /// that channel alone, and only its owner's code can link it.
+    pub channel: Option<InstanceName>,
 }
 
 /// Never shows the code: nothing that logs a request may keep a code that works.
@@ -64,6 +68,7 @@ impl fmt::Debug for LinkRequest {
             .field("conversation", &self.conversation)
             .field("code", &self.code.as_ref().map(|_| "<code>"))
             .field("linked", &self.linked)
+            .field("channel", &self.channel)
             .finish()
     }
 }
@@ -248,7 +253,9 @@ impl Router {
             return Err(DropReason::Unauthenticated);
         }
         let directory = self.users.get();
-        let user = directory.resolve_sender(source.identity_namespace, message);
+        let user =
+            directory.resolve_on_channel(source.instance, source.identity_namespace, message);
+        let channel_owner = source.instance.owner();
         // `/link` is how a sender with no user proves an identity, so it passes before the user
         // is required, and only here: after authentication, in a direct conversation. The web chat
         // is left out: its senders are logged in already, and its identities aren't linked.
@@ -266,7 +273,11 @@ impl Router {
                 sender: message.sender.clone(),
                 conversation: message.conversation.id.clone(),
                 code: code.map(str::to_owned),
-                linked: user.is_some(),
+                // On a user's channel another user's identity is not linked there: the owner may
+                // link it for this channel.
+                linked: user
+                    .is_some_and(|user| channel_owner.as_ref().is_none_or(|o| *o == user.id)),
+                channel: channel_owner.is_some().then(|| source.instance.clone()),
             }));
         }
         let Some(user) = user else {
@@ -277,7 +288,7 @@ impl Router {
         }
         // A user's channel is its owner's alone: an identity of another user is dropped like an
         // unknown one. (`/link`, above, still works, so the owner can link an identity.)
-        if let Some(owner) = source.instance.owner()
+        if let Some(owner) = channel_owner
             && owner != user.id
         {
             return Err(DropReason::NotChannelOwner(owner));
@@ -1051,6 +1062,7 @@ mod tests {
             conversation: ConversationId::new(sender).unwrap(),
             code: code.map(str::to_owned),
             linked,
+            channel: None,
         })
     }
 
@@ -1310,7 +1322,144 @@ mod tests {
         let (router, mine) = users_channel_router();
         assert!(matches!(
             classify_on(&router, &mine, "/link ABCD2345", "3"),
+            Inbound::Link(request) if !request.linked && request.channel.as_ref() == Some(&mine)
+        ));
+        // On a global channel the request names no channel, so the link is a shared identity.
+        assert!(matches!(
+            classify_on(&router, &instance("discord"), "/link ABCD2345", "3"),
+            Inbound::Link(request) if !request.linked && request.channel.is_none()
+        ));
+    }
+
+    #[test]
+    fn on_a_users_channel_only_the_owners_identities_are_linked() {
+        let (router, mine) = users_channel_router();
+        // Bob's identity isn't linked on Alice's channel, so Alice may link it there; on a global
+        // channel it is linked.
+        assert!(matches!(
+            classify_on(&router, &mine, "/link ABCD2345", "2"),
             Inbound::Link(request) if !request.linked
         ));
+        assert!(matches!(
+            classify_on(&router, &mine, "/link ABCD2345", "1"),
+            Inbound::Link(request) if request.linked
+        ));
+        assert!(matches!(
+            classify_on(&router, &instance("discord"), "/link ABCD2345", "2"),
+            Inbound::Link(request) if request.linked
+        ));
+    }
+
+    /// `users_channel_router` with identities linked through Alice's channel: `3`, whom nobody
+    /// has, and `2`, who is Bob's on every other channel.
+    fn linked_through_alices_channel() -> (Router, InstanceName) {
+        let mine = InstanceName::owned(&UserId::new("alice").unwrap(), &instance("discord"));
+        let linked = |native: &str| doozers_store::ChannelIdentity {
+            channel: mine.to_string(),
+            identity: format!("discord:{native}"),
+            user: UserId::new("alice").unwrap(),
+            verified_at: doozers_types::Timestamp::UNIX_EPOCH,
+        };
+        let router = with_routes(
+            UserList::with_channel_identities(
+                vec![
+                    User::member("alice", &["discord:1"]),
+                    User::member("bob", &["discord:2"]),
+                ],
+                vec![linked("2"), linked("3")],
+            ),
+            &[
+                Route {
+                    channel: Some(mine.clone()),
+                    kind: None,
+                    conversation: None,
+                    agent: AgentId::new("alices").unwrap(),
+                },
+                route(None, None, None, "jeeves"),
+            ],
+            no_agents(),
+        );
+        (router, mine)
+    }
+
+    #[test]
+    fn an_identity_linked_through_a_users_channel_acts_as_the_owner_on_that_channel() {
+        let (router, mine) = linked_through_alices_channel();
+        // The owner can use a network only they use: their agent, their session.
+        let Inbound::Message(to) = classify_on(&router, &mine, "hi", "3") else {
+            panic!("the linked identity is routed on the channel");
+        };
+        assert_eq!(to.user.as_str(), "alice");
+        assert_eq!(to.session.agent.as_str(), "alices");
+        assert_eq!(to.session.channel, "alice:discord");
+        // The scoped link comes before the shared ones: Bob's identity acts as Alice here.
+        let Inbound::Message(to) = classify_on(&router, &mine, "hi", "2") else {
+            panic!("the linked identity is routed on the channel");
+        };
+        assert_eq!(to.user.as_str(), "alice");
+    }
+
+    #[test]
+    fn an_identity_linked_through_a_users_channel_is_nobodys_anywhere_else() {
+        let (router, _) = linked_through_alices_channel();
+        let global = instance("discord");
+        // Nobody's identity on a global channel stays nobody's: the member does not receive it.
+        assert_eq!(
+            classify_on(&router, &global, "hi", "3"),
+            Inbound::Drop(DropReason::UnknownSender)
+        );
+        // The victim's own message on a global channel is the victim's, not the member's.
+        let Inbound::Message(to) = classify_on(&router, &global, "hi", "2") else {
+            panic!("Bob is routed on the global channel");
+        };
+        assert_eq!(to.user.as_str(), "bob");
+        assert_eq!(to.session.agent.as_str(), "jeeves");
+        // Nor on another user's channel of the same name.
+        let theirs = InstanceName::owned(&UserId::new("bob").unwrap(), &instance("discord"));
+        assert_eq!(
+            classify_on(&router, &theirs, "hi", "3"),
+            Inbound::Drop(DropReason::UnknownSender)
+        );
+        // A directory resolves it by the shared lists as no one.
+        let directory = UserList::with_channel_identities(
+            vec![User::member("alice", &[])],
+            vec![doozers_store::ChannelIdentity {
+                channel: "alice:discord".to_owned(),
+                identity: "discord:3".to_owned(),
+                user: UserId::new("alice").unwrap(),
+                verified_at: doozers_types::Timestamp::UNIX_EPOCH,
+            }],
+        )
+        .get();
+        assert!(!directory.has_identity("discord:3"));
+        assert!(
+            directory
+                .resolve("discord", &NativeId::new("3").unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_identity_linked_through_a_users_channel_does_not_reach_another_users_channel() {
+        let (_, mine) = linked_through_alices_channel();
+        // Alice's scoped link is not read on a channel with another owner or a renamed one.
+        let renamed = InstanceName::owned(&UserId::new("alice").unwrap(), &instance("other"));
+        let router = with_routes(
+            UserList::with_channel_identities(
+                vec![User::member("alice", &["discord:1"])],
+                vec![doozers_store::ChannelIdentity {
+                    channel: mine.to_string(),
+                    identity: "discord:3".to_owned(),
+                    user: UserId::new("alice").unwrap(),
+                    verified_at: doozers_types::Timestamp::UNIX_EPOCH,
+                }],
+            ),
+            &[route(None, None, None, "jeeves")],
+            no_agents(),
+        );
+        assert_eq!(
+            classify_on(&router, &renamed, "hi", "3"),
+            Inbound::Drop(DropReason::UnknownSender)
+        );
     }
 }

@@ -509,7 +509,8 @@ impl Store {
     }
 
     /// [`remove_instance`](Self::remove_instance) for the live instance of `kind` that `owner`
-    /// owns. The tombstone keeps its owner, so the history shows whose it was.
+    /// owns. The tombstone keeps its owner, so the history shows whose it was. The identities
+    /// linked through a channel instance ([`Store::user_channel_identities`]) are deleted.
     pub async fn remove_owned_instance(
         &self,
         kind: Kind,
@@ -517,8 +518,9 @@ impl Store {
         name: &str,
         at: Timestamp,
     ) -> Result<bool> {
-        let (owner, name) = (owner.to_string(), name.to_owned());
+        let (owner_id, owner, name) = (owner.clone(), owner.to_string(), name.to_owned());
         self.write(move |conn| {
+            let id = find_owned(conn, kind, &owner_id, &name)?.map(|found| found.id);
             let removed = conn
                 .prepare_cached(
                     "UPDATE instances SET deleted_at = ?4, settings = '{}', state = NULL
@@ -526,6 +528,9 @@ impl Store {
                        AND deleted_at IS NULL",
                 )?
                 .execute(params![kind.as_str(), name, owner, to_millis(at)])?;
+            if let Some(id) = id.filter(|_| removed == 1) {
+                crate::user_channel_identities::clear_channel(conn, id)?;
+            }
             Ok(removed == 1)
         })
         .await
