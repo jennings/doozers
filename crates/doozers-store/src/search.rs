@@ -118,9 +118,11 @@ impl Store {
                 },
                 None => None,
             };
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare_cached(concat!(
                 "SELECT m.id, m.session_id, m.seq, m.role, m.created_at,
-                        (SELECT i.name FROM instances i WHERE i.id = s.channel_instance_id),
+                        (SELECT ",
+                crate::instances::qualified_name_sql!("i"),
+                " FROM instances i WHERE i.id = s.channel_instance_id),
                         s.conversation, snippet(search, 0, ?8, ?9, ?10, ?11)
                  FROM search
                  JOIN messages m ON m.id = search.rowid
@@ -132,8 +134,8 @@ impl Store {
                    AND (?5 IS NULL OR s.channel_instance_id = ?5)
                    AND (?6 IS NULL OR s.conversation = ?6)
                  ORDER BY rank, m.id DESC
-                 LIMIT ?7",
-            )?;
+                 LIMIT ?7"
+            ))?;
             let params = params![
                 query,
                 scope.agent.as_str(),

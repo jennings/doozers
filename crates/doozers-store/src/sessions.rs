@@ -99,12 +99,16 @@ pub struct SessionSummary {
     pub messages: u64,
 }
 
-const SELECT: &str = "SELECT s.id, s.agent, s.kind,
-        (SELECT i.name FROM instances i WHERE i.id = s.channel_instance_id) AS channel,
+const SELECT: &str = concat!(
+    "SELECT s.id, s.agent, s.kind,
+        (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = s.channel_instance_id) AS channel,
         s.conversation, s.user_id, s.started_at, s.ended_at,
         (SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1)
             AS last_message_at
-    FROM sessions s";
+    FROM sessions s"
+);
 
 fn from_row(row: &Row<'_>) -> Result<Session> {
     Ok(Session {
@@ -275,8 +279,9 @@ impl Store {
                     AND s.user_id = ?2 AND s.channel_instance_id IN
                         (SELECT i.id FROM json_each(?3) j
                          JOIN instances i ON i.kind = 'channel' AND i.deleted_at IS NULL
-                                         AND i.name = j.value COLLATE NOCASE)) q
-                 ORDER BY coalesce(q.last_message_at, q.started_at) DESC, q.id DESC LIMIT 1"
+                                         AND {name} = j.value COLLATE NOCASE)) q
+                 ORDER BY coalesce(q.last_message_at, q.started_at) DESC, q.id DESC LIMIT 1",
+                name = crate::instances::qualified_name_sql!("i"),
             ))?;
             query_opt(
                 &mut stmt,

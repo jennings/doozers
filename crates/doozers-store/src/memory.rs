@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 use doozers_types::{ConversationId, Kind, Timestamp, UserId};
 use rusqlite::{Connection, Row, params};
 
-use crate::instances::{Instance, InstanceId, SELECT_INSTANCE, instance_from_row};
+use crate::instances::{Instance, InstanceId, SELECT_INSTANCE, instance_from_row, split_qualified};
 use crate::migrate::MEMORY_MIGRATIONS;
 use crate::search::fts_query;
 use crate::sessions::SessionId;
@@ -137,22 +137,38 @@ struct Directory {
 }
 
 impl Directory {
-    /// The live channel instance called `name`, ignoring case.
+    /// The live channel instance that group owners call `name`, ignoring case: a global instance by
+    /// its name, and a user's by `<owner>:<name>`. A plain name never finds a user's instance, so a
+    /// member's `discord` doesn't take the place of the global one.
     fn id(&self, name: &str) -> Option<InstanceId> {
+        let qualified = split_qualified(name);
         self.channels
             .iter()
-            .find(|i| i.deleted_at.is_none() && i.name.eq_ignore_ascii_case(name))
+            .find(|i| {
+                i.deleted_at.is_none()
+                    && match (qualified, &i.owner) {
+                        (Some((owner, name)), Some(user)) => {
+                            user.as_str() == owner && i.name.eq_ignore_ascii_case(name)
+                        }
+                        (None, None) => i.name.eq_ignore_ascii_case(name),
+                        _ => false,
+                    }
+            })
             .map(|i| i.id)
     }
 
-    /// The name of channel instance `id`, a removed one included. An id with no row, which a
-    /// restored copy of an agent's database can have, shows as a placeholder so the agent's other
-    /// memories stay readable.
+    /// The name group owners call channel instance `id`, a removed one included: the instance's
+    /// name, or `<owner>:<name>` for a user's. An id with no row, which a restored copy of an
+    /// agent's database can have, shows as a placeholder so the agent's other memories stay
+    /// readable.
     fn name(&self, id: InstanceId) -> String {
-        self.channels
-            .iter()
-            .find(|i| i.id == id)
-            .map_or_else(|| format!("(unknown instance {id})"), |i| i.name.clone())
+        self.channels.iter().find(|i| i.id == id).map_or_else(
+            || format!("(unknown instance {id})"),
+            |i| match &i.owner {
+                Some(owner) => format!("{owner}:{}", i.name),
+                None => i.name.clone(),
+            },
+        )
     }
 
     fn owner(&self, owner: &MemoryOwner) -> Owner {
@@ -466,15 +482,26 @@ impl MemoryStore {
     }
 
     /// [`directory`](Self::directory), after making sure the group `owner` (if it is one) has a
-    /// channel instance: a memory it writes names it.
+    /// channel instance: a memory it writes names it. A user's instance (`<owner>:<name>`) is
+    /// never created this way, because its owner makes it: one that isn't there is
+    /// [`Error::NoSuchInstance`].
     async fn directory_for_write(&self, owner: &MemoryOwner) -> Result<Directory> {
+        let MemoryOwner::Group { instance, .. } = owner else {
+            return self.directory().await;
+        };
+        if split_qualified(instance).is_some() {
+            let directory = self.directory().await?;
+            return match directory.id(instance) {
+                Some(_) => Ok(directory),
+                None => Err(Error::NoSuchInstance),
+            };
+        }
         // A read finds the instance nearly always; only a new one takes the write lock.
-        if let MemoryOwner::Group { instance, .. } = owner
-            && self
-                .instances
-                .instance(Kind::Channel, instance)
-                .await?
-                .is_none()
+        if self
+            .instances
+            .instance(Kind::Channel, instance)
+            .await?
+            .is_none()
         {
             self.instances
                 .ensure_instance(Kind::Channel, instance)

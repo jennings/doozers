@@ -2095,3 +2095,65 @@ async fn forgetting_a_user_deletes_their_private_memories_and_detaches_their_sha
     // Again: nothing left to do.
     assert_eq!(store.forget_user(&ann_id).await.unwrap(), (0, 0));
 }
+
+#[tokio::test]
+async fn a_members_channel_of_the_same_name_doesnt_take_the_global_ones_group_memories() {
+    let (_dir, store) = open().await;
+    let member = UserId::new("0a1b2c3d").unwrap();
+    // The member's `discord` is older than the global one, so it comes first by id.
+    store
+        .instances
+        .instance_create_owned(
+            Kind::Channel,
+            &member,
+            "discord",
+            "discord",
+            &serde_json::json!({}),
+            at(0),
+        )
+        .await
+        .unwrap();
+    let global = add(&store, &group("discord", "#g"), new("on the global one")).await;
+    assert_eq!(global.owner, group_owner("discord", "#g"));
+    let mine = add(
+        &store,
+        &group("0a1b2c3d:discord", "#g"),
+        new("on the member's"),
+    )
+    .await;
+    assert_eq!(mine.owner, group_owner("0a1b2c3d:discord", "#g"));
+
+    // Each channel's group sees its own memory only.
+    assert_eq!(
+        visible_to(&store, &group("discord", "#g"), &[global.id, mine.id]).await,
+        [global.id]
+    );
+    assert_eq!(
+        visible_to(
+            &store,
+            &group("0a1b2c3d:discord", "#g"),
+            &[global.id, mine.id]
+        )
+        .await,
+        [mine.id]
+    );
+
+    // Removing the member's channel leaves the global one's memories where they were.
+    assert!(
+        store
+            .instances
+            .remove_owned_instance(Kind::Channel, &member, "discord", at(1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        visible_to(&store, &group("discord", "#g"), &[global.id]).await,
+        [global.id]
+    );
+    // A user's channel is never made by naming it.
+    let err = store
+        .add(&group("0a1b2c3d:irc", "#g"), new("nowhere"), CAP, at(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NoSuchInstance), "{err:?}");
+}
