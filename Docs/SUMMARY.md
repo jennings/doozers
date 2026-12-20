@@ -46,6 +46,7 @@
 - [MCP client](technical/mcp.md)
 - [Toolsets](technical/toolsets.md)
 - [Address policy](technical/address-policy.md)
+- [Instances in the database](technical/instances.md)
 - [Rendering model output](technical/rendering.md)
 - [HTTP server](technical/http.md)
 - [Web channel](technical/web-channel.md)

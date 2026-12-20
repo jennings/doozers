@@ -1,0 +1,262 @@
+//! Instances stored in the database and the one object that changes them (PLAN sections 7.2 and
+//! 11.2): [`InstanceManager`], generic over the kind of instance by its [`InstanceHost`]. The web
+//! pages go through it. Providers are its first kind ([`ProviderHost`](crate::providers::ProviderHost));
+//! channels and toolsets are the next. See `Docs/technical/instances.md`.
+//!
+//! An instance is a row of `instances` with the plugin it is of and its settings, and its secrets
+//! at `instances/<id>/<field>` in the secret store ([`settings`]). The plugin says what the
+//! settings are (`InstanceField`s, PLAN section 8.2) and, through the host, what running an
+//! instance means: for a provider, being registered in the registry.
+//!
+//! # Changes
+//!
+//! One async lock spans each change, as it does for the toolset manager: validate the settings
+//! (the fields' types and requirements, then the plugin's own parser), store the secrets, write the
+//! row, and then start, replace, or stop the instance in the host, so the running core never
+//! differs from what is stored for more than the change in progress. Nothing is written when the
+//! settings are refused. A stale form is refused when the row's `updated_at` has moved.
+//!
+//! The name `new` is reserved, because it is the address of the form for a new instance.
+//!
+//! # Secrets
+//!
+//! The values are write-only. A form never shows one; an edit that leaves a secret field blank
+//! keeps the stored value, and a field can be cleared. A secret is kept at the instance's own
+//! path, so removing the instance deletes them all, and a rename (which keeps the id) moves
+//! nothing.
+//!
+//! # Startup and disabled instances
+//!
+//! [`InstanceManager::start`] validates every stored instance as a change would, and starts the
+//! ones that pass. One that doesn't is *disabled* with the reason: its plugin isn't in
+//! `doozers.toml` or isn't in this build, or its settings no longer validate. Its row and secrets
+//! are kept, its page says why, and the host tells whatever refers to it (a model on a disabled
+//! provider fails with the reason). Restoring the plugin and restarting the instance brings it
+//! back; an admin can also delete it. Startup never fails on a stored instance.
+//!
+//! # Concurrency
+//!
+//! One async lock per manager, so per kind, spans each change, `host.start` included. That keeps
+//! what runs the same as what is stored: no change begins while another's start is unfinished, and
+//! two starts of one instance never overlap. A provider starts in the time it takes to build an
+//! HTTP client, so the lock is never held long. A kind whose instances take a while to start
+//! (a channel launching a program) should have the host return from `start` as soon as the
+//! instance is launched and report what happens after that through [`InstanceHost::status`]; a
+//! per-instance lock is the next step if that isn't enough.
+
+mod manager;
+pub(crate) mod settings;
+
+#[cfg(all(test, feature = "provider-anthropic", feature = "provider-openai"))]
+mod tests;
+
+use std::collections::BTreeSet;
+
+use async_trait::async_trait;
+use doozers_store::InstanceId;
+use doozers_types::{InstanceField, Kind, Timestamp};
+use serde_json::Value;
+
+use crate::config::{InstanceName, KeyPath};
+use crate::secrets::SecretError;
+
+pub use manager::{InstanceManager, InstanceManagerOptions};
+
+/// The name the web form for a new instance has in its address, so no instance can use it.
+pub const RESERVED_NAME: &str = "new";
+
+/// What an instance is built from: its plugin, and its settings with the secrets in place and the
+/// blank values left out (what the plugin gets).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    /// The instance's name.
+    pub name: InstanceName,
+    /// The plugin it is of.
+    pub plugin: String,
+    /// The settings, a JSON object.
+    pub settings: Value,
+    /// The paths in `settings` whose values are secrets, to keep out of anything shown or logged.
+    pub secret_paths: BTreeSet<KeyPath>,
+}
+
+/// What a kind of instance needs from the core around the manager: which plugins exist, what
+/// their settings are, and how an instance is run, stopped, and referred to. One per kind.
+#[async_trait]
+pub trait InstanceHost: Send + Sync + 'static {
+    /// The kind of instance this host runs.
+    fn kind(&self) -> Kind;
+
+    /// The names of the plugins an instance can be of now, sorted.
+    fn plugins(&self) -> Vec<String>;
+
+    /// The settings an instance of `plugin` has.
+    ///
+    /// # Errors
+    ///
+    /// The reason the plugin isn't available (it isn't in `doozers.toml` or isn't in this build):
+    /// its instances are disabled with it.
+    fn fields(&self, plugin: &str) -> Result<Vec<InstanceField>, String>;
+
+    /// The top-level keys of an instance's settings that aren't declared fields. The plugin keeps
+    /// them as given and checks them itself (a provider's `models`).
+    fn extra_keys(&self, _plugin: &str) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Checks `candidate` the way the plugin will when it starts, without starting it, beyond the
+    /// fields' types and requirements, which the manager has checked.
+    ///
+    /// # Errors
+    ///
+    /// The reason it can't run. Never contains a secret value.
+    fn check(&self, candidate: &Candidate) -> Result<(), String>;
+
+    /// The key of the setting a refusal from [`check`](Self::check) is about, so a form can show
+    /// the reason next to it. Empty for a refusal of the instance as a whole.
+    fn refused_key(&self, _plugin: &str, _reason: &str) -> String {
+        String::new()
+    }
+
+    /// Starts the instance `id`, or replaces it if one of that name runs.
+    ///
+    /// # Errors
+    ///
+    /// The reason it didn't start, which disables the instance.
+    async fn start(&self, id: InstanceId, candidate: &Candidate) -> Result<(), String>;
+
+    /// Stops the instance `id` called `name`, if it runs, and forgets why it was disabled.
+    async fn stop(&self, id: InstanceId, name: &InstanceName);
+
+    /// Stops the instance `id` called `name`, if it runs, and tells the core why it doesn't run,
+    /// so what refers to it can say so.
+    async fn disabled(&self, id: InstanceId, name: &InstanceName, reason: &str);
+
+    /// What the host says the instance `id` is doing now, if it knows more than the manager
+    /// does: the manager only knows whether the last start succeeded. A kind that runs something
+    /// that keeps changing (a channel's connection, a program's backoff) reports it here, and
+    /// pages show it. `None` leaves the manager's own record of the last start.
+    fn status(&self, _id: InstanceId) -> Option<InstanceStatus> {
+        None
+    }
+}
+
+/// Whether an instance runs. A kind whose instances change state while they run reports it through
+/// [`InstanceHost::status`], so more variants (starting, backing off after a failure) can be
+/// added without breaking a match outside the core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InstanceStatus {
+    /// It was started and hasn't been stopped.
+    Running,
+    /// It isn't started, and why: its plugin is missing, or its settings no longer validate.
+    Disabled(String),
+}
+
+/// One instance, as a page shows it. Holds no secret value.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct InstanceView {
+    /// The row id.
+    pub id: InstanceId,
+    /// The name.
+    pub name: String,
+    /// The plugin.
+    pub plugin: String,
+    /// The settings that aren't secrets, as stored.
+    pub settings: Value,
+    /// The keys of the secret fields that have a value stored.
+    pub secrets_set: BTreeSet<String>,
+    /// The fields of the plugin, empty if the plugin isn't available.
+    pub fields: Vec<InstanceField>,
+    /// When it was added.
+    pub created_at: Timestamp,
+    /// When it was last changed: the token an edit names to refuse a change of a stale form.
+    pub updated_at: Timestamp,
+    /// Whether it runs.
+    pub status: InstanceStatus,
+}
+
+/// What an add or an edit gives: the settings as the form has them, with a new secret in place,
+/// and the secrets to delete.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Settings {
+    /// All the settings, as a JSON object: the fields' values, and the keys the plugin keeps
+    /// itself. A secret field has a value only to set it; an edit that omits it (or leaves it
+    /// blank) keeps the stored one.
+    pub values: Value,
+    /// The keys of secret fields whose stored value to delete.
+    pub clear: BTreeSet<String>,
+}
+
+/// Why an instance wasn't added, changed, or removed. Nothing changed, except for
+/// [`Store`](Self::Store) and [`Secrets`](Self::Secrets), which can leave a change half done.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum InstanceError {
+    /// The settings or the name are wrong.
+    #[error("{}{reason}", key_prefix(.key))]
+    Invalid {
+        /// The key of the setting with the problem, so a form can show the reason next to the
+        /// field. Empty if the problem is with the instance as a whole: its name, its plugin, or
+        /// what the plugin refuses.
+        key: String,
+        /// What is wrong. Never contains a secret value.
+        reason: String,
+    },
+    /// An instance with that name exists already, ignoring ASCII case.
+    #[error("there is already an instance with that name")]
+    Exists,
+    /// There is no instance with that name, e.g. it was removed in another tab.
+    #[error("there is no such instance")]
+    NotFound,
+    /// The instance was changed since the caller read it.
+    #[error("the instance was changed since it was loaded")]
+    Stale,
+    /// The database failed.
+    #[error("cannot store the instances: {0}")]
+    Store(doozers_store::Error),
+    /// The secret store failed. The change may be half done.
+    #[error("cannot keep the instance's secrets: {0}")]
+    Secrets(SecretError),
+}
+
+fn key_prefix(key: &str) -> String {
+    if key.is_empty() {
+        String::new()
+    } else {
+        format!("{key}: ")
+    }
+}
+
+impl InstanceError {
+    /// Whether the admin can fix it in the form (else it is a missing instance or the server's
+    /// problem).
+    pub fn is_invalid_input(&self) -> bool {
+        matches!(self, Self::Invalid { .. } | Self::Exists | Self::Stale)
+    }
+
+    /// A problem with the instance as a whole.
+    pub(crate) fn whole(reason: impl Into<String>) -> Self {
+        Self::Invalid {
+            key: String::new(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<SecretError> for InstanceError {
+    fn from(error: SecretError) -> Self {
+        Self::Secrets(error)
+    }
+}
+
+impl From<doozers_store::Error> for InstanceError {
+    fn from(error: doozers_store::Error) -> Self {
+        match error {
+            doozers_store::Error::InstanceExists => Self::Exists,
+            doozers_store::Error::NoSuchInstance => Self::NotFound,
+            doozers_store::Error::StaleInstance => Self::Stale,
+            error => Self::Store(error),
+        }
+    }
+}

@@ -1,0 +1,103 @@
+# Instances in the database
+
+An instance is one configured copy of a plugin: the provider `ollama` that runs the `openai` plugin
+against a local server, for example. Instances are rows of `instances` that admins add, edit, and
+remove in the web UI while Doozers runs (PLAN sections 7.2 and 11.2). `doozers_core::instances`
+holds the one object that changes them, `InstanceManager<H>`, generic over the kind of instance by
+its `InstanceHost`. Providers are the first kind (`providers::ProviderHost`), and channels and
+toolsets reuse it.
+
+## The row
+
+`doozers-store` keeps the plugin, the settings, and the times of each instance in the `instances`
+row that gives it an id ([Storage](storage.md#instances)). The settings are a JSON object of
+everything that isn't a secret. The store checks nothing about it: the core does.
+
+The plugin says what the settings are. `InstanceHost::fields(plugin)` returns its `InstanceField`s,
+the same list a form is built from and `validate_settings` checks (PLAN section 8.2). For a provider
+they come from the built-in component (`providers::instance_fields`).
+
+## Settings the fields don't hold
+
+A plugin can keep settings of its own beside its fields: `InstanceHost::extra_keys(plugin)` lists
+the top-level keys. The manager passes them through as given, leaves them out of
+`validate_settings`, and leaves the check to the plugin's own parser (`InstanceHost::check`). The
+OpenAI-compatible provider's `models` is one: a table of model ids to settings of their own, which
+no field type can hold. Keeping it out of the declared fields means no instance is disabled only
+because it has `models`, and an invalid `models` is refused when the form is saved, with the
+parser's message (`models.<id>.max_tokens must be a positive integer`).
+
+## Secrets
+
+A field marked `secret` isn't in the row. Its value is in the secret store at `instances/<id>/<key>`
+([Secret store](secret-store.md#instance-secrets)). A string is stored as its text and a table of
+strings (HTTP headers) as the JSON text of the table. `instances::settings` splits typed values into
+the row's settings and the secrets, and puts the secrets back in place when the instance is built,
+with the paths that hold secrets, which `PluginConfig` redacts in anything shown or logged.
+
+Values are write-only. A page asks `SecretProvider::metadata` whether each secret field has a value
+and shows only that. An edit that leaves a secret blank keeps the stored value. An edit can also
+name secrets to clear. A refused change stores no secret, and a row that fails to be written puts
+the secrets back as they were.
+
+## Changes
+
+One async lock spans each change, as it does for the toolset manager:
+
+1. Validate the settings: the fields' types and requirements, then the host's check, which for a
+   provider builds the provider from the settings and drops it. A refusal is an
+   `InstanceError::Invalid` with the key, and nothing is written.
+2. Write the secrets that changed.
+3. Write the row. `instance_update` takes the `updated_at` the form was loaded with, and fails with
+   `Stale` if it has moved. A failure puts the secrets back.
+4. Start the instance in the host, replacing the one that runs. The registry gets a provider with a
+   new generation, so the cache of its model list isn't reused.
+
+`add` creates the row first, because the secret paths hold its id, and takes it back if storing a
+secret fails: it removes the row, or, if the add adopted a row that only named the instance (one
+with history), gives that row back as it was (`Store::instance_unmanage`), so the history stays with
+the name. `remove` writes the tombstone, stops the instance, and deletes every secret under
+`instances/<id>`. `restart` validates and starts the stored instance again.
+
+The lock is held across the host's `start`, which keeps what runs the same as what is stored. A
+provider starts in the time it takes to build an HTTP client. A kind whose instances take longer to
+start returns from `start` once the instance is launched and reports what follows through
+`InstanceHost::status`.
+
+The names are valid instance names, and `new` is reserved because it is the address of the form for
+a new instance. They are unique among the live instances of a kind ignoring case, which the store
+enforces.
+
+## Disabled instances
+
+`InstanceManager::start` goes through the stored instances as a change would and starts the ones
+that pass. One that doesn't is disabled with the reason:
+
+- its plugin isn't in `doozers.toml` and isn't built in, or isn't in this build;
+- its settings no longer validate, or the provider can't be built from them;
+- its secrets can't be read.
+
+A disabled instance keeps its row and secrets. Its page says why, and it is stopped in the host,
+which tells the core why: a provider's reason goes to the registry
+(`Registry::set_provider_disabled`), so a turn on one of its models fails with "the provider `x` is
+disabled: …". Startup never fails on a stored instance. Restoring the plugin and restarting Doozers,
+or pressing Restart on its page, starts it again. An admin can delete it, and can't edit it while
+its plugin is missing, because there are no fields to build the form from.
+
+## The host
+
+`InstanceHost` is what a kind of instance needs from the core:
+
+| Method                      | Provider                                                          |
+| --------------------------- | ----------------------------------------------------------------- |
+| `plugins`, `fields`         | The built-ins and the `[provider.<name>]` tables of `doozers.toml` |
+| `extra_keys`                | `models` for `openai`                                             |
+| `check`                     | Builds the provider from the settings                             |
+| `refused_key`               | `models` when the provider's parser refuses the `models` setting, so the form shows the reason in that section |
+| `start(id, candidate)`      | Registers it in the registry with the settings it was built from  |
+| `stop(id, name)`, `disabled(id, name, reason)` | Unregisters it; `disabled` also records the reason, in the same step |
+| `status(id)`                | Nothing: the manager's record of the last start is the status     |
+
+A provider is a client of an HTTP API, so starting one launches nothing. The next kinds put their
+connections here: a channel's process or remote connection, and a toolset's server. Their status
+changes while they run, so `status` lets the host report it, and `InstanceStatus` can gain variants.

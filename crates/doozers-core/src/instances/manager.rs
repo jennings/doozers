@@ -1,0 +1,485 @@
+//! [`InstanceManager`]: the stored instances of one kind, and the one place that changes them.
+//! The module docs of [`super`] describe the rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use doozers_store::{Instance, InstanceId, Store};
+use doozers_types::{InstanceField, Kind, Timestamp, validate_settings, without_blank};
+use serde_json::Value;
+use tracing::{info, warn};
+
+use super::settings::{
+    assemble, secret_path, secret_text, secret_value, secrets_root, split, without_keys,
+};
+use super::{
+    Candidate, InstanceError, InstanceHost, InstanceStatus, InstanceView, RESERVED_NAME, Settings,
+};
+use crate::config::InstanceName;
+use crate::secrets::{SecretError, SecretProvider};
+
+/// What [`InstanceManager::start`] needs.
+pub struct InstanceManagerOptions<H> {
+    /// The database that holds the instances.
+    pub store: Store,
+    /// Where the instances' secrets are.
+    pub secrets: Arc<dyn SecretProvider>,
+    /// What runs the instances.
+    pub host: Arc<H>,
+}
+
+/// The stored instances of the kind `H` runs. One per core and kind; see the module docs of
+/// [`super`].
+pub struct InstanceManager<H: InstanceHost> {
+    store: Store,
+    secrets: Arc<dyn SecretProvider>,
+    host: Arc<H>,
+    /// Held for the whole of each change.
+    changing: tokio::sync::Mutex<()>,
+    state: Mutex<BTreeMap<InstanceId, InstanceStatus>>,
+}
+
+impl<H: InstanceHost> std::fmt::Debug for InstanceManager<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstanceManager")
+            .field("kind", &self.host.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<H: InstanceHost> InstanceManager<H> {
+    /// Validates every stored instance as a change would, starts the ones that pass, and disables
+    /// the rest with the reason. A stored instance never fails startup.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`] if the rows can't be read.
+    pub async fn start(options: InstanceManagerOptions<H>) -> Result<Arc<Self>, InstanceError> {
+        let manager = Arc::new(Self {
+            store: options.store,
+            secrets: options.secrets,
+            host: options.host,
+            changing: tokio::sync::Mutex::new(()),
+            state: Mutex::new(BTreeMap::new()),
+        });
+        for row in manager.store.managed_instances(manager.kind()).await? {
+            manager.load(&row).await;
+        }
+        Ok(manager)
+    }
+
+    /// The kind of instance this manager keeps.
+    pub fn kind(&self) -> Kind {
+        self.host.kind()
+    }
+
+    /// The names of the plugins an instance can be added of.
+    pub fn plugins(&self) -> Vec<String> {
+        self.host.plugins()
+    }
+
+    /// The settings an instance of `plugin` has, for the form that adds one.
+    ///
+    /// # Errors
+    ///
+    /// The reason the plugin isn't available.
+    pub fn fields(&self, plugin: &str) -> Result<Vec<InstanceField>, String> {
+        self.host.fields(plugin)
+    }
+
+    /// The keys of the settings of `plugin` that aren't fields (see
+    /// [`InstanceHost::extra_keys`]).
+    pub fn extra_keys(&self, plugin: &str) -> &'static [&'static str] {
+        self.host.extra_keys(plugin)
+    }
+
+    /// Every instance, by name.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`] or [`InstanceError::Secrets`].
+    pub async fn list(&self) -> Result<Vec<InstanceView>, InstanceError> {
+        let rows = self.store.managed_instances(self.kind()).await?;
+        let mut views = Vec::with_capacity(rows.len());
+        for row in &rows {
+            views.push(self.view_of(row).await?);
+        }
+        Ok(views)
+    }
+
+    /// The instance `name`, ignoring ASCII case.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::NotFound`], [`InstanceError::Store`], or [`InstanceError::Secrets`].
+    pub async fn get(&self, name: &str) -> Result<InstanceView, InstanceError> {
+        let row = self.find(name).await?;
+        self.view_of(&row).await
+    }
+
+    /// Adds the instance `name` of `plugin` with `input`, and starts it. An instance that is
+    /// valid but doesn't start is stored and shown disabled with the reason.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Invalid`] if the name isn't valid or is reserved (`new`), the plugin isn't
+    /// available, or the settings are refused (the key says which); [`InstanceError::Exists`] if
+    /// the name is taken, ignoring ASCII case; [`InstanceError::Store`] and
+    /// [`InstanceError::Secrets`]. Nothing is stored in the first three cases.
+    pub async fn add(
+        &self,
+        plugin: &str,
+        name: &str,
+        input: Settings,
+    ) -> Result<InstanceView, InstanceError> {
+        let _changing = self.changing.lock().await;
+        let instance_name = check_name(name)?;
+        let fields = self.host.fields(plugin).map_err(InstanceError::whole)?;
+        let (settings, secrets) = split(&fields, &input.values);
+        let candidate = self.prepare(&instance_name, plugin, &fields, &settings, &secrets)?;
+        // A row that only names the instance, with history, is adopted by the add. A failed add
+        // gives it back as it was.
+        let before = self
+            .store
+            .instance(self.kind(), name)
+            .await?
+            .filter(|row| row.plugin.is_empty());
+        let row = self
+            .store
+            .instance_create(self.kind(), name, plugin, &settings, Timestamp::now())
+            .await?;
+        let changes = secrets
+            .iter()
+            .map(|(key, value)| (key.clone(), Some(value.clone())))
+            .collect();
+        if let Err(error) = self.write_secrets(row.id, &fields, &changes).await {
+            self.discard(&row, before.as_ref()).await;
+            return Err(error);
+        }
+        self.run(&row, &candidate).await;
+        info!(kind = %self.kind(), instance = %row.name, plugin, "instance added");
+        self.view_of(&row).await
+    }
+
+    /// Replaces the settings of the instance `name` with `input`, and restarts it with them. A
+    /// secret that `input` leaves blank keeps its value. `expected` is the `updated_at` of the
+    /// instance as the form read it.
+    ///
+    /// # Errors
+    ///
+    /// As [`add`](Self::add), and [`InstanceError::NotFound`], and [`InstanceError::Stale`] if the
+    /// instance changed since `expected`. The plugin of an instance can't change.
+    pub async fn update(
+        &self,
+        name: &str,
+        input: Settings,
+        expected: Option<Timestamp>,
+    ) -> Result<InstanceView, InstanceError> {
+        let _changing = self.changing.lock().await;
+        let row = self.find(name).await?;
+        if expected.is_some_and(|at| at != row.updated_at) {
+            return Err(InstanceError::Stale);
+        }
+        let fields = self
+            .host
+            .fields(&row.plugin)
+            .map_err(InstanceError::whole)?;
+        let instance_name = InstanceName::new(row.name.clone()).map_err(InstanceError::whole)?;
+        let (settings, typed) = split(&fields, &input.values);
+        let stored = self.stored_secrets(row.id, &fields).await?;
+        // What each changed secret becomes: the typed value, or nothing for a cleared one.
+        let mut changes: BTreeMap<String, Option<Value>> = fields
+            .iter()
+            .filter(|field| field.secret && input.clear.contains(&field.key))
+            .map(|field| (field.key.clone(), None))
+            .collect();
+        changes.extend(typed.into_iter().map(|(key, value)| (key, Some(value))));
+        let mut effective = stored.clone();
+        for (key, value) in &changes {
+            match value {
+                Some(value) => effective.insert(key.clone(), value.clone()),
+                None => effective.remove(key),
+            };
+        }
+        let candidate =
+            self.prepare(&instance_name, &row.plugin, &fields, &settings, &effective)?;
+
+        if let Err(error) = self.write_secrets(row.id, &fields, &changes).await {
+            self.put_back(row.id, &fields, &stored, &changes).await;
+            return Err(error);
+        }
+        let updated = match self
+            .store
+            .instance_update(row.id, &settings, expected, Timestamp::now())
+            .await
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                self.put_back(row.id, &fields, &stored, &changes).await;
+                return Err(error.into());
+            }
+        };
+        self.run(&updated, &candidate).await;
+        info!(kind = %self.kind(), instance = %updated.name, "instance changed");
+        self.view_of(&updated).await
+    }
+
+    /// Stops and removes the instance `name`: its row stays as a tombstone, so what refers to it
+    /// keeps its key and its history, and its secrets are deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::NotFound`], [`InstanceError::Store`], or [`InstanceError::Secrets`] if a
+    /// secret couldn't be deleted (the instance is gone, and the secret store has what is left).
+    pub async fn remove(&self, name: &str) -> Result<(), InstanceError> {
+        let _changing = self.changing.lock().await;
+        let row = self.find(name).await?;
+        self.store
+            .remove_instance(self.kind(), &row.name, Timestamp::now())
+            .await?;
+        if let Ok(instance_name) = InstanceName::new(row.name.clone()) {
+            self.host.stop(row.id, &instance_name).await;
+        }
+        lock(&self.state).remove(&row.id);
+        let root = secrets_root(row.id);
+        for secret in self.secrets.list(Some(&root)).await? {
+            self.secrets.delete(&secret.path).await?;
+        }
+        info!(kind = %self.kind(), instance = %row.name, "instance removed");
+        Ok(())
+    }
+
+    /// Validates the stored instance `name` again and starts it, replacing the running one: the
+    /// way to try a disabled instance after its plugin came back. It is shown disabled again, with
+    /// the reason, if it doesn't start.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::NotFound`], [`InstanceError::Store`], or [`InstanceError::Secrets`].
+    pub async fn restart(&self, name: &str) -> Result<InstanceView, InstanceError> {
+        let _changing = self.changing.lock().await;
+        let row = self.find(name).await?;
+        self.load(&row).await;
+        self.view_of(&row).await
+    }
+
+    /// The managed instance `name`.
+    async fn find(&self, name: &str) -> Result<Instance, InstanceError> {
+        self.store
+            .instance(self.kind(), name)
+            .await?
+            .filter(|row| !row.plugin.is_empty())
+            .ok_or(InstanceError::NotFound)
+    }
+
+    /// Validates and starts a stored instance, and records the outcome. Never fails: an instance
+    /// that can't run is disabled.
+    async fn load(&self, row: &Instance) {
+        let outcome = self.try_load(row).await;
+        let status = match outcome {
+            Ok(()) => InstanceStatus::Running,
+            Err(reason) => {
+                warn!(kind = %self.kind(), instance = %row.name, %reason, "instance disabled");
+                if let Ok(name) = InstanceName::new(row.name.clone()) {
+                    self.host.disabled(row.id, &name, &reason).await;
+                }
+                InstanceStatus::Disabled(reason)
+            }
+        };
+        lock(&self.state).insert(row.id, status);
+    }
+
+    async fn try_load(&self, row: &Instance) -> Result<(), String> {
+        let name = InstanceName::new(row.name.clone())?;
+        let fields = self.host.fields(&row.plugin)?;
+        let stored = self
+            .stored_secrets(row.id, &fields)
+            .await
+            .map_err(|error| format!("cannot read its secrets: {error}"))?;
+        let candidate = self
+            .prepare(&name, &row.plugin, &fields, &row.settings, &stored)
+            .map_err(|error| error.to_string())?;
+        self.host.start(row.id, &candidate).await
+    }
+
+    /// Starts `candidate` and records the outcome, as [`load`](Self::load) does.
+    async fn run(&self, row: &Instance, candidate: &Candidate) {
+        let status = match self.host.start(row.id, candidate).await {
+            Ok(()) => InstanceStatus::Running,
+            Err(reason) => {
+                warn!(kind = %self.kind(), instance = %row.name, %reason, "instance disabled");
+                self.host.disabled(row.id, &candidate.name, &reason).await;
+                InstanceStatus::Disabled(reason)
+            }
+        };
+        lock(&self.state).insert(row.id, status);
+    }
+
+    /// Checks `settings` and `secrets` as the plugin's: the fields' types and requirements, then
+    /// the host's own check. Returns what the instance is built from.
+    fn prepare(
+        &self,
+        name: &InstanceName,
+        plugin: &str,
+        fields: &[InstanceField],
+        settings: &Value,
+        secrets: &BTreeMap<String, Value>,
+    ) -> Result<Candidate, InstanceError> {
+        let (whole, secret_paths) = assemble(settings, secrets);
+        let declared = without_keys(&whole, self.host.extra_keys(plugin));
+        if let Err(errors) = validate_settings(fields, &declared) {
+            let key = errors.first().map(|e| e.key.clone()).unwrap_or_default();
+            let reason = errors
+                .iter()
+                .map(|error| match (error.key.as_str(), errors.len()) {
+                    (_, 1) => error.problem.to_string(),
+                    _ => error.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(InstanceError::Invalid { key, reason });
+        }
+        let candidate = Candidate {
+            name: name.clone(),
+            plugin: plugin.to_owned(),
+            settings: without_blank(&whole),
+            secret_paths,
+        };
+        self.host
+            .check(&candidate)
+            .map_err(|reason| InstanceError::Invalid {
+                key: self.host.refused_key(plugin, &reason),
+                reason,
+            })?;
+        Ok(candidate)
+    }
+
+    /// The secrets stored for the instance `id`, by field key.
+    async fn stored_secrets(
+        &self,
+        id: InstanceId,
+        fields: &[InstanceField],
+    ) -> Result<BTreeMap<String, Value>, SecretError> {
+        let mut stored = BTreeMap::new();
+        for field in fields.iter().filter(|field| field.secret) {
+            let Ok(path) = secret_path(id, &field.key) else {
+                continue;
+            };
+            if let Some(secret) = self.secrets.get(&path).await? {
+                stored.insert(field.key.clone(), secret_value(field, secret.expose()));
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Stores (`Some`) or deletes (`None`) the secrets of `changes`, by field key.
+    async fn write_secrets(
+        &self,
+        id: InstanceId,
+        fields: &[InstanceField],
+        changes: &BTreeMap<String, Option<Value>>,
+    ) -> Result<(), InstanceError> {
+        for (key, value) in changes {
+            if !fields.iter().any(|field| field.secret && &field.key == key) {
+                continue;
+            }
+            let path = secret_path(id, key).map_err(InstanceError::whole)?;
+            match value {
+                Some(value) => {
+                    self.secrets.put(&path, &secret_text(value), None).await?;
+                }
+                None => {
+                    self.secrets.delete(&path).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the secrets of `changes` back to what `stored` had. What can't be put back is logged:
+    /// the change that failed is the error the caller returns.
+    async fn put_back(
+        &self,
+        id: InstanceId,
+        fields: &[InstanceField],
+        stored: &BTreeMap<String, Value>,
+        changes: &BTreeMap<String, Option<Value>>,
+    ) {
+        let back = changes
+            .keys()
+            .map(|key| (key.clone(), stored.get(key).cloned()))
+            .collect();
+        if let Err(error) = self.write_secrets(id, fields, &back).await {
+            warn!(instance = %id, %error, "cannot put an instance's secrets back");
+        }
+    }
+
+    /// Takes back an add that failed: removes the row and its secrets, or, if the add adopted a
+    /// row that only named the instance (`before`), gives that row back as it was, so its history
+    /// stays with the name.
+    async fn discard(&self, row: &Instance, before: Option<&Instance>) {
+        let undone = match before {
+            Some(before) => self.store.instance_unmanage(before).await,
+            None => self
+                .store
+                .remove_instance(self.kind(), &row.name, Timestamp::now())
+                .await
+                .map(drop),
+        };
+        if let Err(error) = undone {
+            warn!(instance = %row.name, %error, "cannot take back an instance that failed to be added");
+        }
+        if let Ok(secrets) = self.secrets.list(Some(&secrets_root(row.id))).await {
+            for secret in secrets {
+                if let Err(error) = self.secrets.delete(&secret.path).await {
+                    warn!(path = %secret.path, %error, "cannot delete the secret of an instance that failed to be added");
+                }
+            }
+        }
+    }
+
+    /// `row` as a page shows it.
+    async fn view_of(&self, row: &Instance) -> Result<InstanceView, InstanceError> {
+        let fields = self.host.fields(&row.plugin).unwrap_or_default();
+        let mut secrets_set = BTreeSet::new();
+        for field in fields.iter().filter(|field| field.secret) {
+            let Ok(path) = secret_path(row.id, &field.key) else {
+                continue;
+            };
+            if self.secrets.metadata(&path).await?.is_some() {
+                secrets_set.insert(field.key.clone());
+            }
+        }
+        let status = self
+            .host
+            .status(row.id)
+            .or_else(|| lock(&self.state).get(&row.id).cloned())
+            .unwrap_or_else(|| InstanceStatus::Disabled("not started".to_owned()));
+        Ok(InstanceView {
+            id: row.id,
+            name: row.name.clone(),
+            plugin: row.plugin.clone(),
+            settings: row.settings.clone(),
+            secrets_set,
+            fields,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            status,
+        })
+    }
+}
+
+/// The valid, unreserved name `name`.
+fn check_name(name: &str) -> Result<InstanceName, InstanceError> {
+    let instance_name = InstanceName::new(name).map_err(InstanceError::whole)?;
+    if name.eq_ignore_ascii_case(RESERVED_NAME) {
+        return Err(InstanceError::whole(format!(
+            "`{RESERVED_NAME}` is reserved: it is the address of the form that adds an instance"
+        )));
+    }
+    Ok(instance_name)
+}

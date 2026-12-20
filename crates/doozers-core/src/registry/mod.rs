@@ -27,7 +27,7 @@ use tracing::{info, warn};
 
 use crate::config::{
     AgentConfig, ChannelInstance, ChannelRuntime, Config, ConfigError, EnvironmentRuntime,
-    InstanceName, KeyPath, Kind, LiveConfig, ModelRef, ProviderInstance, UnknownKey,
+    InstanceName, KeyPath, Kind, LiveConfig, ModelRef, UnknownKey,
 };
 use crate::core_tools::CoreTool;
 use crate::paths::{DataRoot, PathsError};
@@ -351,14 +351,15 @@ impl Registry {
         // `[<kind>.<instance>.config]`.
         let mut unknown = Vec::new();
         for instance in config.providers.values() {
-            let (provider, keys) = build_provider(instance, &media).map_err(|(key, reason)| {
-                let path = KeyPath::root()
-                    .key("provider")
-                    .key(instance.name.as_str())
-                    .key(key);
-                registry.doozers_toml_error(path, reason)
-            })?;
             let settings = ProviderSettings::from(instance);
+            let (provider, keys) =
+                crate::providers::build(&settings, &media).map_err(|(key, reason)| {
+                    let path = KeyPath::root()
+                        .key("provider")
+                        .key(instance.name.as_str())
+                        .key(key);
+                    registry.doozers_toml_error(path, reason)
+                })?;
             registry.set_provider(&instance.name, provider, Some(Arc::new(settings)));
             let at = KeyPath::root()
                 .key("provider")
@@ -985,55 +986,6 @@ fn environment_entry(
 /// A built-in component and the keys of its `config` table that it ignored, or the `doozers.toml`
 /// key under the instance table and the reason it can't be built.
 type Built<T> = Result<(Arc<T>, Vec<KeyPath>), (&'static str, String)>;
-
-/// Builds a built-in provider; the error is the key under `[provider.<instance>]` and the
-/// reason. One arm per built-in component name.
-#[cfg_attr(
-    not(any(feature = "provider-anthropic", feature = "provider-openai")),
-    allow(unused_variables)
-)]
-fn build_provider(
-    instance: &ProviderInstance,
-    media: &Arc<dyn MediaSource>,
-) -> Built<dyn Provider> {
-    #[cfg(any(feature = "provider-anthropic", feature = "provider-openai"))]
-    let invalid = |e: doozers_types::Error| ("config", instance.config.scrub(&e.to_string()));
-    match instance.component.as_str() {
-        #[cfg(feature = "provider-anthropic")]
-        "anthropic" => {
-            use crate::providers::anthropic::{AnthropicConfig, AnthropicProvider};
-            let config = AnthropicConfig::from_json(&instance.config.to_json()).map_err(invalid)?;
-            let unknown = config.unknown_keys.clone();
-            // Every provider the registry builds is one an admin created.
-            let addresses = crate::net::AddressPolicy::unrestricted();
-            let provider =
-                AnthropicProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
-            Ok((Arc::new(provider), unknown))
-        }
-        #[cfg(not(feature = "provider-anthropic"))]
-        "anthropic" => Err((
-            "component",
-            "this doozers was built without the `provider-anthropic` feature".to_owned(),
-        )),
-        #[cfg(feature = "provider-openai")]
-        "openai" => {
-            use crate::providers::openai::{OpenAiConfig, OpenAiProvider};
-            let config = OpenAiConfig::from_json(&instance.config.to_json()).map_err(invalid)?;
-            let unknown = config.unknown_keys.clone();
-            // Every provider the registry builds is one an admin created.
-            let addresses = crate::net::AddressPolicy::unrestricted();
-            let provider =
-                OpenAiProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
-            Ok((Arc::new(provider), unknown))
-        }
-        #[cfg(not(feature = "provider-openai"))]
-        "openai" => Err((
-            "component",
-            "this doozers was built without the `provider-openai` feature".to_owned(),
-        )),
-        other => Err(("component", format!("no built-in provider {other:?}"))),
-    }
-}
 
 /// Builds a built-in channel; the error is the key under `[channel.<instance>]` and the reason.
 /// One arm per built-in component name.

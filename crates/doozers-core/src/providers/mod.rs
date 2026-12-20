@@ -1,11 +1,17 @@
 //! Built-in model providers (PLAN section 4.2), each behind a Cargo feature, and the HTTP,
 //! server-sent events, and wire-format plumbing they share.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bytes::Bytes;
-use doozers_types::{MediaRef, Result};
+use doozers_types::{MediaRef, Provider, Result};
 
-use crate::config::{InstanceName, PluginConfig, ProviderInstance};
+use crate::config::{InstanceName, KeyPath, PluginConfig, ProviderInstance};
+
+mod host;
+
+pub use host::ProviderHost;
 
 #[cfg(feature = "provider-anthropic")]
 pub mod anthropic;
@@ -62,6 +68,66 @@ pub fn instance_fields(component: &str) -> Option<Vec<doozers_types::InstanceFie
         #[cfg(feature = "provider-openai")]
         "openai" => Some(openai::instance_fields()),
         _ => None,
+    }
+}
+
+/// The top-level keys of an instance's settings that aren't declared fields, which the component
+/// keeps as given and checks itself: the OpenAI-compatible provider's `models`, a table of model
+/// ids to settings of their own, which no field type can hold.
+pub fn extra_setting_keys(component: &str) -> &'static [&'static str] {
+    match component {
+        "openai" => &["models"],
+        _ => &[],
+    }
+}
+
+/// A built-in provider and the keys of its settings that it ignored, or the key of the instance's
+/// table in `doozers.toml` and the reason it can't be built.
+pub type Built = std::result::Result<(Arc<dyn Provider>, Vec<KeyPath>), (&'static str, String)>;
+
+/// Builds the built-in provider `settings` describes, reading attachment bytes from `media`. One
+/// arm per component name. The error is the key (`component`, or `config` for settings the
+/// component rejects) and the reason, which never shows a secret. Every provider built here is one
+/// an admin created, so none is address-restricted.
+#[cfg_attr(
+    not(any(feature = "provider-anthropic", feature = "provider-openai")),
+    allow(unused_variables)
+)]
+pub fn build(settings: &ProviderSettings, media: &Arc<dyn MediaSource>) -> Built {
+    #[cfg(any(feature = "provider-anthropic", feature = "provider-openai"))]
+    let invalid = |e: doozers_types::Error| ("config", settings.config.scrub(&e.to_string()));
+    match settings.component.as_str() {
+        #[cfg(feature = "provider-anthropic")]
+        "anthropic" => {
+            use anthropic::{AnthropicConfig, AnthropicProvider};
+            let config = AnthropicConfig::from_json(&settings.config.to_json()).map_err(invalid)?;
+            let unknown = config.unknown_keys.clone();
+            let addresses = crate::net::AddressPolicy::unrestricted();
+            let provider =
+                AnthropicProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
+            Ok((Arc::new(provider), unknown))
+        }
+        #[cfg(not(feature = "provider-anthropic"))]
+        "anthropic" => Err((
+            "component",
+            "this doozers was built without the `provider-anthropic` feature".to_owned(),
+        )),
+        #[cfg(feature = "provider-openai")]
+        "openai" => {
+            use openai::{OpenAiConfig, OpenAiProvider};
+            let config = OpenAiConfig::from_json(&settings.config.to_json()).map_err(invalid)?;
+            let unknown = config.unknown_keys.clone();
+            let addresses = crate::net::AddressPolicy::unrestricted();
+            let provider =
+                OpenAiProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
+            Ok((Arc::new(provider), unknown))
+        }
+        #[cfg(not(feature = "provider-openai"))]
+        "openai" => Err((
+            "component",
+            "this doozers was built without the `provider-openai` feature".to_owned(),
+        )),
+        other => Err(("component", format!("no built-in provider {other:?}"))),
     }
 }
 
