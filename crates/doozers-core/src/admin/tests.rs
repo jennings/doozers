@@ -1546,6 +1546,7 @@ async fn usage_is_reported_per_agent_provider_and_model() {
             .record_usage(UsageRecord {
                 at: at(secs),
                 provider: "anthropic".into(),
+                provider_instance: None,
                 model: model.into(),
                 agent: AgentId::new("jeeves").unwrap(),
                 user: None,

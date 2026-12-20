@@ -7,9 +7,12 @@
 //! under the instance's id. Rows with no plugin only name an instance, for the data that refers to
 //! it ([`Store::managed_instances`] leaves them out).
 //!
-//! Names are unique per kind ignoring case among the live instances, managed or not. A name that
-//! only a row without a plugin has is adopted by the instance created with it, so the history of
-//! that name stays with the new instance, as it does for an instance a configuration names.
+//! Names are unique per kind ignoring case among the live global instances (`owner` is null),
+//! managed or not, and among the live instances one user owns. The two are never checked against
+//! each other. A name that only a row without a plugin has is adopted by the global instance
+//! created with it, so the history of that name stays with the new instance, as it does for an
+//! instance a configuration names. An instance a user owns is always new: no history is held
+//! under a user's name, and the rows that refer to it do so by its id.
 //!
 //! `updated_at` is the stale-update token: [`Store::instance_update`] can name the value the
 //! caller loaded and fails with [`Error::StaleInstance`] if it has moved. An update or rename
@@ -20,11 +23,11 @@
 //! row in `instances_imported` says it did ([`Store::instances_import`]), the way the routes and
 //! the remote plugins' `auth` are imported.
 
-use doozers_types::{Kind, Timestamp};
+use doozers_types::{Kind, Timestamp, UserId};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-use crate::instances::{Instance, InstanceId, SELECT_INSTANCE, ensure_live, find_live};
+use crate::instances::{Instance, InstanceId, SELECT_INSTANCE, ensure_live, find_live, find_owned};
 use crate::time::to_millis;
 use crate::toolsets::next_stamp;
 use crate::{Error, Result, Store, query_all, query_opt};
@@ -103,7 +106,8 @@ fn adopt(
 }
 
 impl Store {
-    /// The live instances of `kind` that have a plugin, ordered by lower-cased name, then name.
+    /// The live instances of `kind` that have a plugin, global and owned by users, ordered by
+    /// lower-cased name, then name.
     pub async fn managed_instances(&self, kind: Kind) -> Result<Vec<Instance>> {
         self.read(move |conn| {
             let mut stmt = conn.prepare_cached(&format!(
@@ -148,6 +152,126 @@ impl Store {
             let id = adopt(conn, kind, &name, &plugin, &settings, to_millis(now))?
                 .ok_or(Error::InstanceExists)?;
             require(conn, id)
+        })
+        .await
+    }
+
+    /// Adds the instance `name` of `kind` that `owner` owns, of `plugin` with `settings`, stamped
+    /// `now`, and returns it. Names are unique per owner and kind, ignoring ASCII case, and never
+    /// checked against the global instances' or another owner's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InstanceExists`] if `owner` has an instance of `kind` with the name;
+    /// [`Error::InvalidRequest`] if `name` or `plugin` is empty or `settings` isn't an object.
+    /// Nothing changes in either case.
+    pub async fn instance_create_owned(
+        &self,
+        kind: Kind,
+        owner: &UserId,
+        name: &str,
+        plugin: &str,
+        settings: &Value,
+        now: Timestamp,
+    ) -> Result<Instance> {
+        if name.is_empty() || plugin.is_empty() {
+            return Err(Error::invalid("an instance needs a name and a plugin"));
+        }
+        let (owner, name, plugin, settings) = (
+            owner.clone(),
+            name.to_owned(),
+            plugin.to_owned(),
+            settings_text(settings)?,
+        );
+        self.write(move |conn| {
+            if find_owned(conn, kind, &owner, &name)?.is_some() {
+                return Err(Error::InstanceExists);
+            }
+            let now = to_millis(now);
+            conn.prepare_cached(
+                "INSERT INTO instances
+                    (kind, name, plugin, owner, settings, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            )?
+            .execute(params![
+                kind.as_str(),
+                name,
+                plugin,
+                owner.as_str(),
+                settings,
+                now
+            ])?;
+            find_owned(conn, kind, &owner, &name)?
+                .ok_or_else(|| Error::corrupt("an instance vanished after it was inserted"))
+        })
+        .await
+    }
+
+    /// Renames the live instance `id` to `new`, and stamps it `now` (or just past the stored
+    /// `updated_at`, whichever is later). For an instance a user owns, whose name no history
+    /// holds: the rows that refer to it do so by its id. Returns the renamed instance.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchInstance`] if there is no live instance with the id;
+    /// [`Error::InstanceExists`] if another live instance with the same owner and kind has the
+    /// name, ignoring ASCII case; [`Error::InvalidRequest`] if `new` is empty. Nothing changes.
+    pub async fn instance_rename_owned(
+        &self,
+        id: InstanceId,
+        new: &str,
+        now: Timestamp,
+    ) -> Result<Instance> {
+        if new.is_empty() {
+            return Err(Error::invalid("an instance needs a name"));
+        }
+        let new = new.to_owned();
+        self.write(move |conn| {
+            let current = require(conn, id)?;
+            let Some(owner) = &current.owner else {
+                return Err(Error::invalid(
+                    "only an instance a user owns is renamed here",
+                ));
+            };
+            if find_owned(conn, current.kind, owner, &new)?.is_some_and(|other| other.id != id) {
+                return Err(Error::InstanceExists);
+            }
+            let stamp = next_stamp(now, current.updated_at)?;
+            conn.prepare_cached("UPDATE instances SET name = ?2, updated_at = ?3 WHERE id = ?1")?
+                .execute(params![id, new, stamp])?;
+            require(conn, id)
+        })
+        .await
+    }
+
+    /// Removes every instance of `kind` that `user` owns, live or not, from the user: a live one
+    /// becomes a tombstone at `at` with no settings, and every row loses its owner. The name of
+    /// each becomes `my:<name>`, which no live instance can have (names never contain `:`), so
+    /// the history that refers to it (usage) still says it was a user's instance and no one's.
+    /// Returns how many instances were live. What forgetting a user does last for their
+    /// instances of one kind, after that kind's manager stopped them. The user's instances of
+    /// another kind keep their owner, for that kind's own step to find.
+    pub async fn instances_forget_user(
+        &self,
+        user: &UserId,
+        kind: Kind,
+        at: Timestamp,
+    ) -> Result<usize> {
+        let user = user.to_string();
+        self.write(move |conn| {
+            let live = conn
+                .prepare_cached(
+                    "UPDATE instances
+                     SET deleted_at = ?3, settings = '{}', state = NULL
+                     WHERE owner = ?1 AND kind = ?2 AND deleted_at IS NULL",
+                )?
+                .execute(params![user, kind.as_str(), to_millis(at)])?;
+            conn.prepare_cached(
+                "UPDATE instances SET name = 'my:' || name, owner = NULL
+                 WHERE owner = ?1 AND kind = ?2",
+            )?
+            .execute(params![user, kind.as_str()])?;
+            Ok(live)
         })
         .await
     }
@@ -205,7 +329,11 @@ impl Store {
         let settings = settings_text(&row.settings)?;
         self.write(move |conn| {
             let current = require(conn, row.id)?;
-            if find_live(conn, current.kind, &row.name)?.is_some_and(|other| other.id != row.id) {
+            let other = match &current.owner {
+                Some(owner) => find_owned(conn, current.kind, owner, &row.name)?,
+                None => find_live(conn, current.kind, &row.name)?,
+            };
+            if other.is_some_and(|other| other.id != row.id) {
                 return Err(Error::InstanceExists);
             }
             conn.prepare_cached(
@@ -426,6 +554,7 @@ mod tests {
             .record_usage(UsageRecord {
                 at: at(2),
                 provider: provider.into(),
+                provider_instance: None,
                 model: "m".into(),
                 agent: doozers_types::AgentId::new("jeeves").unwrap(),
                 user: None,
@@ -961,5 +1090,318 @@ mod tests {
                 .settings,
             json!({"team": "mine"})
         );
+    }
+
+    fn user(name: &str) -> UserId {
+        UserId::new(name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_name_is_unique_per_owner_and_never_checked_against_the_global_ones() {
+        let (_dir, store) = store().await;
+        let global = store
+            .instance_create(Kind::Provider, "ollama", "openai", &json!({}), at(0))
+            .await
+            .unwrap();
+        let alice = store
+            .instance_create_owned(
+                Kind::Provider,
+                &user("alice"),
+                "Ollama",
+                "openai",
+                &json!({"base_url": "http://a"}),
+                at(1),
+            )
+            .await
+            .unwrap();
+        let bob = store
+            .instance_create_owned(
+                Kind::Provider,
+                &user("bob"),
+                "ollama",
+                "openai",
+                &json!({}),
+                at(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice.owner, Some(user("alice")));
+        assert_eq!((alice.created_at, alice.updated_at), (at(1), at(1)));
+        assert_eq!(
+            [global.id, alice.id, bob.id]
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3
+        );
+        // The same owner can't have it twice, ignoring case.
+        let err = store
+            .instance_create_owned(
+                Kind::Provider,
+                &user("alice"),
+                "OLLAMA",
+                "openai",
+                &json!({}),
+                at(3),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InstanceExists), "{err:?}");
+        // By name, the store finds the global instance only; an owner's is found by the manager.
+        assert_eq!(
+            store
+                .instance(Kind::Provider, "ollama")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            global.id
+        );
+        // `managed_instances` has every one of them.
+        assert_eq!(
+            store.managed_instances(Kind::Provider).await.unwrap().len(),
+            3
+        );
+        // Removing the global one leaves the users' alone, and the other way round.
+        assert!(
+            store
+                .remove_instance(Kind::Provider, "ollama", at(4))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .remove_instance(Kind::Provider, "ollama", at(4))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .remove_owned_instance(Kind::Provider, &user("alice"), "ollama", at(5))
+                .await
+                .unwrap()
+        );
+        let live: Vec<_> = store
+            .managed_instances(Kind::Provider)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(live, [bob.id]);
+        // A removed name is free again for its owner.
+        store
+            .instance_create_owned(
+                Kind::Provider,
+                &user("alice"),
+                "ollama",
+                "openai",
+                &json!({}),
+                at(6),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_owners_instance_is_renamed_by_its_id() {
+        let (_dir, store) = store().await;
+        let one = store
+            .instance_create_owned(
+                Kind::Provider,
+                &user("alice"),
+                "one",
+                "openai",
+                &json!({}),
+                at(1),
+            )
+            .await
+            .unwrap();
+        store
+            .instance_create_owned(
+                Kind::Provider,
+                &user("alice"),
+                "two",
+                "openai",
+                &json!({}),
+                at(1),
+            )
+            .await
+            .unwrap();
+        store
+            .instance_create(Kind::Provider, "three", "openai", &json!({}), at(1))
+            .await
+            .unwrap();
+        let err = store
+            .instance_rename_owned(one.id, "TWO", at(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InstanceExists), "{err:?}");
+        // A global instance's name is no obstacle.
+        let renamed = store
+            .instance_rename_owned(one.id, "three", at(2))
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "three");
+        assert!(renamed.updated_at > one.updated_at);
+        let global = store.instance(Kind::Provider, "three").await.unwrap();
+        assert_ne!(global.unwrap().id, one.id);
+    }
+
+    #[tokio::test]
+    async fn usage_names_the_instance_it_went_to_and_labels_a_users_with_my() {
+        let (_dir, store) = store().await;
+        let alice = user("alice");
+        let owned = store
+            .instance_create_owned(
+                Kind::Provider,
+                &alice,
+                "ollama",
+                "openai",
+                &json!({}),
+                at(1),
+            )
+            .await
+            .unwrap();
+        usage(&store, "ollama").await;
+        let mut mine = UsageRecord {
+            at: at(2),
+            provider: "ollama".into(),
+            provider_instance: Some(owned.id),
+            model: "m".into(),
+            agent: doozers_types::AgentId::new("jeeves").unwrap(),
+            user: None,
+            session: None,
+            usage: Default::default(),
+            fallback: false,
+        };
+        store.record_usage(mine.clone()).await.unwrap();
+        store.record_usage(mine.clone()).await.unwrap();
+        let rows = store.usage_by_model(None, None).await.unwrap();
+        let by_provider: Vec<_> = rows
+            .iter()
+            .map(|row| (row.provider.as_str(), row.requests))
+            .collect();
+        assert_eq!(by_provider, [("my:ollama", 2), ("ollama", 1)]);
+        // The global instance the first call named is a row of its own.
+        let globals = store.instances().await.unwrap();
+        assert_eq!(
+            globals
+                .iter()
+                .filter(|row| row.name == "ollama" && row.owner.is_none())
+                .count(),
+            1
+        );
+        // The row follows the instance when it is renamed.
+        store
+            .instance_rename_owned(owned.id, "llama", at(3))
+            .await
+            .unwrap();
+        store.record_usage(mine.clone()).await.unwrap();
+        let rows = store.usage_by_model(None, None).await.unwrap();
+        let by_provider: Vec<_> = rows
+            .iter()
+            .map(|row| (row.provider.as_str(), row.requests))
+            .collect();
+        assert_eq!(by_provider, [("my:llama", 3), ("ollama", 1)]);
+        // An id that isn't a provider instance has nothing to record against.
+        let channel = store
+            .instance_create(Kind::Channel, "chat", "irc", &json!({}), at(4))
+            .await
+            .unwrap();
+        mine.provider_instance = Some(channel.id);
+        assert!(matches!(
+            store.record_usage(mine).await.unwrap_err(),
+            Error::NoSuchInstance
+        ));
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_user_leaves_their_history_with_no_owner() {
+        let (_dir, store) = store().await;
+        let alice = user("alice");
+        let kept = store
+            .instance_create_owned(Kind::Provider, &alice, "old", "openai", &json!({}), at(1))
+            .await
+            .unwrap();
+        store
+            .remove_owned_instance(Kind::Provider, &alice, "old", at(2))
+            .await
+            .unwrap();
+        let live = store
+            .instance_create_owned(
+                Kind::Provider,
+                &alice,
+                "ollama",
+                "openai",
+                &json!({"base_url": "http://a"}),
+                at(3),
+            )
+            .await
+            .unwrap();
+        let bob = store
+            .instance_create_owned(
+                Kind::Provider,
+                &user("bob"),
+                "ollama",
+                "openai",
+                &json!({}),
+                at(3),
+            )
+            .await
+            .unwrap();
+        // An instance of another kind stays theirs, for that kind's own step to find.
+        let channel = store
+            .instance_create_owned(Kind::Channel, &alice, "chat", "irc", &json!({}), at(3))
+            .await
+            .unwrap();
+        let forget = |kind| store.instances_forget_user(&alice, kind, at(4));
+        assert_eq!(forget(Kind::Provider).await.unwrap(), 1);
+        let rows = store.instances().await.unwrap();
+        let theirs = rows.iter().find(|row| row.id == channel.id).unwrap();
+        assert_eq!(theirs.owner, Some(alice.clone()));
+        assert_eq!(theirs.deleted_at, None);
+        assert_eq!(forget(Kind::Channel).await.unwrap(), 1);
+        let rows = store.instances().await.unwrap();
+        let row = |id| rows.iter().find(|row| row.id == id).unwrap();
+        for id in [kept.id, live.id] {
+            assert_eq!(row(id).owner, None);
+            assert!(row(id).deleted_at.is_some());
+            assert_eq!(row(id).settings, json!({}));
+        }
+        assert_eq!(row(live.id).name, "my:ollama");
+        assert_eq!(row(kept.id).name, "my:old");
+        // Bob's is untouched, and so is the name `ollama` for anyone else.
+        assert_eq!(row(bob.id).owner, Some(user("bob")));
+        assert_eq!(row(bob.id).deleted_at, None);
+        assert!(
+            store
+                .instance_create(Kind::Provider, "ollama", "openai", &json!({}), at(5))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_checks_the_owners_names() {
+        let (_dir, store) = store().await;
+        let alice = user("alice");
+        let one = store
+            .instance_create_owned(Kind::Provider, &alice, "one", "openai", &json!({}), at(1))
+            .await
+            .unwrap();
+        let two = store
+            .instance_create_owned(Kind::Provider, &alice, "two", "openai", &json!({}), at(1))
+            .await
+            .unwrap();
+        let mut taken = one.clone();
+        taken.name = "two".into();
+        assert!(matches!(
+            store.instance_restore(&taken).await.unwrap_err(),
+            Error::InstanceExists
+        ));
+        let mut free = two.clone();
+        free.name = "three".into();
+        store.instance_restore(&free).await.unwrap();
     }
 }

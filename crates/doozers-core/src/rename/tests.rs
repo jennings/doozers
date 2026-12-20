@@ -157,6 +157,7 @@ impl Home {
                 .record_usage(UsageRecord {
                     at: jiff::Timestamp::from_second(1_800_000_003).unwrap(),
                     provider: name.into(),
+                    provider_instance: None,
                     model: "m".into(),
                     agent: AgentId::new("jeeves").unwrap(),
                     user: None,

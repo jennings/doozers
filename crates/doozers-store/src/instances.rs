@@ -4,7 +4,8 @@
 //! Names are what people see, and they can change (`doozers <kind> rename`). Rows that belong to
 //! an instance refer to its id, so a rename is one update of one row, and a removed instance keeps
 //! a tombstone (`deleted_at`) so its history keeps its key and its name is free again. The store's
-//! methods still take and return names; a name means the live instance of that name.
+//! methods still take and return names; a name means the live global instance of that name. The
+//! instances users own (`owner`) have names of their own, and are found by owner and name.
 //!
 //! The kinds of instance have separate namespaces, so every operation here takes the [`Kind`]. A
 //! provider and a channel that share a name are two instances with their own rows.
@@ -248,21 +249,40 @@ pub(crate) fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
     })
 }
 
-/// The live instance of `kind` called `name` (ignoring case), if there is one.
+/// The live global instance of `kind` called `name` (ignoring case), if there is one.
 pub(crate) fn find_live(conn: &Connection, kind: Kind, name: &str) -> Result<Option<Instance>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "{SELECT_INSTANCE} WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL"
+        "{SELECT_INSTANCE}
+         WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner IS NULL AND deleted_at IS NULL"
     ))?;
     query_opt(&mut stmt, params![kind.as_str(), name], instance_from_row)
 }
 
-/// The id of the live instance of `kind` called `name` (ignoring case), if there is one: what a
-/// query for the rows of that instance filters by. `None` matches no row, since no row refers to
-/// an instance that doesn't exist.
+/// The live instance of `kind` that `owner` owns, called `name` (ignoring case), if there is one.
+pub(crate) fn find_owned(
+    conn: &Connection,
+    kind: Kind,
+    owner: &UserId,
+    name: &str,
+) -> Result<Option<Instance>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{SELECT_INSTANCE}
+         WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner = ?3 AND deleted_at IS NULL"
+    ))?;
+    query_opt(
+        &mut stmt,
+        params![kind.as_str(), name, owner.as_str()],
+        instance_from_row,
+    )
+}
+
+/// The id of the live global instance of `kind` called `name` (ignoring case), if there is one:
+/// what a query for the rows of that instance filters by. `None` matches no row, since no row
+/// refers to an instance that doesn't exist.
 pub(crate) fn live_id(conn: &Connection, kind: Kind, name: &str) -> Result<Option<InstanceId>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id FROM instances
-         WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL",
+         WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner IS NULL AND deleted_at IS NULL",
     )?;
     query_opt(&mut stmt, params![kind.as_str(), name], |row| {
         Ok(row.get(0)?)
@@ -287,6 +307,31 @@ pub(crate) fn ensure_live(conn: &Connection, kind: Kind, name: &str) -> Result<I
 /// written for that instance refers to.
 pub(crate) fn ensure_id(conn: &Connection, kind: Kind, name: &str) -> Result<InstanceId> {
     ensure_live(conn, kind, name).map(|instance| instance.id)
+}
+
+/// The id of the provider instance that a row is written for: `instance` if it is given (a
+/// rename or a removal since the request began doesn't change it), or else the global one called
+/// `name`, created if there is none.
+///
+/// # Errors
+///
+/// [`Error::NoSuchInstance`] if `instance` isn't a provider instance, live or removed.
+pub(crate) fn provider_id(
+    conn: &Connection,
+    instance: Option<InstanceId>,
+    name: &str,
+) -> Result<InstanceId> {
+    let Some(id) = instance else {
+        return ensure_id(conn, Kind::Provider, name);
+    };
+    let found: i64 = conn
+        .prepare_cached("SELECT count(*) FROM instances WHERE id = ?1 AND kind = ?2")?
+        .query_row(params![id, Kind::Provider.as_str()], |row| row.get(0))?;
+    if found == 1 {
+        Ok(id)
+    } else {
+        Err(Error::NoSuchInstance)
+    }
 }
 
 fn count(conn: &Connection, sql: &str, id: InstanceId) -> Result<u64> {
@@ -342,11 +387,23 @@ fn rows_using(conn: &Connection, kind: Kind, id: InstanceId) -> Result<RenamedRo
 }
 
 impl Store {
-    /// The live instance of `kind` called `name` (ignoring case): the one rows by that name belong
-    /// to. `None` if there is none, or only a tombstone.
+    /// The live global instance of `kind` called `name` (ignoring case): the one rows by that name
+    /// belong to. `None` if there is none, or only a tombstone.
     pub async fn instance(&self, kind: Kind, name: &str) -> Result<Option<Instance>> {
         let name = name.to_owned();
         self.read(move |conn| find_live(conn, kind, &name)).await
+    }
+
+    /// The live instance of `kind` that `owner` owns, called `name` (ignoring case).
+    pub async fn instance_owned(
+        &self,
+        kind: Kind,
+        owner: &UserId,
+        name: &str,
+    ) -> Result<Option<Instance>> {
+        let (owner, name) = (owner.clone(), name.to_owned());
+        self.read(move |conn| find_owned(conn, kind, &owner, &name))
+            .await
     }
 
     /// Every instance, tombstones included, by id.
@@ -385,16 +442,17 @@ impl Store {
         .await
     }
 
-    /// Removes the live instance of `kind` called `name` at `at`: its row stays as a tombstone, so
-    /// the rows that refer to it keep their key, and the name can be given to a new instance.
-    /// Returns `false` if there is no such instance.
+    /// Removes the live global instance of `kind` called `name` at `at`: its row stays as a
+    /// tombstone, so the rows that refer to it keep their key, and the name can be given to a new
+    /// instance. Returns `false` if there is no such instance.
     pub async fn remove_instance(&self, kind: Kind, name: &str, at: Timestamp) -> Result<bool> {
         let name = name.to_owned();
         self.write(move |conn| {
             let removed = conn
                 .prepare_cached(
                     "UPDATE instances SET deleted_at = ?3, settings = '{}', state = NULL
-                     WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL",
+                     WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner IS NULL
+                       AND deleted_at IS NULL",
                 )?
                 .execute(params![kind.as_str(), name, to_millis(at)])?;
             Ok(removed == 1)
@@ -402,9 +460,32 @@ impl Store {
         .await
     }
 
-    /// Every name of a live instance of `kind` that rows refer to, with how many rows refer to
-    /// it, sorted by name. Reads one snapshot. A toolset has no rows, so the result is empty.
-    /// The rows of a removed instance don't count: its name is free.
+    /// [`remove_instance`](Self::remove_instance) for the live instance of `kind` that `owner`
+    /// owns. The tombstone keeps its owner, so the history shows whose it was.
+    pub async fn remove_owned_instance(
+        &self,
+        kind: Kind,
+        owner: &UserId,
+        name: &str,
+        at: Timestamp,
+    ) -> Result<bool> {
+        let (owner, name) = (owner.to_string(), name.to_owned());
+        self.write(move |conn| {
+            let removed = conn
+                .prepare_cached(
+                    "UPDATE instances SET deleted_at = ?4, settings = '{}', state = NULL
+                     WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner = ?3
+                       AND deleted_at IS NULL",
+                )?
+                .execute(params![kind.as_str(), name, owner, to_millis(at)])?;
+            Ok(removed == 1)
+        })
+        .await
+    }
+
+    /// Every name of a live global instance of `kind` that rows refer to, with how many rows
+    /// refer to it, sorted by name. Reads one snapshot. A toolset has no rows, so the result is
+    /// empty. The rows of a removed instance don't count: its name is free.
     pub async fn instance_rows(&self, kind: Kind) -> Result<BTreeMap<String, InstanceRows>> {
         self.read(move |conn| {
             let mut names: BTreeMap<String, InstanceRows> = BTreeMap::new();
@@ -416,7 +497,8 @@ impl Store {
             {
                 let mut stmt = conn.prepare(&format!(
                     "SELECT i.name, count(*) FROM {table} t JOIN instances i ON i.id = t.{column}
-                     WHERE i.kind = ?1 AND i.deleted_at IS NULL GROUP BY i.id"
+                     WHERE i.kind = ?1 AND i.owner IS NULL AND i.deleted_at IS NULL
+                     GROUP BY i.id"
                 ))?;
                 let rows = query_all(&mut stmt, [kind.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -592,6 +674,7 @@ mod tests {
             .record_usage(UsageRecord {
                 at: at(2),
                 provider: provider.into(),
+                provider_instance: None,
                 model: "m".into(),
                 agent: AgentId::new("jeeves").unwrap(),
                 user: None,

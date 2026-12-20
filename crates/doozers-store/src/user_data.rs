@@ -591,6 +591,7 @@ mod tests {
                 .record_usage(UsageRecord {
                     at: at(5),
                     provider: "p".into(),
+                    provider_instance: None,
                     model: "m".into(),
                     agent: AgentId::new("jeeves").unwrap(),
                     user: Some(id(user)),

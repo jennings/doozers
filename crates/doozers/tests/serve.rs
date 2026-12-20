@@ -589,6 +589,7 @@ fn record_usage(home: &Path, agent: &str, usage: doozers_types::Usage) {
                 .record_usage(doozers_store::UsageRecord {
                     at: jiff::Timestamp::now(),
                     provider: "anthropic".into(),
+                    provider_instance: None,
                     model: "claude".into(),
                     agent: doozers_types::AgentId::new(agent).unwrap(),
                     user: None,
