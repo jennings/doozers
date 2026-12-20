@@ -85,19 +85,27 @@ logged under these spans with target `doozers_core::plugin_host::stderr` or
    while also waiting for the first start of each stdio toolset instance (`ToolsetHost::started`; a
    remote server starts in the background); both waits end if a shutdown signal arrives first. Each
    plugin is registered with the registry and attached to the sessions as it comes up; one that
-   fails is logged and relaunched with backoff, or once its binary changes. A toolset that fails to
-   start is logged and retried with backoff ([Toolsets](toolsets.md#lifecycle)). The admin service
-   reports plugin and toolset supervision through one `admin::PluginControl` (`admin::MergedControl`
-   over the plugin host, the toolset host, and the toolset manager, which reports the stored
-   toolsets that failed to start). The scheduler and the blob sweep (`Runtime::start_blob_sweep`,
-   `doozers_core::blobs::BlobSweep`) start just before them. The sweep waits 60 seconds, so recovery
-   and the first turns finish first, then runs `BlobStore::sweep` ([Storage](storage.md#sweep))
-   every six hours, with the 48-hour grace period (constants `SWEEP_FIRST_DELAY` and
-   `SWEEP_INTERVAL`; the interval is measured from the end of one sweep to the start of the next).
-   Each run logs one `info` line (`blob sweep removed unreferenced blobs`, with `blobs`,
-   `orphan_files`, and `bytes`) when it removed something, a `debug` line when it didn't, and a
-   `warn` when it failed, in which case it removed nothing and the next run is on schedule. The
-   workspace sweep (`Runtime::start_workspace_sweep`, `doozers_core::workspaces::WorkspaceSweep`,
+   fails is logged and relaunched with backoff, or once its binary changes. The stored instances of
+   provider plugins start as soon as the plugin host exists, which `serve` binds to the provider
+   manager (`InstanceManager::start_deferred`, [Providers](providers.md#provider-plugins)). The
+   sessions and the scheduler hold their turns until then and until each plugin's first launch
+   attempt is over (`HeldRunner`, [Sessions and turns](sessions.md#holding-turns)), so a message
+   queued before a restart is answered once the models of the plugins are registered. A user's
+   instances of a channel or provider don't start while their owner is disabled, and stop when the
+   owner is disabled: the runtime calls `InstanceManager::sync_owners` whenever the users change
+   ([Instances](instances.md#user-channels)). A toolset that fails to start is logged and retried
+   with backoff ([Toolsets](toolsets.md#lifecycle)). The admin service reports plugin and toolset
+   supervision through one `admin::PluginControl` (`admin::MergedControl` over the plugin host, the
+   toolset host, and the toolset manager, which reports the stored toolsets that failed to start).
+   The scheduler and the blob sweep (`Runtime::start_blob_sweep`, `doozers_core::blobs::BlobSweep`)
+   start just before them. The sweep waits 60 seconds, so recovery and the first turns finish first,
+   then runs `BlobStore::sweep` ([Storage](storage.md#sweep)) every six hours, with the 48-hour
+   grace period (constants `SWEEP_FIRST_DELAY` and `SWEEP_INTERVAL`; the interval is measured from
+   the end of one sweep to the start of the next). Each run logs one `info` line
+   (`blob sweep removed unreferenced blobs`, with `blobs`, `orphan_files`, and `bytes`) when it
+   removed something, a `debug` line when it didn't, and a `warn` when it failed, in which case it
+   removed nothing and the next run is on schedule. The workspace sweep
+   (`Runtime::start_workspace_sweep`, `doozers_core::workspaces::WorkspaceSweep`,
    [Environment workspaces](environments.md)) starts beside them: the first run a minute in, then
    every five minutes, plus a reconciliation each time an environment plugin connects. (Before that,
    `Runtime::start` settled the workspaces the previous process left: `Workspaces::recover`.)

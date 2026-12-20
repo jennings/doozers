@@ -55,11 +55,12 @@ environment.
 Building a `DataRoot` does no I/O, so a CLI client computes the same paths, including the socket
 paths, as the daemon serving that root.
 
-Per-instance state sits under the instance's kind and key (a channel's key is its id, the others'
-their name) (`channel`, `environment`, `provider`, or `toolset`, from `Kind::as_str`), so a channel
-and a toolset with the same name share no data directory, pid file, or sandbox spec. `create_layout`
-creates all twelve roots (`data/<kind>/`, `run/pids/<kind>/`, and `run/sandbox/<kind>/`). Nothing
-uses `data/provider/` yet, because providers are built in. Doozers doesn't read `data/plugins/`,
+Per-instance state sits under the instance's kind and key (a channel's or provider's key is its id,
+the others' their name) (`channel`, `environment`, `provider`, or `toolset`, from `Kind::as_str`),
+so a channel and a toolset with the same name share no data directory, pid file, or sandbox spec.
+`create_layout` creates all twelve roots (`data/<kind>/`, `run/pids/<kind>/`, and
+`run/sandbox/<kind>/`). `data/provider/<id>/` is the data directory of an instance of a provider
+plugin, which the built-in providers don't have. Doozers doesn't read `data/plugins/`,
 `run/pids/*.pid`, or `run/sandbox/*.json` from earlier releases and leaves them where they are.
 
 Accessors that take an agent, user, or instance name return `PathsError::InvalidName` unless the

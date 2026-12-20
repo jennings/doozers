@@ -98,6 +98,29 @@ the conversation.
 
 Attachments a model doesn't take reach it only as a text reference.
 
+## Provider plugins
+
+A provider plugin connects Doozers to a model API that has no built-in component. An admin defines
+the plugin in [`doozers.toml`](configuration.md#providers), and you
+[write one](writing-a-plugin.md#writing-a-provider) for an API of your own.
+
+To add a provider of a plugin, choose the plugin on the [Model providers](web.md#model-providers)
+page, name the provider, and fill in the settings the form lists. The plugin declares them, so the
+form differs for each plugin. Doozers keeps secret settings encrypted and never shows them again.
+The provider's models are the ones the plugin reports, and agents name them like any other model, as
+`<provider>/<model id>`.
+
+Each provider runs its own copy of a launched plugin, or its own connection to a remote plugin. The
+provider's page shows whether it is starting, running, or restarting after a failure, with the last
+error. A turn on a model of a provider that isn't running fails with the reason. When Doozers
+starts, it runs no turn until the plugins have had their first chance to start, so a message you
+sent before a restart gets its reply once they are up.
+
+Your own providers and the list of who may use a global provider work as for the built-in
+components. **The address limit on a user's providers doesn't cover a plugin.** A plugin makes its
+own connections, within the sandbox its table in `doozers.toml` grants, and
+[`[core] user_networks`](configuration.md#user_networks) has no effect on it.
+
 ## Providers of a user's own
 
 A user agent can name a provider that belongs to its owner. You write it `my:<provider>/<model>`,
@@ -105,7 +128,8 @@ for example `my:ollama/qwen3:8b`. A global agent can't use one, and another user
 either. A user's provider can only reach public HTTPS addresses.
 
 If the provider doesn't exist or is disabled, or its owner is disabled, the agent's page lists the
-model and the agent's turns fail with the reason.
+model and the agent's turns fail with the reason. A disabled user's providers stop, including the
+plugin that runs one, and start again when an admin enables the user.
 
 ## Who may use a global provider
 

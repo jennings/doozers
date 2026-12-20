@@ -316,7 +316,11 @@ impl Home {
         // As in `doozers serve`: the channels of `doozers.toml` become instances, and a change to a
         // remote plugin's credentials reconnects them.
         let channels = runtime.start_channels(host.clone()).await.unwrap();
-        let restarts = Arc::new(PluginRestarts::new(host.clone(), channels.manager.clone()));
+        let restarts = Arc::new(PluginRestarts::new(
+            host.clone(),
+            channels.manager.clone(),
+            runtime.providers.clone(),
+        ));
         runtime
             .plugins
             .reconnect_through(Arc::downgrade(&restarts) as std::sync::Weak<dyn PluginControl>);

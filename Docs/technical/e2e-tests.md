@@ -14,6 +14,7 @@ Nothing in the product is test-aware: there is no test feature, injectable provi
 | `recovery.rs` | Killing the daemon mid-turn and starting it again                                  |
 | `jobs.rs`     | A configured job delivered through the outbox, also across a restart               |
 | `environments.rs` | An agent working in the echo environment plugin's workspace, and `/stop` cancelling its command |
+| `providers.rs` | An agent whose model is an instance of the echo provider plugin, across a restart |
 
 The suite is one test target, `cargo test -p doozers --test e2e`, and part of
 `cargo test --workspace`. It takes a few seconds: the tests run in parallel, each with its own
@@ -21,12 +22,11 @@ daemon, data root, and provider.
 
 ## The fake provider
 
-Provider plugins aren't supported yet, and there is no way to put a different `Provider` into
-`doozers serve`, so the fake is a server instead of a component: `FakeProvider` is a loopback HTTP
-server speaking the OpenAI Chat Completions streaming protocol, and the data root's `doozers.toml`
-configures the built-in `openai` provider with `base_url` pointing at it
-([Providers](providers.md)). The daemon's real provider code, SSE parsing, and tool call handling
-run; only the model is scripted.
+No test injects a `Provider` into `doozers serve`, so the model is a server instead of a component
+(`providers.rs` is the exception, below): `FakeProvider` is a loopback HTTP server speaking the
+OpenAI Chat Completions streaming protocol, and the data root's `doozers.toml` configures the
+built-in `openai` provider with `base_url` pointing at it ([Providers](providers.md)). The daemon's
+real provider code, SSE parsing, and tool call handling run; only the model is scripted.
 
 A test queues replies with `script([...])`, one per `POST /v1/chat/completions`, and the provider
 records each request body, which the test reads with `requests()` or `wait_requests(n)`:
@@ -58,6 +58,11 @@ by accident through a turn it didn't plan, and scripts say exactly what the mode
   `[environment.box]`. The agent still lists it in `environments`. The plugin keeps workspaces and
   files in memory, and writes `exec-started` and `exec-cancelled` in its data directory
   (`Home::environment_dir`) when a `hang` command starts and when the core cancels it.
+- **The provider plugin** is opt-in: `Home::with_provider_plugin` symlinks `doozers-provider-echo`
+  (built the same way), configures `[provider.echo]`, and points the agent's model at `main/echo-1`.
+  `Home::add_provider_instance` stores the instance `main` in the database before the daemon starts,
+  as the web UI would, and `Home::provider_dir` is the data directory where the plugin records the
+  requests it got. The plugin answers `echo: <the message>`.
 - **The plugin binary** is `doozers-channel-echo` next to the `doozers` binary in `target/`. Once
   per test run the harness runs `cargo build -p doozers-channel-echo` for that target directory and
   profile. It does nothing when `cargo test --workspace` has just built the plugin (same artifact),
@@ -99,6 +104,11 @@ by accident through a turn it didn't plan, and scripts say exactly what the mode
 - **`/stop`** (`chat.rs`): during a model request, the daemon drops the request, the conversation
   works at once, and the cancelled turn left nothing in the history; during a pending approval, the
   call's slot is filled with `cancelled` and a late `yes` doesn't run it.
+- **Provider plugin** (`providers.rs`): an instance stored before the daemon starts is started once
+  the plugin host exists, and the agent's message is answered by the plugin. After the daemon stops
+  and starts again, which starts the instance the same way, the next message is answered too.
+  Neither start logs a disabled instance, and the fake provider is never asked. The instance
+  manager's tests of the plugin ([Plugin host](plugin-host.md#tests)) cover the rest.
 - **Environment** (`environments.rs`): with `environments = ["box"]` the model is offered the
   workspace tools and one without it isn't. A workspace tool before `environment_create` fails with
   the guidance, then the model creates a workspace, writes and reads a file, and runs a command. A

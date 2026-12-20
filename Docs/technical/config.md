@@ -157,7 +157,7 @@ is one, and every other table:
 
 | Kind        | Location                                                                  |
 | ----------- | ------------------------------------------------------------------------- |
-| Provider    | `BuiltIn`                                                                 |
+| Provider    | `BuiltIn`, `Binary(doozers-provider-<component>)`, or `Remote(address)`   |
 | Channel     | `BuiltIn`, `Binary(doozers-channel-<component>)`, or `Remote(address)`    |
 | Environment | `Binary(doozers-environment-<component>)`, or `Remote(address)`           |
 | Toolset     | `Command(command)` for each `[toolset.<name>]`, and `BuiltIn` for `mcp`   |
