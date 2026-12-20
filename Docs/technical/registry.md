@@ -16,8 +16,11 @@ check has run ([The `doozers` Binary](daemon.md#doozers-serve-lifecycle)):
 3. `MemoryDbs::new(root, journal_mode)`, the registry of the per-agent memory databases
    (`agents/<agent>/memory.db`). Nothing is opened here: each database opens on first use, in the
    same journal mode ([Skills and Memory](skills-and-memory.md#memorydbs)).
-4. `Registry::from_config(root, config, media)` with `media` a `doozers_core::blobs::BlobMedia` over
-   the blob store.
+4. `Registry::from_config(root, config)`, which builds the built-in channels.
+5. Import the `[provider.<name>]` tables of `doozers.toml` as provider instances if that never
+   happened ([Instances in the database](instances.md#importing-doozerstoml)), then start the
+   `InstanceManager<ProviderHost>`, which registers every stored provider. `media` is a
+   `doozers_core::blobs::BlobMedia` over the blob store, which the providers read attachments from.
 
 `serve` then registers the toolsets (the [toolset host](toolsets.md#lifecycle)) and calls
 `Registry::log_summary()`: one `instance not started` line per pending instance, then
@@ -83,34 +86,35 @@ deferred, D28). Routes and users are stored and change at runtime
 
 ## Built-in components
 
-`from_config` constructs every built-in instance. Providers are always built in (provider plugins
-are deferred, PLAN section 4.1); a channel is built in when its runtime is
-`ChannelRuntime::BuiltIn`. Each builder is a `match` on the component name with one arm per
-built-in, so adding one is one arm:
+`from_config` constructs the built-in channels: a channel is built in when its runtime is
+`ChannelRuntime::BuiltIn`. The builder is a `match` on the component name with one arm per built-in,
+so adding one is one arm:
 
-- provider `anthropic`: `AnthropicConfig::from_json(config.to_json())`, then
-  `AnthropicProvider::new` (feature `provider-anthropic`; without it, an error naming the feature).
-- provider `openai`: `OpenAiConfig::from_json(config.to_json())`, then `OpenAiProvider::new`
-  (feature `provider-openai`; without it, an error naming the feature).
 - channel `web`: `WebConfig::from_json(config.to_json())`, then `WebChannel` (feature `channel-web`;
   without it, an error naming the feature). At most one instance may use it: a second is an error at
   its `component` key. The channel is also kept typed,
   `Registry::web_channel() -> Option<Arc<WebChannel>>`, for its pages and approval prompts (see
   [Web channel](web-channel.md)).
 
-Every failure is a `ConfigError` on `doozers.toml` at `<kind>.<name>.component` (missing component)
-or `<kind>.<name>.config` (rejected config). On that error path only, `doozers.toml` is read again
+Every failure is a `ConfigError` on `doozers.toml` at `channel.<name>.component` (missing component)
+or `channel.<name>.config` (rejected config). On that error path only, `doozers.toml` is read again
 to find the key's line and column, so it prints as `file:line:col: key: reason` like any other
 configuration error. Messages from the component pass through `PluginConfig::scrub`, so they never
 show a secret.
 
+Providers aren't built here. They are instances in the database, which the instance manager
+registers through `ProviderHost` at startup and when an admin changes them
+([Instances in the database](instances.md)). A provider that can't be built isn't a startup error:
+its instance is disabled with the reason.
+
 Config loading doesn't check an agent's models against providers, so a model can name a provider
 that isn't registered. `resolve_model` then fails with `RegistryError::UnknownProvider`, whose
 message the failed turn shows ("there is no provider `x`: add it on the Model providers page, or
-change the model that names it"). `Registry::provider_problem` gives the same reason without
-resolving, and `AgentManager::model_problems` lists, for one agent, every model among `models`,
-`compaction_model`, and the jobs' `model` whose provider can't serve it. The agent's page shows
-them.
+change the model that names it"). A model on a disabled provider fails with
+`RegistryError::ProviderDisabled` and the reason the instance is disabled.
+`Registry::provider_problem` gives the same reason without resolving, and
+`AgentManager::model_problems` lists, for one agent, every model among `models`, `compaction_model`,
+and the jobs' `model` whose provider can't serve it. The agent's page shows them.
 
 ## Registering components later
 

@@ -14,6 +14,16 @@ formats.
 Both are on by default. The shared modules below are compiled when either is, so `doozers-core`
 builds with no provider, either one, or both (`--no-default-features --features provider-openai`).
 
+## Instances
+
+A provider instance is a row of the database ([Instances in the database](instances.md)), not a
+table of `doozers.toml`. `providers::build(&ProviderSettings, &MediaSource)` builds the built-in
+provider a component names from the settings (one arm per component), and returns the keys the
+component ignored. `ProviderHost` is the instance manager's host for providers: it checks and starts
+an instance by building it and registering it in the registry, and a `[provider.<name>]` table of
+`doozers.toml` only defines the plugin `<name>`, that is, which component its instances run.
+`providers::import_tables` turns the tables' `config` into instances once.
+
 ## Shared plumbing
 
 ### HTTP
@@ -323,8 +333,10 @@ are in [Providers](../user/providers.md). `openai::instance_fields()` declares t
 instance has as `anthropic`'s does: every key of the config but `models`, with `base_url` defaulting
 to `https://api.openai.com/v1`, `dialect` an enum with no default (it follows the `base_url` host),
 and `api_key` and `headers` (a string map) secret. `models` is a table of model ids to tables of
-settings, which no field type holds, so it isn't declared and can't be set through a form yet. The
-struct:
+settings, which no field type holds, so it isn't declared: `providers::extra_setting_keys("openai")`
+lists it as a key the instance keeps beside its fields, and `from_json` checks it
+([Instances in the database](instances.md#settings-the-fields-dont-hold)). The Model providers page
+has a Models section for it. The struct:
 
 - `api_key: Option<http::ApiKey>`: optional, since local servers need none.
 - `base_url`: the API root including its version path (`https://api.openai.com/v1`,

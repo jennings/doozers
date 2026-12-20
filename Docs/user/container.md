@@ -49,7 +49,9 @@ Secrets come from `/data/secrets.toml` by default.
 
 A secret can instead come from the container's environment ([Secrets](configuration.md#secrets)):
 refer to it as `{ env = "ANTHROPIC_API_KEY" }` and pass it with
-`docker run --env ANTHROPIC_API_KEY=...` (or `--env-file`).
+`docker run --env ANTHROPIC_API_KEY=...` (or `--env-file`). A provider's API key is copied into the
+secret store on the first start, so changing the variable later changes nothing. Change the key on
+the Model providers page of the web UI.
 
 The key that unlocks the secrets Doozers stores is `/data/secret.key`, which Doozers creates on
 first start. To keep it out of the data volume, move it into a Compose secret:

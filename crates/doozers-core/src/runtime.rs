@@ -11,11 +11,13 @@ use crate::backup;
 use crate::blobs::{BlobMedia, BlobSweep, SweepSchedule};
 use crate::config::{Config, InstanceName};
 use crate::core_tools;
+use crate::instances::{InstanceError, InstanceManager, InstanceManagerOptions};
 use crate::links::Links;
 use crate::memory_dbs::MemoryDbs;
 use crate::outbox::Outbox;
 use crate::paths::DataRoot;
 use crate::plugins::{Plugins, PluginsError};
+use crate::providers::{IgnoredConfig, ImportError, MediaSource, ProviderHost};
 use crate::registry::{Registry, RegistryError};
 use crate::router::Router;
 use crate::routes::{Routes, RoutesError};
@@ -66,6 +68,12 @@ pub enum StartError {
     /// A configured component couldn't be built.
     #[error(transparent)]
     Registry(#[from] RegistryError),
+    /// The providers of `doozers.toml` couldn't be imported as instances.
+    #[error(transparent)]
+    ProviderImport(#[from] ImportError),
+    /// The stored provider instances couldn't be read.
+    #[error("cannot read the stored providers: {0}")]
+    Providers(#[from] InstanceError),
     /// The routes couldn't be imported from `doozers.toml` or loaded.
     #[error(transparent)]
     Routes(#[from] RoutesError),
@@ -140,6 +148,12 @@ pub struct Runtime {
     /// How the core authenticates to each remote plugin, set in the web UI: the plugin host
     /// connects with it ([`Plugins::connection`]).
     pub plugins: Plugins,
+    /// The provider instances stored in the database, and what changes them: each is registered in
+    /// the [`registry`](Self::registry) while it runs.
+    pub providers: Arc<InstanceManager<ProviderHost>>,
+    /// The `[provider.<name>] config` tables of `doozers.toml` that this start ignored, because
+    /// the providers were imported on an earlier start. `serve` logs a warning for each.
+    pub ignored_provider_config: Vec<IgnoredConfig>,
 }
 
 impl Runtime {
@@ -197,9 +211,21 @@ impl Runtime {
         let blobs = BlobStore::open(path.clone(), store.clone())
             .await
             .map_err(|source| StartError::Blobs { path, source })?;
-        let media = Arc::new(BlobMedia::new(blobs.clone()));
-        let registry = Arc::new(Registry::from_config(root.clone(), config.clone(), media)?);
+        let media: Arc<dyn MediaSource> = Arc::new(BlobMedia::new(blobs.clone()));
+        let registry = Arc::new(Registry::from_config(root.clone(), config.clone())?);
         let secrets: Arc<dyn SecretProvider> = Arc::new(secrets);
+        // The providers of `doozers.toml` become instances once, with their secrets in the secret
+        // store, and every stored provider is registered. One that can't run is disabled, with
+        // the reason, and doesn't stop startup.
+        let imported =
+            crate::providers::import_tables(&store, secrets.as_ref(), &config, &root.config_file())
+                .await?;
+        let providers = InstanceManager::start(InstanceManagerOptions {
+            store: store.clone(),
+            secrets: secrets.clone(),
+            host: Arc::new(ProviderHost::new(registry.clone(), media)),
+        })
+        .await?;
         // Before the users: an install that ran before has imported `[owner]` already, which is how
         // the plugins tell it from a fresh one ([`Plugins::open`]).
         let plugins = Plugins::open(
@@ -253,6 +279,8 @@ impl Runtime {
             jobs: JobChanges::default(),
             workspaces,
             plugins,
+            providers,
+            ignored_provider_config: imported.ignored,
         };
         core_tools::register(&runtime)?;
         Ok(runtime)
@@ -366,17 +394,17 @@ impl Runtime {
     }
 }
 
-/// Every provider, channel, and environment `config` defines: the instances that rows in the
-/// database can belong to. Toolsets own no rows.
+/// Every channel and environment `config` defines: the instances that rows in the database can
+/// belong to. Toolsets own no rows, and a provider is a row of its own, stored and imported
+/// separately.
 fn configured_instances(config: &Config) -> Vec<(Kind, String)> {
     let named = |kind: Kind, name: &InstanceName| (kind, name.as_str().to_owned());
-    let providers = config.providers.keys().map(|n| named(Kind::Provider, n));
     let channels = config.channels.keys().map(|n| named(Kind::Channel, n));
     let environments = config
         .environments
         .keys()
         .map(|n| named(Kind::Environment, n));
-    providers.chain(channels).chain(environments).collect()
+    channels.chain(environments).collect()
 }
 
 #[cfg(test)]
@@ -467,7 +495,8 @@ mod tests {
         .unwrap();
         let config = Config::load(&root).unwrap();
         let expected = configured_instances(&config);
-        assert!(expected.contains(&(Kind::Provider, "ollama".to_owned())));
+        // A provider is a row of its own, which the import makes.
+        assert!(!expected.contains(&(Kind::Provider, "ollama".to_owned())));
         assert!(expected.contains(&(Kind::Channel, "web".to_owned())));
         assert!(expected.contains(&(Kind::Environment, "box".to_owned())));
 
@@ -477,6 +506,7 @@ mod tests {
         let rows = runtime.store.instances().await.unwrap();
         let mut found: Vec<_> = rows.iter().map(|i| (i.kind, i.name.clone())).collect();
         let mut expected = expected;
+        expected.push((Kind::Provider, "ollama".to_owned()));
         found.sort();
         expected.sort();
         assert_eq!(found, expected);
@@ -643,5 +673,124 @@ mod tests {
             assert!(message.contains("not a database"), "{core}: {message}");
             assert!(!message.contains("journal_mode"), "{core}: {message}");
         }
+    }
+
+    const PROVIDER_TABLES: &str = "[provider.anthropic]\n\
+         config = { api_key = { secret = \"anthropic\" }, max_tokens = 100, modle = 1 }\n\
+         [provider.local]\ncomponent = \"openai\"\n\
+         config = { base_url = \"http://127.0.0.1:11434/v1\", headers = { X-Title = \"Doozers\" }, \
+         models = { m = { context_window = 1000 } } }\n";
+
+    fn write_provider_tables(root: &DataRoot, tables: &str) {
+        let text = std::fs::read_to_string(root.config_file()).unwrap();
+        let text = text.split("[provider.").next().unwrap().to_owned();
+        std::fs::write(root.config_file(), format!("{text}{tables}")).unwrap();
+    }
+
+    #[cfg(all(feature = "provider-anthropic", feature = "provider-openai"))]
+    #[tokio::test]
+    async fn start_imports_the_provider_tables_once_and_registers_the_providers() {
+        use crate::instances::InstanceStatus;
+        use crate::secrets::SecretPath;
+
+        let (_dir, root) = data_root("");
+        std::fs::write(root.secrets_file(), "anthropic = \"sk-ant-1\"\n").unwrap();
+        std::fs::set_permissions(root.secrets_file(), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        write_provider_tables(&root, PROVIDER_TABLES);
+
+        let runtime = start(&root).await.unwrap();
+        assert!(runtime.ignored_provider_config.is_empty());
+        let views = runtime.providers.list().await.unwrap();
+        let names: Vec<_> = views
+            .iter()
+            .map(|v| (v.name.as_str(), v.plugin.as_str()))
+            .collect();
+        assert_eq!(names, [("anthropic", "anthropic"), ("local", "local")]);
+        assert!(views.iter().all(|v| v.status == InstanceStatus::Running));
+        // The settings that aren't secrets are the row's; a key the provider doesn't know isn't
+        // imported. The secrets, from `secrets.toml` and from the table's text, are in the store.
+        assert_eq!(views[0].settings, serde_json::json!({ "max_tokens": 100 }));
+        assert_eq!(
+            views[1].settings,
+            serde_json::json!({
+                "base_url": "http://127.0.0.1:11434/v1",
+                "models": { "m": { "context_window": 1000 } },
+            })
+        );
+        let secret = |id, key: &str| {
+            let runtime = &runtime;
+            let path = SecretPath::new(format!("instances/{id}/{key}")).unwrap();
+            async move {
+                runtime
+                    .secrets
+                    .get(&path)
+                    .await
+                    .unwrap()
+                    .map(|s| s.expose().to_owned())
+            }
+        };
+        assert_eq!(
+            secret(views[0].id, "api_key").await.as_deref(),
+            Some("sk-ant-1")
+        );
+        assert_eq!(
+            secret(views[1].id, "headers").await.as_deref(),
+            Some(r#"{"X-Title":"Doozers"}"#)
+        );
+        // Agents' references stay as they were, and the provider has what it was built from.
+        let model = runtime
+            .registry
+            .resolve_model(&"anthropic/m".parse().unwrap())
+            .unwrap();
+        assert_eq!(model.scrub("key sk-ant-1"), "key <redacted>");
+        drop(runtime);
+
+        // The import ran once: a changed table is ignored, with a warning for each.
+        write_provider_tables(
+            &root,
+            &PROVIDER_TABLES.replace("max_tokens = 100", "max_tokens = 5"),
+        );
+        let runtime = start(&root).await.unwrap();
+        let views = runtime.providers.list().await.unwrap();
+        assert_eq!(views[0].settings, serde_json::json!({ "max_tokens": 100 }));
+        let ignored: Vec<_> = runtime
+            .ignored_provider_config
+            .iter()
+            .map(|ignored| ignored.name.as_str())
+            .collect();
+        assert_eq!(ignored, ["anthropic", "local"]);
+        assert!(
+            runtime.ignored_provider_config[0]
+                .to_string()
+                .contains("[provider.anthropic] config")
+        );
+    }
+
+    #[cfg(feature = "provider-anthropic")]
+    #[tokio::test]
+    async fn a_provider_table_that_is_invalid_is_imported_and_disabled_not_a_startup_failure() {
+        use crate::instances::InstanceStatus;
+
+        let (_dir, root) = data_root("");
+        write_provider_tables(
+            &root,
+            "[provider.anthropic]\nconfig = { api_key = \"sk-secret-value\", max_tokens = 0 }\n",
+        );
+        let runtime = start(&root).await.unwrap();
+        let view = runtime.providers.get("anthropic").await.unwrap();
+        let InstanceStatus::Disabled(reason) = &view.status else {
+            panic!("{:?}", view.status);
+        };
+        assert!(reason.contains("max_tokens"), "{reason}");
+        assert!(!reason.contains("sk-secret-value"), "{reason}");
+        let err = runtime
+            .registry
+            .resolve_model(&"anthropic/m".parse().unwrap())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("the provider `anthropic` is disabled: {reason}")
+        );
     }
 }

@@ -101,3 +101,30 @@ its plugin is missing, because there are no fields to build the form from.
 A provider is a client of an HTTP API, so starting one launches nothing. The next kinds put their
 connections here: a channel's process or remote connection, and a toolset's server. Their status
 changes while they run, so `status` lets the host report it, and `InstanceStatus` can gain variants.
+
+## Importing doozers.toml
+
+On the first start each `[provider.<name>]` table becomes the global instance `<name>` of the plugin
+`<name>` (`providers::import_tables`, called by `Runtime::start` before the manager starts). Names
+stay the same, so agents' models, usage history, and routes don't change.
+
+- The table's `config` is split by the plugin's fields. The values of the secret fields (`api_key`,
+  `headers`) are written to the secret store at the new instance's paths, from `secrets.toml`, the
+  environment, or the text of the table: the configuration has resolved the references already. The
+  rest, including `models`, is the row's settings.
+- A reference outside the secret fields (`base_url = { env = "…" }`) isn't imported. Its resolved
+  value would be plain text in the row, so the instance lacks the setting, and a warning names the
+  key and says to enter it on the Model providers page.
+- A key the provider doesn't declare isn't imported, and is logged like any unknown key of
+  `doozers.toml`. A key it ignores inside `models` is kept with the table and logged the same way.
+- The rows come from `ensure_instance`, so the placeholder row that carries a name's history is the
+  instance's row. Whatever an interrupted start left under the instance's secret paths is deleted,
+  then the secrets are written before the rows and the marker (`instances_imported`), which one
+  transaction stores. A start that stops in between redoes the import.
+- A table whose component isn't in this build isn't imported, and is logged.
+
+The marker makes the import run once. On every later start `Runtime::ignored_provider_config` lists
+the tables that still have a `config`, and `serve` logs a warning for each. The tables themselves
+stay, because a `[provider.<name>]` table defines the plugin `<name>`. A `{ secret }` or `{ env }`
+reference in an ignored `config` that can't be resolved still fails loading the configuration, until
+the references are removed ([#229](https://github.com/jennings/doozers/issues/229)).

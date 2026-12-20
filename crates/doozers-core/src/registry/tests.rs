@@ -5,11 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use doozers_types::{
     CallContext, ChannelEvent, ChannelInfo, CompletionEvent, CompletionRequest, Error, EventId,
-    MediaRef, MessageId, ModelInfo, OutboundMessage, OutputMode, Result, Skill, SkillSummary,
-    ToolCall, ToolCallHandle, ToolSpec,
+    MessageId, ModelInfo, OutboundMessage, OutputMode, Result, Skill, SkillSummary, ToolCall,
+    ToolCallHandle, ToolSpec,
 };
 use futures::channel::mpsc;
 use futures::stream::{BoxStream, StreamExt};
@@ -81,21 +80,12 @@ impl Home {
 
     /// [`Registry::from_config`] with a media source that has no blobs.
     fn build(&self) -> Result<Registry, RegistryError> {
-        Registry::from_config(self.root.clone(), self.config(), Arc::new(NoMedia))
+        Registry::from_config(self.root.clone(), self.config())
     }
 
     /// An empty registry for this config.
     fn empty(&self) -> Registry {
         Registry::new(self.root.clone(), self.config())
-    }
-}
-
-struct NoMedia;
-
-#[async_trait]
-impl MediaSource for NoMedia {
-    async fn read(&self, media: &MediaRef) -> Result<Bytes> {
-        Err(Error::NotFound(media.id.to_string()))
     }
 }
 
@@ -236,6 +226,7 @@ fn expect_err<T>(result: Result<T, RegistryError>) -> RegistryError {
 /// Asserts `err` is a config error in `file` at `key` (found at `line`:`column`) whose reason
 /// contains `reason`.
 #[track_caller]
+#[cfg(not(feature = "channel-web"))]
 fn assert_config_error(
     err: &RegistryError,
     file: &Path,
@@ -260,10 +251,12 @@ fn assert_config_error(
 
 #[cfg(feature = "provider-anthropic")]
 #[test]
-fn builds_the_anthropic_provider_and_resolves_agent_models() {
+fn from_config_builds_no_provider_and_models_resolve_through_registered_ones() {
+    // The provider tables of `doozers.toml` define plugins; the instances are in the database,
+    // registered by the instance manager. An agent loads whether or not its provider exists.
     let home = Home::new(
         "[provider.anthropic]\nconfig = { api_key = \"sk-test\" }\n\
-         [provider.cheap]\ncomponent = \"anthropic\"\nconfig = { api_key = \"sk-test\" }\n",
+         [provider.cheap]\ncomponent = \"anthropic\"\n",
     );
     home.agent(
         "jeeves",
@@ -274,11 +267,16 @@ fn builds_the_anthropic_provider_and_resolves_agent_models() {
         "models = [\"cheap/claude-haiku-4-5\"]\ncompaction_model = \"anthropic/claude-x\"\n",
     );
     let registry = home.build().unwrap();
-    let providers: Vec<_> = registry.providers().into_iter().map(|(n, _)| n).collect();
-    assert_eq!(providers, [name("anthropic"), name("cheap")]);
-
+    assert!(registry.providers().is_empty());
     let config = registry.config();
     let jeeves = &config.agents[&AgentId::new("jeeves").unwrap()];
+    assert!(matches!(
+        expect_err(registry.agent_model(jeeves)),
+        RegistryError::UnknownProvider(n) if n.as_str() == "anthropic"
+    ));
+
+    registry.register_provider(&name("anthropic"), Arc::new(FakeProvider));
+    registry.register_provider(&name("cheap"), Arc::new(FakeProvider));
     let model = registry.agent_model(jeeves).unwrap();
     assert_eq!(model.instance, name("anthropic"));
     assert_eq!(model.model, "claude-sonnet-4-5");
@@ -302,58 +300,6 @@ fn builds_the_anthropic_provider_and_resolves_agent_models() {
         matches!(&err, RegistryError::UnknownProvider(n) if n.as_str() == "other"),
         "{err}"
     );
-}
-
-#[cfg(feature = "provider-anthropic")]
-#[test]
-fn a_rejected_provider_config_names_the_key_without_the_secret() {
-    let home = Home::new(
-        "[provider.anthropic]\nconfig = { api_key = \"sk-secret-value\", max_tokens = 0 }\n",
-    );
-    let err = home.build().unwrap_err();
-    assert_config_error(
-        &err,
-        &home.path("doozers.toml"),
-        (4, 1),
-        "provider.anthropic.config",
-        "`max_tokens`",
-    );
-    assert!(!err.to_string().contains("sk-secret-value"), "{err}");
-}
-
-#[cfg(feature = "provider-openai")]
-#[test]
-fn builds_the_openai_provider() {
-    let home = Home::new(
-        "[provider.ollama]\ncomponent = \"openai\"\n\
-         config = { base_url = \"http://127.0.0.1:11434/v1\" }\n\
-         [provider.openai]\nconfig = { api_key = \"sk-test\" }\n",
-    );
-    home.agent("jeeves", "models = [\"ollama/qwen3:8b\"]\n");
-    let registry = home.build().unwrap();
-    let providers: Vec<_> = registry.providers().into_iter().map(|(n, _)| n).collect();
-    assert_eq!(providers, [name("ollama"), name("openai")]);
-    let config = registry.config();
-    let model = registry
-        .agent_model(&config.agents[&AgentId::new("jeeves").unwrap()])
-        .unwrap();
-    assert_eq!(
-        (model.instance.as_str(), model.model.as_str()),
-        ("ollama", "qwen3:8b")
-    );
-
-    let home = Home::new(
-        "[provider.openai]\nconfig = { api_key = \"sk-secret-value\", dialect = \"bogus\" }\n",
-    );
-    let err = home.build().unwrap_err();
-    assert_config_error(
-        &err,
-        &home.path("doozers.toml"),
-        (4, 1),
-        "provider.openai.config",
-        "dialect",
-    );
-    assert!(!err.to_string().contains("sk-secret-value"), "{err}");
 }
 
 #[cfg(not(feature = "channel-web"))]

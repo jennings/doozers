@@ -237,8 +237,8 @@ These built-in plugins are always available under their own names, with no table
 - Toolset `mcp`, a remote MCP server.
 
 The [Plugins page](web.md#plugins) of the web UI lists every plugin with the component or address it
-runs and whether it's connected. Until you can create instances in the web UI, each table also holds
-the settings of its one instance, as described below.
+runs and whether it's connected. You create provider instances in the web UI. A channel's or
+toolset's table still holds the settings of its one instance, as described below.
 
 ### Instances
 
@@ -291,13 +291,22 @@ The built-in providers are:
 - `anthropic`: the Anthropic Messages API.
 - `openai`: any OpenAI-compatible Chat Completions API, such as OpenAI, OpenRouter, or Ollama.
 
-Provider plugins aren't supported yet, so `component` must name one of these. Their `config` keys
-are in [Providers](providers.md).
+Provider plugins aren't supported yet, so `component` must name one of these.
 
-| Key         | Meaning                                         |
-| ----------- | ----------------------------------------------- |
-| `component` | `anthropic` or `openai`; default: the instance name |
-| `config`    | Settings for the provider                       |
+The table defines the plugin. The providers themselves are kept in the database and changed on the
+Model providers page of the web UI. On the first start, Doozers imports the `config` of each table
+as a provider with the table's name, and keeps its secrets in the secret store. Agents' models keep
+working, because the names stay the same.
+
+After the import, Doozers ignores `config` and logs a warning at every start.
+**Remove `config` from the table once the provider is imported.** A provider that can't start, for
+example because its settings are invalid, is disabled with the reason on its page, and Doozers
+starts without it.
+
+| Key         | Meaning                                                                    |
+| ----------- | -------------------------------------------------------------------------- |
+| `component` | `anthropic` or `openai`; default: the instance name                        |
+| `config`    | Settings of the provider to import on the first start, ignored afterwards |
 
 ```toml
 [provider.anthropic]
@@ -566,7 +575,9 @@ Refer to a secret with `{ secret = "<name>" }`. To take a value from Doozers' ow
 instead, use `{ env = "<VARIABLE>" }`. A reference works in these places:
 
 - Anywhere in an instance's `config` table, at any depth. There, a table whose only key is `secret`
-  or `env` is always a reference.
+  or `env` is always a reference. Doozers reads a provider's `config` only for the import on the
+  first start: a reference in `api_key` or `headers` becomes a secret of the provider, and a
+  reference anywhere else isn't imported, so you enter that setting on the Model providers page.
 - As a credential: the values of a toolset's `env`, and the `auth` that Doozers imports from a
   remote plugin's table on the first start. A credential may also be a plain string.
 
@@ -582,7 +593,7 @@ env = { GITHUB_PERSONAL_ACCESS_TOKEN = { secret = "github" } }
 
 Doozers refuses to start if a secret is missing or a variable is unset. Logs and error messages name
 the secret or variable, never the value. Where Doozers shows an instance's `config`, values from
-references read `<redacted>`.
+references read `<redacted>`. A provider's secrets are never shown.
 
 ### Routes
 

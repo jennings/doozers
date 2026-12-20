@@ -1104,25 +1104,22 @@ fn a_journal_mode_that_gives_up_the_journal_is_refused_at_startup() {
 
 #[cfg(feature = "provider-anthropic")]
 #[test]
-fn a_component_that_cannot_be_built_fails_with_the_file_and_key() {
+fn a_provider_that_cannot_be_built_is_disabled_and_startup_goes_on() {
     let env = Env::new();
     let home = env.path("home");
     write_config(
         &home,
-        "[owner]\nidentities = [\"web:owner\"]\n\
+        "[core]\nhttp_listen = \"127.0.0.1:0\"\n[owner]\nidentities = [\"web:owner\"]\n\
          [provider.anthropic]\nconfig = { api_key = \"sk-secret-key\", max_tokens = 0 }\n",
     );
-    let output = output_within_timeout(env.command(&["serve", "--home", home.to_str().unwrap()]));
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected = format!(
-        "{}:4:1: provider.anthropic.config: ",
-        home.join("doozers.toml").display()
-    );
-    assert!(stderr.contains(&expected), "{stderr}");
-    assert!(stderr.contains("`max_tokens`"), "{stderr}");
-    assert!(!stderr.contains("sk-secret-key"), "{stderr}");
-    assert!(!stderr.contains("doozers started"), "{stderr}");
+    let (status, log) =
+        Daemon::start(env.command(&["serve", "--home", home.to_str().unwrap()])).stop("TERM");
+    assert!(status.success(), "{status}\n{log}");
+    // The provider was imported, and is disabled with the reason, which has no secret.
+    assert!(log.contains("instance disabled"), "{log}");
+    assert!(log.contains("`max_tokens`"), "{log}");
+    assert!(!log.contains("sk-secret-key"), "{log}");
+    assert!(log.contains("doozers started"), "{log}");
 }
 
 /// Installs `body` as the `/bin/sh` plugin `doozers-channel-<component>` in `home`.

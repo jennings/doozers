@@ -99,6 +99,10 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     for ignored in runtime.plugins.ignored_auth() {
         warn!("{ignored}");
     }
+    // The providers were imported on an earlier start, so the `config` of their tables is ignored.
+    for ignored in &runtime.ignored_provider_config {
+        warn!("{ignored}");
+    }
     runtime.registry.log_summary();
 
     let listener = http::bind(config.core.http_listen).await?;
@@ -307,7 +311,7 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         admin_socket = %root.admin_socket().display(),
         http = %format_args!("http://{http_addr}/"),
         agents = config.agents.len(),
-        providers = config.providers.len(),
+        providers = runtime.registry.providers().len(),
         channels = config.channels.len(),
         environments = config.environments.len(),
         toolsets = runtime.registry.config().toolsets.len(),
