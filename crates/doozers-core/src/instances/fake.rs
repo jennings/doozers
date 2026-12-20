@@ -20,6 +20,8 @@ struct State {
     refusing: BTreeSet<String>,
     /// Instances whose `check_saved` fails.
     unreachable: BTreeSet<String>,
+    /// The plugins whose instances wait for `start_deferred`, until they are released.
+    later: BTreeSet<String>,
     /// The instance whose next `check_saved` waits to be let go.
     held: BTreeMap<String, Arc<Notify>>,
     /// How many times `check_saved` was called.
@@ -138,6 +140,16 @@ impl FakeHost {
             state.unavailable_owners.remove(owner);
         }
     }
+
+    /// Makes the instances of `plugin` wait for `start_deferred`, until [`release`](Self::release).
+    pub(crate) fn start_later(&self, plugin: &str) {
+        self.state().later.insert(plugin.to_owned());
+    }
+
+    /// Lets the instances that wait be started.
+    pub(crate) fn release(&self) {
+        self.state().later.clear();
+    }
 }
 
 #[async_trait]
@@ -148,6 +160,14 @@ impl InstanceHost for FakeHost {
 
     fn plugins(&self) -> Vec<String> {
         self.plugins.clone()
+    }
+
+    fn starts_later(&self, plugin: &str) -> bool {
+        self.state().later.contains(plugin)
+    }
+
+    async fn deferred(&self, _: InstanceId, owner: Option<&UserId>, name: &InstanceName) {
+        self.record(format!("deferred:{}", label(owner, name)));
     }
 
     fn locked(&self, plugin: &str) -> Option<String> {
@@ -250,14 +270,22 @@ mod tests {
 
     use super::*;
     use crate::config::{Config, LiveConfig, LoadOptions};
-    use crate::instances::{InstanceError, InstanceManager, InstanceManagerOptions, Settings};
+    use crate::instances::{
+        ADMIN_DISABLED, InstanceError, InstanceManager, InstanceManagerOptions, Settings,
+    };
     use crate::paths::DataRoot;
     use crate::secrets::{KeyFile, LocalSecrets};
     use crate::sessions::SystemClock;
 
     async fn start(host: &Arc<FakeHost>) -> (tempfile::TempDir, Arc<InstanceManager<FakeHost>>) {
         let dir = tempfile::tempdir().unwrap();
-        let root = DataRoot::new(dir.path(), Path::new("/tmp")).unwrap();
+        let manager = start_in(dir.path(), host).await;
+        (dir, manager)
+    }
+
+    /// A manager of `host` over the data in `dir`, as after a restart.
+    async fn start_in(dir: &Path, host: &Arc<FakeHost>) -> Arc<InstanceManager<FakeHost>> {
+        let root = DataRoot::new(dir, Path::new("/tmp")).unwrap();
         root.create_layout().unwrap();
         std::fs::write(
             root.config_file(),
@@ -283,7 +311,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let manager = InstanceManager::start(InstanceManagerOptions {
+        InstanceManager::start(InstanceManagerOptions {
             store,
             root,
             secrets,
@@ -292,8 +320,7 @@ mod tests {
             agent_lock: Arc::default(),
         })
         .await
-        .unwrap();
-        (dir, manager)
+        .unwrap()
     }
 
     async fn add(manager: &InstanceManager<FakeHost>, plugin: &str, name: &str) {
@@ -352,6 +379,231 @@ mod tests {
         assert_eq!(
             host.calls(),
             ["retry:p", "refresh:p", "start:a", "refresh:p", "start:b"]
+        );
+    }
+
+    /// The instances of a plugin whose host can't run them yet are left out of the start, show as
+    /// starting, and start when the host says it is ready, once.
+    #[tokio::test]
+    async fn instances_that_start_later_wait_for_start_deferred_and_start_once() {
+        let before = Arc::new(FakeHost::new(&["p", "q"], Vec::new()));
+        let (dir, manager) = start(&before).await;
+        add(&manager, "p", "a").await;
+        add(&manager, "q", "b").await;
+        manager
+            .owned_by(&user("alice"))
+            .add(
+                "p",
+                "mine",
+                Settings {
+                    values: serde_json::json!({}),
+                    ..Settings::default()
+                },
+            )
+            .await
+            .unwrap();
+        drop(manager);
+
+        let host = Arc::new(FakeHost::new(&["p", "q"], Vec::new()));
+        host.start_later("p");
+        let manager = start_in(dir.path(), &host).await;
+        // `q` starts at once, and `p` waits, with the host told so.
+        let calls = host.calls();
+        assert!(calls.contains(&"start:b".to_owned()), "{calls:?}");
+        assert!(
+            !calls.iter().any(|call| call.starts_with("start:a")),
+            "{calls:?}"
+        );
+        assert!(!calls.contains(&"start:alice/mine".to_owned()), "{calls:?}");
+        assert!(calls.contains(&"deferred:a".to_owned()), "{calls:?}");
+        assert!(
+            calls.contains(&"deferred:alice/mine".to_owned()),
+            "{calls:?}"
+        );
+        assert!(!calls.contains(&"deferred:b".to_owned()), "{calls:?}");
+        assert_eq!(
+            manager.get("a").await.unwrap().status,
+            InstanceStatus::Starting
+        );
+        assert_eq!(
+            manager.get("b").await.unwrap().status,
+            InstanceStatus::Running
+        );
+
+        host.release();
+        host.clear_calls();
+        manager.start_deferred().await;
+        let calls = host.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.starts_with("start:"))
+                .count(),
+            2,
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"start:a".to_owned()), "{calls:?}");
+        assert!(calls.contains(&"start:alice/mine".to_owned()), "{calls:?}");
+        assert!(!calls.contains(&"start:b".to_owned()), "{calls:?}");
+        assert_eq!(
+            manager.get("a").await.unwrap().status,
+            InstanceStatus::Running
+        );
+
+        // Nothing waits any more.
+        host.clear_calls();
+        manager.start_deferred().await;
+        assert_eq!(host.calls(), Vec::<String>::new());
+    }
+
+    /// A user's instance whose owner is disabled when the host isn't ready is disabled at once,
+    /// not shown as starting. One that waits for the host isn't started or stopped by a change of
+    /// its owner, but when the host is ready, and then only if the owner can be served. A
+    /// disabled owner who is enabled before the host is ready gets the instance when it is.
+    #[tokio::test]
+    async fn a_users_instance_that_waits_for_the_host_follows_its_owner_once_the_host_is_ready() {
+        let empty = || Settings {
+            values: serde_json::json!({}),
+            ..Settings::default()
+        };
+        let before = Arc::new(FakeHost::new(&["p"], Vec::new()));
+        let (dir, manager) = start(&before).await;
+        let (alice, bob) = (user("alice"), user("bob"));
+        for owner in [&alice, &bob] {
+            manager
+                .owned_by(owner)
+                .add("p", "mine", empty())
+                .await
+                .unwrap();
+        }
+        drop(manager);
+
+        let host = Arc::new(FakeHost::new(&["p"], Vec::new()));
+        host.start_later("p");
+        host.set_owner_unavailable(&alice, true);
+        let manager = start_in(dir.path(), &host).await;
+        let calls = host.calls();
+        assert!(
+            calls.contains(&"disabled:alice/mine".to_owned()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.contains(&"deferred:alice/mine".to_owned()),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"deferred:bob/mine".to_owned()), "{calls:?}");
+        let status = |owner: &doozers_types::UserId| {
+            let manager = manager.clone();
+            let owner = owner.clone();
+            async move { manager.owned_by(&owner).get("mine").await.unwrap().status }
+        };
+        assert_eq!(
+            status(&alice).await,
+            InstanceStatus::Disabled("its owner is disabled".to_owned())
+        );
+        assert_eq!(status(&bob).await, InstanceStatus::Starting);
+
+        // Alice is served now and Bob isn't, and nothing changes before the host is ready.
+        host.set_owner_unavailable(&alice, false);
+        host.set_owner_unavailable(&bob, true);
+        host.clear_calls();
+        manager.sync_owners().await.unwrap();
+        assert_eq!(host.calls(), Vec::<String>::new());
+        assert_eq!(status(&bob).await, InstanceStatus::Starting);
+
+        host.release();
+        host.clear_calls();
+        manager.start_deferred().await;
+        let calls = host.calls();
+        assert!(calls.contains(&"start:alice/mine".to_owned()), "{calls:?}");
+        assert!(!calls.contains(&"start:bob/mine".to_owned()), "{calls:?}");
+        assert_eq!(status(&alice).await, InstanceStatus::Running);
+        assert_eq!(
+            status(&bob).await,
+            InstanceStatus::Disabled("its owner is disabled".to_owned())
+        );
+    }
+
+    /// A user's instance that an admin disabled isn't left to wait for the host: it is disabled at
+    /// once, with the reason, and the host doesn't start it when it is ready.
+    #[tokio::test]
+    async fn an_instance_an_admin_disabled_is_not_shown_as_starting_while_the_host_waits() {
+        let empty = || Settings {
+            values: serde_json::json!({}),
+            ..Settings::default()
+        };
+        let before = Arc::new(FakeHost::new(&["p"], Vec::new()));
+        let (dir, manager) = start(&before).await;
+        let alice = user("alice");
+        let owned = manager.owned_by(&alice);
+        owned.add("p", "off", empty()).await.unwrap();
+        owned.add("p", "on", empty()).await.unwrap();
+        owned.set_admin_disabled("off", true).await.unwrap();
+        drop(manager);
+
+        let host = Arc::new(FakeHost::new(&["p"], Vec::new()));
+        host.start_later("p");
+        let manager = start_in(dir.path(), &host).await;
+        let calls = host.calls();
+        assert!(
+            calls.contains(&"disabled:alice/off".to_owned()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.contains(&"deferred:alice/off".to_owned()),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"deferred:alice/on".to_owned()), "{calls:?}");
+        let owned = manager.owned_by(&alice);
+        assert_eq!(
+            owned.get("off").await.unwrap().status,
+            InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+        );
+        assert_eq!(
+            owned.get("on").await.unwrap().status,
+            InstanceStatus::Starting
+        );
+
+        host.release();
+        host.clear_calls();
+        manager.start_deferred().await;
+        let calls = host.calls();
+        assert!(calls.contains(&"start:alice/on".to_owned()), "{calls:?}");
+        assert!(!calls.contains(&"start:alice/off".to_owned()), "{calls:?}");
+    }
+
+    /// An instance that can't start when its turn comes is disabled with the reason, as at
+    /// start, and one that was removed while it waited isn't started.
+    #[tokio::test]
+    async fn a_deferred_instance_that_cannot_start_is_disabled_and_a_removed_one_is_skipped() {
+        let before = Arc::new(FakeHost::new(&["p"], Vec::new()));
+        let (dir, manager) = start(&before).await;
+        add(&manager, "p", "bad").await;
+        add(&manager, "p", "gone").await;
+        add(&manager, "p", "fine").await;
+        drop(manager);
+
+        let host = Arc::new(FakeHost::new(&["p"], Vec::new()));
+        host.start_later("p");
+        host.refuse_to_start("bad");
+        let manager = start_in(dir.path(), &host).await;
+        manager.remove("gone").await.unwrap();
+
+        host.release();
+        host.clear_calls();
+        manager.start_deferred().await;
+        let calls = host.calls();
+        assert!(calls.contains(&"start:bad".to_owned()), "{calls:?}");
+        assert!(calls.contains(&"start:fine".to_owned()), "{calls:?}");
+        assert!(!calls.contains(&"start:gone".to_owned()), "{calls:?}");
+        assert!(calls.contains(&"disabled:bad".to_owned()), "{calls:?}");
+        assert_eq!(
+            manager.get("bad").await.unwrap().status,
+            InstanceStatus::Disabled("it cannot start".to_owned())
+        );
+        assert_eq!(
+            manager.get("fine").await.unwrap().status,
+            InstanceStatus::Running
         );
     }
 

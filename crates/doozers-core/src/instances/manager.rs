@@ -52,6 +52,8 @@ pub struct InstanceManager<H: InstanceHost> {
     /// The user instances that aren't started because their owner can't be served
     /// ([`InstanceHost::owner_unavailable`]), so a change in the owner's state finds them.
     owner_stopped: Mutex<BTreeSet<InstanceId>>,
+    /// The instances [`start`](Self::start) left to [`start_deferred`](Self::start_deferred).
+    deferred: Mutex<Vec<InstanceId>>,
 }
 
 impl<H: InstanceHost> std::fmt::Debug for InstanceManager<H> {
@@ -84,8 +86,37 @@ impl<H: InstanceHost> InstanceManager<H> {
             changing: tokio::sync::Mutex::new(()),
             state: Mutex::new(BTreeMap::new()),
             owner_stopped: Mutex::new(BTreeSet::new()),
+            deferred: Mutex::new(Vec::new()),
         });
-        let rows = manager.store.managed_instances(manager.kind()).await?;
+        let all = manager.store.managed_instances(manager.kind()).await?;
+        // The instances whose host can't run them yet start in `start_deferred`, and show as
+        // starting until then. One that is refused anyway (its owner is disabled, or an admin
+        // disabled it) isn't left to wait: it is disabled now, with the reason.
+        let (mut later, mut rows) = (Vec::new(), Vec::new());
+        for row in all {
+            if manager.host.starts_later(&row.plugin)
+                && matches!(manager.refusal(&row).await, Ok(None))
+            {
+                later.push(row);
+            } else {
+                rows.push(row);
+            }
+        }
+        {
+            let (mut state, mut deferred) = (lock(&manager.state), lock(&manager.deferred));
+            for row in &later {
+                state.insert(row.id, InstanceStatus::Starting);
+                deferred.push(row.id);
+            }
+        }
+        for row in &later {
+            if let Ok(name) = InstanceName::new(row.name.clone()) {
+                manager
+                    .host
+                    .deferred(row.id, row.owner.as_ref(), &name)
+                    .await;
+            }
+        }
         // Each plugin is asked what its settings are once, all at once: a plugin that doesn't
         // answer holds up only itself, not the plugins after it. An instance that awaits its
         // import doesn't need the answer to start.
@@ -100,6 +131,54 @@ impl<H: InstanceHost> InstanceManager<H> {
             manager.load(row).await;
         }
         Ok(manager)
+    }
+
+    /// Starts the instances that [`InstanceHost::starts_later`] left out of
+    /// [`start`](Self::start), now that the host can run them, and starts the ones of users who
+    /// were disabled at `start` and aren't now. Like `start`, it never fails: an instance that
+    /// can't start is disabled with the reason. Does nothing if none waited.
+    pub async fn start_deferred(&self) {
+        let _changing = self.changing.lock().await;
+        let ids = std::mem::take(&mut *lock(&self.deferred));
+        if !ids.is_empty() {
+            self.load_deferred(&ids).await;
+        }
+        if let Err(error) = self.sync_owners_locked().await {
+            warn!(kind = %self.kind(), %error, "cannot read the stored instances to follow their owners");
+        }
+    }
+
+    /// Starts the stored instances `ids`, which waited for the host.
+    async fn load_deferred(&self, ids: &[InstanceId]) {
+        let rows = match self.store.managed_instances(self.kind()).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(kind = %self.kind(), %error, "cannot read the stored instances that waited to start");
+                let mut state = lock(&self.state);
+                for id in ids {
+                    state.insert(
+                        *id,
+                        InstanceStatus::Disabled(format!("cannot read the instance: {error}")),
+                    );
+                }
+                return;
+            }
+        };
+        let rows: Vec<Instance> = rows
+            .into_iter()
+            .filter(|row| ids.contains(&row.id))
+            .collect();
+        let plugins: BTreeSet<&str> = rows.iter().map(|row| row.plugin.as_str()).collect();
+        futures::future::join_all(plugins.into_iter().map(|plugin| self.host.refresh(plugin)))
+            .await;
+        for row in &rows {
+            self.load(row).await;
+        }
+    }
+
+    /// What runs the instances.
+    pub fn host(&self) -> &Arc<H> {
+        &self.host
     }
 
     /// The kind of instance this manager keeps.
@@ -453,16 +532,26 @@ impl<H: InstanceHost> InstanceManager<H> {
     /// instance whose owner can't be served now ([`InstanceHost::owner_unavailable`], a disabled
     /// user's) is stopped and shown disabled with the reason, and one that was stopped for that
     /// reason is started again when the reason is gone. Nothing else is touched: an instance that
-    /// failed for another reason isn't tried again, and one that is running stays so.
+    /// failed for another reason isn't tried again, and one that is running stays so. One that
+    /// waits for the host ([`start_deferred`](Self::start_deferred)) waits on, and
+    /// `start_deferred` catches up with its owner then.
     ///
     /// # Errors
     ///
     /// [`InstanceError::Store`] if the rows can't be read.
     pub async fn sync_owners(&self) -> Result<(), InstanceError> {
         let _changing = self.changing.lock().await;
+        self.sync_owners_locked().await
+    }
+
+    /// [`sync_owners`](Self::sync_owners) with the lock held.
+    async fn sync_owners_locked(&self) -> Result<(), InstanceError> {
         let rows = self.store.managed_instances(self.kind()).await?;
         for row in rows {
             let Some(owner) = &row.owner else { continue };
+            if lock(&self.deferred).contains(&row.id) || self.host.starts_later(&row.plugin) {
+                continue;
+            }
             let stopped = lock(&self.owner_stopped).contains(&row.id);
             let unavailable = self.host.owner_unavailable(owner).is_some();
             if unavailable != stopped {
@@ -518,27 +607,38 @@ impl<H: InstanceHost> InstanceManager<H> {
             .then(|| format!("a user can't have their own {} instances", self.kind()))
     }
 
-    pub(super) async fn try_load(&self, row: &Instance) -> Result<(), String> {
-        // Nothing adds such a row, but starting one would run it as a global instance.
+    /// Why a stored instance isn't started whatever its plugin does, and whether that is its
+    /// owner's state ([`InstanceHost::owner_unavailable`]): a kind of instance a user can't have,
+    /// an owner who can't be served, or an admin who disabled it ([`ADMIN_DISABLED`]).
+    async fn refusal(&self, row: &Instance) -> Result<Option<(String, bool)>, String> {
         if let Some(reason) = self.owner_refusal(row.owner.as_ref()) {
-            return Err(reason);
+            // Nothing adds such a row, but starting one would run it as a global instance.
+            return Ok(Some((reason, false)));
         }
-        if let Some(owner) = &row.owner {
-            if let Some(reason) = self.host.owner_unavailable(owner) {
-                lock(&self.owner_stopped).insert(row.id);
-                return Err(reason);
-            }
-            lock(&self.owner_stopped).remove(&row.id);
+        let Some(owner) = &row.owner else {
+            return Ok(None);
+        };
+        if let Some(reason) = self.host.owner_unavailable(owner) {
+            return Ok(Some((reason, true)));
         }
         // After the owner checks, which keep their own record of the instance.
-        if row.owner.is_some()
-            && self
-                .store
-                .instance_admin_disabled(row.id)
-                .await
-                .map_err(|error| format!("cannot read the instance: {error}"))?
-        {
-            return Err(ADMIN_DISABLED.to_owned());
+        let disabled = self
+            .store
+            .instance_admin_disabled(row.id)
+            .await
+            .map_err(|error| format!("cannot read the instance: {error}"))?;
+        Ok(disabled.then(|| (ADMIN_DISABLED.to_owned(), false)))
+    }
+
+    pub(super) async fn try_load(&self, row: &Instance) -> Result<(), String> {
+        let refusal = self.refusal(row).await?;
+        if matches!(refusal, Some((_, true))) {
+            lock(&self.owner_stopped).insert(row.id);
+        } else {
+            lock(&self.owner_stopped).remove(&row.id);
+        }
+        if let Some((reason, _)) = refusal {
+            return Err(reason);
         }
         let name = InstanceName::new(row.name.clone())?;
         // An instance whose settings aren't imported yet runs on the ones the host has outside the

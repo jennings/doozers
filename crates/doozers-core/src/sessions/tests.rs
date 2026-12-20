@@ -299,6 +299,8 @@ struct Setup {
     routes: Vec<Route>,
     /// Whether the channel is registered for recovery (it's attached by `start` either way).
     registered: bool,
+    /// Whether the runner holds its turns until it is opened ([`HeldRunner`]).
+    hold: bool,
     approvals: Arc<FakeApprovals>,
     env_resets: Arc<FakeEnvResets>,
     acks: mpsc::UnboundedReceiver<Ack>,
@@ -340,6 +342,7 @@ impl Setup {
                 agent: agent(),
             }],
             registered: true,
+            hold: false,
             approvals: Arc::default(),
             env_resets: Arc::default(),
             acks,
@@ -362,6 +365,13 @@ impl Setup {
             agents.clone(),
         );
         let shutdown = CancellationToken::new();
+        let fake = Arc::new(FakeRunner { turns: turns_tx });
+        let (runner, gate): (Arc<dyn TurnRunner>, _) = if self.hold {
+            let held = Arc::new(HeldRunner::new(fake));
+            (held.clone(), Some(held))
+        } else {
+            (fake, None)
+        };
         let sessions = Sessions::start(
             SessionsOptions {
                 store: self.store.clone(),
@@ -371,7 +381,7 @@ impl Setup {
                     channel: self.channel.clone(),
                     registered: self.registered,
                 }),
-                runner: Arc::new(FakeRunner { turns: turns_tx }),
+                runner,
                 approvals: self.approvals.clone(),
                 env_resets: self.env_resets.clone(),
                 links: Arc::new(NoLinks),
@@ -391,6 +401,7 @@ impl Setup {
             sessions,
             shutdown,
             turns,
+            gate,
         }
     }
 }
@@ -400,6 +411,8 @@ struct Harness {
     sessions: Sessions,
     shutdown: CancellationToken,
     turns: mpsc::UnboundedReceiver<Started>,
+    /// The runner's gate, if the setup held its turns.
+    gate: Option<Arc<HeldRunner>>,
 }
 
 impl Harness {
@@ -1289,6 +1302,40 @@ async fn startup_recovery_marks_interrupted_turns_and_tells_the_requester() {
     assert_eq!(turn.texts, ["four"]);
     turn.complete();
     h.assert_no_turn().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_runner_holds_the_resumed_turn_until_it_is_opened() {
+    let mut setup = Setup::new(queue()).await;
+    setup.hold = true;
+    let rows = seed_interrupted(&setup).await;
+
+    // The queued message resumes as the sessions start, and its turn waits. It counts as started,
+    // as a turn that runs does.
+    let mut h = setup.start().await;
+    h.assert_no_turn().await;
+    assert_eq!(h.state(rows[3]).await, InboxState::Started);
+    h.gate.as_ref().expect("held").open();
+    let turn = h.turn().await;
+    assert_eq!(turn.texts, ["four"]);
+    turn.complete();
+    h.assert_no_turn().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_ends_a_held_turn_and_leaves_its_row_for_recovery() {
+    let mut setup = Setup::new(queue()).await;
+    setup.hold = true;
+    let rows = seed_interrupted(&setup).await;
+
+    let mut h = setup.start().await;
+    h.assert_no_turn().await;
+    h.shutdown.cancel();
+    tokio::time::timeout(WAIT, h.sessions.closed())
+        .await
+        .expect("tasks still running after shutdown");
+    h.assert_no_turn().await;
+    assert_eq!(h.state(rows[3]).await, InboxState::Started);
 }
 
 #[tokio::test(start_paused = true)]
