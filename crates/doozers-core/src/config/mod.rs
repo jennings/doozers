@@ -66,7 +66,7 @@ pub use legacy::{LegacyReference, LegacySecrets, Purpose, ReferenceName};
 pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,
 };
-pub use model::ModelRef;
+pub use model::{ModelRef, USER_PREFIX};
 pub use names::{Builtins, Component, InstanceName, MCP_TOOLSET, is_valid_name, plugin_binary};
 pub use plugin_config::{PluginConfig, UnresolvedReference};
 pub use plugins::{Plugin, PluginLocation, PluginSource};

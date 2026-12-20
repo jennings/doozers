@@ -3,11 +3,12 @@
 //! real kind of instance behind them, and that reports the status and the refusals a test sets.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use doozers_store::InstanceId;
 use doozers_types::{InstanceField, Kind, UserId};
+use tokio::sync::Notify;
 
 use super::{Candidate, InstanceHost, InstanceStatus, Rewrite};
 use crate::config::InstanceName;
@@ -17,6 +18,12 @@ struct State {
     calls: Vec<String>,
     statuses: BTreeMap<InstanceId, InstanceStatus>,
     refusing: BTreeSet<String>,
+    /// Instances whose `check_saved` fails.
+    unreachable: BTreeSet<String>,
+    /// The instance whose next `check_saved` waits to be let go.
+    held: BTreeMap<String, Arc<Notify>>,
+    /// How many times `check_saved` was called.
+    saved_checks: usize,
 }
 
 /// `name` as the recorded calls spell it: `<owner>/<name>` for a user's instance.
@@ -93,6 +100,24 @@ impl FakeHost {
     pub(crate) fn refuse_to_start(&self, name: &str) {
         self.state().refusing.insert(name.to_owned());
     }
+
+    /// Makes every `check_saved` of the instance `name` fail.
+    pub(crate) fn refuse_check_saved(&self, name: &str) {
+        self.state().unreachable.insert(name.to_owned());
+    }
+
+    /// Makes the next `check_saved` of the instance `name` wait until the returned `Notify` is
+    /// notified, as a lookup that takes a while does.
+    pub(crate) fn hold_check_saved(&self, name: &str) -> Arc<Notify> {
+        let gate = Arc::new(Notify::new());
+        self.state().held.insert(name.to_owned(), gate.clone());
+        gate
+    }
+
+    /// How many times the manager called `check_saved`.
+    pub(crate) fn saved_checks(&self) -> usize {
+        self.state().saved_checks
+    }
 }
 
 #[async_trait]
@@ -131,6 +156,22 @@ impl InstanceHost for FakeHost {
 
     fn check(&self, _: &Candidate) -> Result<(), String> {
         Ok(())
+    }
+
+    async fn check_saved(&self, candidate: &Candidate) -> Result<(), String> {
+        let gate = {
+            let mut state = self.state();
+            state.saved_checks += 1;
+            state.held.remove(candidate.name.as_str())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        if self.state().unreachable.contains(candidate.name.as_str()) {
+            Err("it cannot be reached".to_owned())
+        } else {
+            Ok(())
+        }
     }
 
     async fn start(&self, _: InstanceId, candidate: &Candidate) -> Result<(), String> {
@@ -510,5 +551,83 @@ mod tests {
             "{:?}",
             view.status
         );
+    }
+
+    /// Waits until the host has been asked `count` times for what waits on the network.
+    async fn until_checked(host: &FakeHost, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while host.saved_checks() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the manager never asked");
+    }
+
+    /// What waits on the network is checked before the lock, so an add that waits for it doesn't
+    /// hold up another change.
+    #[tokio::test]
+    async fn an_add_that_waits_on_the_network_does_not_hold_the_lock() {
+        let host = with_token();
+        let gate = host.hold_check_saved("slow");
+        let (_dir, manager) = start(&host).await;
+        let slow = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.add("p", "slow", token("a")).await }
+        });
+        until_checked(&host, 1).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            manager.add("p", "quick", token("b")),
+        )
+        .await
+        .expect("the add waited behind the other's lookup")
+        .unwrap();
+        assert!(!slow.is_finished());
+        gate.notify_one();
+        slow.await.unwrap().unwrap();
+        assert_eq!(manager.list().await.unwrap().len(), 2);
+    }
+
+    /// An edit that waits on the network doesn't hold the lock either. If the instance changed
+    /// meanwhile, the edit is stale.
+    #[tokio::test]
+    async fn an_edit_that_waits_on_the_network_is_stale_if_the_instance_changed_meanwhile() {
+        let host = with_token();
+        let (_dir, manager) = start(&host).await;
+        manager.add("p", "one", token("a")).await.unwrap();
+        let gate = host.hold_check_saved("one");
+        let slow = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.update("one", token("b"), None).await }
+        });
+        until_checked(&host, 2).await;
+        manager.update("one", token("c"), None).await.unwrap();
+        gate.notify_one();
+        let error = slow.await.unwrap().unwrap_err();
+        assert!(matches!(error, InstanceError::Stale), "{error}");
+    }
+
+    /// An instance the host's check refuses is stored and shown disabled with the reason, without
+    /// being started. Starting it again makes no such check.
+    #[tokio::test]
+    async fn an_instance_that_fails_the_check_on_the_network_is_stored_disabled() {
+        let host = with_token();
+        host.refuse_check_saved("far");
+        let (_dir, manager) = start(&host).await;
+        let view = manager.add("p", "far", token("a")).await.unwrap();
+        assert_eq!(
+            view.status,
+            InstanceStatus::Disabled("it cannot be reached".to_owned())
+        );
+        assert_eq!(host.calls(), ["refresh:p", "disabled:far"]);
+        assert_eq!(host.saved_checks(), 1);
+
+        // A start doesn't look again.
+        host.clear_calls();
+        manager.restart("far").await.unwrap();
+        assert_eq!(host.calls(), ["retry:p", "refresh:p", "start:far"]);
+        manager.restart_plugin("p").await.unwrap();
+        assert_eq!(host.saved_checks(), 1);
     }
 }

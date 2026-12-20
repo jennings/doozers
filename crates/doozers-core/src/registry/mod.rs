@@ -28,7 +28,7 @@ use tracing::{info, warn};
 
 use crate::config::{
     AgentConfig, ChannelInstance, ChannelRuntime, Config, ConfigError, EnvironmentRuntime,
-    InstanceName, KeyPath, Kind, LiveConfig, ModelRef, UnknownKey,
+    InstanceName, KeyPath, Kind, LiveConfig, ModelRef, USER_PREFIX, UnknownKey,
 };
 use crate::core_tools::CoreTool;
 use crate::paths::{DataRoot, PathsError};
@@ -73,6 +73,27 @@ pub enum RegistryError {
         /// Why it isn't running.
         reason: String,
     },
+    /// A model names `my:<name>`, a provider of the agent's owner, that doesn't exist.
+    #[error(
+        "there is no provider `my:{0}`: add it on the My model providers page, or change the model \
+         that names it"
+    )]
+    UnknownUserProvider(InstanceName),
+    /// A model names `my:<name>`, a provider of the agent's owner that is registered as disabled.
+    #[error("the provider `my:{name}` is disabled: {reason}")]
+    UserProviderDisabled {
+        /// The provider instance.
+        name: InstanceName,
+        /// Why it isn't running.
+        reason: String,
+    },
+    /// A global agent names `my:<name>`: a user's own provider is for that user's agents.
+    #[error("a global agent may use only global providers, and `my:{0}` is a user's own provider")]
+    UserProviderForGlobalAgent(InstanceName),
+    /// A model names `my:<name>`, but the agent's owner is disabled, and a disabled user's
+    /// providers aren't used.
+    #[error("the owner of this agent is disabled, so their provider `my:{0}` isn't used")]
+    ProviderOwnerDisabled(InstanceName),
     /// The agent lists no models.
     #[error("agent `{0}` has no models")]
     NoModels(AgentId),
@@ -98,6 +119,8 @@ impl From<ConfigError> for RegistryError {
 pub struct ResolvedModel {
     /// The provider instance, as written before the `/`.
     pub instance: InstanceName,
+    /// The user who owns the provider instance, or `None` for a global one.
+    pub provider_owner: Option<UserId>,
     /// The provider registered for it.
     pub provider: Arc<dyn Provider>,
     /// The model id, passed to the provider unchanged.
@@ -117,6 +140,15 @@ impl ResolvedModel {
         match &self.settings {
             Some(settings) => settings.config.scrub(text),
             None => text.to_owned(),
+        }
+    }
+
+    /// The provider instance as a model reference writes it: `ollama`, or `my:ollama` for a
+    /// user's own.
+    pub fn label(&self) -> String {
+        match self.provider_owner {
+            None => self.instance.to_string(),
+            Some(_) => format!("{USER_PREFIX}{}", self.instance),
         }
     }
 }
@@ -235,6 +267,59 @@ enum ProviderSlot {
     Disabled(String),
 }
 
+/// Every provider instance's slot: the global ones by name, and each user's own by owner and
+/// name. A user's `ollama` and the global `ollama` are different providers.
+#[derive(Default)]
+struct Providers {
+    global: BTreeMap<InstanceName, ProviderSlot>,
+    users: BTreeMap<UserId, BTreeMap<InstanceName, ProviderSlot>>,
+}
+
+impl Providers {
+    fn get(&self, owner: Option<&UserId>, name: &str) -> Option<&ProviderSlot> {
+        match owner {
+            None => self.global.get(name),
+            Some(owner) => self.users.get(owner)?.get(name),
+        }
+    }
+
+    fn insert(&mut self, owner: Option<&UserId>, name: InstanceName, slot: ProviderSlot) {
+        match owner {
+            None => self.global.insert(name, slot),
+            Some(owner) => self
+                .users
+                .entry(owner.clone())
+                .or_default()
+                .insert(name, slot),
+        };
+    }
+
+    fn remove(&mut self, owner: Option<&UserId>, name: &InstanceName) -> Option<ProviderSlot> {
+        match owner {
+            None => self.global.remove(name),
+            Some(owner) => {
+                let slots = self.users.get_mut(owner)?;
+                let removed = slots.remove(name);
+                if slots.is_empty() {
+                    self.users.remove(owner);
+                }
+                removed
+            }
+        }
+    }
+}
+
+/// A provider that is running, as a model list offers it: how a model on it is written, and the
+/// provider itself.
+pub struct ListedProvider {
+    /// The provider instance as a model reference writes it: `ollama`, or `my:ollama`.
+    pub reference: String,
+    /// The provider.
+    pub provider: Arc<dyn Provider>,
+    /// What it was built from, if it was registered with settings: what scrubs its errors.
+    pub settings: Option<Arc<ProviderSettings>>,
+}
+
 fn get<T: ?Sized>(map: &Map<T>, name: &str) -> Option<Arc<T>> {
     map.read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -263,7 +348,7 @@ pub struct Registry {
     /// The users and their identities, which the router, the web login, and the time zone and
     /// delivery lookups read.
     users: UserList,
-    providers: RwLock<BTreeMap<InstanceName, ProviderSlot>>,
+    providers: RwLock<Providers>,
     /// The last [`ProviderEntry::generation`] handed out.
     provider_generations: AtomicU64,
     channels: Map<dyn Channel>,
@@ -292,6 +377,7 @@ impl fmt::Debug for Registry {
                     .providers
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
+                    .global
                     .keys()
                     .collect::<Vec<_>>(),
             )
@@ -481,63 +567,105 @@ impl Registry {
             .cloned()
     }
 
-    /// Registers `provider` for the provider instance `name` with no settings (a fake in a test),
-    /// replacing any earlier one. A provider instance is stored in the database, so the name needs
-    /// no entry in the configuration.
+    /// Registers `provider` for the global provider instance `name` with no settings (a fake in a
+    /// test), replacing any earlier one. A provider instance is stored in the database, so the
+    /// name needs no entry in the configuration.
     pub fn register_provider(&self, name: &InstanceName, provider: Arc<dyn Provider>) {
-        self.set_provider(name, provider, None);
+        self.set_provider(None, name, provider, None);
     }
 
-    /// Registers `provider` for the instance `settings` describes, replacing any earlier one, and
-    /// keeps the settings it was built from for the agent loop (scrubbing errors, configured
-    /// context windows). Each registration gets a generation of its own.
+    /// Registers `provider` for the instance `settings` describes (a user's own if it has an
+    /// owner), replacing any earlier one, and keeps the settings it was built from for the agent
+    /// loop (scrubbing errors, configured context windows). Each registration gets a generation
+    /// of its own.
     pub fn register_provider_settings(
         &self,
         settings: ProviderSettings,
         provider: Arc<dyn Provider>,
     ) {
-        let name = settings.name.clone();
-        self.set_provider(&name, provider, Some(Arc::new(settings)));
+        let (name, owner) = (settings.name.clone(), settings.owner.clone());
+        self.set_provider(owner.as_ref(), &name, provider, Some(Arc::new(settings)));
     }
 
-    /// Withdraws the provider instance `name`, running or disabled: models on it fail until it is
-    /// registered again. Returns the provider, or `None` if none was running.
+    /// Withdraws the global provider instance `name`, running or disabled: models on it fail
+    /// until it is registered again. Returns the provider, or `None` if none was running.
     pub fn unregister_provider(&self, name: &InstanceName) -> Option<Arc<dyn Provider>> {
+        self.take_provider(None, name)
+    }
+
+    /// [`unregister_provider`](Self::unregister_provider) for the provider instance `name` that
+    /// `owner` owns.
+    pub fn unregister_user_provider(
+        &self,
+        owner: &UserId,
+        name: &InstanceName,
+    ) -> Option<Arc<dyn Provider>> {
+        self.take_provider(Some(owner), name)
+    }
+
+    fn take_provider(
+        &self,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+    ) -> Option<Arc<dyn Provider>> {
         match self
             .providers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(name)
+            .remove(owner, name)
         {
             Some(ProviderSlot::Running(entry)) => Some(entry.provider),
             _ => None,
         }
     }
 
-    /// Says why the provider instance `name` doesn't run (`Some`), so a turn on one of its models
-    /// fails with the reason, or that it needn't say any more (`None`). A running provider is
-    /// withdrawn in the same step, and registering one clears the reason.
+    /// Says why the global provider instance `name` doesn't run (`Some`), so a turn on one of its
+    /// models fails with the reason, or that it needn't say any more (`None`). A running provider
+    /// is withdrawn in the same step, and registering one clears the reason.
     pub fn set_provider_disabled(&self, name: &InstanceName, reason: Option<String>) {
+        self.disable_provider(None, name, reason);
+    }
+
+    /// [`set_provider_disabled`](Self::set_provider_disabled) for the provider instance `name`
+    /// that `owner` owns.
+    pub fn set_user_provider_disabled(
+        &self,
+        owner: &UserId,
+        name: &InstanceName,
+        reason: Option<String>,
+    ) {
+        self.disable_provider(Some(owner), name, reason);
+    }
+
+    fn disable_provider(
+        &self,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+        reason: Option<String>,
+    ) {
         let mut providers = self
             .providers
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         match reason {
-            Some(reason) => {
-                providers.insert(name.clone(), ProviderSlot::Disabled(reason));
-            }
+            Some(reason) => providers.insert(owner, name.clone(), ProviderSlot::Disabled(reason)),
             None => {
-                if matches!(providers.get(name), Some(ProviderSlot::Disabled(_))) {
-                    providers.remove(name);
+                if matches!(
+                    providers.get(owner, name.as_str()),
+                    Some(ProviderSlot::Disabled(_))
+                ) {
+                    providers.remove(owner, name);
                 }
             }
         }
     }
 
-    /// Registers `provider` under `name` with the settings it was built from, replacing any
-    /// earlier one and any reason it was disabled. Each registration gets a generation of its own.
+    /// Registers `provider` under `name` (a user's own if `owner` is set) with the settings it
+    /// was built from, replacing any earlier one and any reason it was disabled. Each
+    /// registration gets a generation of its own.
     fn set_provider(
         &self,
+        owner: Option<&UserId>,
         name: &InstanceName,
         provider: Arc<dyn Provider>,
         settings: Option<Arc<ProviderSettings>>,
@@ -547,6 +675,7 @@ impl Registry {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
+                owner,
                 name.clone(),
                 ProviderSlot::Running(ProviderEntry {
                     provider,
@@ -716,52 +845,76 @@ impl Registry {
         }
     }
 
-    /// The provider registered for instance `name`.
+    /// The global provider registered for instance `name`.
     pub fn provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
-        self.provider_entry(name).map(|entry| entry.provider)
+        self.provider_entry(None, name).map(|entry| entry.provider)
     }
 
-    /// Why a model on provider instance `name` can't be served, if it can't: no provider is
-    /// registered for it. `None` if one is.
-    pub fn provider_problem(&self, name: &InstanceName) -> Option<String> {
-        self.provider_error(name).map(|error| error.to_string())
+    /// Why `agent_owner`'s agent can't use `model`, if it can't: its provider isn't registered
+    /// or is disabled, or it is `my:` and the agent isn't a user's. `None` if it can be served.
+    pub fn model_problem(&self, agent_owner: Option<&UserId>, model: &ModelRef) -> Option<String> {
+        self.lookup_model(agent_owner, model)
+            .err()
+            .map(|error| error.to_string())
     }
 
-    /// Why `name` has no provider: it is disabled (with the reason), or there is none. `None` if
-    /// one is registered.
-    fn provider_error(&self, name: &InstanceName) -> Option<RegistryError> {
+    /// The provider `model` names for an agent owned by `agent_owner` (`None`: a global agent),
+    /// or why it can't be used. A `my:` model is on a provider the agent's owner owns, and a
+    /// global agent has no owner to own one.
+    fn lookup_model(
+        &self,
+        agent_owner: Option<&UserId>,
+        model: &ModelRef,
+    ) -> Result<ProviderEntry, RegistryError> {
+        let name = &model.provider;
+        let provider_owner = if model.user {
+            let Some(owner) = agent_owner else {
+                return Err(RegistryError::UserProviderForGlobalAgent(name.clone()));
+            };
+            if self
+                .users
+                .get()
+                .user(owner)
+                .is_some_and(|user| !user.is_active())
+            {
+                return Err(RegistryError::ProviderOwnerDisabled(name.clone()));
+            }
+            Some(owner)
+        } else {
+            None
+        };
         match self
             .providers
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
+            .get(provider_owner, name.as_str())
         {
-            Some(ProviderSlot::Running(_)) => None,
-            Some(ProviderSlot::Disabled(reason)) => Some(RegistryError::ProviderDisabled {
+            Some(ProviderSlot::Running(entry)) => Ok(entry.clone()),
+            Some(ProviderSlot::Disabled(reason)) if model.user => {
+                Err(RegistryError::UserProviderDisabled {
+                    name: name.clone(),
+                    reason: reason.clone(),
+                })
+            }
+            Some(ProviderSlot::Disabled(reason)) => Err(RegistryError::ProviderDisabled {
                 name: name.clone(),
                 reason: reason.clone(),
             }),
-            None => Some(RegistryError::UnknownProvider(name.clone())),
+            None if model.user => Err(RegistryError::UnknownUserProvider(name.clone())),
+            None => Err(RegistryError::UnknownProvider(name.clone())),
         }
     }
 
-    fn provider_entry(&self, name: &str) -> Option<ProviderEntry> {
+    fn provider_entry(&self, owner: Option<&UserId>, name: &str) -> Option<ProviderEntry> {
         match self
             .providers
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
+            .get(owner, name)
         {
             Some(ProviderSlot::Running(entry)) => Some(entry.clone()),
             _ => None,
         }
-    }
-
-    /// The settings the provider registered for instance `name` was built from: what scrubs its
-    /// errors, and where the instance's configured context windows are. `None` if no provider is
-    /// registered, or it was registered without settings.
-    pub fn provider_settings(&self, name: &str) -> Option<Arc<ProviderSettings>> {
-        self.provider_entry(name)?.settings
     }
 
     /// The channel registered for instance `name`.
@@ -815,17 +968,46 @@ impl Registry {
         self.environment_changes.subscribe()
     }
 
-    /// Every registered provider, by instance name.
+    /// Every registered global provider, by instance name.
     pub fn providers(&self) -> Vec<(InstanceName, Arc<dyn Provider>)> {
         self.providers
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .global
             .iter()
             .filter_map(|(name, slot)| match slot {
                 ProviderSlot::Running(entry) => Some((name.clone(), entry.provider.clone())),
                 ProviderSlot::Disabled(_) => None,
             })
             .collect()
+    }
+
+    /// The providers an agent owned by `owner` (`None`: a global agent) may use, running now: the
+    /// global ones, and, for a user's agent, the user's own as `my:<name>`.
+    pub fn providers_for(&self, owner: Option<&UserId>) -> Vec<ListedProvider> {
+        let providers = self
+            .providers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let own = owner.and_then(|owner| providers.users.get(owner));
+        let listed = |prefix: &str, slots: &BTreeMap<InstanceName, ProviderSlot>| {
+            slots
+                .iter()
+                .filter_map(|(name, slot)| match slot {
+                    ProviderSlot::Running(entry) => Some(ListedProvider {
+                        reference: format!("{prefix}{name}"),
+                        provider: entry.provider.clone(),
+                        settings: entry.settings.clone(),
+                    }),
+                    ProviderSlot::Disabled(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut all = listed("", &providers.global);
+        if let Some(own) = own {
+            all.extend(listed(USER_PREFIX, own));
+        }
+        all
     }
 
     /// Every registered channel, by instance name.
@@ -912,20 +1094,27 @@ impl Registry {
         );
     }
 
-    /// The provider and model id for `model`.
+    /// The provider and model id for `model`, as an agent owned by `agent_owner` (`None`: a
+    /// global agent) uses it.
     ///
     /// # Errors
     ///
-    /// [`RegistryError::UnknownProvider`] if no provider is registered for its instance.
-    pub fn resolve_model(&self, model: &ModelRef) -> Result<ResolvedModel, RegistryError> {
-        let entry = self
-            .provider_entry(model.provider.as_str())
-            .ok_or_else(|| {
-                self.provider_error(&model.provider)
-                    .unwrap_or_else(|| RegistryError::UnknownProvider(model.provider.clone()))
-            })?;
+    /// [`RegistryError::UnknownProvider`] if no provider is registered for its instance, or
+    /// [`RegistryError::UnknownUserProvider`] for a `my:` one; a disabled provider, and a `my:`
+    /// model of a global agent or of a disabled owner, have errors of their own.
+    pub fn resolve_model(
+        &self,
+        agent_owner: Option<&UserId>,
+        model: &ModelRef,
+    ) -> Result<ResolvedModel, RegistryError> {
+        let entry = self.lookup_model(agent_owner, model)?;
         Ok(ResolvedModel {
             instance: model.provider.clone(),
+            provider_owner: if model.user {
+                agent_owner.cloned()
+            } else {
+                None
+            },
             provider: entry.provider,
             model: model.model.clone(),
             settings: entry.settings,
@@ -944,7 +1133,7 @@ impl Registry {
             .models
             .first()
             .ok_or_else(|| RegistryError::NoModels(agent.id.clone()))?;
-        self.resolve_model(model)
+        self.resolve_model(agent.owner.as_ref(), model)
     }
 
     /// The model that writes `agent`'s compaction summaries: `compaction_model`, else the
@@ -955,7 +1144,7 @@ impl Registry {
     /// As [`agent_model`](Self::agent_model).
     pub fn compaction_model(&self, agent: &AgentConfig) -> Result<ResolvedModel, RegistryError> {
         match &agent.compaction_model {
-            Some(model) => self.resolve_model(model),
+            Some(model) => self.resolve_model(agent.owner.as_ref(), model),
             None => self.agent_model(agent),
         }
     }

@@ -166,7 +166,6 @@ impl<H: InstanceHost> InstanceManager<H> {
         name: &str,
         mut input: Settings,
     ) -> Result<InstanceView, InstanceError> {
-        let _changing = self.changing.lock().await;
         if let Some(reason) = self.owner_refusal(owner) {
             return Err(InstanceError::Refused { reason });
         }
@@ -177,6 +176,9 @@ impl<H: InstanceHost> InstanceManager<H> {
         let (settings, secrets) = split(&fields, &input.values);
         let candidate =
             self.prepare(owner, &instance_name, plugin, &fields, &settings, &secrets)?;
+        // What waits on the network is checked before the lock, which no one waits behind.
+        let refused = self.host.check_saved(&candidate).await.err();
+        let _changing = self.changing.lock().await;
         // A row that only names a global instance, with history, is adopted by the add. A failed
         // add gives it back as it was. A user's instance has no such history under its name.
         let before = match owner {
@@ -214,7 +216,7 @@ impl<H: InstanceHost> InstanceManager<H> {
             self.discard(&row, before.as_ref()).await;
             return Err(error);
         }
-        self.run(&row, &candidate).await;
+        self.run(&row, &candidate, refused).await;
         info!(kind = %self.kind(), instance = %row.name, plugin, "instance added");
         self.view_of(&row).await
     }
@@ -226,10 +228,57 @@ impl<H: InstanceHost> InstanceManager<H> {
         &self,
         owner: Option<&UserId>,
         name: &str,
-        mut input: Settings,
+        input: Settings,
         expected: Option<Timestamp>,
     ) -> Result<InstanceView, InstanceError> {
+        // Worked out without the lock, so what waits on the network doesn't hold it.
+        let Edit {
+            row,
+            fields,
+            settings,
+            stored,
+            changes,
+            candidate,
+        } = self.plan_edit(owner, name, input, expected).await?;
+        let refused = self.host.check_saved(&candidate).await.err();
         let _changing = self.changing.lock().await;
+        // An instance that changed meanwhile is as stale as one that changed since the form.
+        let current = self.find(owner, name).await?;
+        if current.id != row.id || current.updated_at != row.updated_at {
+            return Err(InstanceError::Stale);
+        }
+        if let Err(error) = self.write_secrets(&row, &fields, &changes).await {
+            self.put_back(&row, &fields, &stored, &changes).await;
+            return Err(error);
+        }
+        let updated = match self
+            .store
+            .instance_update(row.id, &settings, expected, Timestamp::now())
+            .await
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                self.put_back(&row, &fields, &stored, &changes).await;
+                return Err(error.into());
+            }
+        };
+        self.host
+            .changed(row.id, &row.plugin, &row.settings, &updated.settings)
+            .await;
+        self.run(&updated, &candidate, refused).await;
+        info!(kind = %self.kind(), instance = %updated.name, "instance changed");
+        self.view_of(&updated).await
+    }
+
+    /// What `input` makes of the instance `name` of `owner`: the settings and secrets to store
+    /// and what to start, checked as an add is.
+    async fn plan_edit(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+        mut input: Settings,
+        expected: Option<Timestamp>,
+    ) -> Result<Edit, InstanceError> {
         let row = self.find(owner, name).await?;
         if expected.is_some_and(|at| at != row.updated_at) {
             return Err(InstanceError::Stale);
@@ -265,28 +314,14 @@ impl<H: InstanceHost> InstanceManager<H> {
             &settings,
             &effective,
         )?;
-
-        if let Err(error) = self.write_secrets(&row, &fields, &changes).await {
-            self.put_back(&row, &fields, &stored, &changes).await;
-            return Err(error);
-        }
-        let updated = match self
-            .store
-            .instance_update(row.id, &settings, expected, Timestamp::now())
-            .await
-        {
-            Ok(updated) => updated,
-            Err(error) => {
-                self.put_back(&row, &fields, &stored, &changes).await;
-                return Err(error.into());
-            }
-        };
-        self.host
-            .changed(row.id, &row.plugin, &row.settings, &updated.settings)
-            .await;
-        self.run(&updated, &candidate).await;
-        info!(kind = %self.kind(), instance = %updated.name, "instance changed");
-        self.view_of(&updated).await
+        Ok(Edit {
+            row,
+            fields,
+            settings,
+            stored,
+            changes,
+            candidate,
+        })
     }
 
     /// Stops and removes the instance `name` of `owner`: its row stays as a tombstone, so what
@@ -449,9 +484,15 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.host.start(row.id, &candidate).await
     }
 
-    /// Starts `candidate` and records the outcome, as [`load`](Self::load) does.
-    async fn run(&self, row: &Instance, candidate: &Candidate) {
-        let status = match self.host.start(row.id, candidate).await {
+    /// Starts `candidate` and records the outcome, as [`load`](Self::load) does. `refused` is the
+    /// reason the host's [`check_saved`](InstanceHost::check_saved) gave, which disables the
+    /// instance without starting it.
+    async fn run(&self, row: &Instance, candidate: &Candidate, refused: Option<String>) {
+        let started = match refused {
+            Some(reason) => Err(reason),
+            None => self.host.start(row.id, candidate).await,
+        };
+        let status = match started {
             Ok(()) => InstanceStatus::Running,
             Err(reason) => {
                 warn!(kind = %self.kind(), instance = %row.name, %reason, "instance disabled");
@@ -631,6 +672,20 @@ impl<H: InstanceHost> InstanceManager<H> {
             awaiting_import: self.store.instance_awaiting_import(row.id).await?,
         })
     }
+}
+
+/// What an edit of an instance stores and starts: see [`InstanceManager::plan_edit`].
+struct Edit {
+    /// The instance as the edit read it.
+    row: Instance,
+    fields: Vec<InstanceField>,
+    /// The settings to store, without the secrets.
+    settings: Value,
+    /// The secrets the instance has now.
+    stored: BTreeMap<String, Value>,
+    /// What each changed secret becomes: its new value, or nothing for one that is cleared.
+    changes: BTreeMap<String, Option<Value>>,
+    candidate: Candidate,
 }
 
 /// The valid, unreserved name `name`.

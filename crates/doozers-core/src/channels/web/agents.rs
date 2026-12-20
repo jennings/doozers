@@ -601,6 +601,16 @@ struct NewAgentPage<'a> {
     known_models: Vec<String>,
 }
 
+/// The user whose providers a form's model suggestions list: the signed-in user on their own
+/// pages, and on the admin's the owner the form has picked (`owner` is empty for a global agent).
+fn model_owner(pages: &AgentPages, user: &WebUser, owner: &str) -> Option<UserId> {
+    if pages.section.is_mine() {
+        Some(user.user.clone())
+    } else {
+        UserId::new(owner).ok()
+    }
+}
+
 async fn render_form(
     pages: &AgentPages,
     user: &WebUser,
@@ -621,7 +631,10 @@ async fn render_form(
         notes,
         form,
         error,
-        known_models: pages.manager.known_models().await,
+        known_models: pages
+            .manager
+            .known_models(model_owner(pages, user, &form.owner).as_ref())
+            .await,
     })
 }
 
@@ -844,22 +857,20 @@ async fn render_edit_form(
         .unwrap_or_else(|_| id.to_owned());
     let picker = ToolPicker::new(&config, &picked(&form.checks), &split_list(&form.tools));
     let (environments, notes) = environment_boxes(&config, &form.checks, &picker);
+    let owner = form.owner.clone().unwrap_or_else(|| {
+        AgentId::new(id)
+            .ok()
+            .and_then(|agent| config.agents.get(&agent))
+            .and_then(|agent| agent.owner.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    });
     http::render(&EditAgentPage {
         shell: Shell::new(user, pages.section.nav()),
         csrf: &user.csrf,
         base: pages.section.base(),
         mine: pages.section.is_mine(),
-        owners: owner_choices(
-            pages,
-            &form.owner.clone().unwrap_or_else(|| {
-                AgentId::new(id)
-                    .ok()
-                    .and_then(|agent| config.agents.get(&agent))
-                    .and_then(|agent| agent.owner.as_ref())
-                    .map(ToString::to_string)
-                    .unwrap_or_default()
-            }),
-        ),
+        owners: owner_choices(pages, &owner),
         id,
         label,
         picker,
@@ -868,7 +879,10 @@ async fn render_edit_form(
         form,
         error,
         stale,
-        known_models: pages.manager.known_models().await,
+        known_models: pages
+            .manager
+            .known_models(model_owner(pages, user, &owner).as_ref())
+            .await,
     })
 }
 

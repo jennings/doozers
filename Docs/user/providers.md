@@ -98,6 +98,15 @@ the conversation.
 
 Attachments a model doesn't take reach it only as a text reference.
 
+## Providers of a user's own
+
+A user agent can name a provider that belongs to its owner. You write it `my:<provider>/<model>`,
+for example `my:ollama/qwen3:8b`. A global agent can't use one, and another user's agents can't
+either. A user's provider can only reach public HTTPS addresses.
+
+If the provider doesn't exist or is disabled, or its owner is disabled, the agent's page lists the
+model and the agent's turns fail with the reason.
+
 ## Starting from doozers.toml
 
 On the first start, Doozers imports each `[provider.<name>]` table of `doozers.toml` as a provider
