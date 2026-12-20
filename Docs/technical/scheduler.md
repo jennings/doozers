@@ -54,6 +54,10 @@ a job that was due while Doozers was down. Every change to the users starts that
 any path, starts their waiting jobs, and a change that leaves the user disabled starts the task,
 which skips and ends again.
 
+A job of a disabled agent ([Disabled agents](identity-and-routing.md#disabled-agents)) is treated
+alike: a recurring job misses its time, and a one-shot job's task ends and the job stays in the
+store. The edit that enables the agent starts the next read of the runtime jobs.
+
 Config jobs follow the running configuration ([Registry](registry.md#the-running-configuration)). At
 start, and whenever `LiveConfig` changes, `reconcile_config_jobs` compares each agent's `[[jobs]]`
 with the ones its tasks were started for: an agent that is gone, or whose jobs differ, has its tasks

@@ -210,6 +210,8 @@ pub struct AgentPolicy {
     pub idle_reset: Option<Duration>,
     /// The user the agent belongs to, who is the only one who uses it; `None` for a global agent.
     pub owner: Option<UserId>,
+    /// Whether an admin disabled the agent: the router drops what is meant for it.
+    pub disabled: bool,
 }
 
 impl AgentPolicy {
@@ -219,6 +221,7 @@ impl AgentPolicy {
             busy_mode: agent.busy_mode,
             idle_reset: agent.idle_reset,
             owner: agent.owner.clone(),
+            disabled: agent.disabled,
         }
     }
 

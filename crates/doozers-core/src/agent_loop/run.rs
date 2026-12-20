@@ -44,6 +44,9 @@ pub(super) enum TurnError {
     /// from happening; this is for an agent whose owner changed under a session that was open.
     #[error("agent `{0}` belongs to another user")]
     NotYourAgent(String),
+    /// An admin disabled the agent, so no turn runs for it, a job's included.
+    #[error("agent `{0}` is disabled by an admin")]
+    Disabled(String),
     /// The agent names something its owner doesn't allow it.
     #[error("this agent can't use {0}")]
     Reference(ReferenceProblem),
@@ -172,6 +175,9 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         .is_some_and(|requester| !agent.usable_by(requester))
     {
         return Err(TurnError::NotYourAgent(agent.id.to_string()));
+    }
+    if agent.disabled {
+        return Err(TurnError::Disabled(agent.id.to_string()));
     }
 
     // The messages (a job run's prompt) are part of the transcript however the turn ends.

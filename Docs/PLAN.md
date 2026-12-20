@@ -108,7 +108,8 @@ many tools from one process.
 - An agent is global or a user's. A global agent is for every user, and only admins create and
   change it. A user agent has an `owner` in `agent.toml`: only its owner uses it, and its owner
   creates, edits, and removes it in the web UI. Admins list and edit every agent, change an agent's
-  owner, and remove any agent, but they use an agent only if it is global or theirs. Agent ids share
+  owner, disable it (`disabled = true`: no chats, no routed messages, no jobs, files and memories
+  kept), and remove any agent, but they use an agent only if it is global or theirs. Agent ids share
   one namespace across the install. Per-user data: identity links, profile, per-agent memory,
   sessions.
 

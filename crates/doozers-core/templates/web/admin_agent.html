@@ -8,13 +8,20 @@
 <h1>{{ label }}</h1>
 <div class="actions">
 {%- if can_use %}
+{%- if !disabled %}
 <form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent" value="{{ id }}"><button type="submit" class="button-primary">Chat</button></form>
+{%- endif %}
 <a class="button" href="{{ base }}/{{ id }}/memory">Memory</a>
 {%- endif %}
 <a class="button" href="{{ base }}/{{ id }}/edit">Edit</a>
 <a class="button button-danger" href="{{ base }}/{{ id }}/remove">Remove</a>
 </div>
 </div>
+{%- if disabled %}
+<div class="banner banner-warn" role="status">
+<p>An admin disabled this agent. Nobody can start a chat with it, messages sent to it are dropped, and it runs no jobs, until an admin enables it again. Its files and memories are kept.</p>
+</div>
+{%- endif %}
 {%- if !problems.is_empty() %}
 <div class="banner banner-warn" role="alert">
 <p>{% if problems.len() == 1 %}Something this agent names can't be used{% else %}Some things this agent names can't be used{% endif %}. Its turns that need {% if problems.len() == 1 %}it{% else %}them{% endif %} fail until {% if problems.len() == 1 %}it works{% else %}they work{% endif %} again, or the agent stops naming {% if problems.len() == 1 %}it{% else %}them{% endif %}:</p>

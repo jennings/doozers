@@ -33,6 +33,12 @@
 </div>
 </section>
 {% include "web/admin_agent_owner.html" %}
+{%- if !mine %}
+<section class="card">
+<label class="check"><input type="checkbox" name="disabled"{% if form.disabled.is_some() %} checked{% endif %}> <span>Disabled</span></label>
+<p class="help">Nobody can start a chat with a disabled agent, messages sent to it are dropped, and it runs no jobs. Its files and memories are kept, and its owner can still edit it. Untick to use it again.</p>
+</section>
+{%- endif %}
 {% include "web/admin_agent_fields.html" %}
 <section class="card">
 <div class="field">

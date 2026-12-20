@@ -136,19 +136,19 @@ pages' Chat buttons and the picker below post that way.
 
 A chat with no message yet shows an agent picker in its header: `form#chat-agent.agent-switch`
 posting `agent=<id>` and the CSRF token to `/chats/new`, a `select` labelled "Agent" that lists the
-agents the user may start a chat with (`agent_choices`, read from the running configuration,
-`WebApp`'s `LiveConfig`, so an agent added while Doozers runs is offered at once), and a
-**Switch agent** button. It works without a script, and there is none. Every user, admin or member,
-may use every agent; with per-user allowlists, that function is where they apply. The jobs page
-offers the same agents. The picker has the agent that answers the chat now selected. Nothing is
-stored for a chat before its first message, so switching is starting another chat: the post answers
-303 to the new chat, and the old id is left unused. When no route matches the chat, no option is
-selected: the `select` is `required`, with a disabled "Choose an agent" option first, so
-**Switch agent** does nothing until an agent is picked. That is how a user fixes a chat nothing
-answers, and the banner below stays. The chat has no message while the transcript, the waiting inbox
-rows, and the live items are all empty (the same test as the "New chat" title). Once it has one, the
-page renders `span#chat-agent.muted`, "with <agent>", in the picker's place. The update of the first
-message ([Outbound and live output](#outbound-and-live-output)) carries the same span with
+agents the user may start a chat with (`agent_choices`: the global agents and the user's own, not
+the disabled ones, read from the running configuration, `WebApp`'s `LiveConfig`, so an agent added
+while Doozers runs is offered at once), and a **Switch agent** button. It works without a script,
+and there is none. The jobs page offers the same agents. The picker has the agent that answers the
+chat now selected. Nothing is stored for a chat before its first message, so switching is starting
+another chat: the post answers 303 to the new chat, and the old id is left unused. When no route
+matches the chat, no option is selected: the `select` is `required`, with a disabled "Choose an
+agent" option first, so **Switch agent** does nothing until an agent is picked. That is how a user
+fixes a chat nothing answers, and the banner below stays. The chat has no message while the
+transcript, the waiting inbox rows, and the live items are all empty (the same test as the "New
+chat" title). Once it has one, the page renders `span#chat-agent.muted`, "with <agent>", in the
+picker's place. The update of the first message
+([Outbound and live output](#outbound-and-live-output)) carries the same span with
 `hx-swap-oob="true"`, which replaces the picker in an open page. It's left out when no agent answers
 the chat, because the message is dropped, so the picker stays.
 
@@ -159,6 +159,11 @@ routed chat shows the agent the routes pick now, not the agent of the session it
 a changed route can leave behind. No agent is shown if no route matches, and the banner below says
 so. If the agent isn't configured (any more), `POST /chats/new` with that `agent`, the chat page,
 and both POSTs answer 404 "No such agent" (and the router would drop the message anyway).
+
+An admin can disable an agent (`AgentConfig::disabled`). A chat with it still opens, so its history
+can be read, but the chat page shows the notice `pages::AGENT_DISABLED` above the message box, and
+`POST /chats/<id>/messages` and `/approvals` answer 409 with it, for the chosen agent and for the
+one the routes pick, so a message isn't left to the router's `DisabledAgent` drop without a word.
 
 Every chat page also names who answers it, in the message box and in an empty chat's pane. The
 answering agent is the chosen one, or else the agent `RouteList::route` picks for

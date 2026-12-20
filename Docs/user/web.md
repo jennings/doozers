@@ -640,6 +640,13 @@ agent again and refuses the change, with the reason, if:
 - The agent has [`[[jobs]]`](configuration.md#jobs) in `agent.toml`. A user agent can't have them.
 - The agent is global and names a user's tool. A global agent can use only global tools.
 
+Tick **Disabled** to take an agent out of use without removing it. Nobody can start a chat with a
+disabled agent, messages sent to it from other channels are dropped, and it runs no jobs. A chat
+that already exists still opens, so you can read it. Its page says an admin disabled the agent, and
+a message posted there is refused and not sent. Its files and memories stay. Reminders that run once
+wait until you untick **Disabled**. Only admins see this box. The agent's owner sees the notice on
+its page and can't turn the agent back on.
+
 Saving takes effect without a restart:
 
 - New chats and the next run of the agent's [jobs](configuration.md#jobs) use the new settings. A

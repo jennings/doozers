@@ -175,7 +175,11 @@ fn row(
 ) -> JobRow {
     let tz = zone(app, job.creator.as_ref(), config);
     let configured = config.agents.contains_key(&job.agent);
-    let next_at = (configured && !job.disabled)
+    let enabled = config
+        .agents
+        .get(&job.agent)
+        .is_some_and(|agent| !agent.disabled);
+    let next_at = (configured && enabled && !job.disabled)
         .then(|| next_run(job, &tz, now))
         .flatten();
     let (prompt, prompt_file) = match &job.prompt {

@@ -111,6 +111,9 @@ pub enum DropReason {
     /// this is a web chat started with someone else's agent, or a stored route that names a user
     /// agent.
     NotYourAgent(AgentId),
+    /// An admin disabled the agent. A message for it, from a web chat started with it or a
+    /// route, is dropped until an admin enables it again.
+    DisabledAgent(AgentId),
 }
 
 impl fmt::Display for DropReason {
@@ -127,6 +130,9 @@ impl fmt::Display for DropReason {
             }
             DropReason::NotYourAgent(agent) => {
                 write!(f, "the agent `{agent}` belongs to another user")
+            }
+            DropReason::DisabledAgent(agent) => {
+                write!(f, "the agent `{agent}` is disabled")
             }
         }
     }
@@ -270,13 +276,15 @@ impl Router {
                 .route(source.instance, &message.conversation)
                 .ok_or(DropReason::NoRoute)?,
         };
-        // A global agent is for every user; a user agent only for its owner.
-        if self
-            .agents
-            .policy(&agent)
-            .is_some_and(|policy| !policy.usable_by(&user.id))
-        {
-            return Err(DropReason::NotYourAgent(agent));
+        // A global agent is for every user; a user agent only for its owner. An admin may have
+        // disabled it.
+        if let Some(policy) = self.agents.policy(&agent) {
+            if !policy.usable_by(&user.id) {
+                return Err(DropReason::NotYourAgent(agent));
+            }
+            if policy.disabled {
+                return Err(DropReason::DisabledAgent(agent));
+            }
         }
         Ok(Checked::Routed(Routed {
             session: SessionKey {
@@ -326,7 +334,10 @@ fn log_drop(
             %reason,
             "dropped inbound message"
         ),
-        DropReason::NoRoute | DropReason::UnknownAgent(_) | DropReason::NotYourAgent(_) => {
+        DropReason::NoRoute
+        | DropReason::UnknownAgent(_)
+        | DropReason::NotYourAgent(_)
+        | DropReason::DisabledAgent(_) => {
             tracing::info!(
                 instance,
                 %event,
@@ -844,6 +855,52 @@ mod tests {
                 &NoPendingApprovals,
             ),
             Inbound::Drop(DropReason::NotYourAgent(helper))
+        );
+    }
+
+    #[test]
+    fn a_disabled_agent_gets_nothing_from_a_web_chat_or_a_route() {
+        let disabled = AgentPolicy {
+            disabled: true,
+            ..AgentPolicy::default()
+        };
+        let agents = HashMap::from([
+            (AgentId::new("jeeves").unwrap(), AgentPolicy::default()),
+            (AgentId::new("bunter").unwrap(), disabled),
+        ]);
+        let router = with_routes(
+            UserList::new(vec![User::member(
+                "ann",
+                &["web:ann", "whatsapp:+15557654321"],
+            )]),
+            &[route(Some("whatsapp"), None, None, "bunter")],
+            Arc::new(agents),
+        );
+        let web: Source = ("chat", chat_ids::COMPONENT, "web");
+        let hex = "0123456789abcdef0123456789abcdef";
+        let chat = |agent: &str| {
+            let mut m = message("ann", "hi");
+            m.conversation.id = ConversationId::new(format!("{agent}.{hex}")).unwrap();
+            classify(&router, web, &m, &NoPendingApprovals)
+        };
+        let bunter = AgentId::new("bunter").unwrap();
+        assert!(matches!(chat("jeeves"), Inbound::Message(_)));
+        assert_eq!(
+            chat("bunter"),
+            Inbound::Drop(DropReason::DisabledAgent(bunter.clone()))
+        );
+        assert_eq!(
+            classify(
+                &router,
+                WHATSAPP,
+                &message("+15557654321", "hi"),
+                &NoPendingApprovals,
+            ),
+            Inbound::Drop(DropReason::DisabledAgent(bunter))
+        );
+        assert_eq!(
+            DropReason::DisabledAgent(AgentId::new("bunter").unwrap()).to_string(),
+            "the agent `bunter` is disabled"
         );
     }
 

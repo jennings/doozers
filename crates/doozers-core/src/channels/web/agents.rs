@@ -288,6 +288,8 @@ struct AgentRow {
     owner: String,
     /// Whether the signed-in user may chat with it: not another user's agent.
     can_chat: bool,
+    /// Whether an admin disabled the agent.
+    disabled: bool,
 }
 
 #[derive(Template)]
@@ -376,6 +378,7 @@ async fn agents_page(State(pages): State<AgentPages>, user: WebUser) -> Response
             models: models(agent),
             owner: owner_label(&users, agent.owner.as_ref()),
             can_chat: agent.usable_by(&user.user),
+            disabled: agent.disabled,
         })
         .collect();
     http::render(&AgentsPage {
@@ -466,6 +469,8 @@ struct AgentPage {
     owner: String,
     /// Whether the signed-in user may chat with the agent and open its memory: not another user's.
     can_use: bool,
+    /// Whether an admin disabled the agent.
+    disabled: bool,
     models: String,
     tools: String,
     ask: String,
@@ -524,6 +529,7 @@ async fn agent_page(
         label: agent_label(&config, &agent.id),
         owner: owner_label(&pages.app.inner.channel.users().get(), agent.owner.as_ref()),
         can_use: agent.usable_by(&user.user),
+        disabled: agent.disabled,
         models: models(&agent),
         tools: list(&agent.tools),
         ask: list(&agent.ask),
@@ -757,6 +763,9 @@ struct EditForm {
     /// The Owner menu: empty for a global agent, else a user's id. A post that leaves it out
     /// keeps the agent's owner, as does any post from a user's own pages.
     owner: Option<String>,
+    /// The Disabled checkbox: present when ticked. Only an admin's form has it; a user's own
+    /// pages keep the agent's setting.
+    disabled: Option<String>,
     models: String,
     /// The "Other tools" text: the entries that have no checkbox.
     tools: String,
@@ -787,6 +796,7 @@ impl EditForm {
             checks: checks_of(&tools, &agent.environments),
             ask: list(&agent.ask),
             name: agent.name,
+            disabled: agent.disabled.then(|| "on".to_owned()),
             owner: Some(
                 agent
                     .owner
@@ -948,6 +958,11 @@ async fn edit(
         id: agent.clone(),
         name: form.name.clone(),
         owner,
+        disabled: if pages.section.is_mine() {
+            found.disabled
+        } else {
+            form.disabled.is_some()
+        },
         models: split_list(&form.models),
         tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
         ask: split_list(&form.ask),

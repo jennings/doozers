@@ -1275,6 +1275,17 @@ async fn a_turn_of_another_user_for_a_user_agent_fails_with_a_notice() {
 }
 
 #[tokio::test]
+async fn a_turn_for_a_disabled_agent_fails_with_the_reason() {
+    let mut h = Harness::with_agent("disabled = true\nmodels = [\"anthropic/test-model\"]\n").await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    let reason = "agent `jeeves` is disabled by an admin";
+    assert_eq!(outcome, TurnOutcome::Failed(reason.to_owned()));
+    assert_eq!(h.sent(), [format!("Sorry, something went wrong: {reason}")]);
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
 async fn a_turn_of_a_global_agent_that_names_a_user_toolset_fails_with_the_reason() {
     let mut h = Harness::with_agent(
         "models = [\"anthropic/test-model\"]\ntools = [\"memory_recall\", \"my_gmail__*\"]\n",
