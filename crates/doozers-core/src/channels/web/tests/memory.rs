@@ -1681,12 +1681,15 @@ async fn a_long_list_shows_the_newest_and_says_it_is_cut_short() {
 
 #[test]
 fn the_viewer_comes_from_the_signed_in_user() {
-    let owner_viewer = user_viewer(&owner());
+    let owner_viewer = user_viewer(&owner(), None);
     assert_eq!(owner_viewer.owner, MemoryOwner::User(identity::owner()));
     assert!(owner_viewer.can_write_shared);
-    let guest_viewer = user_viewer(&guest());
+    let guest_viewer = user_viewer(&guest(), None);
     assert_eq!(guest_viewer.owner, MemoryOwner::User(guest().user));
     assert!(!guest_viewer.can_write_shared);
+    // A member writes shared memories in an agent that is theirs, and only there.
+    assert!(user_viewer(&guest(), Some(&guest().user)).can_write_shared);
+    assert!(!user_viewer(&guest(), Some(&identity::owner())).can_write_shared);
 
     let group = group_viewer(&owner(), "libera", "#giles").unwrap();
     assert_eq!(group.owner, group_owner("libera", "#giles"));

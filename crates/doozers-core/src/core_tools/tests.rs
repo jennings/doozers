@@ -27,6 +27,8 @@ use crate::scheduler::JobChanges;
 use crate::users::{User, UserList};
 
 const AGENT: &str = "jeeves";
+/// A user agent of `ann`'s.
+const USER_AGENT: &str = "annbot";
 const CAP: usize = 60;
 
 struct Setup {
@@ -76,6 +78,10 @@ impl Setup {
         write(
             "agents/other/agent.toml",
             "models = [\"anthropic/test-model\"]\n",
+        );
+        write(
+            &format!("agents/{USER_AGENT}/agent.toml"),
+            &format!("models = [\"anthropic/test-model\"]\nowner = \"ann\"\nmemory_cap = {CAP}\n"),
         );
         let config = Config::load_with(
             &root,
@@ -728,6 +734,29 @@ async fn private_memories_are_visible_only_in_their_owners_sessions() {
             .content,
         "alpha owner diary"
     );
+}
+
+#[tokio::test]
+async fn the_owner_of_a_user_agent_writes_shared_memories_there_and_nowhere_else() {
+    let s = Setup::new().await;
+    let ann = Actor::ann();
+    let mut in_her_agent = Actor::ann();
+    in_her_agent.session.agent = AgentId::new(USER_AGENT).unwrap();
+
+    // A member in a global agent is refused a shared memory.
+    let refused = s
+        .add(json!({"content": "Shoes off", "shared": true}), &ann)
+        .await;
+    assert!(refused.is_error, "{}", text(&refused));
+
+    // In her own agent she writes, edits, and forgets one, in her DM and in a job session.
+    let rule = s.remember(&in_her_agent, "Shoes off", false, true).await;
+    ok(&s
+        .edit(json!({"id": rule, "core": true}), &in_her_agent)
+        .await);
+    let mut in_a_job = in_her_agent.clone();
+    in_a_job.session.kind = SessionKind::Job;
+    ok(&s.forget(json!({"id": rule}), &in_a_job).await);
 }
 
 #[tokio::test]

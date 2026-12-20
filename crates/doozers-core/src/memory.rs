@@ -21,7 +21,8 @@
 //!   session), but with no requester there is nobody whose private memories to use, so its scope
 //!   is [`MemoryOwner::None`]: shared memories only.
 //!
-//! Shared memories are writable by admins' turns and by config jobs. The size limit is
+//! Shared memories are writable by admins' turns, by the owner's turns of a user agent, and by
+//! config jobs. The size limit is
 //! the agent's `memory_cap` ([`AgentConfig::memory_cap`](crate::config::AgentConfig),
 //! default [`DEFAULT_MEMORY_CAP`](crate::config::DEFAULT_MEMORY_CAP)), in characters, per scope,
 //! on core memories only; the callers pass it to the store as `core_cap`.
@@ -50,8 +51,10 @@ pub fn user_profile_file(root: &DataRoot, user: &str) -> Result<PathBuf, PathsEr
 ///   conversation in a group session. A turn without a requester (a config job) gets
 ///   [`MemoryOwner::None`] instead, so it sees and writes shared memories only. A session that
 ///   has no user (or no conversation, for a group) gives [`MemoryOwner::None`] too.
-/// - [`MemoryViewer::can_write_shared`] is true for a config job and for the turns of an admin
-///   ([`UserDirectory::is_admin`]: an active user whose role is `admin`, in `users` as it is now).
+/// - [`MemoryViewer::can_write_shared`] is true for a config job, for the turns of an admin
+///   ([`UserDirectory::is_admin`]: an active user whose role is `admin`, in `users` as it is now),
+///   and for the turns of the agent's owner (`agent_owner`: the owner of a user agent, `None` for
+///   a global agent), in every kind of session.
 ///
 /// A runtime job's run has its creator as requester, so it is treated as that user's turn.
 ///
@@ -62,6 +65,7 @@ pub fn user_profile_file(root: &DataRoot, user: &str) -> Result<PathBuf, PathsEr
 pub fn viewer(
     session: &Session,
     requester: Option<&UserId>,
+    agent_owner: Option<&UserId>,
     users: &UserDirectory,
 ) -> Result<MemoryViewer, String> {
     let Some(requester) = requester else {
@@ -73,7 +77,8 @@ pub fn viewer(
             "not permitted for {requester}: this conversation's private memories belong to {user}"
         ));
     }
-    Ok(MemoryViewer::new(owner, users.is_admin(requester)))
+    let can_write_shared = users.is_admin(requester) || agent_owner == Some(requester);
+    Ok(MemoryViewer::new(owner, can_write_shared))
 }
 
 /// The viewer the prompt's memory snapshot uses for `session`: no requester is known when the
@@ -82,15 +87,27 @@ pub fn viewer(
 /// - The private scope is the one [`viewer`] gives that user: [`MemoryOwner::User`] in a direct
 ///   or job session, [`MemoryOwner::Group`] in a group session.
 /// - [`MemoryViewer::can_write_shared`] is true iff the session is a direct or job session of an
-///   admin. In a group session who may write shared memories depends on who speaks, so the
-///   prompt treats shared memories there as not writable.
+///   admin, or the agent is a user agent (`agent_owner`) and the session is its owner's direct or
+///   job session or any group session. Only the owner takes turns with a user agent, so whoever
+///   speaks in its group session is the owner. In a group session of a global agent who may write
+///   shared memories depends on who speaks, so the prompt treats shared memories there as not
+///   writable.
 ///
 /// The prompt can't tell a config job's session from a runtime job's: both are the user's DM or a
 /// job session owned by them. So a config job's prompt shows the owner's private core memories,
 /// which its tools (viewer [`MemoryOwner::None`], see [`viewer`]) can neither read nor write; the
 /// tools stay authoritative, and the job sees only shared memories through `memory_recall`.
-pub fn prompt_viewer(session: &Session, users: &UserDirectory) -> MemoryViewer {
-    let can_write_shared = session_user(session).is_some_and(|user| users.is_admin(user));
+pub fn prompt_viewer(
+    session: &Session,
+    agent_owner: Option<&UserId>,
+    users: &UserDirectory,
+) -> MemoryViewer {
+    let user = session_user(session);
+    let owns_agent = agent_owner.is_some_and(|owner| match session.kind {
+        SessionKind::Group => true,
+        _ => user == Some(owner),
+    });
+    let can_write_shared = owns_agent || user.is_some_and(|user| users.is_admin(user));
     MemoryViewer::new(session_owner(session), can_write_shared)
 }
 
@@ -223,7 +240,7 @@ mod tests {
     #[test]
     fn viewer_in_the_owners_dm_writes_shared_and_sees_their_memories() {
         let dm = session(SessionKind::Direct, Some(identity::owner()));
-        let viewer = viewer(&dm, Some(&identity::owner()), &users()).unwrap();
+        let viewer = viewer(&dm, Some(&identity::owner()), None, &users()).unwrap();
         assert_eq!(
             viewer,
             MemoryViewer::new(MemoryOwner::User(identity::owner()), true)
@@ -234,8 +251,47 @@ mod tests {
     fn viewer_in_a_guests_dm_cannot_write_shared() {
         let guest = user("guest");
         let dm = session(SessionKind::Direct, Some(guest.clone()));
-        let viewer = viewer(&dm, Some(&guest), &users()).unwrap();
+        let viewer = viewer(&dm, Some(&guest), None, &users()).unwrap();
         assert_eq!(viewer, MemoryViewer::new(MemoryOwner::User(guest), false));
+    }
+
+    #[test]
+    fn the_owner_of_a_user_agent_writes_shared_in_every_session_type() {
+        // `guest` is a member: no admin right, but the agent is theirs.
+        let guest = user("guest");
+        let other = user("other");
+        for kind in [SessionKind::Direct, SessionKind::Job] {
+            let session = session(kind, Some(guest.clone()));
+            let expected = MemoryViewer::new(MemoryOwner::User(guest.clone()), true);
+            assert_eq!(
+                viewer(&session, Some(&guest), Some(&guest), &users()).unwrap(),
+                expected
+            );
+            assert_eq!(prompt_viewer(&session, Some(&guest), &users()), expected);
+            // The same session of a user agent someone else owns grants nothing.
+            assert!(
+                !viewer(&session, Some(&guest), Some(&other), &users())
+                    .unwrap()
+                    .can_write_shared
+            );
+            assert!(!prompt_viewer(&session, Some(&other), &users()).can_write_shared);
+        }
+        let group = session(SessionKind::Group, None);
+        assert_eq!(
+            viewer(&group, Some(&guest), Some(&guest), &users()).unwrap(),
+            MemoryViewer::new(group_owner(), true)
+        );
+        assert_eq!(
+            prompt_viewer(&group, Some(&guest), &users()),
+            MemoryViewer::new(group_owner(), true)
+        );
+        // A global agent gives a member no such right.
+        assert!(
+            !viewer(&group, Some(&guest), None, &users())
+                .unwrap()
+                .can_write_shared
+        );
+        assert!(!prompt_viewer(&group, None, &users()).can_write_shared);
     }
 
     #[test]
@@ -245,12 +301,15 @@ mod tests {
         for kind in [SessionKind::Direct, SessionKind::Job] {
             let session = session(kind, Some(second.clone()));
             let expected = MemoryViewer::new(MemoryOwner::User(second.clone()), true);
-            assert_eq!(viewer(&session, Some(&second), &users()).unwrap(), expected);
-            assert_eq!(prompt_viewer(&session, &users()), expected);
+            assert_eq!(
+                viewer(&session, Some(&second), None, &users()).unwrap(),
+                expected
+            );
+            assert_eq!(prompt_viewer(&session, None, &users()), expected);
         }
         let group = session(SessionKind::Group, None);
         assert_eq!(
-            viewer(&group, Some(&second), &users()).unwrap(),
+            viewer(&group, Some(&second), None, &users()).unwrap(),
             MemoryViewer::new(group_owner(), true)
         );
 
@@ -265,25 +324,29 @@ mod tests {
             let users = UserList::new(vec![changed]).get();
             let dm = session(SessionKind::Direct, Some(owner.clone()));
             let expected = MemoryViewer::new(MemoryOwner::User(owner.clone()), false);
-            assert_eq!(viewer(&dm, Some(&owner), &users).unwrap(), expected);
-            assert_eq!(prompt_viewer(&dm, &users), expected);
+            assert_eq!(viewer(&dm, Some(&owner), None, &users).unwrap(), expected);
+            assert_eq!(prompt_viewer(&dm, None, &users), expected);
             assert!(
-                !viewer(&group, Some(&owner), &users)
+                !viewer(&group, Some(&owner), None, &users)
                     .unwrap()
                     .can_write_shared
             );
         }
         let nobody = UserList::default().get();
         let dm = session(SessionKind::Direct, Some(owner.clone()));
-        assert!(!viewer(&dm, Some(&owner), &nobody).unwrap().can_write_shared);
+        assert!(
+            !viewer(&dm, Some(&owner), None, &nobody)
+                .unwrap()
+                .can_write_shared
+        );
         // A config job has no requester and writes shared memories whoever the users are.
-        assert!(viewer(&dm, None, &nobody).unwrap().can_write_shared);
+        assert!(viewer(&dm, None, None, &nobody).unwrap().can_write_shared);
     }
 
     #[test]
     fn viewer_in_a_job_session_of_its_creator_is_that_users() {
         let job = session(SessionKind::Job, Some(identity::owner()));
-        let viewer = viewer(&job, Some(&identity::owner()), &users()).unwrap();
+        let viewer = viewer(&job, Some(&identity::owner()), None, &users()).unwrap();
         assert_eq!(
             viewer,
             MemoryViewer::new(MemoryOwner::User(identity::owner()), true)
@@ -295,11 +358,11 @@ mod tests {
         let group = session(SessionKind::Group, None);
         let guest = user("guest");
         assert_eq!(
-            viewer(&group, Some(&guest), &users()).unwrap(),
+            viewer(&group, Some(&guest), None, &users()).unwrap(),
             MemoryViewer::new(group_owner(), false)
         );
         assert_eq!(
-            viewer(&group, Some(&identity::owner()), &users()).unwrap(),
+            viewer(&group, Some(&identity::owner()), None, &users()).unwrap(),
             MemoryViewer::new(group_owner(), true)
         );
     }
@@ -311,7 +374,7 @@ mod tests {
             session(SessionKind::Direct, Some(identity::owner())),
             session(SessionKind::Job, Some(identity::owner())),
         ] {
-            assert_eq!(viewer(&session, None, &users()).unwrap(), expected);
+            assert_eq!(viewer(&session, None, None, &users()).unwrap(), expected);
         }
     }
 
@@ -320,7 +383,7 @@ mod tests {
         let guest = user("guest");
         for kind in [SessionKind::Direct, SessionKind::Job] {
             let session = session(kind, Some(identity::owner()));
-            let error = viewer(&session, Some(&guest), &users()).unwrap_err();
+            let error = viewer(&session, Some(&guest), None, &users()).unwrap_err();
             assert!(error.contains("not permitted for guest"), "{error}");
             assert!(error.contains(identity::OWNER), "{error}");
         }
@@ -330,7 +393,7 @@ mod tests {
     fn viewer_of_a_session_without_a_user_has_no_private_scope() {
         let dm = session(SessionKind::Direct, None);
         assert_eq!(
-            viewer(&dm, Some(&identity::owner()), &users()).unwrap(),
+            viewer(&dm, Some(&identity::owner()), None, &users()).unwrap(),
             MemoryViewer::new(MemoryOwner::None, true)
         );
     }
@@ -341,32 +404,42 @@ mod tests {
         assert_eq!(
             prompt_viewer(
                 &session(SessionKind::Direct, Some(identity::owner())),
+                None,
                 &users()
             ),
             MemoryViewer::new(MemoryOwner::User(identity::owner()), true)
         );
         assert_eq!(
-            prompt_viewer(&session(SessionKind::Direct, Some(guest.clone())), &users()),
+            prompt_viewer(
+                &session(SessionKind::Direct, Some(guest.clone())),
+                None,
+                &users()
+            ),
             MemoryViewer::new(MemoryOwner::User(guest.clone()), false)
         );
         assert_eq!(
             prompt_viewer(
                 &session(SessionKind::Job, Some(identity::owner())),
+                None,
                 &users()
             ),
             MemoryViewer::new(MemoryOwner::User(identity::owner()), true)
         );
         assert_eq!(
-            prompt_viewer(&session(SessionKind::Job, Some(guest.clone())), &users()),
+            prompt_viewer(
+                &session(SessionKind::Job, Some(guest.clone())),
+                None,
+                &users()
+            ),
             MemoryViewer::new(MemoryOwner::User(guest), false)
         );
         // Who may write shared memories in a group depends on who speaks.
         assert_eq!(
-            prompt_viewer(&session(SessionKind::Group, None), &users()),
+            prompt_viewer(&session(SessionKind::Group, None), None, &users()),
             MemoryViewer::new(group_owner(), false)
         );
         assert_eq!(
-            prompt_viewer(&session(SessionKind::Direct, None), &users()),
+            prompt_viewer(&session(SessionKind::Direct, None), None, &users()),
             MemoryViewer::new(MemoryOwner::None, false)
         );
     }
@@ -391,14 +464,14 @@ mod tests {
         ];
         for (session, requester) in sessions {
             assert_eq!(
-                prompt_viewer(&session, &users()),
-                viewer(&session, Some(&requester), &users()).unwrap()
+                prompt_viewer(&session, None, &users()),
+                viewer(&session, Some(&requester), None, &users()).unwrap()
             );
         }
         let group = session(SessionKind::Group, None);
         assert_eq!(
-            prompt_viewer(&group, &users()).owner,
-            viewer(&group, Some(&user("guest")), &users())
+            prompt_viewer(&group, None, &users()).owner,
+            viewer(&group, Some(&user("guest")), None, &users())
                 .unwrap()
                 .owner
         );

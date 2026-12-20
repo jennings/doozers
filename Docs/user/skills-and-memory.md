@@ -145,6 +145,10 @@ memory only in these places:
 A member's message in a group, and a member's direct conversations, can't write shared memories. The
 agent can still keep private memories about that group.
 
+An agent you own (see [Your agents](web.md#your-agents)) is the exception. Only you use it, so the
+agent writes shared memories in all your conversations with it, and you can write them on its memory
+page.
+
 A job from `agent.toml` has no user. It sees only the shared memories, and what it remembers is
 shared too.
 

@@ -698,13 +698,15 @@ scope.
   It's scoped to the current context: in a DM, that user's DM sessions with this agent; in a group,
   that group's transcript. Embedding search is not in v1.
 
-Shared memories reach every prompt, including the tool-enabled DMs of admins, so a member or a group
-must not be able to plant instructions in one. Creating a shared memory, marking one shared, and
-editing or forgetting one are therefore accepted only in turns whose requester is an admin, and in
-config job turns, since an admin set those jobs up; anyone else gets an error and their private
-memories are unaffected. Un-sharing a memory makes it private to the person who un-shared it. In a
-group, any participant can use the group's private memories. Who speaks varies per turn, so the
-group's prompt treats shared memories as not writable and shows no usage for them. In a DM or job
+Shared memories reach every prompt of a global agent, including the tool-enabled DMs of admins, so a
+member or a group must not be able to plant instructions in one. Creating a shared memory, marking
+one shared, and editing or forgetting one are therefore accepted only in turns whose requester is an
+admin, and in config job turns, since an admin set those jobs up; anyone else gets an error and
+their private memories are unaffected. The exception is a user agent (section 3.1): only its owner
+takes turns with it, so the owner may write its shared memories in every session type. Un-sharing a
+memory makes it private to the person who un-shared it. In a group, any participant can use the
+group's private memories. Who speaks varies per turn, so the group's prompt treats shared memories
+as not writable, and shows no usage for them, unless the agent is a user agent. In a DM or job
 session, a requester other than the session's user can't use its private memories.
 
 A config job has no requester, so there is nobody whose private memories it could use: its tools see
@@ -1430,8 +1432,8 @@ be started with a chosen agent, which routes them to it ahead of the stored rout
 agent file is one per-viewer check: an admin sees all of them, and `memory.db` is listed by size,
 not contents. Memories have their own page per agent (`/admin/agents/<agent>/memory`), under the
 visibility rules of section 6.7: each signed-in user sees and edits their own private memories and
-the shared ones (writing shared ones only as an admin), and an admin also sees and edits each group
-conversation's memories there.
+the shared ones (writing shared ones only as an admin, or as the owner of a user agent), and an
+admin also sees and edits each group conversation's memories there.
 
 The route pages (list, add, edit, remove, and reorder the routes of section 6.1) are admin-only
 admin pages too, also without RPCs: they call the core's route management in-process, and a change

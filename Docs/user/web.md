@@ -702,7 +702,7 @@ rest. Search works like the agent's `memory_recall` tool.
 - **Add** a memory with its text. Tick **Core** to load it into every prompt that can see it. Other
   memories are only found by search.
 - **Shared** makes a memory visible to every user and group of the agent. Only an admin sees this
-  box, and only an admin can change or forget a shared memory.
+  box, and only an admin can change or forget a shared memory. On an agent you own, you can too.
 - **Edit** changes a memory's text and flags.
 - **Forget** deletes a memory, without asking first.
 

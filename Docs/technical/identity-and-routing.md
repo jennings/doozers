@@ -109,9 +109,9 @@ know is no admin. What it admits:
 | -------------------------------------------------------- | --------------------------------------------------------- |
 | Web admin pages and their buttons (`may_administer`)     | `WebUser::role`, set when the request is authenticated    |
 | Admin calls of `SshKeys` (`all_keys`, `any_key`, `delete_any`) | `SshKeys::may_administer`, over the shared `UserList` |
-| Shared-memory writes in a tool call (`memory::viewer`)   | `UserDirectory::is_admin(requester)`                      |
+| Shared-memory writes in a tool call (`memory::viewer`)   | `UserDirectory::is_admin(requester)`, or the requester owns the user agent |
 | Shared-memory writes shown in the prompt (`memory::prompt_viewer`) | the same, for the session's user                |
-| Shared-memory writes, group memories, and the *shared* box on the memory page | `WebUser::role`                      |
+| Shared-memory writes, group memories, and the *shared* box on the memory page | `WebUser::role`; the shared writes also for the owner of a user agent |
 
 What is not a role check: the web chat's agent picker lists the agents the user can use, the global
 ones and their own, `GET /blobs/<sha256>` follows who owns a message that refers to the blob (an
@@ -206,13 +206,16 @@ Memory ([Skills and Memory](skills-and-memory.md#memory)) uses identity in three
 
 - **A user's memories belong to the internal user id**, not to a channel identity. They follow the
   user's direct and job sessions with the agent on every channel, as `memory_search`'s scope does.
-- **Shared memories are written by admins only.** `memory::viewer` gives a tool call
-  `can_write_shared` when the turn's requester is an active admin (`UserDirectory::is_admin`), and a
-  config job (no requester) too; a runtime job runs as its creator and has that creator's right.
-  Shared memories reach every prompt, including the tool-enabled DMs of admins, so a member or a
-  group must not be able to plant one. The store checks the flag again in its write transaction, so
-  a tool can't skip it; it trusts the flag, because the memory database knows no users, and the core
-  decides it from the role at the time of the call.
+- **Shared memories are written by admins, and by the owner of a user agent.** `memory::viewer`
+  gives a tool call `can_write_shared` when the turn's requester is an active admin
+  (`UserDirectory::is_admin`) or the owner of the agent (`AgentConfig::owner`), in any session type,
+  and a config job (no requester) too; a runtime job runs as its creator and has that creator's
+  right. Only the owner takes turns with a user agent, so nobody else's prompt can hold a shared
+  memory the owner didn't write. Shared memories reach every prompt of a global agent, including the
+  tool-enabled DMs of admins, so a member or a group must not be able to plant one there. The store
+  checks the flag again in its write transaction, so a tool can't skip it; it trusts the flag,
+  because the memory database knows no users, and the core decides it from the role and the agent's
+  owner at the time of the call.
 - **A group's private scope is keyed by channel instance and conversation**
   (`MemoryOwner::Group { instance, conversation }`), taken from the session, not from whoever
   speaks: every participant shares it, and none of their own memories is in it. The conversation id

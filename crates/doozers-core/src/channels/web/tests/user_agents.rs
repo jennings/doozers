@@ -997,3 +997,71 @@ async fn a_user_cant_enable_the_agent_an_admin_disabled() {
     assert!(toml.contains("name = \"Mine\""), "{toml}");
     assert!(toml.contains("disabled = true"), "{toml}");
 }
+
+#[tokio::test]
+async fn the_owner_of_a_user_agent_writes_shared_memories_and_no_one_else_does() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    let ann = member("ann");
+    manager
+        .create(&new_agent("ann-helper", Some("ann"), &[]))
+        .await
+        .unwrap();
+
+    // Her page offers the *shared* box and takes a shared memory.
+    let (status, html, _) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::GET,
+            "/agents/ann-helper/memory",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"name="shared""#), "{html}");
+    assert!(!html.contains("Only an admin can"), "{html}");
+    let (status, _, location) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/agents/ann-helper/memory",
+            Some(&format!(
+                "csrf={CSRF}&content=House%20rule.&core=on&shared=on"
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        location.as_deref(),
+        Some("/agents/ann-helper/memory?done=added#memory-1")
+    );
+    let store = env.memory_dbs.get(&user_agent("ann-helper")).await.unwrap();
+    let memories = store
+        .list(
+            &doozers_store::MemoryViewer::new(doozers_store::MemoryOwner::User(user("ann")), true),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(memories.len(), 1);
+    assert!(memories[0].shared && memories[0].core);
+
+    // The same member has no such right in a global agent.
+    let (status, html, _) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/admin/agents/jeeves/memory",
+            Some(&format!("csrf={CSRF}&content=Rule.&shared=on")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{html}");
+}
+
+fn user_agent(id: &str) -> AgentId {
+    AgentId::new(id).unwrap()
+}

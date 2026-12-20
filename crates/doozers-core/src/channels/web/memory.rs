@@ -7,12 +7,12 @@
 //! The page asks the agent's memory database ([`doozers_store::MemoryStore`], fetched from
 //! [`MemoryDbs`](crate::memory_dbs::MemoryDbs) for each request and not kept) as the signed-in
 //! user, with the same rules as the memory tools ([`user_viewer`]): their own private memories and
-//! the shared ones, and the right to write shared memories only for admins. The store enforces
-//! all of it; the forms only leave out what the store would refuse (the *shared* box for anyone but
-//! an admin). An admin also gets one section per group conversation that has memories, under that
-//! group's own viewer ([`group_viewer`]); every form of such a section names its group, and the
-//! handler checks the user is an admin before it builds that viewer, so nobody else can address a
-//! group.
+//! the shared ones, and the right to write shared memories only for admins and, in a user agent,
+//! its owner. The store enforces all of it; the forms only leave out what the store would refuse
+//! (the *shared* box for anyone who may not write shared memories). An admin also gets one section
+//! per group conversation that has memories, under that group's own viewer ([`group_viewer`]);
+//! every form of such a section names its group, and the handler checks the user is an admin before
+//! it builds that viewer, so nobody else can address a group.
 //!
 //! Unlike the other agent pages this one is not for admins only: it shows every signed-in user
 //! what they could ask the agent to recall anyway. A `GET` opens (and so creates) the agent's
@@ -35,7 +35,7 @@ use doozers_store::{
     Error as StoreError, MAX_MEMORY_CHARS, Memory, MemoryEdit, MemoryId, MemoryOwner, MemoryScope,
     MemoryStore, MemoryViewer, NewMemory,
 };
-use doozers_types::{ConversationId, Timestamp};
+use doozers_types::{ConversationId, Timestamp, UserId};
 use serde::Deserialize;
 use tracing::error;
 
@@ -63,9 +63,12 @@ const MAX_GROUPS: usize = 20;
 const GROUP_FETCH: u32 = 10_000;
 
 /// The viewer of the user's own scope: their private memories and the shared ones, writing the
-/// shared ones only if they are an admin.
-pub(super) fn user_viewer(user: &WebUser) -> MemoryViewer {
-    MemoryViewer::new(MemoryOwner::User(user.user.clone()), may_administer(user))
+/// shared ones only if they are an admin or the owner of the user agent (`agent_owner`).
+pub(super) fn user_viewer(user: &WebUser, agent_owner: Option<&UserId>) -> MemoryViewer {
+    MemoryViewer::new(
+        MemoryOwner::User(user.user.clone()),
+        may_administer(user) || agent_owner == Some(&user.user),
+    )
 }
 
 /// The viewer of one group conversation's private memories, with an admin's right to write
@@ -360,7 +363,7 @@ async fn build(
 ) -> doozers_store::Result<MemoryPage> {
     let cap = agent.memory_cap as usize;
     let times = pages.app.times(&user.user);
-    let viewer = user_viewer(user);
+    let viewer = user_viewer(user, agent.owner.as_ref());
     let query = view.query.trim().to_owned();
     let searching = !query.is_empty();
     let limit = if searching { SEARCH_LIMIT } else { PAGE_SIZE };
@@ -480,10 +483,10 @@ pub(super) struct MemoryForm {
 }
 
 impl MemoryForm {
-    /// The viewer the form acts as: the user's own, or the named group's for an admin.
-    fn viewer(&self, user: &WebUser) -> Result<MemoryViewer, Box<Response>> {
+    /// The viewer the form acts as: the user's own in `agent`, or the named group's for an admin.
+    fn viewer(&self, user: &WebUser, agent: &AgentConfig) -> Result<MemoryViewer, Box<Response>> {
         if self.group_instance.is_empty() && self.group_conversation.is_empty() {
-            return Ok(user_viewer(user));
+            return Ok(user_viewer(user, agent.owner.as_ref()));
         }
         group_viewer(user, &self.group_instance, &self.group_conversation)
             .map_err(|err| Box::new(err.response()))
@@ -616,7 +619,7 @@ pub(super) async fn add(
         Ok(config) => config,
         Err(response) => return *response,
     };
-    let viewer = match form.viewer(&user) {
+    let viewer = match form.viewer(&user, &config) {
         Ok(viewer) => viewer,
         Err(response) => return *response,
     };
@@ -695,7 +698,7 @@ pub(super) async fn edit(
         Ok(config) => config,
         Err(response) => return *response,
     };
-    let viewer = match form.viewer(&user) {
+    let viewer = match form.viewer(&user, &config) {
         Ok(viewer) => viewer,
         Err(response) => return *response,
     };
@@ -774,7 +777,7 @@ pub(super) async fn forget(
         Ok(config) => config,
         Err(response) => return *response,
     };
-    let viewer = match form.viewer(&user) {
+    let viewer = match form.viewer(&user, &config) {
         Ok(viewer) => viewer,
         Err(response) => return *response,
     };
