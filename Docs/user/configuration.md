@@ -682,6 +682,7 @@ editing `agent.toml` by hand instead. The form has every key except `[[jobs]]`.
 | --------------------- | --------------- | ----------------------------------------------------------------- |
 | `name`                |                 | Display name                                                      |
 | `owner`               | none: a global agent | The id of the user whose agent this is. Only that user uses it. Without `owner`, every user uses the agent |
+| `disabled`            | `false`         | An admin's switch, set with the **Disabled** box on the agent's [edit form](web.md#editing-an-agent): `true` keeps everyone from chatting with the agent and runs no jobs |
 | `models`              | required        | Models in order; v1 uses the first                                |
 | `compaction_model`    | `models`        | The model that summarizes old history when a session gets long    |
 | `tools`               | `[]`            | Tools the agent may use: globs over tool names, e.g. `"github__*"`, `"memory_*"` |

@@ -37,6 +37,9 @@ pub struct AgentConfig {
     /// The user who created the agent and is the only one who uses it. `None`: a global agent,
     /// which every user uses and only an admin changes. A user agent has no `[[jobs]]`.
     pub owner: Option<UserId>,
+    /// Whether an admin disabled the agent: nobody can chat with it, the router drops messages
+    /// for it, and it runs no jobs. Its files and memories are kept.
+    pub disabled: bool,
     /// The models, in order (PLAN section 6.10). Never empty; v1 uses the first.
     pub models: Vec<ModelRef>,
     /// The model that writes compaction summaries. `None`: use `models`.
@@ -215,6 +218,8 @@ pub fn parse_cron(pattern: &str) -> Result<Cron, String> {
 struct RawAgent {
     name: Option<String>,
     owner: Option<String>,
+    #[serde(default)]
+    disabled: bool,
     models: Vec<ModelRef>,
     compaction_model: Option<ModelRef>,
     #[serde(default)]
@@ -406,6 +411,7 @@ pub(crate) fn parse(
         dir: dir.to_path_buf(),
         name: raw.name,
         owner,
+        disabled: raw.disabled,
         models: raw.models,
         compaction_model: raw.compaction_model,
         tools: raw.tools,

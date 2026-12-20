@@ -465,6 +465,7 @@ fn queue() -> AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: None,
         owner: None,
+        disabled: false,
     }
 }
 
@@ -473,6 +474,7 @@ fn steer() -> AgentPolicy {
         busy_mode: BusyMode::Steer,
         idle_reset: None,
         owner: None,
+        disabled: false,
     }
 }
 
@@ -918,6 +920,7 @@ async fn idle_reset_ends_a_quiet_session_at_the_boundary() {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
         owner: None,
+        disabled: false,
     })
     .await;
     let user_message = |at| Message {
@@ -1109,6 +1112,7 @@ async fn open_direct_opens_the_dm_like_an_inbound_message() {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
         owner: None,
+        disabled: false,
     })
     .await;
     let opened = h
@@ -1527,6 +1531,7 @@ async fn a_conversation_id_passes_to_the_next_user_once_the_session_holding_it_e
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
         owner: None,
+        disabled: false,
     })
     .await;
     setup.users = two_users();

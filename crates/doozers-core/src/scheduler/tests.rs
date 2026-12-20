@@ -1224,6 +1224,29 @@ async fn a_removed_agents_config_jobs_stop_and_a_new_agent_with_its_id_does_not_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_disabled_agents_config_jobs_stop_and_start_again_when_it_is_enabled() {
+    let mut h = Harness::new(MORNING, &[]).await;
+    h.start().await;
+    let live = h.registry.live_config().clone();
+
+    // Disabled before the job's time (08:00 in Los Angeles, 15:00 UTC): it doesn't run.
+    live.replace_agent(h.agent_config(&format!(
+        "disabled = true\nmodels = [\"anthropic/test-model\"]\n{MORNING}"
+    )))
+    .unwrap();
+    h.settle().await;
+    h.advance_to(ts("2026-10-22T15:30:00Z")).await;
+    h.assert_nothing_ran().await;
+
+    // Enabled again: the next day's run happens.
+    live.replace_agent(h.agent_config(&format!("models = [\"anthropic/test-model\"]\n{MORNING}")))
+        .unwrap();
+    h.settle().await;
+    assert_eq!(h.ran().await.at, ts("2026-10-23T15:00:00Z"));
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_edit_that_changes_the_jobs_moves_them_and_other_edits_leave_them_be() {
     let mut h = Harness::new(MORNING, &[]).await;
     h.start().await;

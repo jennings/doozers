@@ -50,6 +50,9 @@ match router.classify(&source, &event_id, &message, &pending_approvals) {
 8. `NoRoute`: no route matches.
 9. `NotYourAgent`: the agent, chosen or routed, is a user agent of another user
    ([User agents](#user-agents)).
+10. `DisabledAgent`: the agent, chosen or routed, is `disabled`. The web chat refuses a post to it
+    first, so this drop is for the other channels and for messages queued before an admin disabled
+    the agent.
 
 A message that passes is `Routed { session: SessionKey { agent, channel, conversation }, user }`,
 where `user` is the id of the user the sender resolved to: the turn's requester. If it has no
@@ -429,6 +432,26 @@ the next message, turn, or page:
   owner alone, plus every agent to admins as a list to manage
   ([Web channel](web-channel.md#agent-pages)). The scheduler skips a runtime job whose creator can't
   use its agent.
+
+#### Disabled agents
+
+`disabled = true` in `agent.toml` (`AgentConfig::disabled`) is an admin's switch, set with the
+Disabled box of the admin edit form. It keeps the agent but takes it out of use, in the same places
+as the owner rule:
+
+- **The router** drops a message for it, from a web chat or a route, as `DisabledAgent`, with an
+  `info` line saying so. The reason is logged, not sent to the user.
+- **The agent loop** fails any turn for it, a job's included, with "agent `x` is disabled by an
+  admin" (`TurnError::Disabled`), which the failure notice shows.
+- **The scheduler** starts no config job for it and stops the ones running (`reconcile_config_jobs`
+  follows `LiveConfig`), and skips the runtime jobs that come due. A reminder that runs once waits,
+  as it does for a creator who isn't active ([Scheduler](scheduler.md)); the edit that enables the
+  agent tells the scheduler (`JobChanges`), which starts the read of the runtime jobs.
+- **The web pages** leave it out of the chat picker, the new-chat route, and the scheduled-jobs form
+  (`agent_choices`), and hide the Chat buttons. A chat that exists still opens, so its history can
+  be read. The agent's pages stay, with a notice.
+
+A user's own edit of an agent carries the agent's `disabled` unchanged: the owner can't enable it.
 
 ## Core commands
 

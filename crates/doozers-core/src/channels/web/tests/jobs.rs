@@ -524,3 +524,28 @@ async fn a_job_posted_while_the_agent_changes_hands_is_refused_if_it_isnt_the_us
     let jobs = env.store.jobs(None, Some(owner().user)).await.unwrap();
     assert!(jobs.is_empty(), "{jobs:?}");
 }
+
+#[tokio::test]
+async fn the_jobs_of_a_disabled_agent_have_no_next_run() {
+    let env = env().await;
+    create(&env, "bunter", "owner", "2026-10-22T12:00:01Z", "Stretch").await;
+    create(&env, "jeeves", "owner", "0 0 1 1 *", "Yearly review").await;
+    let (_, page) = jobs_page(&env, owner()).await;
+    let page = without_now(&page);
+    assert!(position(&page, "Stretch") < position(&page, "Yearly review"));
+
+    let mut bunter = env
+        .registry
+        .live_config()
+        .get()
+        .agents
+        .get(&AgentId::new("bunter").unwrap())
+        .unwrap()
+        .clone();
+    bunter.disabled = true;
+    env.registry.live_config().replace_agent(bunter).unwrap();
+    // It doesn't run now, so it sorts after the job that does.
+    let (_, page) = jobs_page(&env, owner()).await;
+    let page = without_now(&page);
+    assert!(position(&page, "Yearly review") < position(&page, "Stretch"));
+}

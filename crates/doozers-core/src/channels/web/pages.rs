@@ -374,13 +374,14 @@ pub(super) struct AgentChoice {
     pub(super) label: String,
 }
 
-/// The agents `user` may start a chat with, by id: every global agent and their own user agents.
-/// Another user's agent is left out, so a chat with it can't be started or opened.
+/// The agents `user` may start a chat with, by id: every global agent and their own user agents,
+/// except the ones an admin disabled. Another user's agent is left out, so a chat with it can't be
+/// started or opened.
 pub(super) fn agent_choices(config: &Config, user: &UserId) -> Vec<AgentChoice> {
     config
         .agents
         .values()
-        .filter(|agent| agent.usable_by(user))
+        .filter(|agent| agent.usable_by(user) && !agent.disabled)
         .map(|agent| AgentChoice {
             id: agent.id.to_string(),
             label: agent_label(config, &agent.id),
@@ -621,7 +622,8 @@ fn no_such_agent(agent: &str) -> Response {
 }
 
 /// For a chat started with an agent: the agent, or the agent as the error if it isn't configured
-/// or is another user's. `Ok(None)` for a chat routed by the stored routes.
+/// or is another user's. A disabled agent's chat still opens, so its history can be read; a post
+/// to it is refused with [`AGENT_DISABLED`]. `Ok(None)` for a chat routed by the stored routes.
 fn chosen_agent(
     app: &WebApp,
     chat: &ConversationId,
@@ -631,9 +633,10 @@ fn chosen_agent(
         return Ok(None);
     };
     let config = app.inner.agents.get();
-    if agent_choices(&config, user)
-        .iter()
-        .any(|choice| choice.id == agent.as_str())
+    if config
+        .agents
+        .get(&agent)
+        .is_some_and(|configured| configured.usable_by(user))
     {
         Ok(Some(agent))
     } else {
@@ -660,6 +663,22 @@ fn answering_agent(
     app.inner
         .routes
         .route(app.inner.channel.instance(), &conversation)
+}
+
+/// What a chat says when an admin disabled the agent that answers it.
+const AGENT_DISABLED: &str =
+    "An admin disabled this agent. It doesn't answer until an admin enables it.";
+
+/// Whether `agent`, the one that answers a chat, is disabled.
+fn agent_disabled(app: &WebApp, agent: Option<&AgentId>) -> bool {
+    agent.is_some_and(|agent| {
+        app.inner
+            .agents
+            .get()
+            .agents
+            .get(agent)
+            .is_some_and(|configured| configured.disabled)
+    })
 }
 
 /// [`answering_agent`] as a label.
@@ -838,7 +857,7 @@ async fn chat_page(State(app): State<WebApp>, user: WebUser, Path(chat): Path<St
             &user.csrf,
             answering.as_deref(),
             "",
-            None,
+            agent_disabled(&app, answering_id.as_ref()).then_some(AGENT_DISABLED),
             false,
         ),
     })
@@ -954,7 +973,11 @@ async fn post_message(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let answering = answering_label(&app, &chat, chosen);
+    let answering_id = answering_agent(&app, &chat, chosen);
+    let disabled = agent_disabled(&app, answering_id.as_ref());
+    let answering = answering_id
+        .as_ref()
+        .map(|agent| agent_label(&app.inner.agents.get(), agent));
     let htmx = is_htmx(&headers);
     let failed = |status: StatusCode, message: &str| {
         if htmx {
@@ -972,6 +995,9 @@ async fn post_message(
             error_page(status, "Message not sent", message)
         }
     };
+    if disabled {
+        return failed(StatusCode::CONFLICT, AGENT_DISABLED);
+    }
     if form.text.trim().is_empty() {
         return failed(StatusCode::BAD_REQUEST, "Write a message first.");
     }
@@ -1037,8 +1063,12 @@ async fn post_approval(
     if let Err(response) = own_chat(&app, &user, &chat).await {
         return *response;
     }
-    if let Err(agent) = chosen_agent(&app, &chat, &user.user) {
-        return no_such_agent(agent.as_str());
+    let chosen = match chosen_agent(&app, &chat, &user.user) {
+        Ok(chosen) => chosen,
+        Err(agent) => return no_such_agent(agent.as_str()),
+    };
+    if agent_disabled(&app, answering_agent(&app, &chat, chosen).as_ref()) {
+        return error_page(StatusCode::CONFLICT, "Answer not sent", AGENT_DISABLED);
     }
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();

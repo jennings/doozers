@@ -59,6 +59,8 @@ pub struct AgentForm {
     pub name: String,
     /// `owner`: the user who owns the agent, or `None` for a global agent.
     pub owner: Option<UserId>,
+    /// `disabled`: whether an admin disabled the agent.
+    pub disabled: bool,
     /// `models`.
     pub models: Vec<String>,
     /// `tools`.
@@ -88,6 +90,9 @@ pub struct AgentEdit {
     /// The user who owns the agent, or `None` to make it global. A member's edit carries the
     /// agent's own owner; only an admin's changes it.
     pub owner: Option<UserId>,
+    /// Whether the agent is disabled. A user's edit carries the agent's own setting; only an
+    /// admin's changes it.
+    pub disabled: bool,
     /// `<provider>/<model>`, in order.
     pub models: Vec<String>,
     /// Tool globs the agent may call; empty for none.
@@ -204,6 +209,7 @@ impl DiskFiles {
 /// The settings the form manages, read from the text of an `agent.toml`.
 struct Managed {
     owner: Option<UserId>,
+    disabled: bool,
     name: String,
     models: Vec<String>,
     tools: Vec<String>,
@@ -250,6 +256,7 @@ fn managed_of(source: &str) -> Result<Managed, EditError> {
     Ok(Managed {
         name: string("name"),
         owner: UserId::new(string("owner")).ok(),
+        disabled: doc.get("disabled").and_then(Item::as_bool).unwrap_or(false),
         models: list("models"),
         tools: list("tools"),
         ask: list("ask"),
@@ -295,6 +302,7 @@ pub fn edited_toml(source: &str, edit: &AgentEdit) -> Result<String, EditError> 
         set_list(root, "models", &edit.models, true),
         set_string(root, "name", edit.name.trim()),
         set_owner(root, edit.owner.as_ref()),
+        set_flag(root, "disabled", edit.disabled),
         set_list(root, "tools", &edit.tools, false),
         set_list(root, "ask", &edit.ask, false),
         set_members(root, "environments", &edit.environments),
@@ -318,6 +326,20 @@ pub fn edited_toml(source: &str, edit: &AgentEdit) -> Result<String, EditError> 
 /// Sets `owner` to `value`, or removes it for a global agent. Whether it changed anything.
 fn set_owner(table: &mut Table, value: Option<&UserId>) -> bool {
     set_string(table, "owner", value.map_or("", UserId::as_str))
+}
+
+/// Sets `key` to `true`, or removes it for `false`: a flag the file doesn't have is off, and one
+/// the file has set to `false` is left as written. Whether it changed anything.
+fn set_flag(table: &mut Table, key: &str, on: bool) -> bool {
+    let current = table.get(key).and_then(Item::as_bool);
+    match (on, current) {
+        (true, Some(true)) | (false, Some(false) | None) => false,
+        (true, _) => {
+            replace(table, key, Value::from(true));
+            true
+        }
+        (false, Some(true)) => remove_key(table, key),
+    }
 }
 
 /// Sets `key` to the string `value`, or removes it if `value` is empty. Whether it changed
@@ -699,6 +721,7 @@ impl AgentManager {
             id: agent.id.to_string(),
             name: managed.name,
             owner: managed.owner,
+            disabled: managed.disabled,
             models: managed.models,
             tools: managed.tools,
             ask: managed.ask,
@@ -764,6 +787,11 @@ impl AgentManager {
             .live_config()
             .replace_agent(validated.clone())
             .map_err(|missing| EditError::NotFound(missing.0.to_string()))?;
+        // Enabling or disabling an agent starts or stops its jobs: the scheduler reads the
+        // runtime jobs again.
+        if validated.disabled != agent.disabled {
+            self.jobs.notify();
+        }
         tracing::info!(agent = %validated.id, "agent edited");
         Ok(validated)
     }
@@ -807,6 +835,7 @@ prompt = "Summarize the week."
             id: "jeeves".into(),
             name: managed.name,
             owner: managed.owner,
+            disabled: managed.disabled,
             models: managed.models,
             tools: managed.tools,
             ask: managed.ask,
@@ -819,6 +848,34 @@ prompt = "Summarize the week."
 
     fn lines(text: &str) -> Vec<&str> {
         text.lines().collect()
+    }
+
+    #[test]
+    fn the_disabled_flag_is_set_and_removed_with_the_other_keys_kept() {
+        let source = "# Jeeves\nmodels = [\"a/b\"]\ntools = [\"x\"]  # what it may call\n";
+        let mut edit = edit_of(source);
+        assert!(!edit.disabled);
+        assert_eq!(edited_toml(source, &edit).unwrap(), source);
+
+        edit.disabled = true;
+        let disabled = edited_toml(source, &edit).unwrap();
+        assert!(disabled.contains("disabled = true"), "{disabled}");
+        assert!(
+            disabled.contains("tools = [\"x\"]  # what it may call"),
+            "{disabled}"
+        );
+        assert!(managed_of(&disabled).unwrap().disabled);
+        // Saved again as it is, the file is left alone.
+        assert_eq!(
+            edited_toml(&disabled, &edit_of(&disabled)).unwrap(),
+            disabled
+        );
+
+        // Enabled, the key goes; a `false` somebody wrote stays as it is.
+        edit.disabled = false;
+        assert_eq!(edited_toml(&disabled, &edit).unwrap(), source);
+        let written = "models = [\"a/b\"]\ndisabled = false\n";
+        assert_eq!(edited_toml(written, &edit_of(written)).unwrap(), written);
     }
 
     #[test]

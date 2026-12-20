@@ -42,6 +42,7 @@ fn unchanged(form: AgentForm) -> AgentEdit {
         id: form.id,
         name: form.name,
         owner: form.owner,
+        disabled: form.disabled,
         models: form.models,
         tools: form.tools,
         ask: form.ask,
@@ -831,4 +832,168 @@ async fn an_admin_changes_an_owner_on_the_edit_form_and_a_refusal_is_a_conflict(
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(html.contains("a user agent has no `[[jobs]]`"), "{html}");
+}
+
+#[tokio::test]
+async fn an_admin_disables_an_agent_and_nobody_can_start_a_chat_with_it() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    let bunter = AgentId::new("bunter").unwrap();
+    let disabled = |env: &Env| env.registry.config().agents[&bunter].disabled;
+    let edit = |version: &str, extra: &str| {
+        format!("csrf={CSRF}&version={version}&models=fake%2Ftest-model{extra}")
+    };
+
+    // The admin's form has a Disabled box, unticked.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/bunter/edit", None)
+        .await;
+    assert!(
+        html.contains(r#"<input type="checkbox" name="disabled">"#),
+        "{html}"
+    );
+    let version = super::agent_edit::version_of(&html);
+
+    // Ticked and saved, the agent is off, in its file and the running configuration.
+    let (status, _, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/bunter/edit",
+            Some(&edit(&version, "&disabled=on")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(disabled(&env));
+    assert!(read_agent(&env, "bunter").contains("disabled = true"));
+
+    // The list and the page say so, and offer no Chat.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents", None)
+        .await;
+    assert!(
+        html.contains(r#"<span class="subtitle">Disabled</span>"#),
+        "{html}"
+    );
+    assert!(!html.contains(r#"name="agent" value="bunter""#), "{html}");
+    assert!(html.contains(r#"name="agent" value="jeeves""#), "{html}");
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/bunter", None)
+        .await;
+    assert!(html.contains("An admin disabled this agent."), "{html}");
+    assert!(!html.contains("/chats/new"), "{html}");
+    // The form is ticked when it is opened again.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/bunter/edit", None)
+        .await;
+    assert!(
+        html.contains(r#"<input type="checkbox" name="disabled" checked>"#),
+        "{html}"
+    );
+    let version = super::agent_edit::version_of(&html);
+
+    // Nobody starts a chat with it, and the chat list doesn't offer it. A chat that exists still
+    // opens, to read it.
+    let response = env.start_chat(Some("bunter")).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = env.get("/").await;
+    assert!(!body_text(response).await.contains("bunter"));
+    let chat = crate::channels::chat_ids::new_agent_chat_id(&bunter);
+    let response = env.get(&format!("/chats/{chat}")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = body_text(response).await;
+    assert!(page.contains("An admin disabled this agent."), "{page}");
+    // A message or an approval posted in it is refused, not dropped without a word.
+    let messages = format!("/chats/{chat}/messages");
+    let response = env
+        .request(
+            Some(owner()),
+            Method::POST,
+            &messages,
+            &[],
+            Some(&format!("csrf={CSRF}&text=hello")),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        body_text(response)
+            .await
+            .contains("An admin disabled this agent.")
+    );
+    let shown = body_text(env.htmx_post(&messages, "text=hello").await).await;
+    assert!(shown.contains("An admin disabled this agent."), "{shown}");
+    assert!(
+        shown.contains("hello"),
+        "the text stays in the box: {shown}"
+    );
+    let response = env
+        .request(
+            Some(owner()),
+            Method::POST,
+            &format!("/chats/{chat}/approvals"),
+            &[],
+            Some(&format!("csrf={CSRF}&code=abcd&answer=yes")),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // Unticked, it is on again.
+    let (status, _, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/bunter/edit",
+            Some(&edit(&version, "")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(!disabled(&env));
+    assert!(!read_agent(&env, "bunter").contains("disabled"));
+    assert_eq!(
+        env.start_chat(Some("bunter")).await.status(),
+        StatusCode::SEE_OTHER
+    );
+}
+
+#[tokio::test]
+async fn a_user_cant_enable_the_agent_an_admin_disabled() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    let ann = member("ann");
+    manager
+        .create(&new_agent("ann-helper", Some("ann"), &[]))
+        .await
+        .unwrap();
+    let mut off = edit_of(&manager, "ann-helper").await;
+    off.disabled = true;
+    manager.edit(&off).await.unwrap();
+
+    // She sees that it is disabled, has no Disabled box, and saving what she changes keeps it so,
+    // whatever she posts.
+    let (_, html, _) = env
+        .agents_as(&manager, &ann, Method::GET, "/agents/ann-helper", None)
+        .await;
+    assert!(html.contains("An admin disabled this agent."), "{html}");
+    let (_, html, _) = env
+        .agents_as(&manager, &ann, Method::GET, "/agents/ann-helper/edit", None)
+        .await;
+    assert!(!html.contains(r#"name="disabled""#), "{html}");
+    let version = super::agent_edit::version_of(&html);
+    let (status, _, _) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/agents/ann-helper/edit",
+            Some(&format!(
+                "csrf={CSRF}&version={version}&name=Mine&models=fake%2Ftest-model"
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let toml = read_agent(&env, "ann-helper");
+    assert!(toml.contains("name = \"Mine\""), "{toml}");
+    assert!(toml.contains("disabled = true"), "{toml}");
 }

@@ -380,15 +380,15 @@ fn reconcile_config_jobs(
         let keep = config
             .agents
             .get(agent)
-            .is_some_and(|agent| agent.jobs == running.jobs);
+            .is_some_and(|agent| !agent.disabled && agent.jobs == running.jobs);
         if !keep {
-            info!(%agent, "the agent's jobs changed or the agent was removed; its config jobs stop");
+            info!(%agent, "the agent's jobs changed, or it was removed or disabled; its config jobs stop");
             running.stop.cancel();
         }
         keep
     });
     for (agent, agent_config) in &config.agents {
-        if agent_config.jobs.is_empty() || running.contains_key(agent) {
+        if agent_config.jobs.is_empty() || agent_config.disabled || running.contains_key(agent) {
             continue;
         }
         let stop = context.shutdown.child_token();
@@ -570,7 +570,17 @@ async fn job_task(context: Arc<Context>, job: JobDef, stop: CancellationToken) {
                 .user(creator)
                 .is_some_and(crate::users::User::is_active)
         });
-        if !creator_active {
+        if agent.disabled {
+            // An admin disabled the agent: no job runs. A reminder that runs once waits, as it
+            // does for a creator who isn't active, and the edit that enables the agent starts
+            // the read of the runtime jobs.
+            if job.is_one_shot() {
+                debug!(job = %label, agent = %job.agent, "the job's agent is disabled; the job waits");
+                stop.cancel();
+                return;
+            }
+            debug!(job = %label, agent = %job.agent, "the job's agent is disabled; skipped");
+        } else if !creator_active {
             if job.is_one_shot() {
                 // Its time won't come again, and deleting the job would make disabling a user
                 // destroy their reminders. It stays in the store and runs when its creator is

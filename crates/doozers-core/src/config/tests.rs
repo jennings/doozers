@@ -1214,6 +1214,23 @@ fn agent_defaults() {
     assert_eq!(agent.owner, None);
     assert!(agent.is_global());
     assert!(agent.usable_by(&UserId::new("ann").unwrap()));
+    assert!(!agent.disabled);
+}
+
+#[test]
+fn an_admin_disables_an_agent_with_a_key() {
+    let home = with_provider();
+    home.agent(
+        "off",
+        "disabled = true\nmodels = [\"anthropic/claude-sonnet-4-5\"]",
+    );
+    home.agent(
+        "on",
+        "disabled = false\nmodels = [\"anthropic/claude-sonnet-4-5\"]",
+    );
+    let config = home.load_ok();
+    assert!(config.agents[&agent_id("off")].disabled);
+    assert!(!config.agents[&agent_id("on")].disabled);
 }
 
 #[test]
