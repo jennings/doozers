@@ -997,6 +997,9 @@ write-only: a page says whether one is set and never shows it, and a blank field
   (#29).
 - A remote plugin's connection credentials (section 7.6) are secrets at `plugins/<kind>/<name>/…`,
   set in the web UI, not in `secrets.toml`.
+- A secret setting of an instance stored in the database (an API key, a header value) is a secret at
+  `instances/<id>/<field>`, set in the web UI. Its value is write-only: a form says only that one is
+  stored, a blank field keeps it, and removing the instance deletes it.
 - Validation errors, logs, and `doozers status` never show a value at a secret path; they show the
   path and `<redacted>`.
 

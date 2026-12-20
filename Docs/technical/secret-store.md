@@ -56,6 +56,19 @@ credentials. A leftover `auth` is ignored afterwards, and `doozers serve` logs a
 every start. A reference to `secrets.toml` that was only used by an imported `auth` can then be
 removed.
 
+## Instance secrets
+
+An instance stored in the database owns the secrets at `instances/<id>/<key>`, `<id>` its row id and
+`<key>` the key of a secret field of its plugin in lower case (a dotted key such as `imap.password`
+is one segment). The id is never reused, so a secret can't be inherited by a later instance of the
+same name, and a rename moves nothing. A string is stored as its text, and a table of strings, such
+as the extra headers of a provider, as the JSON text of the table.
+
+The rules are those of the plugin credentials: nothing returns a value to a page, a form says only
+whether one is stored, and a blank field keeps it. A form can also clear one. Removing the instance
+deletes everything under `instances/<id>`. A disabled instance keeps its secrets, so restoring its
+plugin brings it back. See [Instances in the database](instances.md#secrets).
+
 ## Provider interface
 
 `SecretProvider` is an async, object-safe trait. `Runtime::secrets` holds one as

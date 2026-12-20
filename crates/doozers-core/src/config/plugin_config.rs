@@ -58,6 +58,37 @@ impl PluginConfig {
         })
     }
 
+    /// A config from `settings`, a JSON object with its secret values in place, whose values at
+    /// `secret_paths` are secrets (an instance stored in the database: its secret fields come
+    /// from the secret store). Anything that isn't an object is an empty config.
+    pub fn from_settings(settings: Value, secret_paths: BTreeSet<KeyPath>) -> Self {
+        let Value::Object(value) = settings else {
+            return Self::default();
+        };
+        let root = Value::Object(value);
+        let secrets = secret_paths
+            .iter()
+            .filter_map(|path| {
+                path.segments()
+                    .iter()
+                    .try_fold(&root, |value, segment| match segment {
+                        Segment::Key(key) => value.get(key.as_str()),
+                        Segment::Index(index) => value.get(*index),
+                    })
+            })
+            .filter_map(Value::as_str)
+            .map(Secret::new)
+            .collect();
+        let Value::Object(value) = root else {
+            unreachable!("built from an object")
+        };
+        Self {
+            value,
+            secret_paths,
+            secrets,
+        }
+    }
+
     /// The table as a JSON object with secret values in place, for `Configure` only.
     pub fn to_json(&self) -> Value {
         Value::Object(self.value.clone())
