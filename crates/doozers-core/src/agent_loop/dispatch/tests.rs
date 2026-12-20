@@ -522,6 +522,85 @@ async fn a_per_user_toolset_offers_each_user_their_own_tools_and_they_can_be_cal
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_users_tool_is_called_on_the_toolset_that_user_owns() {
+    let s = Setup::new().await;
+    let (ann, bob) = (UserId::new("ann").unwrap(), UserId::new("bob").unwrap());
+    let base = s.registry.config().toolsets["par"].clone();
+    // Two users each have a toolset called `par`, with a toolset of the same name global too.
+    let probes = [Arc::new(Probe::default()), Arc::new(Probe::default())];
+    for (user, probe) in [&ann, &bob].into_iter().zip(&probes) {
+        s.registry
+            .live_config()
+            .add_toolset(base.clone().owned_by(Some(user.clone())))
+            .unwrap();
+        let toolset = Arc::new(FakeToolset {
+            probe: probe.clone(),
+            per_user: false,
+        });
+        s.registry
+            .register_toolset_of(Some(user), &instance("par"), toolset)
+            .await
+            .unwrap();
+    }
+    let tools_of = |user: &UserId| {
+        Arc::new(SessionTools::from_snapshot(
+            &s.registry.tools().owned_snapshot(user),
+            &["*"],
+        ))
+    };
+    // The same name for two tools, told apart by who owns the toolset.
+    assert!(s.registry.tools().snapshot().get("my_par__run").is_none());
+    let ann_tools = tools_of(&ann);
+    let calls = [
+        ("mine", "my_par__run", json!({"ms": 1})),
+        ("global", "par__run", json!({"ms": 1})),
+    ];
+    let results = outputs(
+        s.dispatch_tools(ann_tools.clone(), &[], &calls, CancellationToken::new()),
+        calls.len(),
+    )
+    .await;
+    assert_eq!(results, [ok("mine done"), ok("global done")]);
+    assert_eq!(probes[0].log(), ["start mine", "end mine"]);
+    assert!(probes[1].log().is_empty(), "bob's toolset was never called");
+    assert_eq!(s.probe.log(), ["start global", "end global"]);
+
+    // A tool that the session's owner doesn't have is unavailable, even if it is in the registry
+    // for someone else: the session's own tool list is the policy.
+    let only_global = Arc::new(SessionTools::from_snapshot(
+        &s.registry.tools().snapshot(),
+        &["*"],
+    ));
+    let results = outputs(
+        s.dispatch_tools(
+            only_global,
+            &[],
+            &[("theirs", "my_par__run", json!({"ms": 1}))],
+            CancellationToken::new(),
+        ),
+        1,
+    )
+    .await;
+    assert_eq!(results, [ToolOutput::error(TOOL_UNAVAILABLE)]);
+    assert_eq!(probes[1].log(), Vec::<String>::new());
+
+    // Removing the user's toolset ends its calls: the registry no longer has it.
+    s.registry
+        .unregister_toolset_of(Some(&ann), &instance("par"));
+    let results = outputs(
+        s.dispatch_tools(
+            ann_tools,
+            &[],
+            &[("gone", "my_par__run", json!({"ms": 1}))],
+            CancellationToken::new(),
+        ),
+        1,
+    )
+    .await;
+    assert_eq!(results, [ToolOutput::error(TOOL_UNAVAILABLE)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_toolset_removed_or_edited_at_runtime_is_seen_by_the_next_call() {
     let s = Setup::new().await;
     let calls = [

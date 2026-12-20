@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use tokio::sync::watch;
 
 use super::{AgentConfig, ChannelInstanceRecord, Config, InstanceName, ToolsetInstance, toolset};
@@ -73,14 +73,15 @@ pub enum RenameToolsetError {
     Exists(#[from] InstanceExists),
 }
 
-/// The toolset, other than `except`, whose name is `name` ignoring ASCII case, as the error a
-/// refused name reports.
+/// The toolset of `owner` (`None`: the global ones), other than `except`, whose name is `name`
+/// ignoring ASCII case, as the error a refused name reports.
 fn toolset_named(
     config: &Config,
+    owner: Option<&UserId>,
     name: &InstanceName,
     except: Option<&InstanceName>,
 ) -> Option<InstanceExists> {
-    toolset::toolset_named(config, name.as_str(), except).map(|existing| InstanceExists {
+    toolset::toolset_named(config, owner, name.as_str(), except).map(|existing| InstanceExists {
         existing: existing.clone(),
     })
 }
@@ -217,8 +218,9 @@ impl LiveConfig {
     /// ([`ToolsetHost::add`](crate::toolsets::ToolsetHost::add)).
     ///
     /// Names are compared ignoring ASCII case, as in `doozers.toml`: toolset names key data
-    /// directories and tool prefixes, and are unique among toolsets. A provider or a channel may
-    /// have the same name.
+    /// directories and tool prefixes, and are unique among the global toolsets, or among the
+    /// toolsets one user owns (`toolset.owner`). The two are never checked against each other. A
+    /// provider or a channel may have the same name.
     ///
     /// # Errors
     ///
@@ -226,43 +228,72 @@ impl LiveConfig {
     /// changes.
     pub fn add_toolset(&self, toolset: ToolsetInstance) -> Result<Arc<Config>, InstanceExists> {
         self.change(|state| {
-            if let Some(taken) = toolset_named(&state.config, &toolset.name, None) {
+            let owner = toolset.owner.clone();
+            if let Some(taken) = toolset_named(&state.config, owner.as_ref(), &toolset.name, None) {
                 return (None, Err(taken));
             }
             let mut next = Config::clone(&state.config);
-            next.toolsets.insert(toolset.name.clone(), toolset);
+            match owner {
+                None => next.toolsets.insert(toolset.name.clone(), toolset),
+                Some(owner) => next
+                    .user_toolsets
+                    .insert((owner, toolset.name.clone()), toolset),
+            };
             let next = Arc::new(next);
             (Some(next.clone()), Ok(next))
         })
     }
 
-    /// Replaces the configured toolset with `toolset`'s name (an edit). Snapshots taken before
-    /// keep the old one.
+    /// Replaces the configured toolset with `toolset`'s owner and name (an edit). Snapshots taken
+    /// before keep the old one.
     ///
     /// # Errors
     ///
-    /// [`NoSuchToolset`] if no toolset has that name; nothing changes.
+    /// [`NoSuchToolset`] if no toolset has that owner and name; nothing changes.
     pub fn replace_toolset(&self, toolset: ToolsetInstance) -> Result<Arc<Config>, NoSuchToolset> {
         self.change(|state| {
-            if !state.config.toolsets.contains_key(&toolset.name) {
+            let owner = toolset.owner.clone();
+            if state
+                .config
+                .toolset_of(owner.as_ref(), toolset.name.as_str())
+                .is_none()
+            {
                 return (None, Err(NoSuchToolset(toolset.name.clone())));
             }
             let mut next = Config::clone(&state.config);
-            next.toolsets.insert(toolset.name.clone(), toolset);
+            match owner {
+                None => next.toolsets.insert(toolset.name.clone(), toolset),
+                Some(owner) => next
+                    .user_toolsets
+                    .insert((owner, toolset.name.clone()), toolset),
+            };
             let next = Arc::new(next);
             (Some(next.clone()), Ok(next))
         })
     }
 
-    /// Removes the toolset `name`. Snapshots taken before still have it. Returns it, or `None`
-    /// (and changes nothing) if no toolset has that name.
+    /// Removes the global toolset `name`. Snapshots taken before still have it. Returns it, or
+    /// `None` (and changes nothing) if no global toolset has that name.
     pub fn remove_toolset(&self, name: &InstanceName) -> Option<ToolsetInstance> {
+        self.remove_toolset_of(None, name)
+    }
+
+    /// Removes the toolset `name` that `owner` owns (`None`: the global one). Returns it, or
+    /// `None` (and changes nothing) if there is none.
+    pub fn remove_toolset_of(
+        &self,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+    ) -> Option<ToolsetInstance> {
         self.change(|state| {
-            if !state.config.toolsets.contains_key(name) {
+            if state.config.toolset_of(owner, name.as_str()).is_none() {
                 return (None, None);
             }
             let mut next = Config::clone(&state.config);
-            let removed = next.toolsets.remove(name);
+            let removed = match owner {
+                None => next.toolsets.remove(name),
+                Some(owner) => next.user_toolsets.remove(&(owner.clone(), name.clone())),
+            };
             (Some(Arc::new(next)), removed)
         })
     }
@@ -286,7 +317,7 @@ impl LiveConfig {
             if !state.config.toolsets.contains_key(from) {
                 return (None, Err(NoSuchToolset(from.clone()).into()));
             }
-            if let Some(taken) = toolset_named(&state.config, &to, Some(from)) {
+            if let Some(taken) = toolset_named(&state.config, None, &to, Some(from)) {
                 return (None, Err(taken.into()));
             }
             let mut next = Config::clone(&state.config);

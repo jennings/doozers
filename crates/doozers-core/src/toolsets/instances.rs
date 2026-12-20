@@ -21,7 +21,7 @@
 //! The tool names stay `<name>__<tool>`: the name is the instance's name, so a global instance
 //! keeps the names the agents already use.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
@@ -34,11 +34,13 @@ use super::credentials;
 use super::host::ToolsetHost;
 use crate::admin::{PluginControl, PluginRunState, PluginRuntime};
 use crate::config::{
-    ConfigHash, InstanceName, KeyPath, MCP_TOOLSET, PluginConfig, RemoteContext, ToolsetError,
-    ToolsetInstance, ToolsetPlugin, ToolsetSpec, instance_hash, remote_toolset,
+    ConfigHash, InstanceName, KeyPath, MCP_TOOLSET, PluginConfig, RemoteContext, TOOL_USER_PREFIX,
+    ToolsetError, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport, instance_hash,
+    remote_toolset,
 };
 use crate::instances::{
-    Candidate, InstanceError, InstanceHost, InstanceManager, ReferenceChange, Rewrite, Settings,
+    Candidate, InstanceError, InstanceHost, InstanceManager, InstanceStatus, ReferenceChange,
+    Rewrite, Settings,
 };
 use crate::paths::DataRoot;
 use crate::registry::Registry;
@@ -117,8 +119,11 @@ enum Definition {
 
 /// An instance that doesn't run, and why.
 struct Disabled {
+    owner: Option<UserId>,
     name: InstanceName,
     reason: String,
+    /// Whether it doesn't run because its owner is disabled or gone.
+    by_owner: bool,
 }
 
 /// The toolset plugins of a core and the host that supervises their instances.
@@ -129,6 +134,9 @@ pub struct ToolsetInstanceHost {
     secrets: Arc<dyn SecretProvider>,
     /// The instances that don't run, by id: for the admin service, which lists them as failed.
     disabled: Mutex<BTreeMap<InstanceId, Disabled>>,
+    /// The instances whose start was just refused because their owner is disabled or gone, until
+    /// the manager records them as disabled ([`Disabled::by_owner`]).
+    owner_blocked: Mutex<BTreeSet<InstanceId>>,
     /// The manager, for the restart of a disabled instance that the admin service asks for.
     manager: OnceLock<Weak<InstanceManager<Self>>>,
 }
@@ -159,6 +167,7 @@ impl ToolsetInstanceHost {
             root,
             secrets,
             disabled: Mutex::default(),
+            owner_blocked: Mutex::default(),
             manager: OnceLock::new(),
         })
     }
@@ -167,6 +176,61 @@ impl ToolsetInstanceHost {
     /// asks. Called once, after [`InstanceManager::start`].
     pub fn bind(&self, manager: &Arc<InstanceManager<Self>>) {
         let _ = self.manager.set(Arc::downgrade(manager));
+    }
+
+    /// Why the instances `owner` owns don't run, if they don't: the user is gone or disabled.
+    fn owner_problem(&self, owner: &UserId) -> Option<String> {
+        match self.registry.users().get().user(owner) {
+            None => Some(format!("the user `{owner}` doesn't exist")),
+            Some(user) if !user.is_active() => Some(format!("the user `{owner}` is disabled")),
+            Some(_) => None,
+        }
+    }
+
+    /// Follows the users: when one is disabled or gone, their instances stop, and when one is
+    /// active again, the instances that stopped for it start again. Call once, after
+    /// [`bind`](Self::bind).
+    pub fn follow_users(self: &Arc<Self>) {
+        let host = Arc::downgrade(self);
+        let mut changes = self.registry.users().subscribe();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let Some(host) = host.upgrade() else {
+                    return;
+                };
+                host.apply_user_states().await;
+            }
+        });
+    }
+
+    /// Restarts the instances that don't match their owner: those that run for a user who can't
+    /// use them, and those that stopped for their owner while the owner is usable now. It reads
+    /// the instances, not what it saw of the users, so a user whose id is used again is treated as
+    /// the user they are now.
+    async fn apply_user_states(&self) {
+        let Some(manager) = self.manager.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let mut stale: Vec<(UserId, InstanceName)> = self
+            .registry
+            .config()
+            .user_toolsets
+            .keys()
+            .filter(|(owner, _)| self.owner_problem(owner).is_some())
+            .cloned()
+            .collect();
+        stale.extend(
+            lock(&self.disabled)
+                .values()
+                .filter(|disabled| disabled.by_owner)
+                .filter_map(|disabled| Some((disabled.owner.clone()?, disabled.name.clone())))
+                .filter(|(owner, _)| self.owner_problem(owner).is_none()),
+        );
+        for (owner, name) in stale {
+            if let Err(error) = manager.owned_by(&owner).restart(name.as_str()).await {
+                warn!(user = %owner, toolset = %name, %error, "cannot restart a toolset");
+            }
+        }
     }
 
     fn definition(&self, plugin: &str) -> Result<Definition, String> {
@@ -191,24 +255,45 @@ impl ToolsetInstanceHost {
     /// The running instance `id` called `candidate.name`.
     fn build(&self, id: InstanceId, candidate: &Candidate) -> Result<ToolsetInstance, String> {
         // A global instance is one an admin made, so nothing limits the addresses it reaches. A
-        // user's own instance gets `CoreConfig::addresses_for(owner)`.
-        let addresses = self.registry.config().core.addresses_for(None);
+        // user's own instance gets the user policy: public addresses over HTTPS.
+        let addresses = self
+            .registry
+            .config()
+            .core
+            .addresses_for(candidate.owner.as_ref());
         let redacted =
             PluginConfig::from_settings(candidate.settings.clone(), candidate.secret_paths.clone())
                 .redacted();
-        match self.definition(&candidate.plugin)? {
+        let instance = match self.definition(&candidate.plugin)? {
             Definition::Mcp => {
+                if candidate.owner.is_some()
+                    && get(&candidate.settings, "skills")
+                        .and_then(Value::as_array)
+                        .is_some_and(|dirs| !dirs.is_empty())
+                {
+                    return Err(
+                        "skills: a user's MCP server can't offer skill directories on this \
+                         machine"
+                            .to_owned(),
+                    );
+                }
                 let spec = mcp_spec(&candidate.settings)?;
                 let hash = instance_hash(&ConfigHash::of(&toml::Table::new()), &redacted);
-                remote_toolset(
+                let instance = remote_toolset(
                     &RemoteContext { root: &self.root },
                     id,
                     candidate.name.as_str(),
                     &spec,
-                    addresses,
+                    addresses.clone(),
                     hash,
                 )
-                .map_err(|error| refusal(&error))
+                .map_err(|error| refusal(&error))?;
+                if let ToolsetTransport::Http(remote) = &instance.transport {
+                    addresses
+                        .check_url(&remote.url)
+                        .map_err(|refusal| format!("url: {refusal}"))?;
+                }
+                instance
             }
             Definition::Stdio(plugin) => {
                 let values: BTreeMap<String, String> = candidate
@@ -219,9 +304,10 @@ impl ToolsetInstanceHost {
                     .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
                     .collect();
                 let hash = instance_hash(&plugin.config_hash, &redacted);
-                Ok(plugin.instance(id, candidate.name.clone(), &values, addresses, hash))
+                plugin.instance(id, candidate.name.clone(), &values, addresses, hash)
             }
-        }
+        };
+        Ok(instance.owned_by(candidate.owner.clone()))
     }
 }
 
@@ -337,6 +423,42 @@ impl InstanceHost for ToolsetInstanceHost {
         Kind::Toolset
     }
 
+    fn allows_user_instances(&self) -> bool {
+        true
+    }
+
+    /// An agent writes a user's toolset as `my_<name>`: the prefix of its tools.
+    fn reference_name(&self, owner: Option<&UserId>, name: &str) -> String {
+        match owner {
+            None => name.to_owned(),
+            Some(_) => format!("{TOOL_USER_PREFIX}{name}"),
+        }
+    }
+
+    /// What a user's instance is doing, from its supervisor. A global instance's state is on the
+    /// admin pages, from the admin service.
+    fn status(&self, id: InstanceId) -> Option<InstanceStatus> {
+        let config = self.registry.config();
+        let toolset = config
+            .user_toolsets
+            .values()
+            .find(|toolset| toolset.id == id)?;
+        let runtime = self
+            .host
+            .runtime_of(toolset.owner.as_ref(), &toolset.name)?;
+        Some(match runtime.state {
+            PluginRunState::Starting => InstanceStatus::Starting,
+            PluginRunState::BackingOff { until } => InstanceStatus::BackingOff {
+                until,
+                error: runtime.last_error.unwrap_or_default(),
+            },
+            PluginRunState::Failed => {
+                InstanceStatus::Failed(runtime.last_error.unwrap_or_default())
+            }
+            _ => InstanceStatus::Running,
+        })
+    }
+
     fn plugins(&self) -> Vec<String> {
         self.registry
             .config()
@@ -393,10 +515,25 @@ impl InstanceHost for ToolsetInstanceHost {
     }
 
     async fn start(&self, id: InstanceId, candidate: &Candidate) -> Result<(), String> {
+        match candidate.owner.as_ref().and_then(|o| self.owner_problem(o)) {
+            Some(problem) => {
+                lock(&self.owner_blocked).insert(id);
+                return Err(problem);
+            }
+            None => {
+                lock(&self.owner_blocked).remove(&id);
+            }
+        }
         let instance = self.build(id, candidate)?;
         let name = instance.name.clone();
+        let owner = instance.owner.clone();
         let live = self.registry.live_config();
-        match self.registry.config().toolsets.get(&name).map(|t| t.id) {
+        match self
+            .registry
+            .config()
+            .toolset_of(owner.as_ref(), name.as_str())
+            .map(|t| t.id)
+        {
             Some(other) if other != id => {
                 return Err(format!(
                     "another instance of the toolset kind already runs as `{name}`"
@@ -412,33 +549,38 @@ impl InstanceHost for ToolsetInstanceHost {
                 .map_err(|error| error.to_string())?,
         }
         if let Err(error) = self.host.add(&instance).await {
-            live.remove_toolset(&name);
+            live.remove_toolset_of(owner.as_ref(), &name);
             return Err(error.to_string());
         }
         lock(&self.disabled).remove(&id);
         Ok(())
     }
 
-    async fn stop(&self, id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
-        self.host.remove(name).await;
-        self.registry.live_config().remove_toolset(name);
+    async fn stop(&self, id: InstanceId, owner: Option<&UserId>, name: &InstanceName) {
+        self.host.remove_of(owner, name).await;
+        self.registry.live_config().remove_toolset_of(owner, name);
         lock(&self.disabled).remove(&id);
     }
 
     async fn disabled(
         &self,
         id: InstanceId,
-        _owner: Option<&UserId>,
+        owner: Option<&UserId>,
         name: &InstanceName,
         reason: &str,
     ) {
-        self.host.remove(name).await;
-        self.registry.live_config().remove_toolset(name);
+        self.host.remove_of(owner, name).await;
+        self.registry.live_config().remove_toolset_of(owner, name);
+        // `start` marked the instance when it was refused for its owner, just before the manager
+        // called this.
+        let by_owner = lock(&self.owner_blocked).remove(&id);
         lock(&self.disabled).insert(
             id,
             Disabled {
+                owner: owner.cloned(),
                 name: name.clone(),
                 reason: reason.to_owned(),
+                by_owner,
             },
         );
     }
@@ -511,8 +653,10 @@ impl InstanceHost for ToolsetInstanceHost {
 /// the reason. The running ones are the toolset host's.
 impl PluginControl for ToolsetInstanceHost {
     fn plugins(&self) -> Vec<PluginRuntime> {
+        // A user's instances are the owner's to see, on their own pages.
         lock(&self.disabled)
             .values()
+            .filter(|disabled| disabled.owner.is_none())
             .map(|disabled| PluginRuntime {
                 kind: Kind::Toolset,
                 instance: disabled.name.clone(),
@@ -535,7 +679,7 @@ impl PluginControl for ToolsetInstanceHost {
         }
         let known = lock(&self.disabled)
             .values()
-            .any(|disabled| disabled.name.as_str() == instance);
+            .any(|disabled| disabled.owner.is_none() && disabled.name.as_str() == instance);
         let Some(manager) = self.manager.get().and_then(Weak::upgrade) else {
             return false;
         };

@@ -609,6 +609,12 @@ way.
 - Core tools (`memory_add`, `memory_edit`, `memory_forget`, `memory_recall`, `memory_search`,
   `load_skill`, `schedule`, `send_attachment`) use bare, reserved names. They can't collide with
   plugin tools.
+- A user's toolset instance gives `my_<instance>__<tool>`, and only the owner's agents are offered
+  it. A tool name is split at the first `__`, and a `_` in the part before it marks a user's
+  instance, because instance names never contain one: a global instance named `my` gives `my__x`,
+  and a user's instance named `x` gives `my_x__y`. Skills of a user's instance are named
+  `my_<instance>__<skill>`. Two users' instances of the same name give the same tool name, and each
+  agent is offered only its owner's.
 - Tools and skills are always listed in sorted order, so the prompt prefix is stable for caching.
 
 ### 6.6 Skills
@@ -1138,6 +1144,15 @@ The instance name is the tool prefix: a toolset named `github` gives `github__cr
 Everything an instance keeps (its data directory, its tool-list cache, its secrets, and each user's
 OAuth tokens) is keyed by its id, so a rename changes the prefix, rewrites the agents' `tools` and
 `ask` globs, and moves nothing.
+
+A member can have toolset instances of their own: an instance of `mcp` with any authentication
+method, or of a stdio plugin with its own values for the plugin's fields. A user's instance is used
+by the user's own agents only, and its tools are named `my_<name>__<tool>` (section 6.5). The name
+only has to be unique among the user's own toolset instances. A connection the core makes for one
+follows the user address limits (a public address over HTTPS, plus `[core] user_networks`), a member
+can't offer skill directories on the host, and a disabled user's instances don't connect. Removing a
+user deletes their instances and secrets, which sit in the user's own space of the secret store
+(`users/<user>/instances/<id>/…`). A user's OAuth server is signed in by the owner alone.
 
 How MCP maps onto Doozers:
 

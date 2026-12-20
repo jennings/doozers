@@ -351,6 +351,57 @@ run is disabled, and startup never fails on it. `ToolsetHost::started()` waits f
 of the stdio servers, and not for the remote ones, which start in the background. The host is also a
 `PluginControl`: it lists the disabled instances as failed, and a restart of one validates it again.
 
+At startup `InstanceManager::start` also loads every user's instance, so each one is built as the
+owner's, checked against the user's state, and started or disabled.
+
+## User toolsets
+
+A member can own toolset instances (PLAN section 7.10). The row's `owner` is the user, and
+`ToolsetInstanceHost::allows_user_instances` is what lets the manager add one
+(`InstanceManager::owned_by(&user)`, [Instances](instances.md)). Everything else is the instance's
+own, as for a global one: the same two plugins and the same settings, the same supervisor and
+tool-list cache, the same sign-in. What differs:
+
+- **Names.** An instance name is unique among the owner's toolset instances, ignoring case, and
+  never checked against the global ones or another user's. The agents write the tools as
+  `my_<name>__<tool>` and the skills as `my_<name>__<skill>` (`ToolsetInstance::prefix`,
+  `config::tool_prefix`). `InstanceHost::reference_name` is `my_<name>`, so a rename rewrites the
+  owner's agents only.
+- **Keys.** A running instance is `ToolsetInstance` with `owner` set. `Config::toolsets` is the
+  global ones by name and `Config::user_toolsets` is the users' by `(owner, name)`, and
+  `Config::toolset_of(owner, name)` finds either. `LiveConfig::add_toolset` and `replace_toolset`
+  read the owner from the instance, and `remove_toolset_of(owner, name)` removes one. The
+  [registry](registry.md#the-running-configuration), the tool index, and the toolset host key their
+  maps the same way, so two users' `notes` never meet.
+- **Who is offered the tools.** The global tool index has the core tools and the global toolsets'
+  only. `Registry::tools_for_agent(agent, user)` adds `ToolIndex::owned_tools(owner)` for an agent
+  that has an owner, and the per-user (OAuth) tools of the owner's own toolsets listed over the
+  owner's own connection, when `user` is the owner. A global agent is never offered one, so a `my_…`
+  glob in its `tools` matches nothing, and the agent's page flags it
+  ([Registry](registry.md#models)). `registry.skill_sources` adds the owner's toolsets' skill
+  directories for the owner's agents the same way.
+- **Calls.** A `ToolTarget::Toolset` carries the owner. The dispatcher checks a call against the
+  owner's snapshot (`ToolIndex::owned_snapshot`) and finds the toolset with
+  `Registry::toolset_of(owner, instance)`, so a session never reaches another user's server, and the
+  call's `deadline` and `parallel` come from the owner's instance.
+- **Addresses.** The instance's `addresses` is `CoreConfig::addresses_for(Some(owner))`: the user
+  policy ([Address policy](address-policy.md)). `ToolsetInstanceHost::build` refuses a plain `http`
+  URL or an address that isn't allowed with `url: …`, the same check a connection makes. The OAuth
+  requests of the owner's sign-in use the same policy.
+- **Settings a user can't give.** A user's `mcp` instance can't list `skills` directories, since a
+  directory of the host would be read for the owner's agents (`skills: …`). A stdio instance has the
+  plugin's `skills`, which the operator wrote.
+- **Secrets.** The instance's secrets, and the owner's OAuth tokens, are in the owner's own space:
+  `users/<owner>/instances/<id>/<field>` and `…/oauth-token`. Removing the instance deletes them,
+  and so does removing the user.
+- **Disabled users.** `start` refuses an instance whose owner doesn't exist or is disabled, so it is
+  stored and shown disabled with the reason. `ToolsetInstanceHost::follow_users`, which `serve`
+  starts, watches the user list and starts the owner's instances again when a user is disabled,
+  becomes active, or goes. Nothing about the instance is lost meanwhile.
+- **Reporting.** The admin service (`doozers status`, the plugins page) lists the global instances
+  only. A user's instance reports its state through `InstanceHost::status`, from its supervisor
+  (`ToolsetHost::runtime_of(owner, name)`), on the owner's own page.
+
 ## Tool-list cache
 
 `toolsets/cache.rs`, PLAN section 7.9: one JSON file per instance in `<root>/cache/toolsets/`
@@ -438,3 +489,13 @@ failed write is logged.
   refreshed, and deleted. With two users signed in, each is offered only the tools their own account
   lists, and no one else gets any. The dispatcher's tests cover calling a per-user toolset's tool,
   which the index doesn't list.
+- User toolsets (`toolsets/instances/tests.rs`, with users in the registry): two users each have a
+  server called `notes` next to a global `search`, and each user's agent is offered the global tools
+  and its owner's `my_notes__…`, never the other's, while a global agent is offered no user's; the
+  same name twice for one user (in another case) is refused; a user's instance of a stdio plugin
+  runs with its own environment and keeps its secret in the user's own space, which removing it
+  deletes; a user's server is refused for plain `http`, loopback, private, and link-local addresses
+  at `url` and for `skills`, while an admin's isn't limited; a rename rewrites the owner's agents
+  only; a disabled user's instances are disabled with the reason and start again when the user is
+  active. The dispatcher's tests call `my_par__run` of two users and the global `par`, each reaching
+  its own toolset. `config/tests.rs` covers the live configuration's owner keys.

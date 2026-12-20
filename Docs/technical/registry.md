@@ -59,15 +59,22 @@ Toolsets change the same way, each change swapping in a new `Config` and bumping
 
 - `add_toolset(ToolsetInstance)` adds one and refuses a name that another toolset has, ignoring
   ASCII case (`InstanceExists`, naming the toolset that has it). Toolset names key data directories
-  and tool prefixes, and are unique among toolsets, as in `doozers.toml`. A provider or a channel
-  may have the same name.
-- `replace_toolset(ToolsetInstance)` swaps in an edited toolset under its name (`NoSuchToolset` if
-  there is none).
-- `remove_toolset(&InstanceName)` takes one out and returns it; snapshots taken before still have
-  it.
-- `rename_toolset(&InstanceName, InstanceName)` gives a toolset a new name, with the same name check
-  as `add_toolset` except that the toolset's own name doesn't count, so a change of case is allowed
-  (`RenameToolsetError::Exists` or `RenameToolsetError::NoSuchToolset` otherwise).
+  and tool prefixes, and are unique among the global toolsets, as in `doozers.toml`. A provider or a
+  channel may have the same name.
+- `replace_toolset(ToolsetInstance)` swaps in an edited toolset under its owner and name
+  (`NoSuchToolset` if there is none).
+- `remove_toolset(&InstanceName)` takes a global one out and returns it, and
+  `remove_toolset_of(owner, &InstanceName)` takes out the one a user owns; snapshots taken before
+  still have it.
+- `rename_toolset(&InstanceName, InstanceName)` gives a global toolset a new name, with the same
+  name check as `add_toolset` except that the toolset's own name doesn't count, so a change of case
+  is allowed (`RenameToolsetError::Exists` or `RenameToolsetError::NoSuchToolset` otherwise).
+
+A toolset a user owns (`ToolsetInstance::owner`) is in `Config::user_toolsets`, by `(owner, name)`,
+where `Config::toolsets` has the global ones by name: `add_toolset` and `replace_toolset` read the
+owner from the instance, a name is unique among one user's toolsets (and among the global ones), and
+the two are never checked against each other. `Config::toolset_of(owner, name)` finds either
+([Toolsets](toolsets.md#user-toolsets)).
 
 These change the configuration only. Starting, restarting, and stopping the server is the
 [toolset host](toolsets.md#changing-toolsets-while-doozers-runs)'s job, which keeps the registry in
@@ -134,8 +141,9 @@ Components built outside the registry are added with:
   plugin host's `RemoteChannel`, see [Plugin Host](plugin-host.md#remotechannel)), or a built-in
   constructed elsewhere. `unregister_channel(&InstanceName)` withdraws one, for an instance that was
   removed, renamed, or disabled: replies to it then fail as the channel being gone.
-- `register_toolset(&InstanceName, Arc<dyn Toolset>).await`: every MCP toolset, by the toolset host
-  ([Toolsets](toolsets.md#lifecycle)), at startup and when one is added or replaced.
+- `register_toolset(&InstanceName, Arc<dyn Toolset>).await`, and `register_toolset_of(owner, …)` for
+  a user's toolset: every MCP toolset, by the toolset host ([Toolsets](toolsets.md#lifecycle)), at
+  startup and when one is added or replaced.
 - `register_provider_settings(ProviderSettings, Arc<dyn Provider>)`: a provider instance, at startup
   and when one is added, edited, or renamed in the web UI. The settings carry the instance's owner,
   so a user's provider is registered under that owner. The registry keeps the settings the provider
@@ -163,7 +171,7 @@ started the toolset host, which registers them all before the summary, except on
 register.
 
 `unregister_toolset(&InstanceName) -> Option<Arc<dyn Toolset>>` removes a toolset's object and
-withdraws its tools: it calls `ToolIndex::remove_toolset`, which drops the instance's entry and
+withdraws its tools: it calls `ToolIndex::remove_toolset_of`, which drops the instance's entry and
 aborts its change watcher, and an update the old object still had in flight is dropped. Snapshots
 taken before still list the tools, but a call to one finds no toolset and is answered
 `tool unavailable`. It leaves the configuration alone; the caller removes the instance from
@@ -197,8 +205,16 @@ taken before still list the tools, but a call to one finds no toolset and is ans
 - A per-user toolset (`Toolset::per_user`, a server each user signs in to) has no tools in the
   index. `Registry::tools_for(Some(user))` adds what each per-user toolset's `user_tools(user)`
   lists to the snapshot, prefixed by the same rules, listing all of them concurrently. A toolset
-  that fails to list is logged and adds nothing. `tools_for(None)` is the snapshot alone. Sessions
-  start with `tools_for`, so no user is offered tools another user's account listed.
+  that fails to list is logged and adds nothing. `tools_for(None)` is the snapshot alone.
+- A user's toolset is in the index too, under its owner, and `snapshot()` never has its tools: they
+  are named `my_<instance>__<tool>`, so two users' `notes` would give the same name.
+  `ToolIndex::owned_tools(owner)` has one user's, and `owned_snapshot(owner)` is `snapshot()` with
+  them. `Registry::tools_for_agent(agent, user)` is what a session starts with: `tools_for(user)`,
+  and for an agent that has an owner, the owner's tools, including each of the owner's per-user
+  toolsets' tools listed for the owner (when `user` is the owner). So no user is offered tools
+  another user's account listed, a global agent is offered no user's toolset, and an agent is
+  offered only its own owner's. `ToolTarget::Toolset` has the `owner`, and the dispatcher checks a
+  call against `owned_snapshot(owner)`.
 
 `register_toolset` of a per-user toolset installs the object and an empty list, without listing or
 watching. For any other toolset, it subscribes to `Toolset::tool_changes()` first, then awaits
@@ -219,9 +235,10 @@ cached and fresh lists through `tool_changes` ([Toolsets](toolsets.md#lifecycle)
 
 ## Skill index
 
-`skill_sources(agent)` lists an agent's skill directories, lowest precedence first: each toolset's
-`skills` directories (by instance name, in listed order, as
-`SkillSource { prefix: Some(instance) }`, so their skills are `<instance>__<skill>`), then
+`skill_sources(agent)` lists an agent's skill directories, lowest precedence first: each global
+toolset's `skills` directories (by instance name, in listed order, as
+`SkillSource { prefix: Some(instance) }`, so their skills are `<instance>__<skill>`), then those of
+the toolsets the agent's owner owns, for a user's agent (`my_<instance>__<skill>`), then
 `<root>/skills/`, then `agents/<agent>/skills/` (PLAN section 6.6). `agent_skills(agent).await` runs
 `skills::discover` over them on a blocking thread, logs each skipped skill, and returns the
 `SkillSet`. A toolset also serves its own directories, bare-named, through `Toolset::list_skills`

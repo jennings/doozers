@@ -1464,6 +1464,73 @@ fn live_config_adds_replaces_and_removes_toolsets_and_tells_subscribers() {
 }
 
 #[test]
+fn live_config_keeps_a_users_toolsets_apart_from_the_global_ones_and_other_users() {
+    let config = with_toolsets();
+    let github = config.toolsets["github"].clone();
+    let live = LiveConfig::new(std::sync::Arc::new(config));
+    let (ann, bob) = (
+        doozers_types::UserId::new("ann").unwrap(),
+        doozers_types::UserId::new("bob").unwrap(),
+    );
+    let owned = |owner: &doozers_types::UserId, name: &str| {
+        toolset_named(&github, name).owned_by(Some(owner.clone()))
+    };
+
+    // The name of a global toolset is free for a user, and for each user.
+    live.add_toolset(owned(&ann, "github")).unwrap();
+    live.add_toolset(owned(&bob, "github")).unwrap();
+    let config = live.get();
+    assert_eq!(
+        config.toolsets.len(),
+        2,
+        "the global toolsets are untouched"
+    );
+    assert_eq!(config.user_toolsets.len(), 2);
+    assert_eq!(
+        config.toolset_of(Some(&ann), "github").unwrap().prefix(),
+        "my_github"
+    );
+    assert_eq!(
+        config.toolset_of(None, "github").unwrap().prefix(),
+        "github"
+    );
+    assert!(config.toolset_of(Some(&ann), "files").is_none());
+
+    // One user can't have the name twice, whatever its case.
+    let refused = live.add_toolset(owned(&ann, "GitHub")).unwrap_err();
+    assert_eq!(refused.existing.as_str(), "github");
+
+    // An edit and a removal change one user's toolset only.
+    let mut edited = owned(&ann, "github");
+    edited.parallel = true;
+    live.replace_toolset(edited).unwrap();
+    assert!(
+        live.get()
+            .toolset_of(Some(&ann), "github")
+            .unwrap()
+            .parallel
+    );
+    assert!(
+        !live
+            .get()
+            .toolset_of(Some(&bob), "github")
+            .unwrap()
+            .parallel
+    );
+    assert!(
+        live.replace_toolset(owned(&bob, "files")).is_err(),
+        "bob has no `files`"
+    );
+    let name = instance_name("github");
+    assert!(live.remove_toolset(&name).is_some(), "the global one");
+    assert!(live.remove_toolset_of(Some(&ann), &name).is_some());
+    assert!(live.remove_toolset_of(Some(&ann), &name).is_none());
+    let config = live.get();
+    assert!(config.toolset_of(Some(&bob), "github").is_some());
+    assert!(config.toolset_of(None, "github").is_none());
+}
+
+#[test]
 fn live_config_refuses_a_toolset_name_another_toolset_has_whatever_its_case() {
     let config = with_toolsets();
     let github = config.toolsets["github"].clone();
