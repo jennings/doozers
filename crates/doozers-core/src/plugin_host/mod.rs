@@ -1204,15 +1204,25 @@ impl PluginHost {
     ) -> Result<DescribeInfo, String> {
         let probe = PluginInstance::channel_probe(table)
             .ok_or_else(|| format!("the channel `{}` is built into Doozers", table.name))?;
-        let plugin = table.name.as_str();
-        let cache = self.channels.cache();
-        let fingerprint = self.plugin_fingerprint(&probe).await?;
+        self.describe_plugin(&self.channels, &probe).await
+    }
+
+    /// [`describe_channel_plugin`](Self::describe_channel_plugin) for the plugin `probe` stands
+    /// for, of the kind `supervision` supervises.
+    async fn describe_plugin(
+        &self,
+        supervision: &Supervision,
+        probe: &PluginInstance,
+    ) -> Result<DescribeInfo, String> {
+        let plugin = probe.plugin.as_str();
+        let cache = supervision.cache();
+        let fingerprint = self.plugin_fingerprint(probe).await?;
         if let Some(known) = cache.load_plugin(plugin, &fingerprint) {
             return Ok(known);
         }
         let described = match &probe.runtime {
-            InstanceRuntime::Launched(_) => self.probe_launched(&probe).await,
-            InstanceRuntime::Remote(_) => self.probe_remote(&probe).await,
+            InstanceRuntime::Launched(_) => self.probe_launched(probe).await,
+            InstanceRuntime::Remote(_) => self.probe_remote(probe).await,
         }?;
         if let Err(error) = cache.store_plugin(plugin, &fingerprint, &described) {
             warn!(%error, "cannot write the Describe cache");
@@ -1228,13 +1238,24 @@ impl PluginHost {
         let Some(probe) = PluginInstance::channel_probe(table) else {
             return;
         };
-        let Ok(fingerprint) = self.plugin_fingerprint(&probe).await else {
+        self.record_plugin(&self.channels, &probe, described).await;
+    }
+
+    /// [`record_channel_plugin`](Self::record_channel_plugin) for the plugin `probe` stands for,
+    /// of the kind `supervision` supervises.
+    async fn record_plugin(
+        &self,
+        supervision: &Supervision,
+        probe: &PluginInstance,
+        described: &DescribeInfo,
+    ) {
+        let Ok(fingerprint) = self.plugin_fingerprint(probe).await else {
             return;
         };
         if let Err(error) =
-            self.channels
+            supervision
                 .cache()
-                .store_plugin(table.name.as_str(), &fingerprint, described)
+                .store_plugin(probe.plugin.as_str(), &fingerprint, described)
         {
             warn!(%error, "cannot write the Describe cache");
         }
@@ -1245,9 +1266,9 @@ impl PluginHost {
         match &probe.runtime {
             InstanceRuntime::Launched(_) => {
                 let launcher = self.launcher.clone();
-                let component = probe.component.clone();
+                let (kind, component) = (probe.kind(), probe.component.clone());
                 let found = tokio::task::spawn_blocking(move || {
-                    let path = launcher.find_binary(Kind::Channel, &component)?;
+                    let path = launcher.find_binary(kind, &component)?;
                     sha256_file(&path).ok()
                 })
                 .await
@@ -1256,7 +1277,7 @@ impl PluginHost {
                 found.ok_or_else(|| {
                     format!(
                         "plugin binary {} not found in {} or on PATH",
-                        plugin_binary(Kind::Channel, &probe.component),
+                        plugin_binary(kind, &probe.component),
                         self.launcher.root().plugins_dir().display()
                     )
                 })
