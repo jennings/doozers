@@ -151,6 +151,9 @@ pub struct Runtime {
     /// The provider instances stored in the database, and what changes them: each is registered in
     /// the [`registry`](Self::registry) while it runs.
     pub providers: Arc<InstanceManager<ProviderHost>>,
+    /// The lock for a change to an agent's files: the agent manager holds it for an edit, and a
+    /// rename of an instance holds it while it rewrites the agents that name it.
+    pub agent_lock: Arc<tokio::sync::Mutex<()>>,
     /// The `[provider.<name>] config` tables of `doozers.toml` that this start ignored, because
     /// the providers were imported on an earlier start. `serve` logs a warning for each.
     pub ignored_provider_config: Vec<IgnoredConfig>,
@@ -220,10 +223,14 @@ impl Runtime {
         let imported =
             crate::providers::import_tables(&store, secrets.as_ref(), &config, &root.config_file())
                 .await?;
+        let agent_lock = Arc::new(tokio::sync::Mutex::new(()));
         let providers = InstanceManager::start(InstanceManagerOptions {
             store: store.clone(),
+            root: root.clone(),
             secrets: secrets.clone(),
+            config: registry.live_config().clone(),
             host: Arc::new(ProviderHost::new(registry.clone(), media)),
+            agent_lock: agent_lock.clone(),
         })
         .await?;
         // Before the users: an install that ran before has imported `[owner]` already, which is how
@@ -280,6 +287,7 @@ impl Runtime {
             workspaces,
             plugins,
             providers,
+            agent_lock,
             ignored_provider_config: imported.ignored,
         };
         core_tools::register(&runtime)?;

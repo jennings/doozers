@@ -84,7 +84,7 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     // One that fails isn't started and shows as failed; startup never fails on one. The manager is
     // also what changes them while Doozers runs. A rename rewrites agents' files, so it holds the
     // lock that the agent manager holds for a change to an agent.
-    let agent_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let agent_lock = runtime.agent_lock.clone();
     let toolset_manager = ToolsetManager::start(ToolsetManagerOptions {
         store: runtime.store.clone(),
         root: root.clone(),

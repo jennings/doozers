@@ -68,6 +68,15 @@ The names are valid instance names, and `new` is reserved because it is the addr
 a new instance. They are unique among the live instances of a kind ignoring case, which the store
 enforces.
 
+## Renaming
+
+`InstanceManager::rename` changes an instance's name and everything that refers to it by name, in
+the steps of [Instance rename](instance-rename.md#renaming-a-stored-instance). The row is renamed,
+and the rows that refer to its id (usage history, messages) and its secrets stay with it.
+`InstanceHost::rewrite_references` rewrites the agents' files: for a provider, the
+`<name>/<model id>` of `models`, `compaction_model`, and each job's `model`. `rename_preview` runs
+the checks and lists the agents that would change, for the page that asks the admin to confirm.
+
 ## Disabled instances
 
 `InstanceManager::start` goes through the stored instances as a change would and starts the ones

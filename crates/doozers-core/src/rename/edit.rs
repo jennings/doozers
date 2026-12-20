@@ -224,6 +224,24 @@ pub(super) fn rename_in_agent_toml(
     Ok((count > 0).then(|| (doc.to_string(), count)))
 }
 
+/// Renames the provider `old` to `new` in the text of an `agent.toml`: the `<old>/<model id>` of
+/// `models`, `compaction_model`, and each job's `model`.
+///
+/// # Errors
+///
+/// Why the text can't be edited.
+pub(crate) fn rename_model_references(
+    source: &str,
+    old: &str,
+    new: &str,
+) -> Result<crate::instances::Rewrite, String> {
+    match rename_in_agent_toml(source, Kind::Provider, old, new) {
+        Ok(None) => Ok(crate::instances::Rewrite::Unchanged),
+        Ok(Some((text, changes))) => Ok(crate::instances::Rewrite::Rewritten { text, changes }),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// One tool glob of an `agent.toml` that a toolset rename rewrites.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobChange {
