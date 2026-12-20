@@ -22,7 +22,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::approvals::{ApprovalOutcome, ApprovalPresenter, ApprovalTarget, TurnApprovals};
 use crate::config::{Config, InstanceName, LoadOptions, Secret};
-use crate::instances::InstanceManagerOptions;
+use crate::instances::fake::FakeHost;
+use crate::instances::{InstanceManager, InstanceManagerOptions, Settings};
 use crate::registry::Registry;
 use crate::secrets::{KeyFile, LocalSecrets, SecretMetadata};
 use crate::sessions::{ChannelLookup, Reply};
@@ -161,6 +162,9 @@ struct Harness {
     clock: Arc<TestClock>,
     forgetter: Forgetter,
     providers: Arc<InstanceManager<ProviderHost>>,
+    /// The toolset instances of users, over a fake host.
+    instances: Arc<InstanceManager<FakeHost>>,
+    host: Arc<FakeHost>,
 }
 
 impl Harness {
@@ -243,13 +247,26 @@ impl Harness {
         })
         .await
         .unwrap();
+        let agent_lock = Arc::new(Mutex::new(()));
+        let host = Arc::new(FakeHost::new(&["files"], Vec::new()).of_kind(Kind::Toolset));
+        let instances = InstanceManager::start(InstanceManagerOptions {
+            store: store.clone(),
+            root: root.clone(),
+            secrets: secrets.clone(),
+            config: registry.live_config().clone(),
+            host: host.clone(),
+            agent_lock: agent_lock.clone(),
+        })
+        .await
+        .unwrap();
         let forgetter = Forgetter::new(ForgetOptions {
             store: store.clone(),
             users: users.clone(),
             root: root.clone(),
             memory_dbs: memory_dbs.clone(),
             registry: registry.clone(),
-            agent_lock: Arc::default(),
+            agent_lock: agent_lock.clone(),
+            instances: vec![instances.clone() as Arc<dyn UserInstances>],
             secrets: secrets.clone(),
             providers: providers.clone(),
             workspaces: workspaces.clone(),
@@ -277,6 +294,8 @@ impl Harness {
             clock,
             forgetter,
             providers,
+            instances,
+            host,
         };
         harness.add_user("root", Role::Admin).await;
         harness.add_user("bob", Role::Member).await;
@@ -1479,4 +1498,164 @@ async fn the_provider_step_can_run_again_after_a_removal_was_finished_elsewhere(
             .unwrap(),
         0
     );
+}
+
+/// The settings of an instance with none set.
+fn no_settings() -> Settings {
+    Settings {
+        values: json!({}),
+        ..Settings::default()
+    }
+}
+
+/// The row of each instance the database has, by (owner, name), live or not.
+async fn instance_rows(h: &Harness) -> Vec<doozers_store::Instance> {
+    h.store.instances().await.unwrap()
+}
+
+#[tokio::test]
+async fn forgetting_a_user_stops_and_removes_the_instances_they_own_and_no_one_elses() {
+    let h = Harness::new().await;
+    let mut zed_ids = Vec::new();
+    for (user, name) in [(ZED, "notes"), (ZED, "wiki"), ("bob", "notes")] {
+        let view = h
+            .instances
+            .owned_by(&id(user))
+            .add("files", name, no_settings())
+            .await
+            .unwrap();
+        // A secret of the instance, in its owner's space.
+        let path = h.secret(&format!("users/{user}/instances/{}/token", view.id));
+        h.secrets.put(&path, &Secret::new("t"), None).await.unwrap();
+        if user == ZED {
+            zed_ids.push((view.id, path));
+        }
+    }
+    let shared = h
+        .instances
+        .add("files", "shared", no_settings())
+        .await
+        .unwrap();
+    h.host.clear_calls();
+
+    // The preview names them.
+    let preview = h.forgetter.preview(&id("root"), &id(ZED)).await.unwrap();
+    let owned = |name: &str| OwnedInstance {
+        kind: Kind::Toolset,
+        name: name.to_owned(),
+    };
+    assert_eq!(preview.instances, [owned("notes"), owned("wiki")]);
+
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.instances, 2);
+    h.forgetter.settled().await;
+
+    // Each was stopped through the manager, and no other was.
+    let mut stops: Vec<String> = h.host.calls();
+    stops.sort();
+    assert_eq!(
+        stops,
+        [format!("stop:{ZED}/notes"), format!("stop:{ZED}/wiki")]
+    );
+    // Their rows are tombstones without an owner, whose names say they were a user's, and their
+    // secrets are gone.
+    let rows = instance_rows(&h).await;
+    for (instance, path) in &zed_ids {
+        let row = rows.iter().find(|row| row.id == *instance).unwrap();
+        assert_eq!(row.owner, None);
+        assert!(row.deleted_at.is_some());
+        assert!(row.name.starts_with("my:"), "{}", row.name);
+        assert_eq!(h.secrets.get(path).await.unwrap().map(|_| ()), None);
+    }
+    // Bob's instance and the global one are as they were.
+    assert_eq!(
+        h.instances.owned_by(&id("bob")).list().await.unwrap().len(),
+        1
+    );
+    assert!(h.instances.owned_by(&id("bob")).get("notes").await.is_ok());
+    assert_eq!(h.instances.get("shared").await.unwrap().id, shared.id);
+    assert!(
+        h.instances
+            .owned_by(&id(ZED))
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The step is idempotent: a second call of the store's finds no live instance.
+    assert_eq!(
+        h.store
+            .instances_forget_user(&id(ZED), Kind::Toolset, h.now())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_instance_that_cannot_be_removed_leaves_the_user_disabled_and_a_retry_finishes_it() {
+    let h = Harness::new().await;
+    let view = h
+        .instances
+        .owned_by(&id(ZED))
+        .add("files", "notes", no_settings())
+        .await
+        .unwrap();
+    let path = h.secret(&format!("users/{ZED}/instances/{}/token", view.id));
+    h.secrets.put(&path, &Secret::new("t"), None).await.unwrap();
+
+    // The secret store is down, so removing the instance fails after it was stopped.
+    h.secrets.fail_deletes.store(true, Ordering::SeqCst);
+    let error = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap_err();
+    assert!(matches!(error, ForgetError::Instances(_)), "{error}");
+    assert!(!error.is_refusal());
+    assert!(!h.user(ZED).unwrap().is_active(), "the user is disabled");
+
+    // A retry, with the store back, removes the user and what the failed removal left.
+    h.secrets.fail_deletes.store(false, Ordering::SeqCst);
+    h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert!(h.user(ZED).is_none());
+    assert_eq!(h.secrets.get(&path).await.unwrap().map(|_| ()), None);
+    let rows = instance_rows(&h).await;
+    let row = rows.iter().find(|row| row.id == view.id).unwrap();
+    assert_eq!(row.owner, None);
+    assert!(row.deleted_at.is_some());
+}
+
+/// A kind of instance with one instance that its manager refuses to remove, as one of a locked
+/// plugin.
+struct Locked;
+
+#[async_trait::async_trait]
+impl UserInstances for Locked {
+    fn kind(&self) -> Kind {
+        Kind::Environment
+    }
+
+    async fn names_owned_by(&self, _owner: &UserId) -> Result<Vec<String>, InstanceError> {
+        Ok(vec!["core".to_owned()])
+    }
+
+    async fn remove_owned_by(&self, _owner: &UserId, _name: &str) -> Result<(), InstanceError> {
+        Err(InstanceError::Refused {
+            reason: "it is part of Doozers".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_instance_of_a_locked_plugin_doesnt_keep_the_user_from_being_removed() {
+    let h = Harness::new().await;
+    h.instances
+        .owned_by(&id(ZED))
+        .add("files", "notes", no_settings())
+        .await
+        .unwrap();
+    let mut options = h.forgetter.options().clone();
+    options.instances.push(Arc::new(Locked));
+    let forgetter = Forgetter::new(options);
+
+    let forgotten = forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.instances, 1, "the one that could be removed");
+    assert!(h.user(ZED).is_none());
 }

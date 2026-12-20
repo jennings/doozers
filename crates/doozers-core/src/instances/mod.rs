@@ -96,7 +96,7 @@ use crate::secrets::SecretError;
 
 pub use manager::{InstanceManager, InstanceManagerOptions};
 pub use rename::{AgentRewritten, RenamePreview, Renamed};
-pub use scope::OwnedInstances;
+pub use scope::{OwnedInstances, UserInstances};
 
 /// The name the web form for a new instance has in its address, so no instance can use it.
 pub const RESERVED_NAME: &str = "new";

@@ -89,7 +89,29 @@ and the rows that refer to its id (usage history, messages) and its secrets stay
 `<name>/<model id>` of `models`, `compaction_model`, and each job's `model`, and for a toolset, the
 leading `<name>__` of the globs in `tools` and `ask`, which it refuses to do for a glob that matches
 the tools without starting with `<name>__`. `rename_preview` runs the checks and lists the agents
-that would change, for the page that asks the admin to confirm.
+that would change, for the page that asks the admin or the owner to confirm.
+
+## Instances users own
+
+A row's `owner` is the user who created the instance, and none for a global one.
+`InstanceManager::owned_by(&user)` has the manager's operations over one user's instances
+(`OwnedInstances`), under the same lock as the admin's. A name is looked up among the instances of
+its owner only, so a user's `ollama` and the global `ollama` are two instances. A host that doesn't
+allow user instances (`InstanceHost::allows_user_instances`) refuses to add one. What a kind does
+with them is in its own page, such as [User toolsets](toolsets.md#user-toolsets).
+
+Forgetting a user removes their instances. Every manager is a `UserInstances` (`kind`,
+`names_owned_by`, and `remove_owned_by`), and `ForgetOptions::instances` lists the managers of the
+kinds users can own, except the model providers, which have a step of their own. The removal's
+instance step ([Storage](storage.md#forgetting-a-user)) asks each manager to remove each instance
+the user owns, which stops it and deletes its secrets and data, and then calls
+`Store::instances_forget_user` for the manager's kind. That call turns every row of the user's that
+is still live into a tombstone with no settings, clears the owner of every row, and names each row
+`my:<name>`, which no live instance can have because names never contain `:`. The usage history that
+refers to an instance by id then says it was a user's, and no one's. An instance that its manager
+refuses to remove (one of a locked plugin) is logged and skipped, so it can't keep the user from
+being removed. An instance that is already gone, and a second call, change nothing, so a removal
+that failed halfway finds its work again.
 
 ## Disabled instances
 

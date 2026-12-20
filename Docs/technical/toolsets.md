@@ -406,6 +406,9 @@ tool-list cache, the same sign-in. What differs:
   [Connections page](web-channel.md#connections-page)). The agent forms of the owner have a
   `my_<name>__*` box for each instance (`ToolPicker::own_toolsets`), and the forms of a global agent
   have none.
+- **Removing the user.** The forget step asks this kind's manager to remove each instance the user
+  owns, which stops it and deletes its secrets and data, before the rows are tombstoned
+  ([Instances](instances.md#instances-users-own)).
 
 ## Tool-list cache
 
@@ -511,4 +514,5 @@ failed write is logged.
   of a stdio plugin is added with the plugin's fields; the OAuth server shows its own callback with
   a copy button, is listed on Connections as `my_notes` beside a shared `notes`, and no one else can
   sign in to it or out of it; and the agent forms have a box for the owner's servers only, which
-  saves and loads as `my_notes__*`. The tool picker's tests cover the owner's boxes.
+  saves and loads as `my_notes__*`. The tool picker's tests cover the owner's boxes, and
+  `forget/tests.rs` covers the removal of a user's instances (see [Instances](instances.md)).

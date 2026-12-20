@@ -103,6 +103,7 @@ impl Pages {
             workspaces: workspaces.clone(),
             approvals: Arc::new(ApprovalBoard::default()),
             jobs: env.jobs.clone(),
+            instances: Vec::new(),
             activity: busy.clone(),
             summaries: Arc::new(NoSummaries),
             clock,

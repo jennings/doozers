@@ -4,13 +4,61 @@
 //! manager's one lock; a name is looked up among the instances of its owner only, so a user's
 //! `ollama` and the global `ollama` are two instances.
 
+use async_trait::async_trait;
 use doozers_store::{Access, Instance};
-use doozers_types::{Timestamp, UserId};
+use doozers_types::{Kind, Timestamp, UserId};
 use tracing::info;
 
 use super::{
     InstanceError, InstanceHost, InstanceManager, InstanceView, RenamePreview, Renamed, Settings,
 };
+
+/// The instances of one kind that users own, as forgetting a user needs them: which ones a user
+/// has, and removing one. Every [`InstanceManager`] is one; the user's instances of each kind are
+/// stopped and removed through the manager of the kind, whatever its host.
+#[async_trait]
+pub trait UserInstances: Send + Sync {
+    /// The kind of instance.
+    fn kind(&self) -> Kind;
+
+    /// The names of the instances `owner` owns, whether or not they run, sorted.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`] or [`InstanceError::Secrets`].
+    async fn names_owned_by(&self, owner: &UserId) -> Result<Vec<String>, InstanceError>;
+
+    /// Stops and removes the instance `name` of `owner`, as
+    /// [`OwnedInstances::remove`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`InstanceManager::remove`].
+    async fn remove_owned_by(&self, owner: &UserId, name: &str) -> Result<(), InstanceError>;
+}
+
+#[async_trait]
+impl<H: InstanceHost> UserInstances for InstanceManager<H> {
+    fn kind(&self) -> Kind {
+        InstanceManager::kind(self)
+    }
+
+    async fn names_owned_by(&self, owner: &UserId) -> Result<Vec<String>, InstanceError> {
+        let mut names: Vec<String> = self
+            .owned_by(owner)
+            .list()
+            .await?
+            .into_iter()
+            .map(|view| view.name)
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    async fn remove_owned_by(&self, owner: &UserId, name: &str) -> Result<(), InstanceError> {
+        self.owned_by(owner).remove(name).await
+    }
+}
 
 impl<H: InstanceHost> InstanceManager<H> {
     /// Every global instance, by name.

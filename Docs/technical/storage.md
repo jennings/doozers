@@ -937,14 +937,23 @@ user disabled:
    `chat_deleted` for a conversation's and `job_run_ended` for a job run's), then calls
    `workspaces_forget_user`. A plugin that can't be reached leaves the workspace `deleting`, which
    the sweep finishes.
-5. It deletes every secret under `users/<user>/` in the secret store, SSH keys included.
-6. It removes the model providers the user owns through the provider manager (`owned_rows`, then
+5. It stops and removes the instances the user owns, each through the manager of its kind
+   (`ForgetOptions::instances`, [Instances](instances.md#instances-users-own)), which deletes the
+   instance's secrets and data. After each manager, it calls `Store::instances_forget_user` for the
+   manager's kind, which turns the user's remaining live rows of that kind into tombstones with no
+   settings, clears the owner of every row, and names each `my:<name>`, so the usage history that
+   refers to an instance by id outlives the user without them. The call finds nothing the second
+   time. An instance that its manager refuses to remove, one of a locked plugin, is logged and
+   skipped, so it can't keep the user from being removed. The model providers aren't in this step:
+   step 7 removes them.
+6. It deletes every secret under `users/<user>/` in the secret store, SSH keys included.
+7. It removes the model providers the user owns through the provider manager (`owned_rows`, then
    `remove` for each, which stops and withdraws the provider and deletes its secrets), then calls
    `instances_forget_user` for the provider kind, which gives the tombstones no owner and the name
    `my:<name>` and leaves the user's instances of another kind to that kind's own step. It takes the
    user out of every global provider's access list (`forget_access`, which also tells the registry).
    Running it again finds nothing to do.
-7. It deletes the agents the user owns (`AgentConfig::owner`), one by one, holding the agent
+8. It deletes the agents the user owns (`AgentConfig::owner`), one by one, holding the agent
    manager's lock so that none is created or edited meanwhile. Each is taken out of the running
    configuration (`LiveConfig::remove_agent`), its `memory.db` is closed (`MemoryDbs::close`), its
    runtime jobs and last-run times are deleted (`agent_jobs_delete`), and `agents/<agent>/` is
@@ -958,11 +967,11 @@ user disabled:
    deleting the renamed directory fails, it is logged and the removal goes on; the sweep of
    unfinished creations at startup (`remove_stale_staging`) deletes `.<agent>.deleting` directories
    too.
-8. It deletes the user's private memories in every other `agents/<agent>/memory.db`. The agents
-   deleted in step 7 are gone from `agents/`, so they have none left to read.
-9. It removes `users/<user>/`.
-10. It deletes the user (`Users::remove`), which cascades to their identities.
-11. It writes the summaries of the group sessions `user_data_forget` returned again
+9. It deletes the user's private memories in every other `agents/<agent>/memory.db`. The agents
+   deleted in step 8 are gone from `agents/`, so they have none left to read.
+10. It removes `users/<user>/`.
+11. It deletes the user (`Users::remove`), which cascades to their identities.
+12. It writes the summaries of the group sessions `user_data_forget` returned again
     (`AgentLoop::recompact_session`). It starts right after step 3, since only that call knows which
     sessions lost summaries, and runs in the background, so the admin doesn't wait for the model and
     the removal's lock is released. It compacts as a turn does, outside a turn: summary requests to
@@ -972,7 +981,7 @@ user disabled:
     the session's next turn compacts what is left.
 
 Every step finds its work again from what is stored, so a retry skips what is done: the user row,
-which names the user until step 9, is how a retry finds them, and the agents' `owner` is how it
+which names the user until step 11, is how a retry finds them, and the agents' `owner` is how it
 finds theirs. A disabled user that is forgotten again is handled as any other. `trash/agents/` holds
 the `memory.db` of agents removed earlier, which Doozers doesn't read, so it isn't touched. Blobs
 that only deleted messages referenced are left to the [blob sweep](#sweep), which finds references

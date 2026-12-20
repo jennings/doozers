@@ -641,6 +641,8 @@ about them, at once, and **can't be undone**:
 - The jobs they scheduled, which stop, and the messages Doozers received from them or waits to send
   them.
 - Their SSH keys, and every secret in their space of the secret store.
+- Their own MCP servers, which Doozers disconnects from. The page lists them. Their settings, and
+  the sign-ins and secrets they kept for them, are deleted. The servers themselves aren't touched.
 - Their own [model providers](#your-model-providers), with their settings and API keys. The page
   lists them, and the usage records of their providers stay without the user. Doozers also takes
   them off the list of who may use any global provider, and the page lists those providers.
