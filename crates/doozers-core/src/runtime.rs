@@ -353,7 +353,11 @@ impl Runtime {
             .await
             .map_err(StartError::Sessions)?;
         for (name, channel) in self.registry.channels() {
-            let component = config.channels[&name].component.clone();
+            let component = config
+                .channel_instances
+                .get(&name)
+                .map(|instance| instance.component.clone())
+                .unwrap_or_default();
             sessions.attach_channel(name, component, channel);
         }
         Ok(sessions)

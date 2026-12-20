@@ -73,6 +73,14 @@ These change the configuration only. Starting, restarting, and stopping the serv
 [toolset host](toolsets.md#changing-toolsets-while-doozers-runs)'s job, which keeps the registry in
 step with the configuration.
 
+Channel instances are the stored ones, as the channel host reports them: `Config::channel_instances`
+holds one record (name, plugin, component) for each. As loaded, there is one per `[channel.<name>]`
+table, which is what the first start imports. When the channel host starts it replaces them with
+the stored instances (`set_channel_instances`), and keeps them current: `set_channel_instance`
+adds or replaces one, `remove_channel_instance` takes one out. Routes, the scheduler, the routes
+page, the plugin listing, and `Registry::pending` read them, so a route to a channel instance
+added at runtime is valid, and one to a removed instance is flagged.
+
 Everything that reads toolsets per use reads the live configuration, never a copy from startup: the
 dispatcher's `deadline` and `parallel` (from one snapshot per batch of calls),
 `Registry::skill_sources`, the agent forms' tool picker, `Registry::pending`, and the admin
@@ -122,7 +130,8 @@ Components built outside the registry are added with:
 
 - `register_channel(&InstanceName, Arc<dyn Channel>)`: plugin channels, launched or remote (the
   plugin host's `RemoteChannel`, see [Plugin Host](plugin-host.md#remotechannel)), or a built-in
-  constructed elsewhere.
+  constructed elsewhere. `unregister_channel(&InstanceName)` withdraws one, for an instance that
+  was removed, renamed, or disabled: replies to it then fail as the channel being gone.
 - `register_toolset(&InstanceName, Arc<dyn Toolset>).await`: every MCP toolset, by the toolset host
   ([Toolsets](toolsets.md#lifecycle)), at startup and when one is added or replaced.
 - `register_provider_settings(ProviderSettings, Arc<dyn Provider>)`: a provider instance, at startup
@@ -134,18 +143,20 @@ Components built outside the registry are added with:
   such provider".
 
 Providers are rows of the database, so registering one needs no entry in the configuration. The
-channel and toolset calls require `[<kind>.<name>]` to be in the live configuration (else
-`RegistryError::NotConfigured`), so a toolset just added with `LiveConfig::add_toolset` can
+toolset call requires `[toolset.<name>]` to be in the live configuration, and the channel call a
+channel instance of that name (`channel_instances`, below), else `RegistryError::NotConfigured`, so
+a toolset just added with `LiveConfig::add_toolset` can
 register. Each registration replaces any object registered earlier under that name, so a restarted
 plugin's new adapter can take over, and a replaced provider gets a new generation, which keys the
 cached model lists. The maps sit behind `RwLock`s and lookups (`provider`, `channel`, `toolset`, and
 the `providers()`/`channels()`/`toolsets()` lists) clone an `Arc`, so nothing holds a lock across an
 `await`. Consuming a channel's events is the caller's job.
 
-`pending()` lists configured channels and toolsets with nothing registered, with what will start
-them (the plugin host once the plugin is up, or a task still to land); `log_summary()` logs each as
-`instance not started`. Toolsets are never pending once `serve` has started the toolset host, which
-registers them all before the summary, except one that failed to register.
+`pending()` lists channel instances and toolsets with nothing registered, with what will start them
+(the plugin host once the plugin is up, or once it has connected to a remote plugin);
+`log_summary()` logs each as `instance not started`. Toolsets are never pending once `serve` has
+started the toolset host, which registers them all before the summary, except one that failed to
+register.
 
 `unregister_toolset(&InstanceName) -> Option<Arc<dyn Toolset>>` removes a toolset's object and
 withdraws its tools: it calls `ToolIndex::remove_toolset`, which drops the instance's entry and

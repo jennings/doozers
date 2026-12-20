@@ -8,7 +8,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use doozers_types::AgentId;
 use tokio::sync::watch;
 
-use super::{AgentConfig, Config, InstanceName, ToolsetInstance, toolset};
+use super::{AgentConfig, ChannelInstanceRecord, Config, InstanceName, ToolsetInstance, toolset};
 
 /// The running core's configuration, shared by everything that needs to see agents and toolsets
 /// changed at runtime: the registry, the session manager, the router, the scheduler, the toolset
@@ -287,6 +287,51 @@ impl LiveConfig {
             }
             let next = Arc::new(next);
             (Some(next.clone()), Ok(next))
+        })
+    }
+
+    /// Sets the channel instance `record.name`: adds it, or replaces what is known of it. Snapshots
+    /// taken before keep the configuration they had. Starting it is the channel host's job.
+    pub fn set_channel_instance(&self, record: ChannelInstanceRecord) -> Arc<Config> {
+        self.change(|state| {
+            if state.config.channel_instances.get(&record.name) == Some(&record) {
+                return (None, state.config.clone());
+            }
+            let mut next = Config::clone(&state.config);
+            next.channel_instances.insert(record.name.clone(), record);
+            let next = Arc::new(next);
+            (Some(next.clone()), next)
+        })
+    }
+
+    /// Removes the channel instance `name`. Snapshots taken before still have it. Returns whether
+    /// there was one.
+    pub fn remove_channel_instance(&self, name: &InstanceName) -> bool {
+        self.change(|state| {
+            if !state.config.channel_instances.contains_key(name) {
+                return (None, false);
+            }
+            let mut next = Config::clone(&state.config);
+            next.channel_instances.remove(name);
+            (Some(Arc::new(next)), true)
+        })
+    }
+
+    /// Replaces every channel instance with `records`: what the channel host does at startup, when
+    /// the stored instances replace the ones the `[channel.<name>]` tables would import.
+    pub fn set_channel_instances(&self, records: Vec<ChannelInstanceRecord>) -> Arc<Config> {
+        self.change(|state| {
+            let instances: BTreeMap<InstanceName, ChannelInstanceRecord> = records
+                .into_iter()
+                .map(|record| (record.name.clone(), record))
+                .collect();
+            if state.config.channel_instances == instances {
+                return (None, state.config.clone());
+            }
+            let mut next = Config::clone(&state.config);
+            next.channel_instances = instances;
+            let next = Arc::new(next);
+            (Some(next.clone()), next)
         })
     }
 }

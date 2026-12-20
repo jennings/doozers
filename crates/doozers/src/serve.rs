@@ -335,7 +335,7 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         http = %format_args!("http://{http_addr}/"),
         agents = config.agents.len(),
         providers = runtime.registry.providers().len(),
-        channels = config.channels.len(),
+        channels = runtime.registry.config().channel_instances.len(),
         environments = config.environments.len(),
         toolsets = runtime.registry.config().toolsets.len(),
         "doozers started",

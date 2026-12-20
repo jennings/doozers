@@ -16,8 +16,8 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
-use crate::config::LoadOptions;
 use crate::config::test_toolsets::add_toolsets;
+use crate::config::{ChannelInstanceRecord, LoadOptions};
 use crate::skills::SkillSource;
 
 const MINIMAL: &str = "[owner]\nidentities = [\"web:owner\"]\n";
@@ -365,7 +365,10 @@ fn plugin_instances_stay_pending_until_registered() {
     assert_eq!(pending[0].1, "libera");
     assert!(pending[0].2.contains("plugin host"), "{pending:?}");
     assert_eq!(pending[1].1, "mail");
-    assert!(pending[1].2.contains("3.7"), "{pending:?}");
+    assert!(
+        pending[1].2.contains("connected to the plugin"),
+        "{pending:?}"
+    );
     assert_eq!(pending[2].0, Kind::Toolset);
     assert!(pending[2].2.contains("toolset host"), "{pending:?}");
 
@@ -388,6 +391,45 @@ fn plugin_instances_stay_pending_until_registered() {
         .register_channel(&name("libera"), Arc::new(FakeChannel::new()))
         .unwrap();
     assert!(old.is_some());
+}
+
+#[test]
+fn a_channel_instance_is_registered_only_while_the_configuration_lists_it() {
+    let home = Home::new("[channel.libera]\ncomponent = \"irc\"\n");
+    let registry = home.build().unwrap();
+    let work = ChannelInstanceRecord::new(name("work"), name("libera"), "irc");
+    // An instance added at runtime names one of the plugins and can be registered.
+    assert!(
+        registry
+            .register_channel(&name("work"), Arc::new(FakeChannel::new()))
+            .is_err()
+    );
+    registry.live_config().set_channel_instance(work);
+    assert!(
+        registry
+            .register_channel(&name("work"), Arc::new(FakeChannel::new()))
+            .is_ok()
+    );
+    assert!(registry.channel("work").is_some());
+    // Withdrawing it leaves nothing registered, and says what it was.
+    assert!(registry.unregister_channel(&name("work")).is_some());
+    assert!(registry.channel("work").is_none());
+    assert!(registry.unregister_channel(&name("work")).is_none());
+    // It is pending again, until the instance is removed from the configuration.
+    let pending: Vec<_> = registry.pending().into_iter().map(|p| p.name).collect();
+    assert_eq!(pending, [name("libera"), name("work")]);
+    assert!(
+        registry
+            .live_config()
+            .remove_channel_instance(&name("work"))
+    );
+    assert!(
+        !registry
+            .live_config()
+            .remove_channel_instance(&name("work"))
+    );
+    let pending: Vec<_> = registry.pending().into_iter().map(|p| p.name).collect();
+    assert_eq!(pending, [name("libera")]);
 }
 
 #[tokio::test]

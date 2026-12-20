@@ -95,6 +95,32 @@ pub enum ChannelRuntime {
     Remote(RemoteAddress),
 }
 
+/// A channel instance as the running configuration knows it: what the router, the routes pages,
+/// the scheduler, and the plugin listing need to name it. The instance's settings are in the
+/// database ([`crate::instances`]), and what runs it is in the plugin host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChannelInstanceRecord {
+    /// The instance name.
+    pub name: InstanceName,
+    /// The plugin it is of: the name of its `[channel.<plugin>]` table, or of the built-in.
+    pub plugin: InstanceName,
+    /// The component the plugin runs, `<component>` of the binary `doozers-channel-<component>`,
+    /// or empty if the plugin isn't defined now. Identity namespaces start with it.
+    pub component: String,
+}
+
+impl ChannelInstanceRecord {
+    /// The instance `name` of `plugin`, which runs `component`.
+    pub fn new(name: InstanceName, plugin: InstanceName, component: impl Into<String>) -> Self {
+        Self {
+            name,
+            plugin,
+            component: component.into(),
+        }
+    }
+}
+
 /// An `[environment.<instance>]`: isolated workspaces for an agent's workspace tools, provided by
 /// a plugin (PLAN section 8.8).
 #[derive(Debug, Clone)]

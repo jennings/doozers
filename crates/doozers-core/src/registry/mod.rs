@@ -562,7 +562,8 @@ impl Registry {
     ///
     /// # Errors
     ///
-    /// [`RegistryError::NotConfigured`] if `[channel.<name>]` doesn't exist.
+    /// [`RegistryError::NotConfigured`] if there is no channel instance `name`: the running
+    /// configuration lists them ([`LiveConfig::set_channel_instance`]).
     pub fn register_channel(
         &self,
         name: &InstanceName,
@@ -570,6 +571,17 @@ impl Registry {
     ) -> Result<Option<Arc<dyn Channel>>, RegistryError> {
         self.check_configured(Kind::Channel, name)?;
         Ok(insert(&self.channels, name, channel))
+    }
+
+    /// Withdraws the channel registered for the channel instance `name` and returns it. A channel
+    /// that goes away this way (the instance was removed, renamed, or disabled) leaves nothing
+    /// behind: replies to it fail as the channel being gone, instead of going to a plugin that no
+    /// longer runs.
+    pub fn unregister_channel(&self, name: &InstanceName) -> Option<Arc<dyn Channel>> {
+        self.channels
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name)
     }
 
     /// Registers the toolset for the configured toolset instance `name`, replacing (and
@@ -690,7 +702,7 @@ impl Registry {
         let configured = match kind {
             // A provider instance is a row of the database, not of the configuration.
             Kind::Provider => true,
-            Kind::Channel => config.channels.contains_key(name),
+            Kind::Channel => config.channel_instances.contains_key(name),
             Kind::Toolset => config.toolsets.contains_key(name),
             Kind::Environment => config.environments.contains_key(name),
         };
@@ -831,18 +843,21 @@ impl Registry {
     pub fn pending(&self) -> Vec<Pending> {
         let config = self.config();
         let channels = config
-            .channels
+            .channel_instances
             .values()
             .filter(|c| self.channel(c.name.as_str()).is_none())
             .map(|c| Pending {
                 kind: Kind::Channel,
                 name: c.name.clone(),
-                reason: match c.runtime {
-                    ChannelRuntime::Plugin(_) => {
+                reason: match config.channels.get(&c.plugin).map(|table| &table.runtime) {
+                    Some(ChannelRuntime::Plugin(_)) => {
                         "registered by the plugin host once the plugin is up"
                     }
-                    ChannelRuntime::Remote(_) => "pending task 3.7 (remote plugins)",
-                    ChannelRuntime::BuiltIn => "the built-in channel was not constructed",
+                    Some(ChannelRuntime::Remote(_)) => {
+                        "registered by the plugin host once it has connected to the plugin"
+                    }
+                    Some(ChannelRuntime::BuiltIn) => "the built-in channel was not constructed",
+                    None => "its plugin isn't defined",
                 },
             });
         let environments = config

@@ -33,7 +33,10 @@ defaults), runs `Sessions::start` (recovery, then resume, then the prune task), 
 channel registered so far. The plugin host then registers each plugin channel as it comes up and
 attaches it with `Sessions::attach_channel(instance, component, channel)`
 ([Plugin host](plugin-host.md)); attaching an instance again (a restarted plugin) stops the earlier
-pump after its current event.
+pump after its current event. `Sessions::detach_channel(instance)` stops an instance's pump and
+forgets its status, and returns once the pump has finished its event (at most
+`DETACH_TIMEOUT`): the plugin host calls it before it closes a channel's plugin, for an instance
+that was removed, renamed, disabled, or changed.
 
 After the HTTP server has drained at shutdown, `serve` awaits `Sessions::closed()`, which waits for
 every task the manager spawned (pumps, drivers, turns, pruning) to stop.

@@ -166,10 +166,17 @@ with for this. Names are compared ignoring ASCII case, as the instance names alr
 named like a built-in replaces its entry, except a stdio `[toolset.mcp]` table, which is refused:
 `mcp` is the plugin of every remote server.
 
-A provider's or a toolset's table only defines a plugin, and its instances are rows of the database.
-Until channels and environments are stored in the database too, their table also carries the
-settings of its one instance, so the maps of instances below are still how the rest of the core
-finds those plugins' settings.
+Providers, channels, and toolsets are stored in the database, and the table only defines the plugin:
+where it runs, its limits, and the `config` that the first start imports as the instance of the same
+name (`config` is ignored after that). Until environments are stored in the database too, an
+environment's table also carries the settings of its one instance, so the maps of instances below
+are how the rest of the core finds an environment's settings.
+
+`Config::channel_instances` lists the channel instances, one record (name, plugin, component) each.
+As loaded it has one per `[channel.<name>]` table, which is what the first start imports. When the
+channel host starts it replaces them with the stored instances, and keeps them current while Doozers
+runs ([Registry](registry.md#the-running-configuration)). Routes, the scheduler, and the plugin
+listing read this list, not the tables, so a channel added in the web UI is known to them at once.
 
 ## Instances
 

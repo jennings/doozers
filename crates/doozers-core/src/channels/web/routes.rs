@@ -227,7 +227,7 @@ async fn render_form(
     let mut channels = vec![("".to_owned(), "Any channel".to_owned())];
     channels.extend(
         config
-            .channels
+            .channel_instances
             .keys()
             .map(|c| (c.to_string(), c.to_string())),
     );
