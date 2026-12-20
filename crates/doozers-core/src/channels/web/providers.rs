@@ -1,0 +1,1249 @@
+//! The Providers pages: every model provider, one provider's settings, and the forms that add,
+//! edit, rename, restart, and remove a provider while the core runs. Next to the toolset pages
+//! (`toolsets.rs`), and like them: behind the login, admins only, every answer `no-store`, every
+//! change a CSRF-checked form post.
+//!
+//! A change is made by the [`InstanceManager`] over the [`ProviderHost`], which validates it,
+//! stores it, and registers the provider. The forms are built from the plugin's settings fields by
+//! [`instance_form`](super::instance_form). No page shows a secret value: an API key or a header
+//! value goes into a write-only box that the manager stores in the secret store, the pages only
+//! say whether one is stored, and an edit that leaves the box blank keeps it.
+//!
+//! A provider that doesn't run (its plugin was removed from `doozers.toml`, or its settings stopped
+//! validating) is listed as disabled with the reason, keeps its values, and can be restarted,
+//! renamed, or removed. It can't be edited while its plugin is missing, because there are no
+//! fields to build the form from.
+//!
+//! The OpenAI-compatible provider's `models` setting, a table of model ids to settings of their
+//! own, has a Models section on its form: a row for each model, and a blank one to add.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use askama::Template;
+use axum::Router;
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{from_fn_with_state, map_response};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use doozers_types::Timestamp;
+use serde_json::{Map, Value};
+use tracing::error;
+
+use super::admin::{forbidden, may_administer};
+use super::auth::{WebUser, check_csrf};
+use super::instance_form::{self, Choice, FieldError, FieldView, FormView, KindLabels};
+use super::pages::{WebApp, agent_label, error_page, no_store};
+use super::shell::{Nav, Shell};
+use super::times::TimeView;
+use crate::config::{Config, LiveConfig};
+use crate::http::{self, RouterBuilder};
+use crate::instances::settings;
+use crate::instances::{
+    AgentRewritten, InstanceError, InstanceManager, InstanceStatus, InstanceView, Settings,
+};
+use crate::providers::ProviderHost;
+
+type Manager = InstanceManager<ProviderHost>;
+
+/// The Providers pages' state.
+#[derive(Clone)]
+struct ProviderPages {
+    app: WebApp,
+    manager: Arc<Manager>,
+    config: LiveConfig,
+}
+
+impl WebApp {
+    /// Adds the Providers pages to `builder`, changing providers with `manager`, behind the same
+    /// authentication middleware as the chat pages. The pages read this app's running
+    /// configuration for the agents that name a provider, which should be the one `manager`
+    /// renames them in. Every answer on these routes is `no-store`.
+    pub fn install_providers(
+        &self,
+        builder: RouterBuilder,
+        manager: Arc<InstanceManager<ProviderHost>>,
+    ) -> RouterBuilder {
+        let auth = from_fn_with_state(self.clone(), super::login::authenticate);
+        let pages = ProviderPages {
+            app: self.clone(),
+            manager,
+            config: self.inner.agents.clone(),
+        };
+        builder.merge(
+            Router::new()
+                .route("/admin/providers", get(list_page).post(create))
+                .route("/admin/providers/new", get(new_page))
+                .route("/admin/providers/{name}", get(detail_page))
+                .route("/admin/providers/{name}/edit", get(edit_page).post(update))
+                .route(
+                    "/admin/providers/{name}/rename",
+                    get(rename_page).post(rename),
+                )
+                .route(
+                    "/admin/providers/{name}/remove",
+                    get(remove_page).post(remove),
+                )
+                .route("/admin/providers/{name}/restart", post(restart))
+                .with_state(pages)
+                .route_layer(auth)
+                .route_layer(map_response(async |response: Response| no_store(response))),
+        )
+    }
+}
+
+/// The page for a failed read or a change that has no form to show: 404 for a provider that is
+/// gone, the reason as a 409 for what the admin can act on, a logged 500 for anything else.
+fn failed(err: &InstanceError, title: &str) -> Response {
+    match err {
+        InstanceError::NotFound => error_page(
+            StatusCode::NOT_FOUND,
+            "No such provider",
+            "That provider no longer exists. It may have been removed on another page. Go back to the list of providers.",
+        ),
+        err if err.is_invalid_input() => error_page(StatusCode::CONFLICT, title, &err.to_string()),
+        err => {
+            error!(error = %err, "changing the providers failed");
+            error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Doozers couldn't use its providers. The error is in its log.",
+            )
+        }
+    }
+}
+
+/// The state of a provider as a pill says it.
+fn state_of(status: &InstanceStatus) -> (&'static str, &'static str, Option<String>) {
+    match status {
+        InstanceStatus::Running => ("running", "ok", None),
+        InstanceStatus::Disabled(reason) => ("disabled", "warn", Some(reason.clone())),
+    }
+}
+
+/// A provider in the list.
+struct ProviderRow {
+    name: String,
+    plugin: String,
+    state: &'static str,
+    class: &'static str,
+    reason: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "web/admin_providers.html")]
+struct ProvidersPage {
+    shell: Shell,
+    providers: Vec<ProviderRow>,
+}
+
+/// `GET /admin/providers`: every provider with its plugin, its state, and why it is disabled.
+async fn list_page(State(pages): State<ProviderPages>, user: WebUser) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    let views = match pages.manager.list().await {
+        Ok(views) => views,
+        Err(err) => return failed(&err, "Providers unavailable"),
+    };
+    let providers = views
+        .into_iter()
+        .map(|view| {
+            let (state, class, reason) = state_of(&view.status);
+            ProviderRow {
+                name: view.name,
+                plugin: view.plugin,
+                state,
+                class,
+                reason,
+            }
+        })
+        .collect();
+    http::render(&ProvidersPage {
+        shell: Shell::new(&user, Nav::Providers),
+        providers,
+    })
+}
+
+/// One row of a provider's settings: a label and what it is set to.
+struct Setting {
+    label: String,
+    value: String,
+}
+
+/// What a setting is shown as, for its page: the value, or only whether a secret is stored.
+fn settings_of(view: &InstanceView) -> Vec<Setting> {
+    let mut out = Vec::new();
+    for field in &view.fields {
+        if field.secret {
+            let value = if view.secrets_set.contains(&field.key) {
+                "stored"
+            } else {
+                "not set"
+            };
+            out.push(Setting {
+                label: field.label.clone(),
+                value: value.to_owned(),
+            });
+        } else if let Some(value) = settings::get(&view.settings, &field.key) {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                other => other.to_string(),
+            };
+            out.push(Setting {
+                label: field.label.clone(),
+                value: text,
+            });
+        }
+    }
+    if view.fields.is_empty() {
+        // The plugin isn't available, so there are no labels: show the keys as stored.
+        if let Some(object) = view.settings.as_object() {
+            for (key, value) in object.iter().filter(|(key, _)| key.as_str() != "models") {
+                out.push(Setting {
+                    label: key.clone(),
+                    value: value.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A model of the provider's `models` setting, for the detail page.
+struct ModelFacts {
+    id: String,
+    settings: String,
+}
+
+fn model_facts(settings: &Value) -> Vec<ModelFacts> {
+    settings
+        .get("models")
+        .and_then(Value::as_object)
+        .map(|models| {
+            models
+                .iter()
+                .map(|(id, model)| {
+                    let parts: Vec<String> = model
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, value)| match value {
+                            Value::Array(items) => format!(
+                                "{key}: {}",
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            Value::String(text) => format!("{key}: {text}"),
+                            other => format!("{key}: {other}"),
+                        })
+                        .collect();
+                    ModelFacts {
+                        id: id.clone(),
+                        settings: parts.join("; "),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// An agent that names the provider in a model.
+struct Mention {
+    id: String,
+    label: String,
+    /// The `<provider>/<model>` entries of `models`, `compaction_model`, and the jobs' `model`.
+    models: Vec<String>,
+}
+
+/// The agents whose `models`, `compaction_model`, or a job's `model` name the provider `name`.
+fn mentions(config: &Config, name: &str) -> Vec<Mention> {
+    config
+        .agents
+        .values()
+        .filter_map(|agent| {
+            let jobs = agent.jobs.iter().filter_map(|job| job.model.as_ref());
+            let mut models: Vec<String> = Vec::new();
+            for model in agent
+                .models
+                .iter()
+                .chain(&agent.compaction_model)
+                .chain(jobs)
+            {
+                let text = model.to_string();
+                if model.provider.as_str() == name && !models.contains(&text) {
+                    models.push(text);
+                }
+            }
+            (!models.is_empty()).then(|| Mention {
+                id: agent.id.to_string(),
+                label: agent_label(config, &agent.id),
+                models,
+            })
+        })
+        .collect()
+}
+
+#[derive(Template)]
+#[template(path = "web/admin_provider.html")]
+struct ProviderPage<'a> {
+    shell: Shell,
+    csrf: &'a str,
+    name: String,
+    plugin: String,
+    state: &'static str,
+    class: &'static str,
+    reason: Option<String>,
+    created: TimeView,
+    updated: TimeView,
+    settings: Vec<Setting>,
+    models: Vec<ModelFacts>,
+    agents: Vec<Mention>,
+}
+
+/// `GET /admin/providers/<name>`: the settings (a secret only as stored or not), whether it runs,
+/// the models it has settings for, the agents that use it, and the buttons.
+async fn detail_page(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    Path(name): Path<String>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "Provider unavailable"),
+    };
+    let times = pages.app.times(&user.user);
+    let (state, class, reason) = state_of(&view.status);
+    http::render(&ProviderPage {
+        shell: Shell::new(&user, Nav::Providers),
+        csrf: &user.csrf,
+        settings: settings_of(&view),
+        models: model_facts(&view.settings),
+        agents: mentions(&pages.config.get(), &view.name),
+        created: times.show(view.created_at),
+        updated: times.show(view.updated_at),
+        name: view.name,
+        plugin: view.plugin,
+        state,
+        class,
+        reason,
+    })
+}
+
+/// A plugin to pick on the page that adds a provider.
+struct PluginChoice {
+    name: String,
+    /// Why it can't be used, if it can't.
+    unavailable: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "web/admin_provider_new.html")]
+struct PickPage {
+    shell: Shell,
+    plugins: Vec<PluginChoice>,
+}
+
+/// One model of the Models section, as its row shows it.
+struct ModelRow {
+    n: usize,
+    id: String,
+    context_window: String,
+    max_tokens: String,
+    media_types: String,
+    reasoning: Vec<Choice>,
+}
+
+const MODEL_COLUMNS: [&str; 4] = ["context_window", "max_tokens", "media_types", "reasoning"];
+
+fn tri_state(current: &str) -> Vec<Choice> {
+    [("", "Default"), ("true", "Yes"), ("false", "No")]
+        .into_iter()
+        .map(|(value, label)| Choice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            selected: value == current,
+        })
+        .collect()
+}
+
+fn model_row(n: usize, id: &str, settings: &Map<String, Value>) -> ModelRow {
+    let text = |key: &str| match settings.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    ModelRow {
+        n,
+        id: id.to_owned(),
+        context_window: text("context_window"),
+        max_tokens: text("max_tokens"),
+        media_types: text("media_types"),
+        reasoning: tri_state(&text("reasoning")),
+    }
+}
+
+/// The rows of the Models section for the stored `models`, and a blank one to add a model.
+fn model_rows(settings: &Value) -> Vec<ModelRow> {
+    let mut rows: Vec<ModelRow> = settings
+        .get("models")
+        .and_then(Value::as_object)
+        .map(|models| {
+            models
+                .iter()
+                .enumerate()
+                .map(|(n, (id, model))| {
+                    let empty = Map::new();
+                    model_row(n, id, model.as_object().unwrap_or(&empty))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.push(model_row(rows.len(), "", &Map::new()));
+    rows
+}
+
+/// The indices of the model rows a form posted, in order.
+fn posted_rows(posted: &HashMap<String, String>) -> Vec<usize> {
+    let mut rows: Vec<usize> = posted
+        .keys()
+        .filter_map(|name| name.strip_prefix("model.")?.split('.').next()?.parse().ok())
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
+/// The models a form posted, as the `models` setting. `None` if no model has a row, which clears
+/// the setting.
+///
+/// # Errors
+///
+/// A row without an id but with settings, an id twice, and a number that isn't one.
+fn parse_models(posted: &HashMap<String, String>) -> Result<Option<Value>, Vec<FieldError>> {
+    let text = |n: usize, key: &str| {
+        posted
+            .get(&format!("model.{n}.{key}"))
+            .map_or("", |text| text.trim())
+    };
+    let mut models = Map::new();
+    let mut errors = Vec::new();
+    for n in posted_rows(posted) {
+        let id = text(n, "id");
+        let blank = MODEL_COLUMNS.iter().all(|key| text(n, key).is_empty());
+        if id.is_empty() {
+            if !blank {
+                errors.push(FieldError {
+                    key: "models".to_owned(),
+                    reason: "a model with settings needs an id".to_owned(),
+                });
+            }
+            continue;
+        }
+        if models.contains_key(id) {
+            errors.push(FieldError {
+                key: "models".to_owned(),
+                reason: format!("the model `{id}` is listed twice"),
+            });
+            continue;
+        }
+        let mut model = Map::new();
+        for key in ["context_window", "max_tokens"] {
+            let value = text(n, key);
+            if value.is_empty() {
+                continue;
+            }
+            match value.parse::<u32>() {
+                Ok(number) => {
+                    model.insert(key.to_owned(), Value::from(number));
+                }
+                Err(_) => errors.push(FieldError {
+                    key: "models".to_owned(),
+                    reason: format!("`{id}`: {key} must be a whole number up to {}", u32::MAX),
+                }),
+            }
+        }
+        let types: Vec<Value> = text(n, "media_types")
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|part| !part.is_empty())
+            .map(Value::from)
+            .collect();
+        if !types.is_empty() {
+            model.insert("media_types".to_owned(), Value::Array(types));
+        }
+        match text(n, "reasoning") {
+            "" => {}
+            "true" => {
+                model.insert("reasoning".to_owned(), Value::Bool(true));
+            }
+            "false" => {
+                model.insert("reasoning".to_owned(), Value::Bool(false));
+            }
+            _ => errors.push(FieldError {
+                key: "models".to_owned(),
+                reason: format!("`{id}`: choose yes, no, or the default for reasoning"),
+            }),
+        }
+        models.insert(id.to_owned(), Value::Object(model));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok((!models.is_empty()).then_some(Value::Object(models)))
+}
+
+/// The rows of the Models section as they were posted, and a blank one, with the problems of the
+/// models listed.
+fn posted_model_rows(posted: &HashMap<String, String>) -> Vec<ModelRow> {
+    let text = |n: usize, key: &str| {
+        posted
+            .get(&format!("model.{n}.{key}"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut rows: Vec<ModelRow> = posted_rows(posted)
+        .into_iter()
+        .map(|n| ModelRow {
+            n,
+            id: text(n, "id"),
+            context_window: text(n, "context_window"),
+            max_tokens: text(n, "max_tokens"),
+            media_types: text(n, "media_types"),
+            reasoning: tri_state(&text(n, "reasoning")),
+        })
+        .filter(|row| {
+            !(row.id.trim().is_empty()
+                && row.context_window.trim().is_empty()
+                && row.max_tokens.trim().is_empty()
+                && row.media_types.trim().is_empty()
+                && row
+                    .reasoning
+                    .iter()
+                    .all(|c| !c.selected || c.value.is_empty()))
+        })
+        .collect();
+    let next = rows.iter().map(|row| row.n + 1).max().unwrap_or(0);
+    rows.push(model_row(next, "", &Map::new()));
+    rows
+}
+
+/// The Models section of the form of a plugin that keeps a `models` setting.
+#[derive(Template)]
+#[template(path = "web/admin_provider_models.html")]
+struct ModelsSection {
+    rows: Vec<ModelRow>,
+    error: Option<String>,
+}
+
+/// What the form is shown as: the values, and what is wrong with them.
+struct FormState {
+    name: String,
+    plugin: String,
+    updated_at: String,
+    fields: Vec<FieldView>,
+    models: Option<Vec<ModelRow>>,
+    models_error: Option<String>,
+    problem: Option<Problem>,
+    notice: Option<String>,
+}
+
+/// What is wrong with a posted form, and the status that says so.
+struct Problem {
+    status: StatusCode,
+    message: String,
+    stale: bool,
+}
+
+impl Problem {
+    fn invalid(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message,
+            stale: false,
+        }
+    }
+
+    /// What the manager refused, if the form can show it. `None` for the rest, which [`failed`]
+    /// answers.
+    fn of(err: &InstanceError) -> Option<Self> {
+        let status = match err {
+            InstanceError::Invalid { .. } => StatusCode::BAD_REQUEST,
+            InstanceError::Exists | InstanceError::Stale => StatusCode::CONFLICT,
+            _ => return None,
+        };
+        Some(Self {
+            status,
+            message: err.to_string(),
+            stale: matches!(err, InstanceError::Stale),
+        })
+    }
+}
+
+/// What the Model providers pages say on the form that adds or edits a provider.
+const KIND: KindLabels = KindLabels {
+    nav: Nav::Providers,
+    plural: "Model providers",
+    path: "/admin/providers",
+    noun: "provider",
+    new_title: "New provider",
+    name_help_new: "Letters, digits, and <code>-</code>, such as <code>ollama</code>. Agents use it in their models (<code>ollama/qwen3:8b</code>). It can't be <code>new</code>.",
+    name_help_edit: "The name can't be changed here. Agents use it in their models (<code>{name}/&lt;model id&gt;</code>).",
+};
+
+fn render_form(user: &WebUser, editing: bool, state: FormState) -> Response {
+    // The Models section is the one part of the form that only some plugins have.
+    let extra = state.models.map(|rows| {
+        ModelsSection {
+            rows,
+            error: state.models_error,
+        }
+        .render()
+        .unwrap_or_else(|error| {
+            error!(%error, "cannot render the Models section");
+            String::new()
+        })
+    });
+    instance_form::render(
+        user,
+        &KIND,
+        editing,
+        FormView {
+            name: state.name,
+            plugin: state.plugin,
+            updated_at: state.updated_at,
+            fields: state.fields,
+            extra,
+            stale: state.problem.as_ref().is_some_and(|problem| problem.stale),
+            problem: state
+                .problem
+                .map(|problem| (problem.status, problem.message)),
+            notice: state.notice,
+        },
+    )
+}
+
+/// Whether the plugin keeps a `models` setting beside its fields.
+fn has_models(manager: &Manager, plugin: &str) -> bool {
+    manager.extra_keys(plugin).contains(&"models")
+}
+
+/// `GET /admin/providers/new`: the plugins to choose from, or with `?plugin=` the form for one,
+/// blank.
+async fn new_page(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    let manager = &pages.manager;
+    if let Some(plugin) = query.get("plugin") {
+        return match manager.fields(plugin) {
+            Ok(fields) => render_form(
+                &user,
+                false,
+                FormState {
+                    name: String::new(),
+                    plugin: plugin.clone(),
+                    updated_at: String::new(),
+                    fields: instance_form::from_settings(&fields, &Value::Null, &BTreeSet::new()),
+                    models: has_models(manager, plugin).then(|| model_rows(&Value::Null)),
+                    models_error: None,
+                    problem: None,
+                    notice: None,
+                },
+            ),
+            Err(reason) => error_page(StatusCode::BAD_REQUEST, "No such plugin", &reason),
+        };
+    }
+    let plugins = manager
+        .plugins()
+        .into_iter()
+        .map(|name| PluginChoice {
+            unavailable: manager.fields(&name).err(),
+            name,
+        })
+        .collect();
+    http::render(&PickPage {
+        shell: Shell::new(&user, Nav::Providers),
+        plugins,
+    })
+}
+
+/// What a posted form makes of the settings of a provider of `plugin`, or the form shown again
+/// with the problems.
+fn read_form(
+    pages: &ProviderPages,
+    plugin: &str,
+    posted: &HashMap<String, String>,
+    stored: &BTreeSet<String>,
+) -> Result<Settings, Box<FormState>> {
+    let fields = match pages.manager.fields(plugin) {
+        Ok(fields) => fields,
+        Err(reason) => {
+            return Err(Box::new(FormState {
+                name: String::new(),
+                plugin: plugin.to_owned(),
+                updated_at: String::new(),
+                fields: Vec::new(),
+                models: None,
+                models_error: None,
+                problem: Some(Problem::invalid(reason)),
+                notice: None,
+            }));
+        }
+    };
+    let models_wanted = has_models(&pages.manager, plugin);
+    let mut errors = Vec::new();
+    let mut values = match instance_form::parse(&fields, posted) {
+        Ok(values) => values,
+        Err(found) => {
+            errors = found;
+            Value::Object(Map::new())
+        }
+    };
+    let mut models_error = None;
+    if models_wanted {
+        match parse_models(posted) {
+            Ok(Some(models)) => {
+                if let Some(object) = values.as_object_mut() {
+                    object.insert("models".to_owned(), models);
+                }
+            }
+            Ok(None) => {}
+            Err(found) => {
+                models_error = found.first().map(|error| error.reason.clone());
+                errors.extend(found);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let message = errors
+            .iter()
+            .map(|error| format!("{}: {}", error.key, error.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(Box::new(FormState {
+            name: posted.get("name").cloned().unwrap_or_default(),
+            plugin: plugin.to_owned(),
+            updated_at: posted.get("updated_at").cloned().unwrap_or_default(),
+            fields: instance_form::from_posted(&fields, posted, stored, &errors),
+            models: models_wanted.then(|| posted_model_rows(posted)),
+            models_error,
+            problem: Some(Problem::invalid(message)),
+            notice: None,
+        }));
+    }
+    let clear = instance_form::cleared(&fields, posted);
+    Ok(Settings { values, clear })
+}
+
+/// The form shown again after the manager refused `err`, with what was posted.
+fn refused(
+    pages: &ProviderPages,
+    plugin: &str,
+    posted: &HashMap<String, String>,
+    stored: &BTreeSet<String>,
+    err: &InstanceError,
+) -> Option<FormState> {
+    let problem = Problem::of(err)?;
+    let fields = pages.manager.fields(plugin).unwrap_or_default();
+    let key_errors = match err {
+        InstanceError::Invalid { key, reason } => instance_form::error_of(key, reason),
+        _ => Vec::new(),
+    };
+    let models_error = match err {
+        InstanceError::Invalid { key, reason } if key.starts_with("models") => Some(reason.clone()),
+        _ => None,
+    };
+    Some(FormState {
+        name: posted.get("name").cloned().unwrap_or_default(),
+        plugin: plugin.to_owned(),
+        updated_at: posted.get("updated_at").cloned().unwrap_or_default(),
+        fields: instance_form::from_posted(&fields, posted, stored, &key_errors),
+        models: has_models(&pages.manager, plugin).then(|| posted_model_rows(posted)),
+        models_error,
+        problem: Some(problem),
+        notice: None,
+    })
+}
+
+/// `POST /admin/providers` (CSRF-checked): adds the provider, then 303 to its page. A form that
+/// isn't valid is shown again with the key and the reason; nothing is stored.
+async fn create(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    headers: HeaderMap,
+    Form(posted): Form<HashMap<String, String>>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
+        return rejected.into_response();
+    }
+    let plugin = posted
+        .get("plugin")
+        .map_or("", |plugin| plugin.trim())
+        .to_owned();
+    let name = posted.get("name").map_or("", |name| name.trim()).to_owned();
+    let settings = match read_form(&pages, &plugin, &posted, &BTreeSet::new()) {
+        Ok(read) => read,
+        Err(state) => return render_form(&user, false, *state),
+    };
+    match pages.manager.add(&plugin, &name, settings).await {
+        Ok(view) => Redirect::to(&format!("/admin/providers/{}", view.name)).into_response(),
+        Err(err) => match refused(&pages, &plugin, &posted, &BTreeSet::new(), &err) {
+            Some(state) => render_form(&user, false, state),
+            None => failed(&err, "Provider not added"),
+        },
+    }
+}
+
+/// `GET /admin/providers/<name>/edit`: the form, filled in from the stored settings (a secret only
+/// as stored), with the `updated_at` it was read at.
+async fn edit_page(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    Path(name): Path<String>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "Provider not changed"),
+    };
+    if let InstanceStatus::Disabled(reason) = &view.status
+        && view.fields.is_empty()
+    {
+        return error_page(
+            StatusCode::CONFLICT,
+            "Provider not changed",
+            &format!("It can't be edited until its plugin is back: {reason}"),
+        );
+    }
+    let notice = match &view.status {
+        InstanceStatus::Disabled(reason) => Some(format!(
+            "This provider is disabled: {reason}. Saving starts it if the settings are valid."
+        )),
+        InstanceStatus::Running => None,
+    };
+    let models = has_models(&pages.manager, &view.plugin).then(|| model_rows(&view.settings));
+    render_form(
+        &user,
+        true,
+        FormState {
+            fields: instance_form::from_settings(&view.fields, &view.settings, &view.secrets_set),
+            name: view.name,
+            plugin: view.plugin,
+            updated_at: view.updated_at.to_string(),
+            models,
+            models_error: None,
+            problem: None,
+            notice,
+        },
+    )
+}
+
+/// `POST /admin/providers/<name>/edit` (CSRF-checked): replaces the settings and restarts the
+/// provider with them, then 303 to its page. A form that isn't valid is shown again with the key
+/// and the reason; one for a provider that changed since the form was loaded is a 409 with a link
+/// to reload it.
+async fn update(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(mut posted): Form<HashMap<String, String>>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
+        return rejected.into_response();
+    }
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "Provider not changed"),
+    };
+    posted.insert("name".to_owned(), view.name.clone());
+    let expected = match posted.get("updated_at").map(|at| at.trim()) {
+        None | Some("") => None,
+        Some(at) => match at.parse::<Timestamp>() {
+            Ok(at) => Some(at),
+            Err(_) => {
+                let mut state = reshown(&pages, &view, &posted);
+                state.problem = Some(Problem::invalid(
+                    "the form's updated_at isn't a time: reload the form".to_owned(),
+                ));
+                return render_form(&user, true, state);
+            }
+        },
+    };
+    let settings = match read_form(&pages, &view.plugin, &posted, &view.secrets_set) {
+        Ok(read) => read,
+        Err(mut state) => {
+            state.name.clone_from(&view.name);
+            return render_form(&user, true, *state);
+        }
+    };
+    match pages.manager.update(&view.name, settings, expected).await {
+        Ok(updated) => Redirect::to(&format!("/admin/providers/{}", updated.name)).into_response(),
+        Err(err) => match refused(&pages, &view.plugin, &posted, &view.secrets_set, &err) {
+            Some(state) => render_form(&user, true, state),
+            None => failed(&err, "Provider not changed"),
+        },
+    }
+}
+
+/// The form of `view` shown again with what was posted.
+fn reshown(
+    pages: &ProviderPages,
+    view: &InstanceView,
+    posted: &HashMap<String, String>,
+) -> FormState {
+    FormState {
+        name: view.name.clone(),
+        plugin: view.plugin.clone(),
+        updated_at: posted.get("updated_at").cloned().unwrap_or_default(),
+        fields: instance_form::from_posted(&view.fields, posted, &view.secrets_set, &[]),
+        // Whether the plugin has the section doesn't depend on there being any model stored.
+        models: has_models(&pages.manager, &view.plugin).then(|| posted_model_rows(posted)),
+        models_error: None,
+        problem: None,
+        notice: None,
+    }
+}
+
+#[derive(Template)]
+#[template(path = "web/admin_provider_remove.html")]
+struct RemovePage<'a> {
+    shell: Shell,
+    csrf: &'a str,
+    name: String,
+    agents: Vec<Mention>,
+}
+
+/// `GET /admin/providers/<name>/remove`: what removing does, the agents that use the provider, and
+/// the button. Nothing happens until the form is posted.
+async fn remove_page(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    Path(name): Path<String>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "Provider not removed"),
+    };
+    http::render(&RemovePage {
+        shell: Shell::new(&user, Nav::Providers),
+        csrf: &user.csrf,
+        agents: mentions(&pages.config.get(), &view.name),
+        name: view.name,
+    })
+}
+
+/// `POST /admin/providers/<name>/remove` (CSRF-checked): removes the provider and its secrets,
+/// then 303 to the list.
+async fn remove(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(posted): Form<HashMap<String, String>>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
+        return rejected.into_response();
+    }
+    match pages.manager.remove(&name).await {
+        Ok(()) => Redirect::to("/admin/providers").into_response(),
+        Err(err) => failed(&err, "Provider not removed"),
+    }
+}
+
+/// An agent whose models a rename rewrites.
+struct AgentRow {
+    id: String,
+    label: String,
+    changes: usize,
+}
+
+/// A rename that went wrong on the server's side: the step, why, and what couldn't be undone.
+struct RenameFailure {
+    step: String,
+    error: String,
+    undo_errors: Vec<String>,
+}
+
+/// What the rename page shows besides the form.
+enum RenameState {
+    Form,
+    Preview(Vec<AgentRow>),
+    Refused(StatusCode, String),
+    Failed(RenameFailure),
+}
+
+#[derive(Template)]
+#[template(path = "web/admin_provider_rename.html")]
+struct RenamePage<'a> {
+    shell: Shell,
+    csrf: &'a str,
+    name: String,
+    /// What the admin typed as the new name.
+    new: String,
+    error: Option<String>,
+    failure: Option<RenameFailure>,
+    preview: Option<Vec<AgentRow>>,
+}
+
+fn agent_rows(config: &Config, changes: &[AgentRewritten]) -> Vec<AgentRow> {
+    changes
+        .iter()
+        .map(|change| AgentRow {
+            id: change.agent.to_string(),
+            label: agent_label(config, &change.agent),
+            changes: change.changes,
+        })
+        .collect()
+}
+
+fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> Response {
+    let (status, error, failure, preview) = match state {
+        RenameState::Form => (StatusCode::OK, None, None, None),
+        RenameState::Preview(agents) => (StatusCode::OK, None, None, Some(agents)),
+        RenameState::Refused(status, reason) => (status, Some(reason), None, None),
+        RenameState::Failed(failure) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, None, Some(failure), None)
+        }
+    };
+    let mut response = http::render(&RenamePage {
+        shell: Shell::new(user, Nav::Providers),
+        csrf: &user.csrf,
+        name: name.to_owned(),
+        new: new.to_owned(),
+        error,
+        failure,
+        preview,
+    });
+    if status != StatusCode::OK && response.status().is_success() {
+        *response.status_mut() = status;
+    }
+    response
+}
+
+/// The answer to a rename the manager refused or that failed: the form again with the typed name
+/// and the reason (400 for a name that isn't valid, 409 for one that is taken, 500 for a failed
+/// step), or [`failed`]'s page for a provider that is gone.
+fn rename_problem(user: &WebUser, name: &str, new: &str, err: &InstanceError) -> Response {
+    let state = match err {
+        InstanceError::Refused { reason } => {
+            RenameState::Refused(StatusCode::BAD_REQUEST, reason.clone())
+        }
+        InstanceError::Failed {
+            step,
+            error,
+            undo_errors,
+        } => RenameState::Failed(RenameFailure {
+            step: step.clone(),
+            error: error.clone(),
+            undo_errors: undo_errors.clone(),
+        }),
+        err => match Problem::of(err) {
+            Some(problem) => RenameState::Refused(problem.status, problem.message),
+            None => return failed(err, "Provider not renamed"),
+        },
+    };
+    render_rename(user, name, new, state)
+}
+
+/// `GET /admin/providers/<name>/rename`: the form for the new name. With `?new=`, the agents whose
+/// models would change, and the button that renames. Nothing is changed.
+async fn rename_page(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "Provider not renamed"),
+    };
+    let new = query.get("new").map_or("", |new| new.trim());
+    if new.is_empty() {
+        return render_rename(&user, &view.name, "", RenameState::Form);
+    }
+    match pages.manager.rename_preview(&view.name, new).await {
+        Ok(preview) => {
+            let agents = agent_rows(&pages.config.get(), &preview.agents);
+            render_rename(&user, &view.name, new, RenameState::Preview(agents))
+        }
+        Err(err) => rename_problem(&user, &view.name, new, &err),
+    }
+}
+
+/// `POST /admin/providers/<name>/rename` (CSRF-checked): renames the provider to the form's `new`,
+/// then 303 to its page under the new name. A name that is refused is shown on the form again with
+/// the typed name; nothing is changed.
+async fn rename(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(posted): Form<HashMap<String, String>>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
+        return rejected.into_response();
+    }
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "Provider not renamed"),
+    };
+    let new = posted.get("new").map_or("", |new| new.trim());
+    if new.is_empty() {
+        let state = RenameState::Refused(
+            StatusCode::BAD_REQUEST,
+            "enter the new name of the provider".to_owned(),
+        );
+        return render_rename(&user, &view.name, "", state);
+    }
+    match pages.manager.rename(&view.name, new).await {
+        Ok(renamed) => {
+            Redirect::to(&format!("/admin/providers/{}", renamed.view.name)).into_response()
+        }
+        Err(err) => rename_problem(&user, &view.name, new, &err),
+    }
+}
+
+/// `POST /admin/providers/<name>/restart` (CSRF-checked): validates the provider again and starts
+/// it, then 303 back to its page, which says why if it is still disabled.
+async fn restart(
+    State(pages): State<ProviderPages>,
+    user: WebUser,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(posted): Form<HashMap<String, String>>,
+) -> Response {
+    if !may_administer(&user) {
+        return forbidden();
+    }
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
+        return rejected.into_response();
+    }
+    match pages.manager.restart(&name).await {
+        Ok(view) => Redirect::to(&format!("/admin/providers/{}", view.name)).into_response(),
+        Err(err) => failed(&err, "Provider not restarted"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn posted(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn model_rows_become_the_models_setting_and_blank_rows_are_dropped() {
+        let models = parse_models(&posted(&[
+            ("model.0.id", "qwen3:8b"),
+            ("model.0.context_window", "40960"),
+            ("model.0.reasoning", "true"),
+            ("model.1.id", " llava "),
+            ("model.1.media_types", "image/png, image/jpeg"),
+            ("model.2.id", ""),
+            ("model.2.reasoning", ""),
+        ]))
+        .unwrap();
+        assert_eq!(
+            models,
+            Some(json!({
+                "qwen3:8b": { "context_window": 40960, "reasoning": true },
+                "llava": { "media_types": ["image/png", "image/jpeg"] },
+            }))
+        );
+        assert_eq!(parse_models(&posted(&[("model.0.id", "")])).unwrap(), None);
+        assert_eq!(parse_models(&posted(&[])).unwrap(), None);
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_read_names_the_model() {
+        let errors = parse_models(&posted(&[
+            ("model.0.id", "a"),
+            ("model.0.context_window", "big"),
+            ("model.1.id", "a"),
+            ("model.2.max_tokens", "5"),
+        ]))
+        .unwrap_err();
+        let reasons: Vec<_> = errors.iter().map(|e| e.reason.as_str()).collect();
+        assert_eq!(
+            reasons,
+            [
+                "`a`: context_window must be a whole number up to 4294967295",
+                "the model `a` is listed twice",
+                "a model with settings needs an id",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_models_section_lists_each_model_and_a_blank_row() {
+        let rows = model_rows(&json!({
+            "models": { "m": { "context_window": 1000, "media_types": ["image/png"], "reasoning": false } }
+        }));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (
+                rows[0].id.as_str(),
+                rows[0].context_window.as_str(),
+                rows[0].media_types.as_str()
+            ),
+            ("m", "1000", "image/png")
+        );
+        assert!(
+            rows[0]
+                .reasoning
+                .iter()
+                .any(|c| c.selected && c.value == "false")
+        );
+        assert_eq!(rows[1].id, "");
+        // No `models` still offers a row to add one.
+        assert_eq!(model_rows(&Value::Null).len(), 1);
+    }
+}

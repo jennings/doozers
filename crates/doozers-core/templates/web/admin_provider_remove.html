@@ -1,0 +1,37 @@
+{% extends "web/app.html" %}
+
+{% block title %}Remove {{ name }} - Model providers - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="/admin/providers/{{ name }}">{{ name }}</a>
+<section class="card confirm">
+<h1>Remove {{ name }}?</h1>
+<p>Removing the provider <code>{{ name }}</code> does this:</p>
+<ul>
+<li>Stops it at once. A turn that uses one of its models fails until a provider with this name is added again.</li>
+<li>Deletes its settings and its stored API key and headers from Doozers. The model API itself isn't touched.</li>
+<li>Keeps its usage history, which a provider added later with the same name doesn't share.</li>
+<li>Leaves every agent's settings as they are.</li>
+</ul>
+{%- if agents.is_empty() %}
+<p>No agent's models name <code>{{ name }}</code>.</p>
+{%- else %}
+<div class="banner banner-warn">
+<p>{% if agents.len() == 1 %}This agent names{% else %}These agents name{% endif %} models of <code>{{ name }}</code>. Their turns fail, and the agent's page shows a warning, until you change the models or add a provider with this name:</p>
+<ul>
+{%- for agent in agents %}
+<li><a href="/admin/agents/{{ agent.id }}/edit">{{ agent.label }}</a>:
+{%- for model in agent.models %} <code>{{ model }}</code>{% endfor %}</li>
+{%- endfor %}
+</ul>
+</div>
+{%- endif %}
+<div class="form-actions">
+<form method="post" action="/admin/providers/{{ name }}/remove">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="button-danger-solid">Remove provider</button>
+</form>
+<a class="button button-quiet" href="/admin/providers/{{ name }}">Cancel</a>
+</div>
+</section>
+{% endblock %}

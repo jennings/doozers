@@ -37,6 +37,7 @@ mod password;
 mod password_pages;
 mod pending;
 mod plugin_credentials;
+mod providers;
 mod proxy;
 mod qr;
 mod render;

@@ -1,0 +1,28 @@
+<fieldset class="field models">
+<legend>Models</legend>
+<p class="help">Settings for single models, over the provider's settings above. Fill in a model's id and what the server doesn't report about it. Empty the id to remove a model, and use the last row to add one.</p>
+{%- if let Some(error) = error %}
+<p class="warn-text">{{ error }}</p>
+{%- endif %}
+<div class="table-wrap">
+<table class="table">
+<thead><tr><th>Model id</th><th>Context window</th><th>Output limit</th><th>Media types</th><th>Reasons</th></tr></thead>
+<tbody>
+{%- for row in rows %}
+<tr>
+<td data-label="Model id"><input name="model.{{ row.n }}.id" value="{{ row.id }}" class="mono" aria-label="Model id" placeholder="qwen3:8b"></td>
+<td data-label="Context window"><input name="model.{{ row.n }}.context_window" value="{{ row.context_window }}" class="mono" aria-label="Context window in tokens"></td>
+<td data-label="Output limit"><input name="model.{{ row.n }}.max_tokens" value="{{ row.max_tokens }}" class="mono" aria-label="Output limit in tokens"></td>
+<td data-label="Media types"><input name="model.{{ row.n }}.media_types" value="{{ row.media_types }}" class="mono" aria-label="Media types" placeholder="image/png image/jpeg"></td>
+<td data-label="Reasons"><select name="model.{{ row.n }}.reasoning" aria-label="Whether the model reasons">
+{%- for choice in row.reasoning %}
+<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+{%- endfor %}
+</select></td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+</div>
+<p class="help">Media types are separated by spaces. List only types the model accepts: a model that can't take an image fails every later request in the conversation.</p>
+</fieldset>
