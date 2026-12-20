@@ -785,7 +785,9 @@ These settings are the same for every channel:
 - **Largest attachment**, **Send deadline**, and **Concurrent sends** limit how Doozers uses the
   plugin. The plugin's [table](configuration.md#channels) sets the most you can ask for.
 
-A plugin that you run on another machine serves one channel.
+A plugin that you run on another machine serves every channel you add for it, with a connection
+each. [Running a plugin on another machine](remote-plugins.md#run-several-channels-on-one-plugin)
+says who can see what before you share one between people who don't trust each other.
 
 If something is wrong, the form shows the setting and the reason, keeps what you typed, and stores
 nothing.

@@ -109,10 +109,22 @@ Plugins:
 If it shows `down, retrying`, the last error says whether the plugin refused the token or the
 certificate.
 
+## Run several channels on one plugin
+
+One plugin serves every channel of its plugin name. Add each channel on the
+[Channels page](web.md#adding-a-channel) with its own settings. Doozers opens a connection to the
+plugin for each channel and sends it that channel's settings, so one Discord plugin can serve two
+bots.
+
+**One plugin process holds the settings of every channel connected to it in its memory, including
+secrets such as a Discord bot token.** Only the plugin's code and the person who runs it keep the
+channels apart. Launch plugins whose users don't trust each other: Doozers then starts a process for
+each channel. Don't share one remote plugin between them.
+
 ## Change the plugin's settings
 
-Change the channel's settings on its page. Doozers closes the channel's connection and opens a new
-one with the new settings. The plugin doesn't restart.
+Change a channel's settings on its page. Doozers closes the channel's connection and opens a new one
+with the new settings. The plugin doesn't restart, and its other channels aren't affected.
 
 The plugin keeps nothing between connections. It builds the channel again from the settings Doozers
 sends, its data directory starts empty, and events Doozers hadn't acknowledged when the connection

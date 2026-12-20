@@ -559,26 +559,6 @@ impl InstanceHost for ChannelHost {
             )
         })?;
         Self::limits(&table, &candidate.settings)?;
-        if matches!(table.runtime, ChannelRuntime::Remote(_)) {
-            let config = self.registry.config();
-            let other = config.channel_instances.values().find(|instance| {
-                instance
-                    .plugin
-                    .as_str()
-                    .eq_ignore_ascii_case(&candidate.plugin)
-                    && !instance
-                        .name
-                        .as_str()
-                        .eq_ignore_ascii_case(candidate.name.as_str())
-            });
-            if let Some(other) = other {
-                return Err(format!(
-                    "the remote plugin `{}` serves one instance, and `{}` is it: a remote \
-                     plugin can't take a connection for each instance yet",
-                    candidate.plugin, other.name
-                ));
-            }
-        }
         Ok(())
     }
 

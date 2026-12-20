@@ -293,8 +293,31 @@ old `RemoteChannel` fail.
 
 `RemotePlugin::stop(grace)` is all the stopping the core does: `Shutdown`, waiting up to `grace`
 (`REMOTE_SHUTDOWN_TIMEOUT`, 5 s) for the answer, then dropping the `RemotePlugin`, which closes the
-connection as above. The SDK takes `Shutdown` as the core disconnecting and keeps serving. Dropping
-a `RemotePlugin` disconnects the same way without `Shutdown`.
+connection as above. The SDK takes `Shutdown` as the core disconnecting, ends that connection's
+`Events` stream, and keeps serving its other connections. Dropping a `RemotePlugin` disconnects the
+same way without `Shutdown`.
+
+### One connection for each instance
+
+Every channel instance of a remote plugin has its own supervisor, so its own `RemotePlugin`: its own
+TCP (and TLS) connection, `Configure` with that instance's settings, event stream, `GetBlob` and
+`PutBlob` calls, health checks, and `Secrets`. Nothing is shared between two instances of one plugin
+except the address and the credentials of the plugin's page. The SDK builds a component for each
+connection ([Remote plugins](plugin-sdk.md#remote-plugins)), so an instance's backlog can't hold up
+another's, and one can't fetch another's blobs. Closing an instance's connection (a settings change,
+a restart, removing it) destroys its component in the plugin and leaves the others running. The
+connection that reconnects after a loss is a new connection, and the plugin gets the instance's
+current settings in its `Configure`. Nothing of the old connection is left, so work that was cut off
+is handled like a crash: the outbox sends it again, and event ids drop duplicates.
+
+`describe_channel_plugin`, which asks a plugin what it is before there is an instance, launches a
+process for a launched plugin. For a remote plugin it opens a connection of its own and closes it.
+It never calls `Configure`, so it doesn't disturb the connections that run instances.
+
+**Isolation is the plugin's, not the core's.** One remote plugin server holds the settings of every
+connected instance in its memory, secrets included. Only the plugin's code and whoever runs it keep
+users apart, and the core can't check either. Plugins whose users don't trust each other should be
+launched, so that each instance has a process, a data directory, and a sandbox.
 
 ### Connection credentials
 
@@ -699,13 +722,20 @@ withdrawals.
 - `plugins/doozers-channel-echo/tests/remote.rs`: the echo binary as a remote plugin on `127.0.0.1`
   (`serve --listen`) of a running core, its credentials imported from `doozers.toml`: a bearer
   token, messages both ways, `Running` without a pid or binary; stopping the core leaves the plugin
-  running, and the next core (configuring it again) gets the message that arrived in between; a
-  wrong token backing off with `UNAUTHENTICATED`; an unreachable address backing off until the
-  plugin comes up, a killed plugin reported as `the plugin disconnected` and reconnected once it's
-  back; OAuth client credentials from a fake token endpoint (and a refused request backing off,
-  scrubbed); TLS with a test certificate authority, refused with the bundled roots and accepted with
-  `remote_tls_roots`; after a restart request, calls through the first connection's `RemoteChannel`
-  (still referenced) fail and nothing reaches the plugin through it, while the new connection
-  carries messages. A plugin added after the first start has no credentials: it stays `Failed` and
-  unconnected with its `auth` ignored (and listed), setting them connects it at once, and changing
-  them to a wrong token and back reconnects it each time without waiting for the backoff.
+  running and ends the connection's channel and data directory, and the next core configures a
+  channel again and gets the message that waited in the instance's own files for it; a wrong token
+  backing off with `UNAUTHENTICATED`; an unreachable address backing off until the plugin comes up,
+  a killed plugin reported as `the plugin disconnected` and reconnected once it's back; OAuth client
+  credentials from a fake token endpoint (and a refused request backing off, scrubbed); TLS with a
+  test certificate authority, refused with the bundled roots and accepted with `remote_tls_roots`;
+  after a restart request, calls through the first connection's `RemoteChannel` (still referenced)
+  fail and nothing reaches the plugin through it, while the new connection carries messages. A
+  plugin added after the first start has no credentials: it stays `Failed` and unconnected with its
+  `auth` ignored (and listed), setting them connects it at once, and changing them to a wrong token
+  and back reconnects it each time without waiting for the backoff. Several instances of one remote
+  plugin, with different settings (the echo plugin's `files` and `unavailable`), run on one server,
+  a connection and a channel each: each answers with its own settings and its own messages, asking
+  about the plugin for another table of it (the `Describe` probe) leaves them running, a third
+  instance takes a third connection, removing one closes its connection and leaves the others
+  working, and restarting one connects and configures it again. The plugin's `connections/`
+  directory shows each connection's state, and it empties as they close.

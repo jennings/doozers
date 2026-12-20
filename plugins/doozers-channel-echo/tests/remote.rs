@@ -4,7 +4,8 @@
 //! wrong token, a refused token request, or an untrusted certificate leaves it backing off; an
 //! unreachable plugin is retried until it comes up, and again after it goes away; stopping the
 //! core only disconnects, which ends the plugin's channel for it; a restart closes the old
-//! connection for good, even though its channel object is still referenced.
+//! connection for good, even though its channel object is still referenced; and one plugin serves
+//! several instances, a connection and a channel each.
 
 mod support;
 
@@ -16,10 +17,10 @@ use std::sync::{Arc, Mutex};
 
 use doozers_core::admin::PluginControl as _;
 use doozers_core::config::Kind;
-use doozers_core::instances::Settings;
+use doozers_core::instances::{InstanceView, Settings};
 use doozers_core::plugin_host::PluginState;
 use doozers_core::plugins::{AuthMethod, ConnectionUpdate};
-use doozers_plugin_sdk::doozers_types::{ConversationId, OutboundMessage, SendTarget};
+use doozers_plugin_sdk::doozers_types::{ConversationId, NativeId, OutboundMessage, SendTarget};
 use doozers_plugin_sdk::tls::rustls::RootCertStore;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -620,5 +621,154 @@ async fn tls_connects_to_a_trusted_certificate_only() {
     let core = home.start_core_with(launcher()).await;
     running(&core).await;
     core.stop().await;
+    plugin.kill().await;
+}
+
+fn settings(values: serde_json::Value) -> Settings {
+    Settings {
+        values,
+        ..Settings::default()
+    }
+}
+
+/// Injects a message into the instance `name`, and waits until its reply has been sent.
+async fn say(home: &Home, name: &str, id: &str) {
+    home.inject(name, id, &owner_message(id, id, &[]));
+    wait_until(|| {
+        home.lines(name, "sent.jsonl")
+            .iter()
+            .any(|line| line["message"]["markdown"] == format!("echo: {id}"))
+            .then_some(())
+    })
+    .await;
+}
+
+/// Waits until the channel instance `view` is running.
+async fn instance_running(core: &Core, view: &InstanceView) {
+    wait_until(|| {
+        let status = core.host.channel_status(view.id)?;
+        matches!(status.state, PluginState::Running { .. }).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_remote_plugin_serves_an_instance_on_each_connection() {
+    let home = Home::serving("");
+    // The first start imports the tables there are, which are none.
+    home.start_core().await.stop().await;
+    let server = home.remote_data_dir("server");
+    let mut plugin = Remote::start("127.0.0.1:0", &server, None, None).await;
+    // Two plugin names for the one server, so that asking about the second goes through a
+    // connection of its own while instances of the first run.
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{0}\"\n\n\
+         [channel.echo2]\ncomponent = \"echo\"\naddress = \"http://{0}\"",
+        plugin.addr
+    ));
+    let core = home.start_core().await;
+    let manager = &core.channels.manager;
+    manager.refresh("echo").await;
+    wait_until(|| (connections(&server) == 0).then_some(())).await;
+
+    // Two instances with different settings run on one server, a connection each.
+    let one_files = home.remote_data_dir("one");
+    let two_files = home.remote_data_dir("two");
+    let one = manager
+        .add(
+            "echo",
+            "one",
+            settings(serde_json::json!({ "files": one_files, "unavailable": ["bob"] })),
+        )
+        .await
+        .unwrap();
+    let two = manager
+        .add(
+            "echo",
+            "two",
+            settings(serde_json::json!({ "files": two_files })),
+        )
+        .await
+        .unwrap();
+    instance_running(&core, &one).await;
+    instance_running(&core, &two).await;
+    wait_until(|| (connections(&server) == 2).then_some(())).await;
+
+    // Each has the settings it was added with.
+    let registry = &core.runtime.registry;
+    let to_bob = || OutboundMessage {
+        target: SendTarget::Recipient(NativeId::new("bob").unwrap()),
+        markdown: "hi".into(),
+        attachments: Vec::new(),
+        reply_to: None,
+    };
+    assert!(
+        registry
+            .channel("one")
+            .unwrap()
+            .send(to_bob())
+            .await
+            .is_err()
+    );
+    registry
+        .channel("two")
+        .unwrap()
+        .send(to_bob())
+        .await
+        .unwrap();
+    assert!(home.lines("one", "sent.jsonl").is_empty());
+    assert_eq!(home.lines("two", "sent.jsonl").len(), 1);
+
+    // Each has its own events: a message injected into one is answered through that one.
+    say(&home, "one", "m1").await;
+    say(&home, "two", "m2").await;
+    let sent_by = |name: &str| -> Vec<String> {
+        home.lines(name, "sent.jsonl")
+            .iter()
+            .map(|line| line["message"]["markdown"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(sent_by("one"), ["echo: m1"]);
+    assert_eq!(sent_by("two"), ["hi", "echo: m2"]);
+
+    // Asking about the plugin again, as an admin opening a form for another table of it does,
+    // opens a connection that is closed again, and disturbs neither instance.
+    manager.refresh("echo2").await;
+    manager.fields("echo2").unwrap();
+    wait_until(|| (connections(&server) == 2).then_some(())).await;
+    say(&home, "one", "m3").await;
+    say(&home, "two", "m4").await;
+    assert!(plugin.alive());
+
+    // A third instance, of the other table, takes a third connection.
+    let three_files = home.remote_data_dir("three");
+    let three = manager
+        .add(
+            "echo2",
+            "three",
+            settings(serde_json::json!({ "files": three_files })),
+        )
+        .await
+        .unwrap();
+    instance_running(&core, &three).await;
+    wait_until(|| (connections(&server) == 3).then_some(())).await;
+    say(&home, "three", "m5").await;
+
+    // Removing one closes its connection and destroys its channel. The others keep working.
+    manager.remove("one").await.unwrap();
+    wait_until(|| (connections(&server) == 2).then_some(())).await;
+    say(&home, "two", "m6").await;
+    say(&home, "three", "m7").await;
+
+    // Restarting one is a new connection that configures the instance again.
+    let first = home.lines("two", "sent.jsonl").len();
+    manager.restart("two").await.unwrap();
+    instance_running(&core, &two).await;
+    wait_until(|| (connections(&server) == 2).then_some(())).await;
+    say(&home, "two", "m8").await;
+    say(&home, "three", "m9").await;
+    assert!(home.lines("two", "sent.jsonl").len() > first);
+    core.stop().await;
+    wait_until(|| (connections(&server) == 0).then_some(())).await;
     plugin.kill().await;
 }
