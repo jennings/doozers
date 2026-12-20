@@ -23,6 +23,7 @@ use super::{
     AgentLoop, CANCELLED_RESULT, ITERATION_LIMIT_RESULT, NOTICE_TIMEOUT, SKIPPED_RESULT,
     TRUNCATED_RESULT,
 };
+use crate::agents::{ReferenceProblem, scope_problems};
 use crate::approvals::TurnApprovals;
 use crate::config::{AgentConfig, BusyMode};
 use crate::core_tools::TurnContext;
@@ -43,6 +44,9 @@ pub(super) enum TurnError {
     /// from happening; this is for an agent whose owner changed under a session that was open.
     #[error("agent `{0}` belongs to another user")]
     NotYourAgent(String),
+    /// The agent names something its owner doesn't allow it.
+    #[error("this agent can't use {0}")]
+    Reference(ReferenceProblem),
     #[error(transparent)]
     Model(#[from] RegistryError),
     #[error(transparent)]
@@ -188,6 +192,11 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         .store
         .append_messages(session.id, messages)
         .await?;
+    // What the agent names but its owner doesn't allow it (a global agent's user toolset) fails
+    // the turn with the reason, before anything is offered or asked of a model.
+    if let Some(problem) = scope_problems(agent).into_iter().next() {
+        return Err(TurnError::Reference(problem));
+    }
 
     let mut prompt = agent_loop.session_prompt(session, agent).await?;
     // The user's settings as they are now, for every request of this turn: a change reaches the
