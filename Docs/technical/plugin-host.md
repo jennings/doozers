@@ -5,8 +5,8 @@ Code: `crates/doozers-core/src/plugin_host/` (`doozers_core::plugin_host`). Desi
 same steps is the [Plugin SDK](plugin-sdk.md); the wire setup is
 [Plugin transport](plugin-transport.md); the trampoline is the [Plugin sandbox](sandbox.md).
 
-The plugin host launches gRPC channel plugins (provider plugins aren't supported in v1). A channel
-plugin is a `[channel.<plugin>]` table of `doozers.toml`, and its instances are in the database
+The plugin host launches gRPC channel, provider, and environment plugins. A channel plugin is a
+`[channel.<plugin>]` table of `doozers.toml`, and its instances are in the database
 ([Instances](instances.md#channel-instances)). The host takes an instance of a table without
 `address` from the plugin's binary to a configured plugin, wraps the result in a `RemoteChannel`,
 registers that with the registry and the session manager, and supervises it: health checks,
@@ -468,6 +468,70 @@ SDK also deletes a blob itself when the last event using it is acked, and sweeps
 event refers to at startup, so a release lost to a crash or a restart leaks nothing (see
 [Plugin SDK](plugin-sdk.md#blobs)).
 
+## Provider plugins
+
+`[provider.<plugin>]` plugins (PLAN sections 4.1 and 8.4) use the same launch, remote connection,
+supervision, and `Describe` cache, through `KindSpec` `PROVIDER`: `Describe` must report
+`PLUGIN_KIND_PROVIDER` with provider capabilities, `Configure` returns no identity namespace, and
+the health check is of `doozers.provider.v1.ProviderService`. Their instances are in the database
+([Instances](instances.md)). `PluginHost` keeps a `Supervision` of its own for them, keyed by
+instance id, which logs under `provider{name=<label>}`.
+
+A `PluginInstance` has a `label`: what its logs and the plugin call it, and what `Configure` sends
+as `instance`. For a channel or an environment it is the name. For a provider instance it is
+`<plugin>/<instance>`, and `<plugin>/<user>/<instance>` for a user's instance (epic decision 10),
+because a global instance and a user's can share a name. The name (`PluginStatus::instance`) of a
+user's instance, of any kind, is `<owner>:<name>`, which no global instance has, so the admin's list
+shows it as a user's, and its restart button restarts it. A user's instance is also marked owned
+(`PluginInstance::owned`): `restart(kind, name)` and `status(name)` with a name that has no owner
+look at the global instances only. A request to restart the provider `home` restarts the global
+instance called `home`, and not a user's, which is `alice:home`.
+
+`PluginHost::start_provider(id, instance_key, label, table, settings, limits)` supervises the
+instance under its id, replacing one that is supervised already: the old plugin stops first, and the
+new one launches in the same data directory with the new settings. `settings` is the
+`ProviderSettings` the registry keeps with the provider: the instance's name, owner, and id, and its
+configuration with the secrets in place, which is what `Configure` carries.
+`remove_provider(id, forget)` and `provider_status(id)` are the channel calls' counterparts, and
+`forget_provider(id, instance_key, label, table, settings)` is `forget_channel`'s: it tells a remote
+plugin to forget an instance that wasn't supervised when it was removed.
+`describe_provider_plugin(table)` asks the plugin what its settings are, as
+`describe_channel_plugin` does, and `last_described_provider_plugin(plugin)` gives the last answer.
+
+`ProviderAttach` builds a `RemoteProvider` from each launch or connection and registers it with
+`Registry::register_provider_settings`, which replaces the earlier one. When the plugin ends
+(`Launch::ended`), it withdraws the provider with the reason `its plugin isn't running`
+(`set_provider_disabled`, or `set_user_provider_disabled` for a user's instance), so a turn on the
+model fails with that reason instead of calling a closed connection. Registering again clears it.
+
+### RemoteProvider
+
+`RemoteProvider` implements `doozers_types::Provider` over the plugin's `ProviderService`, with the
+SDK's conversions (`doozers_plugin_sdk::convert::provider`).
+
+- `list_models()` calls `ListModels` (30 s, `LIST_MODELS_TIMEOUT`) and converts each model; a model
+  with no id is `InvalidRequest`.
+- `complete(request)` takes one of the instance's permits (`ProviderLimits::concurrency`, default
+  16), uploads the blobs the request names (`request_media`), each once, with `PutBlob` (the same
+  upload as for a channel's attachments, so the header carries the core's id), replaces the ids with
+  the plugin's handles (`replace_media`), and calls `Complete`. The handles are valid until the call
+  ends, so the core doesn't release them. A blob that isn't in the blob store fails the call before
+  anything is sent.
+- The permit is held until the response stream is dropped, and the whole completion has one deadline
+  (`ProviderLimits::deadline`, default 10 minutes), counted from the call: the wait for a permit,
+  the uploads, the call, and every read of the stream. A completion that runs out of time ends as
+  `Error::Unavailable`, and dropping the stream cancels the call.
+- Errors map as for a channel (`upload::rpc_error`), scrubbed of the instance's secrets:
+  `UNAVAILABLE` (a provider that is rate limited or overloaded) and `CANCELLED`, `UNKNOWN`, and
+  `DEADLINE_EXCEEDED` (a plugin that restarts or dies mid-call) are retryable, `INVALID_ARGUMENT` is
+  `InvalidRequest`, and anything else, which includes the `INTERNAL` that the SDK sends for a
+  provider's own `Error::Other` such as a refused key, is `Other`. An event that doesn't convert
+  ends the stream with an error.
+
+The agent loop takes the first model of an agent and has no fallback to the next (PLAN section
+6.10), so a retryable error ends the turn with the provider's message. The classification is what a
+fallback will use.
+
 ## Supervision
 
 `plugin_host::supervisor` runs one task per plugin channel (PLAN section 7.5), under a
@@ -574,11 +638,13 @@ scrubbed of the instance's secrets and the token. The channel's own status (`Con
 
 `PluginHost` implements `admin::PluginControl` for the [Admin service](admin.md): `plugins()`
 returns the statuses as `PluginRuntime`s (the state as is; the version and `requested_grants`, field
-for field as `SandboxGrants`, from `describe`), and `restart(kind, instance)` restarts a supervised
-channel or environment by its name (`false` for any other kind). `restart_plugin(kind, plugin)`
-restarts an environment too, but leaves a channel plugin's instances to the instance manager, which
-validates each one again and so also tries the ones that never started (`PluginRestarts`). `serve`
-shares one `Arc<PluginHost>` between the two.
+for field as `SandboxGrants`, from `describe`), and `restart(kind, instance)` restarts the
+supervised global channel, environment, or provider called `instance` (`false` for any other kind).
+A user's provider instance with the same name isn't restarted by it (`Launch::owned`); the instance
+manager restarts those by id. `restart_plugin(kind, plugin)` restarts an environment too, but leaves
+a channel plugin's or provider plugin's instances to their instance managers, which validate each
+one again and so also try the ones that never started (`PluginRestarts`). `serve` shares one
+`Arc<PluginHost>` between the two.
 
 ### The Describe cache
 
@@ -682,6 +748,13 @@ withdrawals.
   ack (also when two events share a handle), `max_blob` on the event's and the header's size, lying
   and malformed transfers refused and nothing stored, `NOT_FOUND` notes, a transient `GetBlob`
   failure leaving the event unacked, `PutBlob` before `Send`, and `Send` errors mapped and scrubbed.
+- `plugin_host/remote_provider/tests.rs`: `RemoteProvider` against a fake plugin served in-process
+  over a socket pair: the model list and a model with no id, a completion's events in order, media
+  uploaded once however often a request uses it and sent as the plugin's handles, media missing from
+  the blob store failing before the call, `UNAVAILABLE` retryable and scrubbed of the secret, the
+  plugin's own failures and `INVALID_ARGUMENT` not retryable, a stream failing part way, an event
+  that breaks the protocol, one deadline over the whole completion (the call and the stream), and
+  completions beyond the limit waiting for a stream to be dropped.
 - `plugin_host/settings_tests.rs`: the check of an instance's config against the declared fields,
   against a fake plugin served in-process over a socket pair: settings that fit reach `Configure`
   with secrets resolved; a missing required field, a value of the wrong type, and an unknown key are

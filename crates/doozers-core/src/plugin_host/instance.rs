@@ -10,13 +10,14 @@ use doozers_plugin_sdk::convert::output_mode_from_proto;
 use doozers_proto::channel::v1::channel_service_server::SERVICE_NAME as CHANNEL_SERVICE;
 use doozers_proto::environment::v1::environment_service_server::SERVICE_NAME as ENVIRONMENT_SERVICE;
 use doozers_proto::plugin::v1::{DescribeResponse, PluginKind, describe_response};
+use doozers_proto::provider::v1::provider_service_server::SERVICE_NAME as PROVIDER_SERVICE;
 
 use doozers_store::InstanceKey;
 use doozers_types::{InstanceField, check_fields};
 
 use crate::config::{
     ChannelInstance, ChannelRuntime, ConfigHash, EnvironmentInstance, EnvironmentRuntime,
-    InstanceName, Kind, Launch, PluginConfig, RemoteAddress,
+    InstanceName, Kind, Launch, PluginConfig, ProviderInstance, ProviderRuntime, RemoteAddress,
 };
 
 /// What differs between the kinds of gRPC plugin.
@@ -70,6 +71,22 @@ fn environment_capabilities(describe: &DescribeResponse) -> Result<(), String> {
     match &describe.capabilities {
         Some(describe_response::Capabilities::Environment(_)) => Ok(()),
         _ => Err("it describes no environment capabilities".to_owned()),
+    }
+}
+
+/// Provider plugins.
+pub(crate) static PROVIDER: KindSpec = KindSpec {
+    kind: Kind::Provider,
+    proto: PluginKind::Provider,
+    service: PROVIDER_SERVICE,
+    identity_namespace: false,
+    capabilities: provider_capabilities,
+};
+
+fn provider_capabilities(describe: &DescribeResponse) -> Result<(), String> {
+    match &describe.capabilities {
+        Some(describe_response::Capabilities::Provider(_)) => Ok(()),
+        _ => Err("it describes no provider capabilities".to_owned()),
     }
 }
 
@@ -133,8 +150,11 @@ pub(crate) enum InstanceRuntime {
 #[derive(Debug, Clone)]
 pub(crate) struct PluginInstance {
     pub spec: &'static KindSpec,
-    /// What the instance is called: in logs, to the plugin, and for sessions and routes.
+    /// What the instance is called: for sessions and routes, and in its status.
     pub name: InstanceName,
+    /// What its logs and the plugin call it (`Configure`'s `instance`): its name, or for a
+    /// provider instance `<plugin>/<instance>`, with the owner between them for a user's.
+    pub label: String,
     /// What keys its files: `data/<kind>/<key>/`, `run/pids/<kind>/<key>.pid`,
     /// `run/sandbox/<kind>/<key>.json`, and its `Describe` cache. The id of a stored instance, so a
     /// rename moves nothing; the name of one that isn't stored.
@@ -154,6 +174,10 @@ pub(crate) struct PluginInstance {
     /// instance that isn't stored, and for a launched plugin, which has a data directory of its
     /// own.
     pub instance_key: Vec<u8>,
+    /// Whether a user owns it, which its name says: `<owner>:<name>`, which no global instance
+    /// has. Looking an instance up or restarting it by a name without an owner is about the
+    /// global instances, which can have the name a user's has without it.
+    pub owned: bool,
 }
 
 impl PluginInstance {
@@ -182,6 +206,7 @@ impl PluginInstance {
         Some(Self {
             spec: &CHANNEL,
             name: instance.name.clone(),
+            label: instance.name.to_string(),
             key,
             plugin,
             component: instance.component.clone(),
@@ -190,6 +215,7 @@ impl PluginInstance {
             config_hash: instance.config_hash,
             probe: false,
             instance_key: Vec::new(),
+            owned: instance.name.is_owned(),
         })
     }
 
@@ -219,6 +245,7 @@ impl PluginInstance {
         Self {
             spec: &ENVIRONMENT,
             name: instance.name.clone(),
+            label: instance.name.to_string(),
             key: instance.name.to_string(),
             plugin: instance.name.clone(),
             component: instance.component.clone(),
@@ -227,7 +254,58 @@ impl PluginInstance {
             config_hash: instance.config_hash,
             probe: false,
             instance_key: Vec::new(),
+            owned: false,
         }
+    }
+
+    /// The instance `name` of the provider plugin that `table` defines, whose files are keyed by
+    /// `key`, with `config` as its settings, or `None` for a built-in provider. `name` is what
+    /// supervision calls it: `<owner>:<name>` for a user's, as for a channel. `label` is what its
+    /// logs and the plugin call it: `<plugin>/<instance>`, with the owner between them for a
+    /// user's.
+    pub(crate) fn provider(
+        table: &ProviderInstance,
+        name: InstanceName,
+        label: String,
+        key: String,
+        config: PluginConfig,
+        config_hash: ConfigHash,
+    ) -> Option<Self> {
+        let owned_name = name.is_owned();
+        let runtime = match &table.runtime {
+            ProviderRuntime::BuiltIn => return None,
+            ProviderRuntime::Plugin(launch) => InstanceRuntime::Launched(launch.clone()),
+            ProviderRuntime::Remote(remote) => InstanceRuntime::Remote(remote.clone()),
+        };
+        Some(Self {
+            spec: &PROVIDER,
+            name,
+            label,
+            key,
+            plugin: table.name.clone(),
+            component: table.component.clone(),
+            runtime,
+            config,
+            config_hash,
+            probe: false,
+            instance_key: Vec::new(),
+            owned: owned_name,
+        })
+    }
+
+    /// An instance of the provider plugin that `table` defines that only asks it what it is, in
+    /// files of its own (`probe-<plugin>`).
+    pub(crate) fn provider_probe(table: &ProviderInstance) -> Option<Self> {
+        let mut probe = Self::provider(
+            table,
+            table.name.clone(),
+            table.name.to_string(),
+            format!("probe-{}", table.name),
+            PluginConfig::from_settings(serde_json::json!({}), Default::default()),
+            table.config_hash,
+        )?;
+        probe.probe = true;
+        Some(probe)
     }
 }
 
@@ -275,6 +353,24 @@ mod tests {
         ));
         let err = check(&no_output).unwrap_err();
         assert!(err.contains("output mode 0"), "{err}");
+    }
+
+    #[test]
+    fn a_provider_describe_must_be_a_provider_with_its_capabilities() {
+        let check = |describe: &DescribeResponse| check_describe(describe, &PROVIDER, "echo");
+        assert_eq!(
+            check(&describe(PluginKind::Provider, "echo", false)),
+            Ok(())
+        );
+        // A channel plugin installed as a provider is refused, by its kind.
+        let err = check(&describe(PluginKind::Channel, "echo", true)).unwrap_err();
+        assert!(err.contains("PLUGIN_KIND_CHANNEL"), "{err}");
+        let err = check(&describe(PluginKind::Provider, "other", false)).unwrap_err();
+        assert!(err.contains("\"other\""), "{err}");
+        let mut none = describe(PluginKind::Provider, "echo", false);
+        none.capabilities = None;
+        let err = check(&none).unwrap_err();
+        assert!(err.contains("provider capabilities"), "{err}");
     }
 
     #[test]

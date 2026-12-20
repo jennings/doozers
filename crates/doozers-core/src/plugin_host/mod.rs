@@ -31,6 +31,7 @@ mod process;
 mod remote;
 mod remote_channel;
 mod remote_environment;
+mod remote_provider;
 mod spec;
 pub mod supervisor;
 mod upload;
@@ -70,17 +71,19 @@ pub use self::process::{PluginProcess, STDERR_TARGET};
 pub use self::remote::{REMOTE_CONNECT_TIMEOUT, REMOTE_SHUTDOWN_TIMEOUT, RemotePlugin, Secrets};
 pub use self::remote_channel::{BLOB_CHUNK_TIMEOUT, ChannelLimits, RemoteChannel};
 pub use self::remote_environment::RemoteEnvironment;
+pub use self::remote_provider::{LIST_MODELS_TIMEOUT, ProviderLimits, RemoteProvider};
 use self::spec::{OFFERED_PROTOCOLS, launch_spec};
 use self::supervisor::{HEALTH_TIMEOUT, Launch, LaunchFailure, Running, Supervision};
 pub use self::supervisor::{PluginState, PluginStatus};
 use crate::admin::{PluginControl, PluginRunState, PluginRuntime};
 use crate::config::{
-    ChannelInstance, Config, EnvironmentInstance, InstanceName, Kind, Secret, discover_plugin,
-    plugin_binary, scrub,
+    ChannelInstance, Config, ConfigHash, EnvironmentInstance, InstanceName, Kind, ProviderInstance,
+    Secret, discover_plugin, plugin_binary, scrub,
 };
 use crate::identity::{NamespaceError, validate_namespace};
 use crate::paths::{DataRoot, PathsError};
 use crate::plugins::{ConnectionError, Plugins};
+use crate::providers::ProviderSettings;
 use crate::registry::{EnvironmentCapabilities, Registry};
 use crate::sandbox::{self, SpecError, TMP_DIR_NAME};
 use crate::sessions::Sessions;
@@ -102,6 +105,9 @@ pub const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long an environment plugin's `Info` may take.
 pub const INFO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a provider whose plugin isn't up is withdrawn from the registry.
+const PLUGIN_DOWN: &str = "its plugin isn't running";
 
 /// What [`PluginHost::start_channel`] calls with the `Describe` of a channel instance's plugin
 /// each time it comes up, before the launch counts as done.
@@ -716,7 +722,7 @@ async fn describe_and_configure(
         InstanceRuntime::Launched(_) => Vec::new(),
     };
     let request = ConfigureRequest {
-        instance: instance.name.as_str().to_owned(),
+        instance: instance.label.clone(),
         config_json: config.to_string(),
         instance_key,
     };
@@ -994,6 +1000,7 @@ pub struct PluginHost {
     plugins: Plugins,
     channels: Supervision,
     environments: Supervision,
+    providers: Supervision,
     /// The first launch of each channel instance started since the last
     /// [`started`](Self::started), which waits for them.
     first_attempts: Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
@@ -1006,9 +1013,10 @@ impl PluginHost {
     /// change.
     pub fn new(launcher: Launcher, wiring: ChannelWiring, plugins: Plugins) -> Self {
         let cache = |kind| DescribeCache::new(launcher.root(), kind);
-        let (channels, environments) = (
+        let (channels, environments, providers) = (
             Supervision::new(cache(Kind::Channel)),
             Supervision::new(cache(Kind::Environment)),
+            Supervision::new(cache(Kind::Provider)),
         );
         Self {
             launcher,
@@ -1016,6 +1024,7 @@ impl PluginHost {
             plugins,
             channels,
             environments,
+            providers,
             first_attempts: Mutex::default(),
         }
     }
@@ -1100,16 +1109,7 @@ impl PluginHost {
             described,
         });
         let first = self.supervise_keyed(&self.channels, key, launching, attach);
-        // Attempts that are over need no waiting for: a core that runs for months restarts
-        // instances all the time, and nothing but `started` would drain the list.
-        let mut pending = lock(&self.first_attempts);
-        pending.retain_mut(|attempt| {
-            matches!(
-                attempt.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            )
-        });
-        pending.push(first);
+        self.track(first);
         Ok(())
     }
 
@@ -1183,9 +1183,161 @@ impl PluginHost {
         self.channels.status_of(&id.to_string())
     }
 
-    /// Waits until each channel instance started since the last call has had its first launch (or
-    /// connection) attempt, whatever its outcome. Not cancel-safe: a call that is dropped has
-    /// taken the attempts it was waiting for, and the next call doesn't wait for them.
+    /// Starts the provider instance `id` of the plugin that `table` is the `[provider.<plugin>]`
+    /// table of: launches its program or connects to it, with `limits` on its completions, and
+    /// registers its provider (`settings`, which names the instance and says who owns it) when it
+    /// is up and withdraws it with a reason when it goes. `label` is what the instance's logs
+    /// and the plugin call it. An instance that is supervised already is replaced, as for a
+    /// channel ([`start_channel`](Self::start_channel)): its plugin stops first, and the new one
+    /// launches in the same data directory with the new settings. Completions the old plugin was
+    /// making end as unavailable.
+    ///
+    /// `instance_key` is the stored instance's key, which a remote plugin keeps the instance's
+    /// state under.
+    ///
+    /// Returns once the new supervisor is started: the launch itself is the supervisor's, and
+    /// shows in [`provider_status`](Self::provider_status). Until the plugin is up, the provider
+    /// isn't registered, and the registry says the plugin isn't running.
+    ///
+    /// # Errors
+    ///
+    /// The reason `table` isn't a plugin provider.
+    pub fn start_provider(
+        &self,
+        id: InstanceId,
+        instance_key: InstanceKey,
+        label: String,
+        table: &ProviderInstance,
+        mut settings: ProviderSettings,
+        limits: ProviderLimits,
+    ) -> Result<(), String> {
+        let key = id.to_string();
+        settings.id = Some(id);
+        let redacted = toml::Table::try_from(settings.config.redacted()).unwrap_or_default();
+        let launching = PluginInstance::provider(
+            table,
+            supervised_name(&settings),
+            label,
+            key.clone(),
+            settings.config.clone(),
+            ConfigHash::of(&redacted),
+        )
+        .ok_or_else(|| format!("the provider `{}` is built into Doozers", table.name))?
+        .with_instance_key(instance_key);
+        let attach = Arc::new(ProviderAttach {
+            registry: self.wiring.registry.clone(),
+            blobs: self.wiring.blobs.clone(),
+            settings,
+            limits,
+        });
+        let first = self.supervise_keyed(&self.providers, key, launching, attach);
+        self.track(first);
+        Ok(())
+    }
+
+    /// Stops the provider instance `id` and forgets it: its plugin is stopped (or its connection
+    /// closed) and returns when that is done. Does nothing for an instance that isn't
+    /// supervised. Its provider stays registered, withdrawn with a reason ([`ProviderAttach`]);
+    /// withdrawing it for good is the caller's. Its data directory stays.
+    ///
+    /// With `forget`, the instance is being removed for good: a remote plugin that is connected
+    /// is told to delete the state it keeps for it, as for a channel
+    /// ([`remove_channel`](Self::remove_channel)).
+    pub async fn remove_provider(&self, id: InstanceId, forget: bool) {
+        self.providers.remove(&id.to_string(), forget).await;
+    }
+
+    /// Tells the remote plugin of the provider instance `id`, which isn't supervised, to delete
+    /// the state it keeps for the instance, as [`forget_channel`](Self::forget_channel) does for
+    /// a channel: connects once, configures the instance as a start does (`label`, `settings`,
+    /// and `instance_key` as for [`start_provider`](Self::start_provider)), sends `Shutdown`
+    /// with `forget`, and disconnects. For an instance that was stopped before it was removed
+    /// ([`remove_provider`](Self::remove_provider) finds nothing to tell). Does nothing for a
+    /// launched plugin, whose data directory the core deletes. Best effort: a plugin that can't
+    /// be reached leaves the state for its own sweep.
+    pub async fn forget_provider(
+        &self,
+        id: InstanceId,
+        instance_key: InstanceKey,
+        label: String,
+        table: &ProviderInstance,
+        settings: &ProviderSettings,
+    ) {
+        let redacted = toml::Table::try_from(settings.config.redacted()).unwrap_or_default();
+        let Some(forgotten) = PluginInstance::provider(
+            table,
+            supervised_name(settings),
+            label,
+            id.to_string(),
+            settings.config.clone(),
+            ConfigHash::of(&redacted),
+        )
+        .filter(|forgotten| matches!(forgotten.runtime, InstanceRuntime::Remote(_))) else {
+            return;
+        };
+        let forgotten = forgotten.with_instance_key(instance_key);
+        let auth = match self
+            .plugins
+            .connection(forgotten.kind(), forgotten.plugin.as_str())
+            .await
+        {
+            Ok(auth) => auth,
+            Err(error) => {
+                warn!(instance = %settings.name, %error, "cannot tell the plugin to forget a removed provider instance");
+                return;
+            }
+        };
+        match self.launcher.connect_remote_plugin(&forgotten, auth).await {
+            Ok(remote) => remote.stop(REMOTE_SHUTDOWN_TIMEOUT, true).await,
+            Err(error) => {
+                warn!(instance = %settings.name, %error, "cannot tell the plugin to forget a removed provider instance");
+            }
+        }
+    }
+
+    /// The status of the supervised provider instance `id`.
+    pub fn provider_status(&self, id: InstanceId) -> Option<PluginStatus> {
+        self.providers.status_of(&id.to_string())
+    }
+
+    /// What the provider plugin that `table` defines says it is: the settings an instance of it
+    /// has. As [`describe_channel_plugin`](Self::describe_channel_plugin), for a provider.
+    ///
+    /// # Errors
+    ///
+    /// Why the plugin can't be asked or doesn't answer. Safe to show.
+    pub async fn describe_provider_plugin(
+        &self,
+        table: &ProviderInstance,
+    ) -> Result<DescribeInfo, String> {
+        let probe = PluginInstance::provider_probe(table)
+            .ok_or_else(|| format!("the provider `{}` is built into Doozers", table.name))?;
+        self.describe_plugin(&self.providers, &probe).await
+    }
+
+    /// What the provider plugin `plugin` last reported, whatever its binary was then.
+    pub fn last_described_provider_plugin(&self, plugin: &str) -> Option<DescribeInfo> {
+        self.providers.cache().last_plugin(plugin)
+    }
+
+    /// Keeps the first launch attempt `first` for [`started`](Self::started) to wait for.
+    fn track(&self, first: tokio::sync::oneshot::Receiver<()>) {
+        // Attempts that are over need no waiting for: a core that runs for months restarts
+        // instances all the time, and nothing but `started` would drain the list.
+        let mut pending = lock(&self.first_attempts);
+        pending.retain_mut(|attempt| {
+            matches!(
+                attempt.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
+        pending.push(first);
+    }
+
+    /// Waits until each channel or provider instance started since the last call has had its
+    /// first launch (or connection) attempt, whatever its outcome. Not cancel-safe: a call that
+    /// is dropped has taken the attempts it was waiting for, and the next call doesn't wait for
+    /// them.
     pub async fn started(&self) {
         let pending = std::mem::take(&mut *lock(&self.first_attempts));
         futures::future::join_all(pending).await;
@@ -1353,8 +1505,9 @@ impl PluginHost {
         instance: PluginInstance,
         attach: Arc<dyn Attach>,
     ) -> tokio::sync::oneshot::Receiver<()> {
-        let (name, component, config_hash) = (
+        let (name, label, component, config_hash) = (
             instance.name.clone(),
+            instance.label.clone(),
             instance.component.clone(),
             instance.config_hash,
         );
@@ -1373,7 +1526,7 @@ impl PluginHost {
                 forget: Arc::default(),
             }),
         };
-        supervision.supervise(key, name, component, config_hash, launch)
+        supervision.supervise(key, name, &label, component, config_hash, launch)
     }
 
     /// The launcher.
@@ -1385,6 +1538,7 @@ impl PluginHost {
     pub fn statuses(&self) -> Vec<PluginStatus> {
         let mut statuses = self.channels.statuses();
         statuses.extend(self.environments.statuses());
+        statuses.extend(self.providers.statuses());
         statuses
     }
 
@@ -1401,7 +1555,11 @@ impl PluginHost {
     /// Stops supervision and every plugin concurrently ([`LaunchedPlugin::stop`] with
     /// [`STOP_GRACE`]), and waits for them. Nothing is relaunched afterwards.
     pub async fn stop_all(&self) {
-        tokio::join!(self.channels.stop_all(), self.environments.stop_all());
+        tokio::join!(
+            self.channels.stop_all(),
+            self.environments.stop_all(),
+            self.providers.stop_all()
+        );
     }
 }
 
@@ -1411,15 +1569,17 @@ impl PluginControl for PluginHost {
         self.statuses().into_iter().map(plugin_runtime).collect()
     }
 
-    /// Relaunches the channel or environment `instance` now: stops it if it runs, and skips the
-    /// backoff or the wait for a new binary otherwise. A request during a launch takes effect once
-    /// that launch is up. `false` if `instance` isn't a supervised channel or environment (as
-    /// `kind` says); the host supervises no other kind.
+    /// Relaunches the global channel, environment, or provider instance `instance` now: stops it
+    /// if it runs, and skips the backoff or the wait for a new binary otherwise. A user's provider
+    /// instance with the same name isn't restarted: the instance manager restarts those. A
+    /// request during a launch takes effect once that launch is up. `false` if `instance` isn't
+    /// one of those (as `kind` says); the host supervises no other kind.
     fn restart(&self, kind: Kind, instance: &str) -> bool {
         match kind {
             Kind::Channel => self.channels.restart(instance),
             Kind::Environment => self.environments.restart(instance),
-            Kind::Provider | Kind::Toolset => false,
+            Kind::Provider => self.providers.restart(instance),
+            Kind::Toolset => false,
         }
     }
 
@@ -1430,6 +1590,16 @@ impl PluginControl for PluginHost {
             Kind::Environment => self.environments.restart(plugin),
             Kind::Channel | Kind::Provider | Kind::Toolset => false,
         }
+    }
+}
+
+/// What supervision, the admin's list, and a restart request call the provider instance
+/// `settings` describes: its name, and `<owner>:<name>` for a user's, as for a channel. The
+/// registry keeps the bare name, and a user's instance beside it.
+fn supervised_name(settings: &ProviderSettings) -> InstanceName {
+    match &settings.owner {
+        Some(owner) => InstanceName::owned(owner, &settings.name),
+        None => settings.name.clone(),
     }
 }
 
@@ -1530,6 +1700,53 @@ impl Attach for ChannelAttach {
         self.wiring.attach_remote(plugin, self.limits)?;
         self.described(&plugin.describe).await;
         Ok(())
+    }
+}
+
+/// Registers the plugin as the provider of one stored instance, and withdraws it, with the reason,
+/// when the plugin goes: a model on it then fails with that reason instead of calling a closed
+/// connection.
+struct ProviderAttach {
+    registry: Arc<Registry>,
+    blobs: BlobStore,
+    settings: ProviderSettings,
+    limits: ProviderLimits,
+}
+
+impl ProviderAttach {
+    fn register(&self, provider: RemoteProvider) {
+        self.registry
+            .register_provider_settings(self.settings.clone(), Arc::new(provider));
+    }
+}
+
+#[async_trait]
+impl Attach for ProviderAttach {
+    async fn attach(&self, plugin: &LaunchedPlugin) -> Result<(), AttachError> {
+        self.register(RemoteProvider::new(plugin, self.blobs.clone(), self.limits));
+        Ok(())
+    }
+
+    async fn attach_remote(&self, plugin: &RemotePlugin) -> Result<(), AttachError> {
+        self.register(RemoteProvider::from_remote(
+            plugin,
+            self.blobs.clone(),
+            self.limits,
+        ));
+        Ok(())
+    }
+
+    fn detach(&self) {
+        let reason = Some(PLUGIN_DOWN.to_owned());
+        match &self.settings.owner {
+            None => self
+                .registry
+                .set_provider_disabled(&self.settings.name, reason),
+            Some(owner) => {
+                self.registry
+                    .set_user_provider_disabled(owner, &self.settings.name, reason);
+            }
+        }
     }
 }
 
@@ -1655,6 +1872,10 @@ impl Launch for PluginLaunch {
     async fn ended(&self) {
         self.attach.detach();
     }
+
+    fn owned(&self) -> bool {
+        self.instance.owned
+    }
 }
 
 /// A launched plugin under supervision.
@@ -1762,6 +1983,10 @@ impl Launch for RemoteLaunch {
 
     fn forget(&self) {
         self.forget.store(true, Ordering::SeqCst);
+    }
+
+    fn owned(&self) -> bool {
+        self.instance.owned
     }
 }
 

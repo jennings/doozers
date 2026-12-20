@@ -11,6 +11,7 @@ use doozers_proto::MAX_MESSAGE_SIZE;
 use doozers_proto::channel::v1::channel_service_client::ChannelServiceClient;
 use doozers_proto::environment::v1::environment_service_client::EnvironmentServiceClient;
 use doozers_proto::plugin::v1::plugin_service_client::PluginServiceClient;
+use doozers_proto::provider::v1::provider_service_client::ProviderServiceClient;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
@@ -94,6 +95,13 @@ impl PluginConnection {
     /// A `doozers.plugin.v1.PluginService` client.
     pub fn plugin(&self) -> PluginServiceClient<PluginTransport> {
         PluginServiceClient::new(self.transport())
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE)
+    }
+
+    /// A `doozers.provider.v1.ProviderService` client.
+    pub fn provider(&self) -> ProviderServiceClient<PluginTransport> {
+        ProviderServiceClient::new(self.transport())
             .max_decoding_message_size(MAX_MESSAGE_SIZE)
             .max_encoding_message_size(MAX_MESSAGE_SIZE)
     }

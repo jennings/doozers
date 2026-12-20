@@ -193,6 +193,7 @@ impl Harness {
         self.supervision.supervise(
             "irc".into(),
             InstanceName::new("irc").unwrap(),
+            "irc",
             "irc".into(),
             config_hash(),
             Arc::clone(&self.fake) as Arc<dyn Launch>,
@@ -470,6 +471,7 @@ async fn instances_with_different_keys_have_their_own_status_and_backoff() {
     let attempted = h.supervision.supervise(
         "7".into(),
         InstanceName::new("libera").unwrap(),
+        "libera",
         "irc".into(),
         config_hash(),
         failing as Arc<dyn Launch>,
@@ -492,6 +494,112 @@ async fn instances_with_different_keys_have_their_own_status_and_backoff() {
     assert!(!h.supervision.restart_key("8"));
 }
 
+/// A user's instance: its launches are another fake's.
+struct Owned(Arc<FakeLaunch>);
+
+#[async_trait]
+impl Launch for Owned {
+    async fn binary(&self) -> Option<(PathBuf, [u8; 32])> {
+        self.0.binary().await
+    }
+
+    async fn launch(&self) -> Result<Box<dyn Running>, LaunchFailure> {
+        self.0.launch().await
+    }
+
+    fn owned(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_by_name_is_for_the_global_instance_and_leaves_a_users_alone() {
+    let mut h = Harness::new(&[]);
+    h.start();
+    h.next_launch().await;
+    // A user's instance with the same name, keyed by its id.
+    let (users, mut users_launched, mut users_stopped) = another_launch(&[]);
+    let attempted = h.supervision.supervise(
+        "9".into(),
+        InstanceName::new("irc").unwrap(),
+        "alice/irc",
+        "irc".into(),
+        config_hash(),
+        Arc::new(Owned(users)) as Arc<dyn Launch>,
+    );
+    users_launched.recv().await.unwrap();
+    attempted.await.unwrap();
+    h.settle().await;
+
+    // The global instance is stopped and launched again at once, and the user's isn't touched.
+    assert!(h.supervision.restart("irc"));
+    assert_eq!(h.next_stop().await, 1);
+    assert_eq!(h.next_launch().await.pid, Some(2));
+    h.settle().await;
+    assert!(users_stopped.try_recv().is_err());
+    assert!(users_launched.try_recv().is_err());
+    assert_eq!(h.supervision.status_of("9").unwrap().restarts, 0);
+
+    // A name that only a user's instance has is no instance to restart. Its key still restarts it.
+    let (mine, mut mine_launched, mut mine_stopped) = another_launch(&[]);
+    let attempted = h.supervision.supervise(
+        "10".into(),
+        InstanceName::new("mine").unwrap(),
+        "alice/mine",
+        "irc".into(),
+        config_hash(),
+        Arc::new(Owned(mine)) as Arc<dyn Launch>,
+    );
+    mine_launched.recv().await.unwrap();
+    attempted.await.unwrap();
+    h.settle().await;
+    assert!(!h.supervision.restart("mine"));
+    assert!(h.supervision.status("mine").is_none());
+    h.settle().await;
+    assert!(mine_stopped.try_recv().is_err());
+    assert!(h.supervision.restart_key("10"));
+    assert_eq!(mine_stopped.recv().await, Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_users_own_name_restarts_and_finds_their_instance_while_a_global_one_exists() {
+    let mut h = Harness::new(&[]);
+    h.start();
+    h.next_launch().await;
+    // The global `irc` runs, and so does alice's channel, which is called `alice:irc`.
+    let (users, mut users_launched, mut users_stopped) = another_launch(&[]);
+    let attempted = h.supervision.supervise(
+        "9".into(),
+        InstanceName::from_key("alice:irc").unwrap(),
+        "alice:irc",
+        "irc".into(),
+        config_hash(),
+        Arc::new(Owned(users)) as Arc<dyn Launch>,
+    );
+    users_launched.recv().await.unwrap();
+    attempted.await.unwrap();
+    h.settle().await;
+    assert_eq!(
+        h.supervision.status("alice:irc").unwrap().instance.as_str(),
+        "alice:irc"
+    );
+    assert_eq!(
+        h.supervision.status("irc").unwrap().instance.as_str(),
+        "irc"
+    );
+
+    // An admin's restart of `alice:irc` reaches alice's instance and leaves the global one alone.
+    assert!(h.supervision.restart("alice:irc"));
+    assert_eq!(users_stopped.recv().await, Some(1));
+    users_launched.recv().await.unwrap();
+    h.settle().await;
+    assert_eq!(h.supervision.status_of("9").unwrap().restarts, 1);
+    assert!(h.launched.try_recv().is_err());
+    assert_eq!(h.status().restarts, 0);
+    // A user's name nothing has isn't an instance.
+    assert!(!h.supervision.restart("bob:irc"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_replaced_instance_launches_after_the_old_plugin_has_stopped() {
     let mut h = Harness::new(&[]);
@@ -502,6 +610,7 @@ async fn a_replaced_instance_launches_after_the_old_plugin_has_stopped() {
     let attempted = h.supervision.supervise(
         "irc".into(),
         InstanceName::new("irc").unwrap(),
+        "irc",
         "irc".into(),
         config_hash(),
         replacement as Arc<dyn Launch>,

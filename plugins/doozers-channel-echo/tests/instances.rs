@@ -7,10 +7,13 @@ mod support;
 
 use std::fs;
 
+use doozers_core::admin::PluginControl as _;
 use doozers_core::config::Kind;
 use doozers_core::instances::{InstanceError, InstanceStatus, InstanceView, Settings};
 use doozers_core::plugin_host::PluginState;
 use doozers_core::routes::RouteSpec;
+use doozers_plugin_sdk::doozers_types::{Timestamp, UserId};
+use doozers_store::{NewUser, Role};
 use serde_json::json;
 
 use self::support::{Core, Home, owner_message, wait_until};
@@ -469,5 +472,52 @@ async fn restarting_an_instance_that_awaits_its_import_asks_the_plugin_again() {
     assert_eq!(view.settings, json!({ "echo_sender": "imported" }));
     assert_eq!(view.secrets_set.iter().collect::<Vec<_>>(), ["token"]);
     assert!(matches!(view.status, InstanceStatus::Running));
+    core.stop().await;
+}
+
+#[tokio::test]
+async fn an_admins_restart_of_a_users_channel_by_its_name_leaves_the_global_one_alone() {
+    let home = Home::serving(TABLE);
+    home.install_echo_as("echo");
+    let core = home.start_core().await;
+    let alice = UserId::new("alice1").unwrap();
+    let new = NewUser {
+        id: alice.clone(),
+        username: "alice".to_owned(),
+        display_name: "Alice".to_owned(),
+        role: Role::Member,
+        timezone: None,
+        default_identity: None,
+    };
+    core.runtime
+        .users
+        .create(new, vec![], Timestamp::now())
+        .await
+        .unwrap();
+    let global = core.channels.manager.get("echo").await.unwrap();
+    let mine = core
+        .channels
+        .manager
+        .owned_by(&alice)
+        .add("echo", "mine", settings(json!({})))
+        .await
+        .unwrap();
+    home.track("alice1:mine", mine.id);
+    let global_pid = wait_until(|| pid_of(&core, &global)).await;
+    let mine_pid = wait_until(|| pid_of(&core, &mine)).await;
+    assert_ne!(global_pid, mine_pid);
+
+    // A request names an instance as the admin's list does, and a user's channel is called
+    // `alice1:mine`: that name restarts it, and leaves the global instance alone.
+    assert!(core.host.restart(Kind::Channel, "alice1:mine"));
+    wait_until(|| pid_of(&core, &mine).filter(|&pid| pid != mine_pid)).await;
+    assert_eq!(core.host.channel_status(global.id).unwrap().restarts, 0);
+    assert_eq!(pid_of(&core, &global), Some(global_pid));
+    // The global instance's name restarts the global instance, and not alice's.
+    let mine_pid = pid_of(&core, &mine).unwrap();
+    assert!(core.host.restart(Kind::Channel, "echo"));
+    wait_until(|| pid_of(&core, &global).filter(|&pid| pid != global_pid)).await;
+    assert_eq!(core.host.channel_status(mine.id).unwrap().restarts, 1);
+    assert_eq!(pid_of(&core, &mine), Some(mine_pid));
     core.stop().await;
 }
