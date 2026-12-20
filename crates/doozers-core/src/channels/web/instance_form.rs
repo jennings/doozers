@@ -33,6 +33,7 @@ use serde_json::{Map, Value};
 use super::auth::WebUser;
 use super::shell::{Nav, Shell};
 use crate::http;
+use crate::instances::InstanceView;
 use crate::instances::settings::{get, set};
 
 /// What differs between the kinds of instance on the add and edit pages: where the kind's pages
@@ -449,6 +450,65 @@ pub(super) fn error_of(key: &str, reason: &str) -> Vec<FieldError> {
             key: key.to_owned(),
             reason: reason.to_owned(),
         }]
+    }
+}
+
+/// One row of an instance's settings on its page: a label and what it is set to.
+pub(super) struct Setting {
+    pub(super) label: String,
+    pub(super) value: String,
+}
+
+/// What the settings of `view` are shown as on the instance's page: each value, and for a secret
+/// only whether one is stored. An instance whose plugin isn't available has no fields to label the
+/// values with, so its stored settings are shown by key, except the `kept` keys, which have a
+/// section of their own on the kind's page.
+pub(super) fn settings_of(view: &InstanceView, kept: &[&str]) -> Vec<Setting> {
+    let mut out = Vec::new();
+    for field in &view.fields {
+        if field.secret {
+            let value = if view.secrets_set.contains(&field.key) {
+                "stored"
+            } else {
+                "not set"
+            };
+            out.push(Setting {
+                label: field.label.clone(),
+                value: value.to_owned(),
+            });
+        } else if let Some(value) = get(&view.settings, &field.key) {
+            out.push(Setting {
+                label: field.label.clone(),
+                value: shown(value),
+            });
+        }
+    }
+    if view.fields.is_empty()
+        && let Some(object) = view.settings.as_object()
+    {
+        for (key, value) in object
+            .iter()
+            .filter(|(key, _)| !kept.contains(&key.as_str()))
+        {
+            out.push(Setting {
+                label: key.clone(),
+                value: shown(value),
+            });
+        }
+    }
+    out
+}
+
+/// A setting's value as text: a string as it is, a list comma-separated.
+fn shown(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
     }
 }
 
