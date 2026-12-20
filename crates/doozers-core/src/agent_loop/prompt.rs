@@ -329,7 +329,7 @@ async fn load_memory(
     session: &Session,
 ) -> Result<Vec<MemorySection>, PromptError> {
     let cap = agent.memory_cap as usize;
-    let viewer = memory::prompt_viewer(session, &registry.users().get());
+    let viewer = memory::prompt_viewer(session, agent.owner.as_ref(), &registry.users().get());
     let core = memory_dbs
         .get(&agent.id)
         .await?

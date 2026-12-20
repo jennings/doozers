@@ -223,7 +223,7 @@ exception: they are about the instance, not about an object of someone's, and an
 | Approval prompt | The turn's requester | The button is a chat route; the core matches the user and the session | 404 on the web; an ordinary message elsewhere ([Approvals](approvals.md#replies)) |
 | Scheduled job | Its creator | `jobs::own_job` loads the job and compares `creator` | 404 |
 | Config job | The user `owner` | The page lists config jobs only for that user, whatever their role | Not listed |
-| Memory | `MemoryOwner::User`, or shared | The memory store, asked as the user's viewer; a group's section is admins' | 404 "no memory you can see"; shared ones are admins' to write |
+| Memory | `MemoryOwner::User`, or shared | The memory store, asked as the user's viewer; a group's section is admins' | 404 "no memory you can see"; shared ones are admins' to write, and the owner's in a user agent |
 | SSH key | Its user | `SshKeys` compares the key's user on every call | 404 |
 | OAuth connection | The user | Tokens live under `users/<user>/..`; a pending sign-in is bound to the user who began it | "Expired" |
 | Workspace | Its conversation or job run | Reached through its chat, and listed for admins on the [Workspaces page](#workspaces-page) | The chat's 404 |
@@ -1620,13 +1620,15 @@ and tests sign in as a member and as a second admin. It is also mounted under `/
 own agents. `find_agent` answers a 404 for an agent the user may not use (`AgentConfig::usable_by`:
 another user's agent, even for an admin), and under `/agents` for a global one.
 
-- **The viewer** is the store's `MemoryViewer`, built by `user_viewer(&WebUser)`:
-  `MemoryViewer::new(MemoryOwner::User(user.user), may_administer(user))`, the same rule as
-  `memory::viewer` for a tool call: own private memories plus shared ones, writing shared ones only
-  for admins. The store enforces everything (visibility, the shared-write rule, the 1,000-character
-  limit, the core cap); the forms only leave out what it would refuse (no *shared* box for a member,
-  no edit or forget buttons on a shared memory they can't write), and a crafted post gets the
-  store's refusal. The cap is the agent's `memory_cap`.
+- **The viewer** is the store's `MemoryViewer`, built by `user_viewer(&WebUser, Option<&UserId>)`:
+  `MemoryViewer::new(MemoryOwner::User(user.user), may_administer(user) || agent_owner == user)`,
+  where `agent_owner` is the agent's `owner`; the same rule as `memory::viewer` for a tool call: own
+  private memories plus shared ones, writing shared ones only for admins, and for the owner of a
+  user agent. The group sections stay admins'. The store enforces everything (visibility, the
+  shared-write rule, the 1,000-character limit, the core cap); the forms only leave out what it
+  would refuse (no *shared* box for someone who can't write shared memories, no edit or forget
+  buttons on a shared memory they can't write), and a crafted post gets the store's refusal. The cap
+  is the agent's `memory_cap`.
 - **The store** comes from `AgentManager::memory_dbs().get(&agent_id)` for each request and is
   dropped with it ([Removing](#removing) needs no handle left open). An agent that isn't configured,
   or whose id isn't a valid name, is a 404 before anything is opened, so such a request creates no

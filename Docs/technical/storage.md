@@ -343,7 +343,8 @@ no row, which a restored copy of a database can have, shows as `(unknown instanc
 agent's other memories stay readable.
 
 **Visibility.** Every method takes a `MemoryViewer`: the session's owner scope (`MemoryOwner::User`,
-`Group`, or `None`) and `can_write_shared`, true for admins' turns and for config jobs.
+`Group`, or `None`) and `can_write_shared`, true for admins' turns, for config jobs, and for the
+turns of a user agent's owner.
 
 - A private memory is visible to viewers whose owner scope equals its owner exactly: one user's
   sessions, or one group conversation. Two users, two groups (same conversation id on another

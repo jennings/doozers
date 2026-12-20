@@ -75,14 +75,19 @@ impl MemoryEnv {
         requester: Option<&UserId>,
         session: &Session,
     ) -> Result<Access, ToolOutput> {
-        let viewer =
-            memory::viewer(session, requester, &self.users.get()).map_err(ToolOutput::error)?;
         let config = self.config.get();
         let Some(agent_config) = config.agents.get(agent) else {
             return Err(ToolOutput::error(format!(
                 "agent `{agent}` is not configured"
             )));
         };
+        let viewer = memory::viewer(
+            session,
+            requester,
+            agent_config.owner.as_ref(),
+            &self.users.get(),
+        )
+        .map_err(ToolOutput::error)?;
         let store = self.dbs.get(agent).await.map_err(|error| {
             warn!(%agent, %error, "opening the memory database failed");
             ToolOutput::error("the memory database is unavailable")
