@@ -24,6 +24,7 @@ use super::{AgentConfig, ChannelInstanceRecord, Config, InstanceName, ToolsetIns
 pub struct LiveConfig {
     state: Arc<RwLock<State>>,
     changes: Arc<watch::Sender<u64>>,
+    agent_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -96,11 +97,19 @@ impl LiveConfig {
                 last,
             })),
             changes: Arc::new(watch::Sender::new(0)),
+            agent_lock: Arc::default(),
         }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The lock that orders changes to agents: the agent manager holds it while it creates,
+    /// edits, or removes an agent, and whoever must act on an agent as it is, such as creating a
+    /// job for it, holds it across the check and the act.
+    pub fn agent_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.agent_lock
     }
 
     /// The configuration now.

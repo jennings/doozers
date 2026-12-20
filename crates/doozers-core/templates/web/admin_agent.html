@@ -26,6 +26,10 @@
 </div>
 {%- endif %}
 <dl class="card facts">
+{%- if !mine %}
+<dt>Owner</dt>
+<dd>{{ owner }}</dd>
+{%- endif %}
 <dt>Models</dt>
 <dd><code>{{ models }}</code></dd>
 <dt>Tools</dt>

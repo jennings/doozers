@@ -9,9 +9,11 @@ use super::*;
 /// `ann` and `bob`.
 fn with_users(env: &Env) {
     let users = || {
+        let mut ann = User::member("ann", &["web:ann"]);
+        ann.display_name = "Ann Example".to_owned();
         vec![
             User::admin("owner", &["web:owner"]),
-            User::member("ann", &["web:ann"]),
+            ann,
             User::member("bob", &["web:bob"]),
         ]
     };
@@ -589,4 +591,244 @@ async fn a_removal_for_an_owner_is_refused_once_the_agent_has_another_owner() {
         .await
         .unwrap();
     assert!(!env.root().agents_dir().join("ann-helper").exists());
+}
+
+#[tokio::test]
+async fn the_admin_forms_have_an_owner_menu_and_the_list_shows_owners() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+
+    // The new-agent form offers global and every user.
+    let (status, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/new", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        r#"<select id="owner" name="owner">"#,
+        r#"<option value="" selected>Global: every user</option>"#,
+        r#"<option value="ann">Ann Example (ann)</option>"#,
+        r#"<option value="bob">bob</option>"#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+
+    // An admin makes a user's agent, and a global one.
+    let create = |id: &str, owner: &str| {
+        format!("csrf={CSRF}&id={id}&models=fake%2Ftest-model&owner={owner}")
+    };
+    let (status, _, location) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents",
+            Some(&create("ann-one", "ann")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/agents/ann-one"));
+    assert!(read_agent(&env, "ann-one").contains("owner = \"ann\""));
+    let (status, _, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents",
+            Some(&create("shared", "")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(!read_agent(&env, "shared").contains("owner"));
+    // A user that doesn't exist is refused, and the form keeps what was chosen.
+    let (status, html, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents",
+            Some(&create("zed-one", "zed")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("owner: there is no user `zed`"), "{html}");
+    assert!(
+        html.contains(r#"<option value="zed" selected>zed (not a user)</option>"#),
+        "{html}"
+    );
+    assert!(!env.agent_dirs().contains(&"zed-one".to_owned()));
+
+    // The list has an Owner column, and the agent page an owner.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents", None)
+        .await;
+    assert!(html.contains("<th>Owner</th>"), "{html}");
+    assert!(
+        html.contains(r#"<td data-label="Owner" class="m-body">Ann Example (ann)</td>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<td data-label="Owner" class="m-body">Global</td>"#),
+        "{html}"
+    );
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/ann-one", None)
+        .await;
+    assert!(
+        html.contains("<dt>Owner</dt>\n<dd>Ann Example (ann)</dd>"),
+        "{html}"
+    );
+    // A user's own list has none.
+    let (_, html, _) = env
+        .agents_as(&manager, &member("ann"), Method::GET, "/agents", None)
+        .await;
+    assert!(!html.contains("Owner"), "{html}");
+}
+
+#[tokio::test]
+async fn an_admin_changes_an_owner_on_the_edit_form_and_a_refusal_is_a_conflict() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    let routes = env.shared_routes().await;
+    let bunter = AgentId::new("bunter").unwrap();
+    let owner_of = |env: &Env, agent: &AgentId| env.registry.config().agents[agent].owner.clone();
+    let edit = |env: &Env, version: &str, owner: Option<&str>| {
+        let _ = env;
+        let owner = owner.map_or(String::new(), |owner| format!("&owner={owner}"));
+        format!("csrf={CSRF}&version={version}&models=fake%2Ftest-model{owner}")
+    };
+    let version = |html: &str| super::agent_edit::version_of(html);
+
+    // The form shows the current owner.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/bunter/edit", None)
+        .await;
+    assert!(
+        html.contains(r#"<option value="" selected>Global: every user</option>"#),
+        "{html}"
+    );
+    let stale = version(&html);
+
+    // A post that has no owner leaves it alone.
+    let (status, _, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/bunter/edit",
+            Some(&edit(&env, &stale, None)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(owner_of(&env, &bunter), None);
+
+    // A route names bunter, so it can't become a user's agent: 409, with the form again.
+    let route = routes
+        .add(
+            &crate::routes::RouteSpec {
+                channel: String::new(),
+                kind: String::new(),
+                conversation: "#giles".into(),
+                agent: "bunter".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let fresh = || async {
+        let (_, html, _) = env
+            .agents_call(&manager, Method::GET, "/admin/agents/bunter/edit", None)
+            .await;
+        version(&html)
+    };
+    let (status, html, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/bunter/edit",
+            Some(&edit(&env, &fresh().await, Some("ann"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains("route 1 names this agent"), "{html}");
+    assert!(
+        html.contains(r#"<option value="ann" selected>Ann Example (ann)</option>"#),
+        "{html}"
+    );
+    assert_eq!(owner_of(&env, &bunter), None);
+    routes.remove(route).await.unwrap();
+
+    // Another user's job on it is a conflict too.
+    let job = env
+        .store
+        .job_create(
+            bunter.clone(),
+            user("bob"),
+            serde_json::json!({"prompt": "hi", "cron": "0 8 * * *"}),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    let (status, html, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/bunter/edit",
+            Some(&edit(&env, &fresh().await, Some("ann"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains("scheduled job of other users"), "{html}");
+    env.store.job_delete(job.id).await.unwrap();
+
+    // A user that doesn't exist, and a name that is no id, are 400s. Nothing changed.
+    for (owner, reason) in [("zed", "there is no user `zed`"), ("a%2Fb", "owner:")] {
+        let (status, html, _) = env
+            .agents_call(
+                &manager,
+                Method::POST,
+                "/admin/agents/bunter/edit",
+                Some(&edit(&env, &fresh().await, Some(owner))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{owner}");
+        assert!(html.contains(reason), "{owner}: {html}");
+    }
+    assert_eq!(owner_of(&env, &bunter), None);
+
+    // Now it goes through, and back.
+    let (status, _, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/bunter/edit",
+            Some(&edit(&env, &fresh().await, Some("ann"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(owner_of(&env, &bunter), Some(user("ann")));
+    assert!(read_agent(&env, "bunter").contains("owner = \"ann\""));
+    let (status, _, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/bunter/edit",
+            Some(&edit(&env, &fresh().await, Some(""))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(owner_of(&env, &bunter), None);
+    assert!(!read_agent(&env, "bunter").contains("owner"));
+
+    // An agent with `[[jobs]]` can't have an owner: that is a 400, from its file.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/jeeves/edit", None)
+        .await;
+    let (status, html, _) = env
+        .agents_call(
+            &manager,
+            Method::POST,
+            "/admin/agents/jeeves/edit",
+            Some(&edit(&env, &version(&html), Some("ann"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("a user agent has no `[[jobs]]`"), "{html}");
 }

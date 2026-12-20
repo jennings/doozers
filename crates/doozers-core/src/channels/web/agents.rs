@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use serde::Deserialize;
 use tracing::error;
 
@@ -35,6 +35,7 @@ use crate::agents::{
 };
 use crate::config::{AgentConfig, Config};
 use crate::http::{self, RouterBuilder};
+use crate::users::UserDirectory;
 
 /// Which agent pages: the admin's, over every agent, or the signed-in user's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +284,8 @@ struct AgentRow {
     id: String,
     label: String,
     models: String,
+    /// Who owns it, for the admin's list.
+    owner: String,
     /// Whether the signed-in user may chat with it: not another user's agent.
     can_chat: bool,
 }
@@ -297,13 +300,72 @@ struct AgentsPage {
     agents: Vec<AgentRow>,
 }
 
+/// How a page names the owner of an agent: `Global` for none, else the user as `Name (id)`, or
+/// the id alone if there is no such user or the name is the id.
+fn owner_label(users: &UserDirectory, owner: Option<&UserId>) -> String {
+    match owner {
+        None => "Global".to_owned(),
+        Some(id) => match users.user(id) {
+            Some(user) if user.display_name != id.as_str() => {
+                format!("{} ({id})", user.display_name)
+            }
+            _ => id.to_string(),
+        },
+    }
+}
+
+/// An option of the Owner menu.
+struct OwnerChoice {
+    /// The posted value: empty for a global agent, else the user's id.
+    id: String,
+    label: String,
+    selected: bool,
+}
+
+/// The Owner menu: a global agent, then every user. `selected` is the owner the agent has or the
+/// form posted, which is kept in the menu even if it names no user, so the form never changes it
+/// silently.
+fn owner_choices(pages: &AgentPages, selected: &str) -> Vec<OwnerChoice> {
+    let directory = pages.app.inner.channel.users().get();
+    let mut choices = vec![OwnerChoice {
+        id: String::new(),
+        label: "Global: every user".to_owned(),
+        selected: selected.is_empty(),
+    }];
+    choices.extend(directory.users().iter().map(|user| OwnerChoice {
+        id: user.id.to_string(),
+        label: owner_label(&directory, Some(&user.id)),
+        selected: user.id.as_str() == selected,
+    }));
+    if !selected.is_empty() && !choices.iter().any(|choice| choice.selected) {
+        choices.push(OwnerChoice {
+            id: selected.to_owned(),
+            label: format!("{selected} (not a user)"),
+            selected: true,
+        });
+    }
+    choices
+}
+
+/// The owner the posted Owner menu names: none for the global choice, else a user id.
+fn parse_owner(posted: &str) -> Result<Option<UserId>, String> {
+    match posted.trim() {
+        "" => Ok(None),
+        id => UserId::new(id)
+            .map(Some)
+            .map_err(|error| format!("owner: {error}")),
+    }
+}
+
 /// `GET /admin/agents` or `/agents`: the agents with their models, a link to the page of each,
-/// and a button to chat with it. An admin's lists every agent, a user's the ones they own.
+/// and a button to chat with it. An admin's lists every agent with its owner, a user's the ones
+/// they own.
 async fn agents_page(State(pages): State<AgentPages>, user: WebUser) -> Response {
     if let Err(response) = pages.gate(&user) {
         return *response;
     }
     let config = pages.manager.config().get();
+    let users = pages.app.inner.channel.users().get();
     let agents = config
         .agents
         .values()
@@ -312,6 +374,7 @@ async fn agents_page(State(pages): State<AgentPages>, user: WebUser) -> Response
             id: agent.id.to_string(),
             label: agent_label(&config, &agent.id),
             models: models(agent),
+            owner: owner_label(&users, agent.owner.as_ref()),
             can_chat: agent.usable_by(&user.user),
         })
         .collect();
@@ -396,8 +459,11 @@ struct AgentPage {
     shell: Shell,
     csrf: String,
     base: &'static str,
+    mine: bool,
     id: String,
     label: String,
+    /// Who owns the agent.
+    owner: String,
     /// Whether the signed-in user may chat with the agent and open its memory: not another user's.
     can_use: bool,
     models: String,
@@ -453,8 +519,10 @@ async fn agent_page(
         shell: Shell::new(&user, pages.section.nav()),
         csrf: user.csrf.clone(),
         base: pages.section.base(),
+        mine: pages.section.is_mine(),
         id: agent.id.to_string(),
         label: agent_label(&config, &agent.id),
+        owner: owner_label(&pages.app.inner.channel.users().get(), agent.owner.as_ref()),
         can_use: agent.usable_by(&user.user),
         models: models(&agent),
         tools: list(&agent.tools),
@@ -477,6 +545,8 @@ struct CreateForm {
     csrf: Option<String>,
     id: String,
     name: String,
+    /// The Owner menu: empty for a global agent, else a user's id. Only an admin's form has it.
+    owner: String,
     models: String,
     /// The "Other tools" text: the entries that have no checkbox.
     tools: String,
@@ -497,6 +567,7 @@ impl Default for CreateForm {
             csrf: None,
             id: String::new(),
             name: String::new(),
+            owner: String::new(),
             models: String::new(),
             tools: String::new(),
             advanced: AdvancedForm::default(),
@@ -514,6 +585,7 @@ struct NewAgentPage<'a> {
     csrf: &'a str,
     base: &'static str,
     mine: bool,
+    owners: Vec<OwnerChoice>,
     picker: ToolPicker,
     environments: EnvironmentPicker,
     notes: EnvironmentNotes,
@@ -537,6 +609,7 @@ async fn render_form(
         csrf: &user.csrf,
         base: pages.section.base(),
         mine: pages.section.is_mine(),
+        owners: owner_choices(pages, &form.owner),
         picker,
         environments,
         notes,
@@ -609,6 +682,17 @@ async fn create(
     if form.id.is_empty() {
         form.id = agent_id_from_name(&form.name);
     }
+    let owner = if pages.section.is_mine() {
+        Some(user.user.clone())
+    } else {
+        match parse_owner(&form.owner) {
+            Ok(owner) => owner,
+            Err(problem) => {
+                let response = render_form(&pages, &user, &form, Some(problem)).await;
+                return with_status(response, StatusCode::BAD_REQUEST);
+            }
+        }
+    };
     let config = pages.manager.config().get();
     let advanced = match form.advanced.settings() {
         Ok(advanced) => advanced,
@@ -620,7 +704,7 @@ async fn create(
     let mut agent = NewAgent {
         id: form.id.clone(),
         name: form.name.clone(),
-        owner: pages.section.is_mine().then(|| user.user.clone()),
+        owner,
         models: split_list(&form.models),
         tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
         ask: split_list(&form.ask),
@@ -670,6 +754,9 @@ async fn create(
 struct EditForm {
     csrf: Option<String>,
     name: String,
+    /// The Owner menu: empty for a global agent, else a user's id. A post that leaves it out
+    /// keeps the agent's owner, as does any post from a user's own pages.
+    owner: Option<String>,
     models: String,
     /// The "Other tools" text: the entries that have no checkbox.
     tools: String,
@@ -700,6 +787,12 @@ impl EditForm {
             checks: checks_of(&tools, &agent.environments),
             ask: list(&agent.ask),
             name: agent.name,
+            owner: Some(
+                agent
+                    .owner
+                    .map(|owner| owner.to_string())
+                    .unwrap_or_default(),
+            ),
             soul: agent.soul,
             version: agent.version,
         }
@@ -712,6 +805,8 @@ struct EditAgentPage<'a> {
     shell: Shell,
     csrf: &'a str,
     base: &'static str,
+    mine: bool,
+    owners: Vec<OwnerChoice>,
     id: &'a str,
     label: String,
     picker: ToolPicker,
@@ -743,6 +838,18 @@ async fn render_edit_form(
         shell: Shell::new(user, pages.section.nav()),
         csrf: &user.csrf,
         base: pages.section.base(),
+        mine: pages.section.is_mine(),
+        owners: owner_choices(
+            pages,
+            &form.owner.clone().unwrap_or_else(|| {
+                AgentId::new(id)
+                    .ok()
+                    .and_then(|agent| config.agents.get(&agent))
+                    .and_then(|agent| agent.owner.as_ref())
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+            }),
+        ),
         id,
         label,
         picker,
@@ -763,7 +870,7 @@ fn edit_failed(error: &EditError, id: &str) -> Response {
             "No such agent",
             "There is no agent with that name.",
         ),
-        EditError::Io { .. } | EditError::Task(_) => {
+        EditError::Io { .. } | EditError::Task(_) | EditError::Database(_) => {
             error!(agent = %id, error = %error, "editing an agent failed");
             error_page(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -826,10 +933,21 @@ async fn edit(
             return with_status(response, StatusCode::BAD_REQUEST);
         }
     };
+    let owner = match (&form.owner, pages.section.is_mine()) {
+        (Some(posted), false) => match parse_owner(posted) {
+            Ok(owner) => owner,
+            Err(problem) => {
+                let response =
+                    render_edit_form(&pages, &user, &agent, &form, Some(problem), false).await;
+                return with_status(response, StatusCode::BAD_REQUEST);
+            }
+        },
+        _ => found.owner.clone(),
+    };
     let change = AgentEdit {
         id: agent.clone(),
         name: form.name.clone(),
-        owner: found.owner.clone(),
+        owner,
         models: split_list(&form.models),
         tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
         ask: split_list(&form.ask),
@@ -843,13 +961,18 @@ async fn edit(
         Ok(edited) => {
             Redirect::to(&format!("{}/{}", pages.section.base(), edited.id)).into_response()
         }
-        Err(err @ (EditError::NotFound(_) | EditError::Io { .. } | EditError::Task(_))) => {
-            edit_failed(&err, &agent)
-        }
+        Err(
+            err @ (EditError::NotFound(_)
+            | EditError::Io { .. }
+            | EditError::Task(_)
+            | EditError::Database(_)),
+        ) => edit_failed(&err, &agent),
         Err(err) => {
             let stale = matches!(err, EditError::Stale);
             let status = match err {
-                EditError::Stale | EditError::Unsupported(_) => StatusCode::CONFLICT,
+                EditError::Stale | EditError::Unsupported(_) | EditError::OwnerChange(_) => {
+                    StatusCode::CONFLICT
+                }
                 _ => StatusCode::BAD_REQUEST,
             };
             let response = render_edit_form(
