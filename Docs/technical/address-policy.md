@@ -86,6 +86,13 @@ the user policy.
 - **OpenAI-compatible and Anthropic providers.** `AnthropicProvider::new` and `OpenAiProvider::new`
   take the policy, and `providers::http::client` refuses a `base_url` with `check_url`
   ([Providers](providers.md#http)).
+- **OAuth for MCP servers.** `toolsets::oauth::OAuthHttp` takes the policy with
+  `OAuthHttp::for_server`. A user server's discovery, registration, and token requests, and each
+  redirect, get the user policy, and `check_saved` runs on the URL of each request
+  ([Toolsets](toolsets.md#each-users-sign-in)). A global server keeps its own rule there: the
+  addresses its URL names, which `rmcp`'s client applies too. The policy is therefore not applied to
+  those requests, because an admin's MCP server on the LAN shouldn't be able to aim Doozers at other
+  services on it.
 
 A new kind of connection that a user's settings can aim, such as a user instance's own `base_url` or
 `url`, builds its client with `net::tls_client_builder_for(&policy)`, checks its URL with
@@ -122,4 +129,7 @@ and `net::policy`:
 - a redirect to a private address, to the metadata address, to `::1`, and to `http://`;
 - a global instance's address policy allowing a private address and plain `http://`;
 - a user MCP server and a user provider `base_url` refused for each of those addresses, for plain
-  `http://`, and for `http://` on an allowed network, and a global one connecting to loopback.
+  `http://`, and for `http://` on an allowed network, and a global one connecting to loopback;
+- the OAuth requests of a user server refused for each of those addresses, and a sign-in to a user
+  server at a private address failing with the address in the error, and a global server keeping the
+  rule of its URL.

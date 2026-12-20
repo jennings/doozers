@@ -359,9 +359,15 @@ impl Connector for LaunchConnector {
             }
             ToolsetTransport::Http(remote) => {
                 if let Some(Auth::UserOAuth(oauth)) = &remote.auth {
+                    // Every toolset the host connects is one an admin created.
                     let toolset = self
                         .launcher
-                        .connect_oauth(&instance.name, remote, oauth)
+                        .connect_oauth(
+                            &instance.name,
+                            remote,
+                            &AddressPolicy::unrestricted(),
+                            oauth,
+                        )
                         .await?;
                     let server_version = toolset.server_version();
                     let toolset = Arc::new(toolset);

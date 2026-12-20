@@ -19,6 +19,7 @@ use tracing::info;
 use super::{ToolsetManager, ToolsetManagerError, lock};
 use crate::admin::PluginControl;
 use crate::config::{Auth, InstanceName, Kind, ToolsetSpec, ToolsetTransport};
+use crate::net::AddressPolicy;
 use crate::toolsets::credentials;
 use crate::toolsets::oauth::SignIn;
 
@@ -125,6 +126,8 @@ impl ToolsetManager {
             .begin_sign_in(
                 instance.as_str(),
                 &remote.url,
+                // Every stored toolset is one an admin created.
+                &AddressPolicy::unrestricted(),
                 &oauth,
                 user,
                 &redirect_uri(instance.as_str()),
