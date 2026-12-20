@@ -12,8 +12,8 @@ subcommand, each carrying its own `clap::Args` struct (`Serve(ServeArgs)`,
 `admin_client::call`, which builds a current-thread Tokio runtime and words connection and token
 errors for the operator. `environment rename` is the opposite: it works on the data root with the
 core stopped, taking the same single-instance lock `serve` takes
-([Instance rename](instance-rename.md)). Later subcommands (`pair`) are added as variants with
-their own argument structs and modules, dispatched from `main`.
+([Instance rename](instance-rename.md)). Later subcommands (`pair`) are added as variants with their
+own argument structs and modules, dispatched from `main`.
 
 `doozers sandbox-exec <SPEC> -- <COMMAND>...` is the internal plugin sandbox trampoline (see
 [Plugin sandbox](sandbox.md)); `--home` is accepted there but unused. Its failures exit 125 to 127

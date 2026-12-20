@@ -56,7 +56,26 @@ new token in `secrets.toml` and restart Doozers. Restarting only the plugin keep
 
 ## Configure Doozers
 
-Add the channel to `doozers.toml`:
+The plugin is defined by its table in `doozers.toml`, which needs only the component:
+
+```text
+[channel.discord]
+component = "discord"
+```
+
+Then add the channel on the [Channels page](web.md#adding-a-channel) of the web UI: choose the
+plugin `discord`, name it, and fill in the form. The name (`discord` here) is up to you. It's how
+you refer to this channel in routes and commands, and you can change it later on the
+[Channels page](web.md#renaming-a-channel). The settings are the form's fields:
+
+- **Bot token** (`token`): the token you stored above. Paste it into the field, or enter a reference
+  to the secret.
+
+The channel starts when you save it. `doozers status` should show it as `connected`, and the bot
+shows as online in Discord.
+
+The first time Doozers starts, it also creates a channel from each table that has a `config`, and
+then ignores `config`. This is the same channel as a table written like this:
 
 ```toml
 [channel.discord]
@@ -65,12 +84,6 @@ component = "discord"
 [channel.discord.config]
 token = { secret = "discord" }
 ```
-
-The instance name (`discord` here) is up to you. It's how you refer to this channel in routes and
-commands. To change it later, use the Channels page of the web UI.
-
-Start Doozers. `doozers status` should show the channel as `connected`, and the bot shows as online
-in Discord.
 
 ## Add your identity
 

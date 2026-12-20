@@ -37,8 +37,8 @@ and `Store::rename_instance` both take the kind) looks at and updates only the i
 kind. The files under `data/`, `cache/describe/`, `run/pids/`, and `run/sandbox/` are keyed by kind
 too. The rename looks only in the directories of the renamed instance's kind, so an instance of
 another kind with the old name keeps its files. A directory that an earlier release left in
-`data/plugins/` isn't looked for. A provider, a channel, an environment, and a toolset may share
-a name, so every check below looks only at the command's kind: a table of another kind with the same
+`data/plugins/` isn't looked for. A provider, a channel, an environment, and a toolset may share a
+name, so every check below looks only at the command's kind: a table of another kind with the same
 name is not `old`, and does not get in the way of `new`.
 
 Things that look like they carry a name and don't:
@@ -74,8 +74,8 @@ the module parses the result and checks that the new name is configured with the
 old one is gone; if not, it refuses and changes nothing, so a form it cannot edit is never
 half-edited.
 
-An environment with no `component` key runs the component named like the instance, so a plain
-rename would change what runs. When the renamed table lacks `component`, the edit adds
+An environment with no `component` key runs the component named like the instance, so a plain rename
+would change what runs. When the renamed table lacks `component`, the edit adds
 `component = "<old>"`. The check after editing compares the component the old and the new table
 resolve to and refuses if they differ.
 
@@ -115,11 +115,11 @@ instance isn't a reason to point at a command.
 2. **Stage.** Every file's new text is computed in memory: the `agent.toml` files that name the
    instance, then `doozers.toml`; and the list of directory and file moves is computed. Any parse
    error or conflict ends the command here with nothing changed. **Connection credentials.** For an
-   environment with a `plugins` row (`PluginCredentials`), the secrets at
-   `plugins/<kind>/<old>/…` are copied to the new name and the row is renamed, before the
-   transaction. A `new` that has a row already is refused. If a later step fails, the row is put
-   back and the copies are deleted. Once the rename is done, the originals are deleted (a failure is
-   logged). `RenameReport` says whether they moved.
+   environment with a `plugins` row (`PluginCredentials`), the secrets at `plugins/<kind>/<old>/…`
+   are copied to the new name and the row is renamed, before the transaction. A `new` that has a row
+   already is refused. If a later step fails, the row is put back and the copies are deleted. Once
+   the rename is done, the originals are deleted (a failure is logged). `RenameReport` says whether
+   they moved.
 3. **One database transaction** (`Store::rename_instance`): update the instance's row, then run a
    hook, then commit. The hook does the file system work, in this order, recording each completed
    step in a journal:

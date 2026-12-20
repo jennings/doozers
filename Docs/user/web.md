@@ -707,6 +707,90 @@ with a warning under it.
 Doozers imports `[[routes]]` from an older `doozers.toml` once. After that you can delete them from
 the file. See [Configuration](configuration.md#routes).
 
+## Channels
+
+**Channels** in the sidebar lists the channels that connect Doozers to chat services, such as
+Discord or IRC. Each row shows the channel's plugin, its state, and why it isn't running.
+
+Here you add, edit, rename, restart, and remove channels, and the change applies at once, without a
+restart. The **web** channel is the chat you're using. It's part of Doozers, so you can restart it,
+but you can't edit, rename, or remove it, and you can't add another. Its settings are in
+[`doozers.toml`](configuration.md#channels).
+
+### Adding a channel
+
+1. Open **New channel** and choose the plugin, such as `discord` or `irc`. A plugin is offered once
+   you define it in [`doozers.toml`](configuration.md#channels).
+2. Enter a **Name**, such as `libera`. Routes, the Plugins page, and the log call the channel by it.
+   It uses letters, digits, and `-`, and it can't be `new`. Names are unique, ignoring case.
+3. Fill in the settings. The form has a box for each setting of the plugin, then the settings
+   Doozers adds to every channel. Leave a box empty to use the default.
+4. Select **Add**.
+
+A token or a password is a secret. Its box is write-only: Doozers keeps the value encrypted, never
+shows it again, and the page only says that one is stored.
+
+These settings are the same for every channel:
+
+- **Unknown senders** says what happens to a message from someone who isn't a user's identity. Only
+  `disabled` exists: Doozers drops the message and logs it.
+- **Largest attachment**, **Send deadline**, and **Concurrent sends** limit how Doozers uses the
+  plugin. The plugin's [table](configuration.md#channels) sets the most you can ask for.
+
+A plugin that you run on another machine serves one channel.
+
+If something is wrong, the form shows the setting and the reason, keeps what you typed, and stores
+nothing.
+
+### The state of a channel
+
+A channel's page and the list show what Doozers sees when the page loads:
+
+- **running**: the plugin is connected.
+- **starting**: Doozers launched the plugin, and it isn't connected yet.
+- **retrying**: the plugin stopped or couldn't connect. The page shows the error and when Doozers
+  tries again.
+- **failed**: the plugin refused its settings or can't run, and trying again won't help. Change the
+  settings, or select **Restart** once you fixed the cause.
+- **disabled**: Doozers didn't start the channel, for example because its plugin isn't in
+  `doozers.toml` or its settings no longer work. The page says why.
+
+Reload the page to see a change. Doozers keeps the settings and secrets of a channel that isn't
+running.
+
+### Editing, restarting, and removing a channel
+
+**Edit** opens the form filled in. A box for a stored secret is empty and says that a value is
+stored. Leave it empty to keep the value, or type a new one to replace it. Tick
+**Remove the stored value** to delete the value of a secret that isn't required. The name can't
+change there. Use **Rename** for that.
+
+Saving restarts the channel with the new settings: Doozers closes the connection and opens a new
+one. Messages that arrived but weren't handled yet are delivered again, and Doozers drops any it
+handled already. If someone changed the channel after you opened the form, saving is refused. Use
+the form's link to reload the current values.
+
+**Restart** starts the channel again now, even one that failed or is waiting to retry. Under the
+list, **Restart** `<n>` **channels of** `<plugin>` restarts every channel of that plugin, one after
+the other.
+
+**Remove** opens a page that says what removing does. Nothing happens until you select
+**Remove channel**. Doozers stops the channel and deletes its settings, its secrets, and the files
+its plugin kept for it. It keeps the history of the channel's chats and the routes that name it. The
+[Routes](#routes) page flags a route to a channel that no longer exists. The account on the chat
+service isn't touched.
+
+### Renaming a channel
+
+To rename a channel:
+
+1. Open the channel's page and select **Rename**.
+2. Enter the **New name** and select **Rename**.
+
+Doozers restarts the channel under the new name, so it disconnects and connects again. Routes,
+chats, and users' identities keep working, and no agent changes. If a step fails, Doozers undoes the
+steps before it, and the page says which step failed and why.
+
 ## Model providers
 
 **Model providers** in the sidebar lists the providers that connect Doozers to model APIs. Each row
