@@ -235,16 +235,25 @@ user, gets a "Not allowed" page, and the log shows the value. An admin sets a us
 on the [user's page](#a-users-page). The [`[owner]` import](configuration.md#owner) can list one
 too. A user can't add it on the **Identities** page, because the proxy is the admin's own.
 
-If the proxy can't use a Unix socket, give the listener a TCP address and a shared secret. The proxy
-must send the secret in a header with every request:
+If the proxy can't use a Unix socket, give the listener a TCP address. Every request from the proxy
+must also carry a shared secret in a header:
 
 ```toml
 [channel.web.config.proxy]
 identity_header = "X-Forwarded-User"
 listen = "127.0.0.1:8081"
-secret = "a long random string"    # at least 16 bytes
 secret_header = "X-Doozers-Proxy-Secret"  # the default
 ```
+
+Set the shared secret on the **Trusted proxy** page, under **Admin** in the sidebar. The page also
+shows the address and header names to configure in the proxy. Type at least 16 characters, and
+configure the same value in the proxy. Doozers keeps the secret encrypted and never shows it again.
+To change it, type a new one on the same page. The listener uses it from the next request, and
+refuses every request until the proxy sends it. Until you set a secret, the listener refuses every
+request, and `doozers admin login-link` still gets you in.
+
+An install that had `secret` in this table keeps working: Doozers copies it to the secret store on
+its first start, then ignores it and logs a warning until you remove it from `doozers.toml`.
 
 There's no logout for a proxy login. The proxy decides who you are on every request.
 

@@ -59,6 +59,9 @@ pub enum StartError {
     /// The local secret store couldn't be unlocked.
     #[error(transparent)]
     Secrets(#[from] KeyError),
+    /// The trusted proxy's shared secret couldn't be imported from `doozers.toml`.
+    #[error("cannot keep the trusted proxy's shared secret: {0}")]
+    ProxySecret(#[source] crate::secrets::SecretError),
     /// The blob store couldn't be opened.
     #[error("cannot open the blob store {}: {source}", .path.display())]
     Blobs {
@@ -253,6 +256,14 @@ impl Runtime {
         let media: Arc<dyn MediaSource> = Arc::new(BlobMedia::new(blobs.clone()));
         let registry = Arc::new(Registry::from_config(root.clone(), config.clone())?);
         let secrets: Arc<dyn SecretProvider> = Arc::new(secrets);
+        // The web channel's trusted proxy keeps its shared secret in the secret store. A table
+        // from before that has it as `proxy.secret`, which is copied once.
+        #[cfg(feature = "channel-web")]
+        if let Some(web) = registry.web_channel() {
+            crate::channels::web::import_secret(secrets.as_ref(), web.config())
+                .await
+                .map_err(StartError::ProxySecret)?;
+        }
         // The providers of `doozers.toml` become instances once, with their secrets in the secret
         // store, and every stored provider is registered. One that can't run is disabled, with
         // the reason, and doesn't stop startup.

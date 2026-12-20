@@ -73,6 +73,14 @@ On the first start each `[provider.<name>]` table's `config` is imported as an i
 values of the plugin's secret fields (`api_key`, `headers`) are written to these paths, from
 `secrets.toml`, the environment, or the text of the table, whichever the table used.
 
+## Trusted proxy secret
+
+The web channel's trusted-proxy listener on a TCP address keeps its shared secret at
+`web/proxy-secret`. An admin sets it on the Trusted proxy page, and the listener reads it for every
+request ([The trusted-proxy listener](web-channel.md#the-trusted-proxy-listener)). It follows the
+rules of the other secrets: write-only, and the page says only whether one is set. An old table's
+`proxy.secret` is copied to it once, when the store has none.
+
 ## Provider interface
 
 `SecretProvider` is an async, object-safe trait. `Runtime::secrets` holds one as

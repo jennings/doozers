@@ -50,6 +50,7 @@ mod ssh_hosts;
 mod ssh_keys;
 mod times;
 mod toolsets;
+mod trusted_proxy;
 mod users;
 mod users_manage;
 mod workspaces;
@@ -85,9 +86,9 @@ pub use auth::{
     WEB_SESSION_TTL, WebUser, check_csrf, check_nonce,
 };
 pub use chat_actions::ChatActivity;
-pub use config::{ProxyConfig, ProxyListen, WebConfig};
+pub use config::{ProxyConfig, ProxyListen, WebConfig, check_secret};
 pub use pages::WebApp;
-pub use proxy::{ProxyError, ProxyListener};
+pub use proxy::{ProxyError, ProxyListener, SecretImport, import_secret, secret_is_set};
 
 pub(crate) use super::chat_ids::random_hex;
 pub use super::chat_ids::{COMPONENT, chat_agent, is_chat_id, new_agent_chat_id, new_chat_id};

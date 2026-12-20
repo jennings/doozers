@@ -64,6 +64,7 @@ mod routes;
 mod ssh_hosts;
 mod ssh_keys;
 mod toolsets;
+mod trusted_proxy;
 mod user_agents;
 mod users;
 mod workspaces;
@@ -314,7 +315,7 @@ impl Env {
 
     /// The whole application as the trusted-proxy listener serves it.
     fn proxy_app(&self) -> axum::Router {
-        self.app.proxy_app(self.main_app())
+        self.app.proxy_app(self.main_app(), self.secrets.clone())
     }
 
     /// The whole application, as `user` (none: not logged in).
@@ -2797,31 +2798,69 @@ async fn a_link_is_for_the_user_it_was_made_for() {
 }
 
 #[tokio::test]
-async fn a_tcp_proxy_listener_needs_the_shared_secret() {
-    let secret = "0123456789abcdef";
+async fn a_tcp_proxy_listener_needs_the_shared_secret_in_the_secret_store() {
     let env = env_with(
         proxy_config(serde_json::json!({
             "identity_header": "x-user",
             "listen": "127.0.0.1:0",
-            "secret": secret,
         })),
         &["web:owner"],
     )
     .await;
     let owner = ("x-user", "owner");
+    let header = "x-doozers-proxy-secret";
+    async fn status(env: &Env, headers: &[(&str, &str)]) -> StatusCode {
+        call(env.proxy_app(), Method::GET, "/", headers, None)
+            .await
+            .status()
+    }
+
+    // Nothing is set, so no request passes, whatever it sends.
+    assert_eq!(status(&env, &[owner]).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        status(&env, &[owner, (header, "0123456789abcdef")]).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // The secret is set in the secret store (the Trusted proxy page does it).
+    let path = super::proxy::secret_path();
+    env.secrets
+        .put(&path, &crate::config::Secret::new("0123456789abcdef"), None)
+        .await
+        .unwrap();
     for headers in [
         vec![owner],
-        vec![owner, ("x-doozers-proxy-secret", "0123456789abcdeF")],
+        vec![owner, (header, "0123456789abcdeF")],
+        vec![owner, (header, "")],
     ] {
-        let response = call(env.proxy_app(), Method::GET, "/", &headers, None).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{headers:?}");
+        assert_eq!(
+            status(&env, &headers).await,
+            StatusCode::FORBIDDEN,
+            "{headers:?}"
+        );
     }
-    let with_secret = [owner, ("x-doozers-proxy-secret", secret)];
+    let with_secret = [owner, (header, "0123456789abcdef")];
     let response = call(env.proxy_app(), Method::GET, "/", &with_secret, None).await;
     assert_eq!(response.status(), StatusCode::OK);
     // The main listener believes neither.
     let response = call(env.main_app(), Method::GET, "/", &with_secret, None).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // A new secret applies at once, to the listener that is already serving.
+    let serving = env.proxy_app();
+    env.secrets
+        .put(
+            &path,
+            &crate::config::Secret::new("a different secret!"),
+            None,
+        )
+        .await
+        .unwrap();
+    let old = call(serving.clone(), Method::GET, "/", &with_secret, None).await;
+    assert_eq!(old.status(), StatusCode::FORBIDDEN);
+    let new = [owner, (header, "a different secret!")];
+    let response = call(serving, Method::GET, "/", &new, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -2852,7 +2891,6 @@ async fn the_proxy_listener_binds_where_configured() {
         proxy_config(serde_json::json!({
             "identity_header": "x-user",
             "listen": "127.0.0.1:0",
-            "secret": "0123456789abcdef",
         })),
         &["web:owner"],
     )

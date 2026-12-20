@@ -143,6 +143,17 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         Some(web) => match web.bind_proxy(&root).await? {
             Some(listener) => {
                 info!(at = %listener.describe(), "trusted-proxy listener open");
+                if matches!(listener, doozers_core::channels::web::ProxyListener::Tcp(_))
+                    && !doozers_core::channels::web::secret_is_set(runtime.secrets.as_ref())
+                        .await
+                        .context("cannot look up the trusted proxy's shared secret")?
+                {
+                    warn!(
+                        "the trusted-proxy listener refuses every request until an admin sets its \
+                         shared secret on the Trusted proxy page of the web UI \
+                         (`doozers admin login-link` still gets you in)"
+                    );
+                }
                 Some((listener, web.clone()))
             }
             None => None,
@@ -276,6 +287,7 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
             );
             let builder = web.install_routes(builder, runtime.routes.clone());
             let builder = web.install_oidc(builder, runtime.secrets.clone());
+            let builder = web.install_trusted_proxy(builder, runtime.secrets.clone());
             let builder = web.install_connections(builder, sign_ins.clone());
             let builder = web.install_providers(builder, runtime.providers.clone());
             let builder = web.install_channels(builder, channels.manager.clone());
@@ -319,11 +331,11 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     // first failure.
     #[cfg(feature = "channel-web")]
     let proxy_server = {
-        let (app, shutdown) = (app.clone(), shutdown.clone());
+        let (app, shutdown, secrets) = (app.clone(), shutdown.clone(), runtime.secrets.clone());
         async move {
             match proxy {
                 Some((listener, web)) => listener
-                    .serve(web.proxy_app(app), shutdown)
+                    .serve(web.proxy_app(app, secrets), shutdown)
                     .await
                     .context("the trusted-proxy listener failed"),
                 None => Ok(()),

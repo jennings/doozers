@@ -27,6 +27,7 @@ pub(super) enum Nav {
     AdminSshKeys,
     AdminSshHosts,
     AdminIdentityProviders,
+    AdminTrustedProxy,
 }
 
 /// The links of the "You" group, then of the "Admin" group: (page, label, href).
@@ -38,7 +39,7 @@ const YOU: [(Nav, &str, &str); 6] = [
     (Nav::SshKeys, "SSH keys", "/ssh-keys"),
     (Nav::Account, "Account", "/account"),
 ];
-const ADMIN: [(Nav, &str, &str); 12] = [
+const ADMIN: [(Nav, &str, &str); 13] = [
     (Nav::Status, "Status", "/admin"),
     (Nav::Plugins, "Plugins", "/admin/plugins"),
     (Nav::Channels, "Channels", "/admin/channels"),
@@ -54,6 +55,11 @@ const ADMIN: [(Nav, &str, &str); 12] = [
         Nav::AdminIdentityProviders,
         "Identity providers",
         "/admin/identity-providers",
+    ),
+    (
+        Nav::AdminTrustedProxy,
+        "Trusted proxy",
+        "/admin/trusted-proxy",
     ),
 ];
 
@@ -194,7 +200,8 @@ mod tests {
                         "Workspaces",
                         "SSH keys",
                         "Known SSH hosts",
-                        "Identity providers"
+                        "Identity providers",
+                        "Trusted proxy"
                     ]
                 ),
             ]

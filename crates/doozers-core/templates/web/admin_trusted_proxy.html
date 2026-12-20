@@ -1,0 +1,70 @@
+{% extends "web/app.html" %}
+
+{% block title %}Trusted proxy - Doozers{% endblock %}
+
+{% block head %}
+<script src="{{ crate::http::assets::copy_script_path() }}" defer></script>
+{% endblock %}
+
+{% block content %}
+<h1>Trusted proxy</h1>
+{%- if let Some(notice) = notice %}
+<p class="banner banner-info" role="status">{{ notice }}</p>
+{%- endif %}
+{%- if let Some(error) = error %}
+<p class="banner banner-error" role="alert">{{ error }}</p>
+{%- endif %}
+<p class="lede">A trusted reverse proxy, such as Tailscale Serve, oauth2-proxy, or Authelia, signs people in for Doozers by naming them in a header. Doozers believes that header only on a separate listener. The listener and its header are set in <code>doozers.toml</code>.</p>
+{%- match listener %}
+{%- when Listener::None %}
+<p>No trusted proxy is configured. To add one, add a <code>proxy</code> table to the <code>config</code> of the <code>web</code> channel in <code>doozers.toml</code> and restart Doozers.</p>
+{%- when Listener::Socket %}
+<p>The proxy connects to the Unix socket <code>run/proxy.sock</code> in the data root and names people in the identity header. Only the user Doozers runs as can connect to the socket, so it needs no shared secret.</p>
+<div class="field">
+<label for="identity-header">Identity header</label>
+<div class="input-group">
+<input id="identity-header" class="mono" readonly value="{{ identity_header }}">
+<button type="button" class="input-group-button" data-copy-from="identity-header" aria-label="Copy identity header" title="Copy identity header" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+</div>
+{%- when Listener::Tcp with { addr, header } %}
+<p>The proxy connects to the address below and names people in the identity header. Any program on the network can reach a TCP address, so every request must also carry the shared secret in the secret header.</p>
+<div class="field">
+<label for="proxy-address">Address</label>
+<div class="input-group">
+<input id="proxy-address" class="mono" readonly value="{{ addr }}">
+<button type="button" class="input-group-button" data-copy-from="proxy-address" aria-label="Copy address" title="Copy address" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+</div>
+<div class="field">
+<label for="identity-header">Identity header</label>
+<div class="input-group">
+<input id="identity-header" class="mono" readonly value="{{ identity_header }}">
+<button type="button" class="input-group-button" data-copy-from="identity-header" aria-label="Copy identity header" title="Copy identity header" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+</div>
+<div class="field">
+<label for="secret-header">Secret header</label>
+<div class="input-group">
+<input id="secret-header" class="mono" readonly value="{{ header }}">
+<button type="button" class="input-group-button" data-copy-from="secret-header" aria-label="Copy secret header" title="Copy secret header" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+</div>
+{%- if secret_set %}
+<p class="banner banner-info" role="status">The shared secret is set. Doozers keeps it encrypted and never shows it again.</p>
+{%- else %}
+<p class="banner banner-warn" role="status">The shared secret isn't set, so Doozers refuses every request on this listener until you set it.</p>
+{%- endif %}
+<form class="card form form-wide" method="post" action="/admin/trusted-proxy/secret">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field">
+<label for="secret">Shared secret</label>
+<input type="password" id="secret" name="secret" autocomplete="off" required minlength="{{ min_len }}" {% if secret_set %}placeholder="set; type a new one to change it"{% endif %}>
+<p class="help">At least {{ min_len }} characters. Configure the same value in the proxy, so that it sends it in the secret header with every request. Changing it takes effect at once, and the proxy is refused until it sends the new value.</p>
+</div>
+<div class="form-actions">
+<button type="submit" class="button-primary">Save shared secret</button>
+</div>
+</form>
+{%- endmatch %}
+{% endblock %}
