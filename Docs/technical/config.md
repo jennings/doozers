@@ -123,14 +123,16 @@ for these, and #103 tracks making such defaults secure.
 one-time import (`routes::import_rules`) logs each key a rule doesn't have as a warning with its
 full path (`routes[0].user`) and imports the rule without it.
 
-An instance's `config` table is opaque to loading. The built-in components check it when the
-registry builds them, and are lenient the same way: `AnthropicConfig::from_json`,
-`OpenAiConfig::from_json` (also in `models.<id>` tables) and `WebConfig::from_json` (`proxy`
-included) put unknown keys in their `unknown_keys` instead of failing. `Registry::from_config` turns
-them into `UnknownKey`s with full paths (`provider.anthropic.config.modle`), and logs each once at
-`warn`; they are not added to `Config::unknown_keys`, which only carries what loading the files
-found. Out-of-process plugins validate their own `config` in `Configure` and fail only their
-instance.
+An instance's `config` table is opaque to loading. The built-in components check it when they are
+built, and are lenient the same way: `AnthropicConfig::from_json`, `OpenAiConfig::from_json` (also
+in `models.<id>` tables) and `WebConfig::from_json` (`proxy` included) put unknown keys in their
+`unknown_keys` instead of failing. `Registry::from_config` turns the web channel's into
+`UnknownKey`s with full paths (`channel.web.config.public_ur`), and the provider import
+(`providers::import_tables`, once) turns a provider's (`provider.anthropic.config.modle`), and logs
+each once at `warn`; they are not added to `Config::unknown_keys`, which only carries what loading
+the files found. A provider's `config` is only the source of its import: afterwards the instance's
+settings are in the database ([Instances in the database](instances.md#importing-doozerstoml)).
+Out-of-process plugins validate their own `config` in `Configure` and fail only their instance.
 
 `doozers serve` logs the `UnknownKey`s found while loading once, right after the load, at `warn`;
 there is no status field for them. The configuration is read only at startup, so later changes (an
@@ -173,7 +175,7 @@ Each instance kind has a raw struct with every core-owned key as an `Option`, so
 
 | Type                | Shapes (enum)                                                    |
 | ------------------- | ---------------------------------------------------------------- |
-| `ProviderInstance`  | Built-in only (provider plugins are deferred)                    |
+| `ProviderInstance`  | Built-in only (provider plugins are deferred); `config` is imported once |
 | `ChannelInstance`   | `ChannelRuntime::{BuiltIn, Plugin(Launch), Remote(RemoteAddress)}` |
 | `EnvironmentInstance` | `EnvironmentRuntime::{Plugin(Launch), Remote(RemoteAddress)}`  |
 | `ToolsetInstance`   | `ToolsetTransport::{Stdio(StdioServer), Http(Remote)}`           |

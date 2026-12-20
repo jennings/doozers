@@ -69,6 +69,10 @@ whether one is stored, and a blank field keeps it. A form can also clear one. Re
 deletes everything under `instances/<id>`. A disabled instance keeps its secrets, so restoring its
 plugin brings it back. See [Instances in the database](instances.md#secrets).
 
+On the first start each `[provider.<name>]` table's `config` is imported as an instance, and the
+values of the plugin's secret fields (`api_key`, `headers`) are written to these paths, from
+`secrets.toml`, the environment, or the text of the table, whichever the table used.
+
 ## Provider interface
 
 `SecretProvider` is an async, object-safe trait. `Runtime::secrets` holds one as

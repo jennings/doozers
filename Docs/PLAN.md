@@ -818,8 +818,9 @@ the plugin's `address` and `insecure` when it is remote, its `sandbox` grants, a
 built-ins are available under their own names with no table: the providers `anthropic` and `openai`
 (OpenAI-compatible), the channel `web`, and the toolset `mcp` (a remote MCP server). The admin
 Plugins page lists every plugin with its kind, its component or address, and its connection state.
-Until instances are stored in the database, a table still carries the settings of its one instance
-(`config`, a stdio toolset's `env`).
+Until the other kinds are stored in the database too, a channel's or stdio toolset's table still
+carries the settings of its one instance (`config`, `env`). A provider's table only defines the
+plugin: its instances are rows of the database (section 11.2), and its `config` is imported once.
 
 For gRPC plugins, the core checks that the kind in `Describe` matches the `<type>` in the binary
 name, and refuses the plugin otherwise.
@@ -1544,8 +1545,14 @@ Doozers creates and edits them:
 - Remote MCP servers (toolsets with `url`): stored in SQLite and managed in the web UI, the admin
   RPCs, and `doozers toolset` (section 7.10). A `[toolset.<instance>]` table with `url` in
   `doozers.toml` is ignored with a warning at every start, and nothing is migrated from it.
-- Provider and channel instances that launch no program are headed for the web UI too, within the
-  limits `doozers.toml` sets; how they're managed there is not designed yet.
+- Provider instances: rows of the `instances` table, with their plugin and settings, managed in the
+  web UI by the instance manager, which channels and toolsets will reuse. A `[provider.<name>]`
+  table of `doozers.toml` only defines the plugin `<name>`. An instance whose plugin isn't in
+  `doozers.toml` or in the build, or whose settings stop validating, is disabled and shows why; its
+  values are kept. The OpenAI-compatible provider's `models` table of per-model settings stays in
+  the instance's settings beside the fields the plugin declares, and has its own section on the
+  form. Channel instances that launch no program are headed for the web UI too; how they're managed
+  there is not designed yet.
 - The credentials the core connects to a remote plugin with (a bearer token, or OAuth client
   credentials): set on the plugin's page in the web UI and kept in the secret store (section 7.6).
 
@@ -1554,15 +1561,19 @@ Where each kind of data is stored, in SQLite or in Markdown, JSONL, or other tex
 names its bearer token's secret there (`{ secret = "<name>" }`), and where secrets for other
 settings managed in the web UI live is open.
 
-Transition: the current implementation still reads the provider and channel instances from
-`doozers.toml`. Each moves to storage Doozers manages as its web UI lands; the migration isn't
-designed, except for routes and the owner, which already moved. `[[routes]]` is imported once into
-the database and then ignored (section 6.1), and so is `[owner]` (section 1.1): the first start
-creates the owner as an `admin` user with the id `owner`, with its identities, default identity, and
-time zone, and records that it did (`users_imported`), and every later start ignores `[owner]` and
-logs a warning while the file still has it. An `[owner]` that is invalid stops the first start, and
-nothing is imported. A fresh install has no `[owner]` and records the import anyway, so an `[owner]`
-added later is ignored too. The first login (section 3.4) creates the first admin, so no bootstrap
+Transition: the current implementation still reads the channel instances from `doozers.toml`. Each
+moves to storage Doozers manages as its web UI lands; the migration isn't designed, except for
+providers, routes, and the owner, which already moved. The first start imports each
+`[provider.<name>]` table's `config` as the instance `<name>` of the plugin `<name>`, with its
+secrets in the secret store, and records that it did (`instances_imported`). A reference in the
+`config` outside the plugin's secret settings isn't imported. Every later start ignores `config` and
+logs a warning for each table that still has one. `[[routes]]` is imported once into the database
+and then ignored (section 6.1), and so is `[owner]` (section 1.1): the first start creates the owner
+as an `admin` user with the id `owner`, with its identities, default identity, and time zone, and
+records that it did (`users_imported`), and every later start ignores `[owner]` and logs a warning
+while the file still has it. An `[owner]` that is invalid stops the first start, and nothing is
+imported. A fresh install has no `[owner]` and records the import anyway, so an `[owner]` added
+later is ignored too. The first login (section 3.4) creates the first admin, so no bootstrap
 identity stays in `doozers.toml`. Remote toolsets moved with no migration (above). The `auth` of the
 remote plugin tables moved too, with an import: the first start puts each table's credentials in the
 secret store and a `plugins` row (when upgrading an existing install, a table without `auth` imports
@@ -1583,7 +1594,7 @@ timezone = "America/Los_Angeles"   # for users who set none; default: the system
 
 # Instances: [<kind>.<instance>]. A provider's or channel's `component` defaults to the instance
 # name. The core uses a built-in component with that name if there is one, else the plugin
-# doozers-<kind>-<component>.
+# doozers-<kind>-<component>. A provider's `config` is imported on the first start, then ignored.
 [provider.anthropic]
 config = { api_key = { secret = "anthropic" } }
 

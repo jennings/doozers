@@ -10,8 +10,10 @@ use doozers_types::{MediaRef, Provider, Result};
 use crate::config::{InstanceName, KeyPath, PluginConfig, ProviderInstance};
 
 mod host;
+mod import;
 
 pub use host::ProviderHost;
+pub use import::{IgnoredConfig, ImportError, ProviderImport, import_tables};
 
 #[cfg(feature = "provider-anthropic")]
 pub mod anthropic;
@@ -78,6 +80,26 @@ pub fn extra_setting_keys(component: &str) -> &'static [&'static str] {
     match component {
         "openai" => &["models"],
         _ => &[],
+    }
+}
+
+/// The keys of `config` that the built-in provider `component` doesn't know and ignores, by path.
+/// Empty if the settings don't parse, which building the provider reports.
+#[cfg_attr(
+    not(any(feature = "provider-anthropic", feature = "provider-openai")),
+    allow(unused_variables)
+)]
+pub fn unknown_keys(component: &str, config: &serde_json::Value) -> Vec<KeyPath> {
+    match component {
+        #[cfg(feature = "provider-anthropic")]
+        "anthropic" => anthropic::AnthropicConfig::from_json(config)
+            .map(|parsed| parsed.unknown_keys)
+            .unwrap_or_default(),
+        #[cfg(feature = "provider-openai")]
+        "openai" => openai::OpenAiConfig::from_json(config)
+            .map(|parsed| parsed.unknown_keys)
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 

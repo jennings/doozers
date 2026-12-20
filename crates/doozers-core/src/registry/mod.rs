@@ -1,11 +1,12 @@
 //! The registry (PLAN section 13.3): configured instance names to the trait objects that serve
 //! them, the prefixed tool index, the per-agent skill index, and model resolution.
 //!
-//! [`Registry::from_config`] constructs the built-in components (PLAN section 4.1) from the
+//! [`Registry::from_config`] constructs the built-in channels (PLAN section 4.1) from the
 //! configuration. Components built elsewhere (plugin channels and environments by the plugin
-//! host, MCP toolsets by the toolset host) are added later with [`Registry::register_channel`],
-//! [`Registry::register_environment`], and [`Registry::register_toolset`]; until then the instance
-//! is [pending](Registry::pending). Lookups clone an `Arc`, so callers never hold a lock across an
+//! host, MCP toolsets by the toolset host, providers by the instance manager) are added later with
+//! [`Registry::register_channel`], [`Registry::register_environment`],
+//! [`Registry::register_toolset`], and [`Registry::register_provider_settings`]; until then a
+//! configured instance is [pending](Registry::pending), and a provider is missing. Lookups clone an `Arc`, so callers never hold a lock across an
 //! `await`.
 
 mod skills;
@@ -31,7 +32,7 @@ use crate::config::{
 };
 use crate::core_tools::CoreTool;
 use crate::paths::{DataRoot, PathsError};
-use crate::providers::{MediaSource, ProviderSettings};
+use crate::providers::ProviderSettings;
 use crate::users::UserList;
 
 pub use tools::{
@@ -331,42 +332,21 @@ impl Registry {
         }
     }
 
-    /// Builds every built-in component `config` configures. Built-in providers read attachment
-    /// bytes from `media`. Plugin channels and toolsets are left [pending](Self::pending). Every
-    /// model an agent names is on a configured provider (config loading checks that), so after
-    /// this succeeds every model resolves.
+    /// Builds every built-in channel `config` configures. Plugin channels and toolsets are left
+    /// [pending](Self::pending). Providers are instances stored in the database, which the
+    /// instance manager registers ([`register_provider_settings`](Self::register_provider_settings)),
+    /// so none exists until it has started; an agent whose model names none still loads.
     ///
     /// # Errors
     ///
     /// [`RegistryError::Config`] naming the `doozers.toml` key (with its line and column) of the
     /// instance at fault.
-    pub fn from_config(
-        root: DataRoot,
-        config: Arc<Config>,
-        media: Arc<dyn MediaSource>,
-    ) -> Result<Self, RegistryError> {
+    pub fn from_config(root: DataRoot, config: Arc<Config>) -> Result<Self, RegistryError> {
         let registry = Self::new(root, config);
         let config = registry.config();
         // Keys the built-in components ignored, under `doozers.toml`'s
         // `[<kind>.<instance>.config]`.
         let mut unknown = Vec::new();
-        for instance in config.providers.values() {
-            let settings = ProviderSettings::from(instance);
-            let (provider, keys) =
-                crate::providers::build(&settings, &media).map_err(|(key, reason)| {
-                    let path = KeyPath::root()
-                        .key("provider")
-                        .key(instance.name.as_str())
-                        .key(key);
-                    registry.doozers_toml_error(path, reason)
-                })?;
-            registry.set_provider(&instance.name, provider, Some(Arc::new(settings)));
-            let at = KeyPath::root()
-                .key("provider")
-                .key(instance.name.as_str())
-                .key("config");
-            unknown.extend(keys.iter().map(|key| at.join(key)));
-        }
         for instance in config.channels.values() {
             if let ChannelRuntime::BuiltIn = instance.runtime {
                 let (channel, keys) =
