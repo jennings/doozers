@@ -22,7 +22,7 @@ use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use doozers_store::{Role, UserData, UserState, WorkspaceOwner};
-use doozers_types::{AgentId, Timestamp, UserId};
+use doozers_types::{AgentId, Kind, Timestamp, UserId};
 use serde::Deserialize;
 use tracing::error;
 
@@ -190,6 +190,16 @@ fn counted(count: u64, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
+/// What one instance of `kind` is called, singular and plural, on the page that confirms a removal.
+fn instance_noun(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::Provider => ("model provider", "model providers"),
+        Kind::Channel => ("channel", "channels"),
+        Kind::Toolset => ("MCP server", "MCP servers"),
+        Kind::Environment => ("environment", "environments"),
+    }
+}
+
 /// What a removal deletes, one sentence per kind of data the user has.
 fn deletes(preview: &ForgetPreview) -> Vec<String> {
     let UserData {
@@ -274,6 +284,27 @@ fn deletes(preview: &ForgetPreview) -> Vec<String> {
             if many { "their" } else { "its" },
             ids.join(", ")
         ));
+    }
+    for kind in [
+        Kind::Provider,
+        Kind::Channel,
+        Kind::Toolset,
+        Kind::Environment,
+    ] {
+        let names: Vec<&str> = preview
+            .instances
+            .iter()
+            .filter(|instance| instance.kind == kind)
+            .map(|instance| instance.name.as_str())
+            .collect();
+        if !names.is_empty() {
+            let (singular, plural) = instance_noun(kind);
+            lines.push(format!(
+                "{} they added, stopped and deleted with their settings and secrets: {}.",
+                counted(names.len() as u64, singular, plural),
+                names.join(", ")
+            ));
+        }
     }
     if preview.profile {
         lines.push(format!(
@@ -610,7 +641,7 @@ mod tests {
     use doozers_types::{AgentId, ConversationId, Timestamp, WorkspaceId};
 
     use super::*;
-    use crate::forget::AgentMemories;
+    use crate::forget::{AgentMemories, OwnedInstance};
     use crate::users::User;
 
     fn workspace() -> WorkspaceRecord {
@@ -676,6 +707,12 @@ mod tests {
                 .map(|i| AgentId::new(format!("helper-{i}")).unwrap())
                 .collect(),
             secrets: n as usize,
+            instances: (0..n)
+                .map(|i| OwnedInstance {
+                    kind: Kind::Toolset,
+                    name: format!("notes-{i}"),
+                })
+                .collect(),
             providers: (0..n).map(|i| format!("p-{i}")).collect(),
             access_lists: (0..n).map(|i| format!("g-{i}")).collect(),
             profile: true,
@@ -697,6 +734,8 @@ mod tests {
                  summary covering them is deleted, to be written again.",
                 "2 private memories, in bunter (1), jeeves (1).",
                 "1 agent they own, with everything in it, including its memories: helper-0.",
+                "1 MCP server they added, stopped and deleted with their settings and secrets: \
+                 notes-0.",
                 "Their profile, USER.md, and everything else in the folder users/mia/.",
                 "1 channel identity and 1 pending link code.",
                 "Their way to sign in: their password, 1 passkey, 1 identity provider connection, \
@@ -733,6 +772,8 @@ mod tests {
                 "4 private memories, in bunter (2), jeeves (2).",
                 "2 agents they own, with everything in them, including their memories: helper-0, \
                  helper-1.",
+                "2 MCP servers they added, stopped and deleted with their settings and secrets: \
+                 notes-0, notes-1.",
                 "Their profile, USER.md, and everything else in the folder users/mia/.",
                 "2 channel identities and 2 pending link codes.",
                 "Their way to sign in: their password, 2 passkeys, 2 identity provider \

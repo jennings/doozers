@@ -34,9 +34,10 @@ fn label(owner: Option<&UserId>, name: &InstanceName) -> String {
     }
 }
 
-/// A host of channel instances whose plugins are named by the test, which all declare the same
-/// fields.
+/// A host of channel instances (or of another kind: [`of_kind`](Self::of_kind)) whose plugins are
+/// named by the test, which all declare the same fields.
 pub(crate) struct FakeHost {
+    kind: Kind,
     plugins: Vec<String>,
     fields: Vec<InstanceField>,
     /// Plugins that are part of the core: no fields, instances that can't be removed or renamed,
@@ -51,6 +52,7 @@ impl FakeHost {
     /// A host of `plugins` (by name), each with `fields`.
     pub(crate) fn new(plugins: &[&str], fields: Vec<InstanceField>) -> Self {
         Self {
+            kind: Kind::Channel,
             plugins: plugins.iter().map(|plugin| (*plugin).to_owned()).collect(),
             fields,
             builtin: BTreeSet::new(),
@@ -68,6 +70,12 @@ impl FakeHost {
     /// Makes the host refuse instances that belong to a user.
     pub(crate) fn without_user_instances(mut self) -> Self {
         self.user_instances = false;
+        self
+    }
+
+    /// Makes the host one of `kind` instead of channels.
+    pub(crate) fn of_kind(mut self, kind: Kind) -> Self {
+        self.kind = kind;
         self
     }
 
@@ -123,7 +131,7 @@ impl FakeHost {
 #[async_trait]
 impl InstanceHost for FakeHost {
     fn kind(&self) -> Kind {
-        Kind::Channel
+        self.kind
     }
 
     fn plugins(&self) -> Vec<String> {

@@ -28,17 +28,25 @@
 //!    ([`Workspaces::delete`]: a direct conversation's and a job run's), then removes the rows
 //!    that name them. A plugin that can't be reached leaves the workspace `deleting` for the
 //!    sweep, and the row, now without the user, stays until then.
-//! 5. **Deletes their secrets**, everything under `users/<user>/` in the secret store (their SSH
+//! 5. **Removes the instances they own**, each kind through its manager
+//!    ([`ForgetOptions::instances`]): the toolset instances of their own MCP servers, and the
+//!    instances of any other kind a user can own except the model providers, which step 7 does.
+//!    Each is stopped and removed as its owner would remove it, which deletes its secrets and
+//!    data, and then [`Store::instances_forget_user`] tombstones what is left of their rows of
+//!    that kind and clears the owner, so the history that names an instance (usage) outlives the
+//!    user without them. An instance of a locked plugin can't be removed this way: it is logged
+//!    and skipped, and doesn't keep the user from being removed.
+//! 6. **Deletes their secrets**, everything under `users/<user>/` in the secret store (their SSH
 //!    keys among them).
-//! 6. **Removes their model providers**, the instances they own, through the provider manager: each
+//! 7. **Removes their model providers**, the instances they own, through the provider manager: each
 //!    is stopped and withdrawn from the registry, and its row becomes a tombstone (its secrets are
-//!    already gone with step 5). The rows then lose their owner and keep a name no live provider
+//!    already gone with step 6). The rows then lose their owner and keep a name no live provider
 //!    can have (`my:<name>`), so the usage history stays without the user
 //!    ([`Store::instances_forget_user`], for the kind of provider only: another kind's step finds
 //!    its rows still owned). They are taken out of the access list of every global
 //!    provider that names them ([`InstanceManager::forget_access`]); a list they were alone on
 //!    stays a list of no one. Doing it again finds nothing to do.
-//! 7. **Deletes the agents they own** ([`AgentConfig::owner`](crate::config::AgentConfig)), under
+//! 8. **Deletes the agents they own** ([`AgentConfig::owner`](crate::config::AgentConfig)), under
 //!    the agent manager's lock: each is taken out of the running configuration, its memory
 //!    database is closed, its runtime jobs are deleted, and its directory, with `agent.toml`,
 //!    `SOUL.md`, skills, and `memory.db`, shared memories included, is renamed atomically to
@@ -46,11 +54,11 @@
 //!    the trash, since the agent's memories are the user's data. If the jobs or the rename fail,
 //!    the agent is put back untouched and the removal fails; removing the user again retries it.
 //!    If deleting the renamed directory fails, that is logged and the startup sweep finishes it.
-//! 8. **Deletes their private memories** in the `memory.db` of every other agent. A shared memory
+//! 9. **Deletes their private memories** in the `memory.db` of every other agent. A shared memory
 //!    they wrote stays for everyone, without an author.
-//! 9. **Removes `users/<user>/`** (`USER.md` and anything else in it).
-//! 10. **Deletes the user** ([`Users::remove`]), whose row cascades to their identities.
-//! 11. **Writes the summaries of group sessions again** ([`GroupSummaries`]). Summaries are
+//! 10. **Removes `users/<user>/`** (`USER.md` and anything else in it).
+//! 11. **Deletes the user** ([`Users::remove`]), whose row cascades to their identities.
+//! 12. **Writes the summaries of group sessions again** ([`GroupSummaries`]). Summaries are
 //!     cumulative, so deleting the ones that covered the user's messages (step 3) dropped a long
 //!     group's whole compacted history, which may not fit a model's context. The agent loop
 //!     compacts those sessions as a turn would, with the agent's compaction model, from the
@@ -76,7 +84,7 @@ use doozers_store::{
     DeleteReason, SessionId, Store, UserData, UserDataDeletion, UserState, WorkspaceOwner,
     WorkspaceRecord,
 };
-use doozers_types::{AgentId, ConversationId, UserId};
+use doozers_types::{AgentId, ConversationId, Kind, UserId};
 use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
@@ -84,7 +92,7 @@ use tracing::{error, info, warn};
 use crate::agent_loop::AgentLoop;
 use crate::agents::create::deleting_name;
 use crate::approvals::ApprovalBoard;
-use crate::instances::{InstanceError, InstanceManager};
+use crate::instances::{InstanceError, InstanceManager, UserInstances};
 use crate::memory_dbs::MemoryDbs;
 use crate::paths::DataRoot;
 use crate::providers::ProviderHost;
@@ -168,6 +176,10 @@ pub struct ForgetOptions {
     pub approvals: Arc<ApprovalBoard>,
     /// Tells the scheduler that runtime jobs were deleted.
     pub jobs: JobChanges,
+    /// The kinds of instance a user can own, each through its manager: toolsets for a user's own
+    /// MCP servers, and any other kind whose instances users create. Their instances are stopped
+    /// and removed when the user is forgotten.
+    pub instances: Vec<Arc<dyn UserInstances>>,
     /// Whether a user is being worked for, which keeps them from being removed.
     pub activity: Arc<dyn UserActivity>,
     /// Writes the summaries of group sessions again.
@@ -230,6 +242,15 @@ pub struct AgentMemories {
     pub memories: u64,
 }
 
+/// An instance a user owns, as the confirmation page lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedInstance {
+    /// The kind of instance.
+    pub kind: Kind,
+    /// Its name.
+    pub name: String,
+}
+
 /// What removing a user would delete now, for the confirmation page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForgetPreview {
@@ -242,6 +263,8 @@ pub struct ForgetPreview {
     pub memories: Vec<AgentMemories>,
     /// The agents they own, which are deleted with all that is in them.
     pub agents: Vec<AgentId>,
+    /// The instances they own, which are stopped and removed with their secrets and data.
+    pub instances: Vec<OwnedInstance>,
     /// How many secrets are in their space of the secret store, SSH keys included.
     pub secrets: usize,
     /// The names of the model providers they own, which are removed.
@@ -285,6 +308,8 @@ pub struct Forgotten {
     pub agents: Vec<AgentId>,
     /// Secrets deleted.
     pub secrets: usize,
+    /// Instances they owned of the kinds that have a manager, removed.
+    pub instances: usize,
     /// Model providers they owned, removed.
     pub providers: usize,
     /// Global providers whose access list they were taken off.
@@ -328,9 +353,6 @@ pub enum ForgetError {
     /// The secret store failed.
     #[error("the secret store failed: {0}")]
     Secrets(#[from] SecretError),
-    /// A model provider couldn't be removed or an access list read.
-    #[error("cannot remove their model providers: {0}")]
-    Providers(#[from] InstanceError),
     /// A directory couldn't be read or removed.
     #[error("cannot remove {path}: {source}")]
     Io {
@@ -344,6 +366,10 @@ pub enum ForgetError {
     /// finish: removing the user again does.
     #[error("a workspace of the user appeared while they were being removed; remove them again")]
     WorkspaceAppeared,
+    /// An instance the user owns, a model provider among them, couldn't be removed, or an access
+    /// list couldn't be read. The user is disabled; removing them again retries it.
+    #[error("cannot remove an instance of the user: {0}")]
+    Instances(#[from] InstanceError),
     /// Disabling or deleting the user failed.
     #[error("cannot change the user: {0}")]
     User(UserError),
@@ -480,6 +506,7 @@ impl Forgetter {
         let options = self.options();
         let found = self.find(user)?;
         let agents = self.owned_agents(user);
+        let instances = self.owned_instances(user).await?;
         let mut memories = Vec::new();
         for agent in self.memory_agents().await? {
             if agents.contains(&agent) {
@@ -507,6 +534,7 @@ impl Forgetter {
             data: options.store.user_data(user).await?,
             memories,
             agents,
+            instances,
             secrets: self.user_secrets(user).await?.len(),
             providers: options
                 .providers
@@ -583,6 +611,7 @@ impl Forgetter {
         options.jobs.notify();
 
         let workspaces = self.delete_workspaces(user).await?;
+        let instances = self.delete_instances(user).await?;
         let secrets = self.delete_secrets(user).await?;
         let (providers, access_lists) = self.delete_providers(user).await?;
         let agents = self.delete_agents(user).await?;
@@ -600,6 +629,7 @@ impl Forgetter {
             agents = agents.len(),
             memories,
             secrets,
+            instances,
             providers,
             access_lists,
             workspaces,
@@ -613,6 +643,7 @@ impl Forgetter {
             shared_memories,
             agents,
             secrets,
+            instances,
             providers,
             access_lists,
             workspaces,
@@ -673,6 +704,60 @@ impl Forgetter {
             Err(doozers_store::Error::Conflict(_)) => Err(ForgetError::WorkspaceAppeared),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The instances `user` owns, of every kind that has a manager, by kind and name.
+    async fn owned_instances(&self, user: &UserId) -> Result<Vec<OwnedInstance>, ForgetError> {
+        let mut owned = Vec::new();
+        for manager in &self.options().instances {
+            for name in manager.names_owned_by(user).await? {
+                owned.push(OwnedInstance {
+                    kind: manager.kind(),
+                    name,
+                });
+            }
+        }
+        Ok(owned)
+    }
+
+    /// Stops and removes the instances `user` owns, each through its manager (which deletes its
+    /// secrets and data), then tombstones what is left of their rows of that manager's kind and
+    /// clears the owner ([`Store::instances_forget_user`]). Returns how many instances it
+    /// removed. Running it again finds none.
+    ///
+    /// An instance of a locked plugin (part of the core) can't be removed by its manager. It is
+    /// logged and skipped, so it can't keep the user from being removed, and its row loses its
+    /// owner with the rest.
+    async fn delete_instances(&self, user: &UserId) -> Result<usize, ForgetError> {
+        let options = self.options();
+        let mut removed = 0;
+        for manager in &options.instances {
+            for name in manager.names_owned_by(user).await? {
+                match manager.remove_owned_by(user, &name).await {
+                    Ok(()) => {
+                        info!(%user, kind = ?manager.kind(), instance = %name, "instance deleted with its owner");
+                        removed += 1;
+                    }
+                    // Removed meanwhile, by the user or by the earlier try of this removal.
+                    Err(InstanceError::NotFound) => {}
+                    Err(InstanceError::Refused { reason }) => {
+                        warn!(
+                            %user,
+                            kind = ?manager.kind(),
+                            instance = %name,
+                            %reason,
+                            "instance of a user who is being removed can't be removed with them, so it is left"
+                        );
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            removed += options
+                .store
+                .instances_forget_user(user, manager.kind(), options.clock.now())
+                .await?;
+        }
+        Ok(removed)
     }
 
     /// Deletes every secret in the user's space. Returns how many.
