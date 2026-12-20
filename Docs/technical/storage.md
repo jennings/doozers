@@ -164,8 +164,9 @@ and `reverified_at`, `0024_user_last_sign_in.sql` adds `users.last_sign_in_at`,
 `0027_user_language_locale.sql` adds `users.language` and `users.locale`, `0028_instances.sql` adds
 `instances`, `0029_instance_ids.sql` replaces every instance name with a reference to it,
 `0031_instance_settings.sql` adds `instances.plugin`, `owner`, `settings`, `state`, `created_at`,
-and `updated_at`, and `instances_imported`, and `0032_instances_awaiting_import.sql` adds
-`instances_awaiting_import`). This is their outline.
+and `updated_at`, and `instances_imported`, `0032_instances_awaiting_import.sql` adds
+`instances_awaiting_import`, and `0033_instance_keys.sql` adds `instances.instance_key`). This is
+their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
@@ -202,7 +203,7 @@ and `updated_at`, and `instances_imported`, and `0032_instances_awaiting_import.
 | `oidc_providers` | The OpenID Connect identity providers admins configure: `id` (a slug, primary key), `display_name`, `issuer`, `client_id`, `client_secret` (the name of the secret in the secret store, or null), `scopes` (space-separated, `openid` among them), `enabled`, `created_at`, `updated_at`. See [OpenID Connect providers](#openid-connect-providers). |
 | `user_oidc_connections` | Which provider account signs in as which user: (`provider_id`, `issuer`, `subject`) as the primary key, `user_id`, `connected_at`. `UNIQUE (provider_id, user_id)`. Both foreign keys cascade. |
 | `user_link_codes` | The codes users send from a channel identity to link it: (`user_id` (cascades), `namespace`) as the primary key, `salt`, `code_hash` (SHA-256 of the salt and the code), `created_at`, `expires_at`, `attempts`. See [User link codes](#user-link-codes). |
-| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone), `plugin` (the plugin it is of, empty for a row that only names an instance), `owner` (the user who created it, null for a global instance), `settings` (JSON text: the settings that aren't secrets), `state` (a blob no kind of instance uses yet), `created_at`, `updated_at` (the stale-update token). A unique index on (`kind`, `name`, ignoring case) covers the rows that aren't deleted. See [Instances](#instances). |
+| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone), `plugin` (the plugin it is of, empty for a row that only names an instance), `owner` (the user who created it, null for a global instance), `settings` (JSON text: the settings that aren't secrets), `state` (a blob no kind of instance uses yet), `created_at`, `updated_at` (the stale-update token), `instance_key` (16 random bytes, never changed). A unique index on (`kind`, `name`, ignoring case) covers the rows that aren't deleted. See [Instances](#instances). |
 | `instances_imported` | One row per kind, once the `[<kind>.<name>]` tables of `doozers.toml` were imported as instances: `kind`, `at`. |
 | `instances_awaiting_import` | The instances imported before their settings could be: `instance_id`. A row ends when the settings are stored or an admin saves the instance. |
 
@@ -518,6 +519,13 @@ gets a row too: the store refuses one, but a migration must not stop Doozers fro
 Migration 0029 turns each name into a reference to the row, and rebuilds the tables to do it.
 Migration 0031 adds the columns of a managed instance; every existing row starts with no plugin.
 Migration 0032 adds `instances_awaiting_import`.
+
+Every row has an `instance_key`: 128 random bits, given to the row when it is created (a trigger
+does it, so no insert has to), kept by a rename, and left with a tombstone. It is neither the name,
+which changes and which a new instance can take, nor the id, which two Doozers installs that share a
+remote plugin server would both use. It is what tells one instance from every other to something
+outside the database that keeps state for it. Migration 0033 adds the column, gives each existing
+row a key, and adds the trigger.
 
 ### Managed instances
 
