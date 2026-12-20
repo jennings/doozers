@@ -34,8 +34,8 @@ use super::credentials;
 use super::host::ToolsetHost;
 use crate::admin::{PluginControl, PluginRunState, PluginRuntime};
 use crate::config::{
-    ConfigHash, InstanceName, KeyPath, MCP_TOOLSET, PluginConfig, RemoteContext, Secrets,
-    ToolsetError, ToolsetInstance, ToolsetPlugin, ToolsetSpec, instance_hash, remote_toolset,
+    ConfigHash, InstanceName, KeyPath, MCP_TOOLSET, PluginConfig, RemoteContext, ToolsetError,
+    ToolsetInstance, ToolsetPlugin, ToolsetSpec, instance_hash, remote_toolset,
 };
 use crate::instances::{
     Candidate, InstanceError, InstanceHost, InstanceManager, ReferenceChange, Rewrite, Settings,
@@ -200,13 +200,8 @@ impl ToolsetInstanceHost {
             Definition::Mcp => {
                 let spec = mcp_spec(&candidate.settings)?;
                 let hash = instance_hash(&ConfigHash::of(&toml::Table::new()), &redacted);
-                let secrets = Secrets::default();
                 remote_toolset(
-                    &RemoteContext {
-                        root: &self.root,
-                        secrets: &secrets,
-                        env: &|_| None,
-                    },
+                    &RemoteContext { root: &self.root },
                     id,
                     candidate.name.as_str(),
                     &spec,

@@ -40,6 +40,13 @@ pub enum ImportError {
     /// The secret store failed.
     #[error("cannot keep the secrets of the providers of doozers.toml: {0}")]
     Secrets(#[from] SecretError),
+    /// A `{ secret }` or `{ env }` reference in a table that has to be imported can't be
+    /// resolved. Its value would be lost, so nothing is imported until it is fixed.
+    #[error(
+        "cannot import the providers of doozers.toml: {0}; fix the reference or write the value \
+         instead, then start again"
+    )]
+    Unresolved(String),
 }
 
 /// A `[provider.<name>] config` that `doozers.toml` still has after the import.
@@ -100,6 +107,11 @@ pub async fn import_tables(
                 })
                 .collect(),
         });
+    }
+    for table in config.providers.values() {
+        if let Some(unresolved) = table.config.unresolved().first() {
+            return Err(ImportError::Unresolved(unresolved.to_string()));
+        }
     }
     // Only to give the keys positions; without the file they are logged without one.
     let source = || std::fs::read_to_string(file).unwrap_or_default();
@@ -407,5 +419,35 @@ mod tests {
             secret(&f, row.id, "api_key").await.as_deref(),
             Some("sk-ant")
         );
+    }
+
+    /// A reference that has no value would drop the secret, so the import waits for a fix.
+    #[tokio::test]
+    async fn a_reference_that_cannot_be_resolved_stops_the_import_and_records_nothing() {
+        let f = fixture_of(
+            "[owner]\nidentities = [\"web:owner\"]\n\
+             [provider.anthropic]\nconfig = { api_key = { secret = \"missing\" } }\n",
+        )
+        .await;
+        let error = import_tables(&f.store, f.secrets.as_ref(), &f.config, &f.file)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImportError::Unresolved(_)), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("provider.anthropic.config.api_key"),
+            "{message}"
+        );
+        assert!(message.contains("missing"), "{message}");
+        // Nothing was recorded, so the next start imports it once the secret is back.
+        assert!(!f.store.instances_imported(Kind::Provider).await.unwrap());
+        assert!(
+            f.store
+                .managed_instances(Kind::Provider)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(f.secrets.list(None).await.unwrap().is_empty());
     }
 }

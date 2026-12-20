@@ -210,6 +210,11 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     for ignored in &channels.ignored_config {
         warn!("{ignored}");
     }
+    // What is left of the old credential sources. Known only now, which channels still await the
+    // import of their table: they run on its references and on `secrets.toml`.
+    for warning in config.legacy_warnings(&channels.awaiting_import) {
+        warn!("{warning}");
+    }
     // A change to a remote plugin's credentials in the web UI reconnects its instances.
     let restarts = Arc::new(PluginRestarts::new(
         plugins.clone(),

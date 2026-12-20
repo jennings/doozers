@@ -1917,21 +1917,16 @@ fn the_documented_full_example_is_valid() {
     let doc = include_str!("../../../../Docs/user/configuration.md");
     let files = documented_files(doc);
     let paths: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
-    assert_eq!(
-        paths,
-        ["doozers.toml", "secrets.toml", "agents/jeeves/agent.toml"]
-    );
+    assert_eq!(paths, ["doozers.toml", "agents/jeeves/agent.toml"]);
     let home = Home::new("");
     for (path, contents) in &files {
         home.write(path, contents);
     }
-    home.secrets(&files[1].1, 0o600);
     home.write("agents/jeeves/morning.md", "Plan my day.");
     let config = home.load_ok();
     assert_eq!(config.agents.len(), 1);
     assert_eq!(config.agents[&agent_id("jeeves")].jobs.len(), 2);
-    let libera = config.channels["libera"].config.to_json();
-    assert_eq!(libera["sasl"]["password"], "correct horse battery staple");
+    assert!(config.channels.contains_key("libera"));
 }
 
 /// Instances whose credentials come from `secrets.toml`, the environment, and literals.
@@ -1982,11 +1977,23 @@ fn secret_references_resolve() {
     assert_eq!(oauth.client_secret.expose(), "mail-secret");
     assert_eq!(oauth.scopes, ["chat", "admin"]);
     assert_eq!(legacy("relay"), Auth::Bearer(Secret::new("literal-bearer")));
+    // An `env` entry that no field declares and that is a reference isn't passed on: nothing
+    // reads it. The text entry stays.
     let ToolsetTransport::Stdio(files) = &config.toolsets["files"].transport else {
         panic!()
     };
-    assert_eq!(files.env["FILES_TOKEN"].expose(), "files-secret");
+    assert!(!files.env.contains_key("FILES_TOKEN"));
     assert_eq!(files.env["MODE"].expose(), "ro");
+    let references: Vec<_> = config
+        .legacy_references
+        .iter()
+        .map(|r| (r.key.to_string(), r.purpose))
+        .collect();
+    assert!(references.contains(&("toolset.files.env.FILES_TOKEN".to_owned(), Purpose::Ignored)));
+    assert!(references.contains(&(
+        "provider.anthropic.config.api_key".to_owned(),
+        Purpose::Import
+    )));
 
     // Nothing that holds a credential shows it in `Debug`.
     let debug = format!("{config:?}");
@@ -1997,30 +2004,30 @@ fn secret_references_resolve() {
 }
 
 #[test]
-fn secrets_toml_must_be_private() {
-    for mode in [0o644, 0o640, 0o604, 0o660] {
+fn a_leftover_secrets_toml_is_ignored_whatever_its_mode_and_contents() {
+    for (contents, mode) in [
+        (SECRETS, 0o644),
+        (SECRETS, 0o660),
+        ("", 0o644),
+        ("token = 98765432\n", 0o600),
+        ("not toml at all {{{", 0o600),
+    ] {
         let home = Home::new(MINIMAL);
-        home.secrets(SECRETS, mode);
-        assert_error(&home, "secrets.toml", "", "group or others");
+        home.secrets(contents, mode);
+        let config = home.load_ok();
+        assert_eq!(config.legacy_secrets_file, Some(home.path("secrets.toml")));
     }
-    // Checked even when nothing refers to it.
     let home = Home::new(MINIMAL);
-    home.secrets("", 0o644);
-    assert_error(&home, "secrets.toml", "", "chmod 600");
+    assert_eq!(home.load_ok().legacy_secrets_file, None);
 }
 
 #[test]
-fn secret_resolution_errors() {
+fn a_reference_that_cannot_be_resolved_is_not_a_load_error() {
     let cases = [
         (
             "[provider.anthropic]\nconfig = { api_key = { secret = \"nope\" } }",
             "provider.anthropic.config.api_key",
             "no secret \"nope\" in",
-        ),
-        (
-            "[toolset.t]\ncommand = \"/x\"\nenv = { A = { secret = \"nope\" } }",
-            "toolset.t.env.A",
-            "no secret",
         ),
         (
             "[provider.anthropic]\nconfig = { api_key = { env = 1 } }",
@@ -2030,18 +2037,81 @@ fn secret_resolution_errors() {
     ];
     for (toml, key, reason) in cases {
         let home = Home::new(&format!("{MINIMAL}{toml}\n"));
-        home.secrets(SECRETS, 0o600);
-        assert_error(&home, "doozers.toml", key, reason);
+        home.secrets("other = \"x\"\n", 0o644);
+        let config = home.load_ok();
+        let unresolved = config
+            .providers
+            .values()
+            .map(|p| &p.config)
+            .flat_map(|c| c.unresolved())
+            .find(|u| u.key.to_string() == key)
+            .unwrap_or_else(|| panic!("{key} isn't listed"));
+        assert!(unresolved.reason.contains(reason), "{unresolved}");
     }
+    // No secrets.toml at all is a reason too.
     let home = Home::new(&format!(
         "{MINIMAL}[provider.anthropic]\nconfig = {{ api_key = {{ secret = \"anthropic\" }} }}\n"
     ));
-    let missing = format!("{} does not exist", home.path("secrets.toml").display());
+    let config = home.load_ok();
+    let reason = &config.providers["anthropic"].config.unresolved()[0].reason;
+    assert!(reason.contains("does not exist"), "{reason}");
+}
+
+const ENVIRONMENT_WITH_REFERENCES: &str = "[environment.docker]\ncomponent = \"docker\"\n\
+    config = { user = \"me\", password = { secret = \"registry\" }, token = { env = \"GITHUB_TOKEN\" } }\n";
+
+/// An environment's `config` has no place in the secret store yet, so its references are read at
+/// every start, from `secrets.toml` and the environment, and a warning says they stay.
+#[test]
+fn an_environments_references_are_resolved_at_every_start() {
+    let home = Home::new(&format!("{MINIMAL}{ENVIRONMENT_WITH_REFERENCES}"));
+    home.secrets("registry = \"reg-pw\"\n", 0o600);
+    let config = home.load_ok();
+    let docker = &config.environments["docker"].config;
+    assert_eq!(docker.to_json()["password"], "reg-pw");
+    assert_eq!(docker.to_json()["token"], "env-github-token");
+    assert_eq!(docker.to_json()["user"], "me");
+    assert_eq!(docker.redacted()["password"], "<redacted>");
+    assert!(docker.unresolved().is_empty());
+    assert!(
+        config
+            .legacy_references
+            .iter()
+            .all(|reference| reference.purpose == Purpose::Environment)
+    );
+
+    // The references stay, and so does the file, whatever channels await an import.
+    let warnings = config.legacy_warnings(&[]);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for warning in &warnings {
+        assert!(warning.contains("Keep it"), "{warning}");
+        assert!(warning.contains("#238"), "{warning}");
+        assert!(!warning.contains("delete it"), "{warning}");
+        assert!(!warning.contains("reg-pw"), "{warning}");
+    }
+    assert!(warnings[2].contains("secrets.toml"), "{warnings:?}");
+}
+
+#[test]
+fn an_environments_reference_that_cannot_be_resolved_is_a_load_error() {
+    // Starting without the registry password would only fail later, when an image is pulled.
+    let home = Home::new(&format!("{MINIMAL}{ENVIRONMENT_WITH_REFERENCES}"));
+    home.secrets("other = \"x\"\n", 0o600);
     assert_error(
         &home,
         "doozers.toml",
-        "provider.anthropic.config.api_key",
-        &missing,
+        "environment.docker.config.password",
+        "no secret \"registry\" in",
+    );
+    let home = Home::new(&format!(
+        "{MINIMAL}[environment.docker]\ncomponent = \"docker\"\n\
+         config = {{ password = {{ env = \"UNSET_REGISTRY_PASSWORD\" }} }}\n"
+    ));
+    assert_error(
+        &home,
+        "doozers.toml",
+        "environment.docker.config.password",
+        "UNSET_REGISTRY_PASSWORD is not set",
     );
 }
 
@@ -2195,11 +2265,15 @@ fn errors_never_show_credential_values() {
         };
         assert!(!shown.contains("98765432"), "{shown}");
     }
-    let home = Home::new(MINIMAL);
+    let home = Home::new(&format!(
+        "{MINIMAL}[provider.anthropic]\nconfig = {{ api_key = {{ secret = \"token\" }} }}\n"
+    ));
     home.secrets("token = 98765432\n", 0o600);
-    let err = home.load().unwrap_err();
-    let shown = format!("{err} {err:?}");
-    assert_eq!(err.key.to_string(), "token");
+    let config = home.load_ok();
+    let shown = format!(
+        "{config:?} {:?}",
+        config.providers["anthropic"].config.unresolved()
+    );
     assert!(!shown.contains("98765432"), "{shown}");
 }
 

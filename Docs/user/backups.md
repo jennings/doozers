@@ -39,8 +39,9 @@ conversation.
 
 A backup leaves out:
 
-- `secrets.toml` and `secret.key`. Keep your own copies of them. `secret.key` unlocks the secrets
-  stored in the database, and they can't be read without it.
+- `secret.key`. Keep your own copy. It unlocks the secrets stored in the database, and they can't be
+  read without it. Keep a copy of `secrets.toml` too if you have one, because an environment's
+  `config` and a channel that still waits for its import read it.
 - The plugin binaries in `plugins/`. Install them again.
 - The state plugins keep in `data/channel/` and `data/toolset/`, such as a WhatsApp session. A
   plugin that loses it asks you to link or log in again.
@@ -77,9 +78,9 @@ tar -xf /mnt/backups/doozers/doozers-20261023T140312Z.tar
 doozers serve
 ```
 
-On a new machine, add `secrets.toml` and `secret.key` (both mode 0600) and the plugin binaries
-before step 6. If you set [`secret_key_file`](configuration.md#secret_key_file), put the key there
-instead of `secret.key`.
+On a new machine, add `secret.key` (mode 0600) and the plugin binaries before step 6. Add
+`secrets.toml` too if an environment's `config` refers to it. If you set
+[`secret_key_file`](configuration.md#secret_key_file), put the key there instead of `secret.key`.
 
 If the data root isn't `~/.doozers`, use its path in steps 2 to 4, or set `DOOZERS_HOME` for
 `doozers serve`.

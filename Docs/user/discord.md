@@ -35,24 +35,14 @@ server, or use one you own, and invite the bot:
 Your privacy settings for that server must allow direct messages from server members. Otherwise
 Discord refuses the bot's messages to you.
 
-## Store the token
+## Keep the token safe
 
-Anyone who has the bot token can act as your bot. Put it in
-[`secrets.toml`](configuration.md#secrets) in the data root, and keep it out of `doozers.toml`:
+Anyone who has the bot token can act as your bot. You paste it into the channel's form in the web
+UI, and Doozers keeps it encrypted and never shows it again.
 
-```toml
-discord = "paste the token here"
-```
-
-```sh
-chmod 600 ~/.doozers/secrets.toml
-```
-
-[In a container](container.md#secrets), you can take the token from the environment instead, with
-`token = { env = "DISCORD_TOKEN" }`.
-
-If the token leaks, reset it at once with **Reset Token** on the application's **Bot** page. Put the
-new token in `secrets.toml` and restart Doozers. Restarting only the plugin keeps the old token.
+If the token leaks, reset it at once with **Reset Token** on the application's **Bot** page. Then
+edit the channel on the [Channels page](web.md#channels), paste the new token, and save. Doozers
+reconnects with it.
 
 ## Configure Doozers
 
@@ -68,22 +58,15 @@ plugin `discord`, name it, and fill in the form. The name (`discord` here) is up
 you refer to this channel in routes and commands, and you can change it later on the
 [Channels page](web.md#renaming-a-channel). The settings are the form's fields:
 
-- **Bot token** (`token`): the token you stored above. Paste it into the field, or enter a reference
-  to the secret.
+- **Bot token** (`token`): the token you copied from the **Bot** page. Doozers keeps it as a secret.
 
 The channel starts when you save it. `doozers status` should show it as `connected`, and the bot
 shows as online in Discord.
 
-The first time Doozers starts, it also creates a channel from each table that has a `config`, and
-then ignores `config`. This is the same channel as a table written like this:
-
-```toml
-[channel.discord]
-component = "discord"
-
-[channel.discord.config]
-token = { secret = "discord" }
-```
+An install upgraded from a version that kept the token in `secrets.toml` keeps working: the first
+time Doozers starts, it creates a channel from each table that has a `config`, copies the token that
+the table's `{ secret }` or `{ env }` reference names into the secret store, and then ignores
+`config`. [Secrets](configuration.md#secrets) has the details.
 
 ## Add your identity
 
@@ -102,11 +85,11 @@ Messages from an ID that no user has are dropped, except `/link` and a code. The
 
 ## Settings
 
-The `config` table of the instance takes these keys. Only `token` is required.
+These are the channel's settings, the fields of its form. Only the bot token is required.
 
 | Key                | Default    | Meaning                                                                |
 | ------------------ | ---------- | ---------------------------------------------------------------------- |
-| `token`            | required   | The bot token ([Store the token](#store-the-token)); use a secret reference |
+| `token`            | required   | The bot token ([Keep the token safe](#keep-the-token-safe)), a secret  |
 | `max_blob`         | `"50 MiB"` | The largest attachment Doozers downloads or sends ([Attachments](#attachments)) |
 | `catch_up_max_age` | `"24h"`    | How far back Doozers looks for messages it missed ([After downtime](#after-downtime)) |
 
@@ -115,16 +98,6 @@ The `config` table of the instance takes these keys. Only `token` is required.
   which is also 50 MiB by default.
 - `catch_up_max_age` is a [duration](configuration.md#value-formats) of at most `"30d"`. `"0s"`
   turns catch-up off.
-
-```toml
-[channel.discord]
-component = "discord"
-
-[channel.discord.config]
-token = { secret = "discord" }
-max_blob = "20 MiB"
-catch_up_max_age = "12h"
-```
 
 ## Conversations
 
@@ -186,7 +159,7 @@ first message to the bot is sent while Doozers is stopped, it's delivered only w
 | Status | What it means | What to do |
 | ------ | ------------- | ---------- |
 | `connected` | The bot is logged in to Discord | Nothing |
-| `needs login`, with the Developer Portal's address | Discord rejected the bot token: it's wrong, was reset, or was revoked | Choose **Reset Token** on the application's **Bot** page, put the new token in `secrets.toml`, and restart Doozers. Until then, no reply goes out |
+| `needs login`, with the Developer Portal's address | Discord rejected the bot token: it's wrong, was reset, or was revoked | Choose **Reset Token** on the application's **Bot** page, then edit the channel on the [Channels page](web.md#channels) and paste the new token. Until then, no reply goes out |
 | `error: disconnected from Discord, reconnecting` | Discord or the network has been unreachable for more than 10 seconds | Check the network. The plugin keeps trying and turns `connected` again by itself |
 | `error: the connection to Discord ended and won't be retried; restart this plugin to connect again` | The plugin can't recover the connection | **Restart** the plugin on the [admin page](web.md#admin-pages), or restart Doozers |
 | `error: Discord requires sharding ...` | The bot is in too many servers | Remove the bot from servers. It needs only one |

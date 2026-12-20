@@ -205,7 +205,8 @@ Every image needs `/bin/sh`. Commands run through it, and the plugin refuses an 
 
 The plugin pulls an image the first time a workspace needs it. Log in to Docker Hub, because
 anonymous pulls are rate limited and a limit makes a workspace fail to start. Create an access token
-in Docker Hub and add it for the registry:
+in Docker Hub, put it in `secrets.toml` in the data root as `dockerhub = "dckr_pat_..."`, and refer
+to it for the registry:
 
 ```toml
 [environment.docker.config.registries."docker.io"]
@@ -213,10 +214,11 @@ username = "stephen"
 password = { secret = "dockerhub" }
 ```
 
-Add another entry for each registry that needs a login, such as `ghcr.io`. Write the password in
-[secrets](configuration.md#secrets) when the plugin runs on the Doozers machine. In the settings
-file of a plugin on another machine, write it in the file and keep the file readable only by its
-owner.
+Add another entry for each registry that needs a login, such as `ghcr.io`. A backup leaves out
+`secrets.toml` and includes `doozers.toml`, so don't write the token in `doozers.toml`. See
+[Secrets in environments](configuration.md#secrets-in-environments) for the other ways to name a
+secret. In the settings file of a plugin on another machine, write the password in the file and keep
+the file readable only by its owner.
 
 ## Limit resources and network
 

@@ -57,6 +57,13 @@ pub enum ImportError {
     /// The secret store failed.
     #[error("cannot keep the secrets of the channels of doozers.toml: {0}")]
     Secrets(#[from] SecretError),
+    /// A `{ secret }` or `{ env }` reference in a table that has to be imported can't be
+    /// resolved. Its value would be lost, so nothing is imported until it is fixed.
+    #[error(
+        "cannot import the channels of doozers.toml: {0}; fix the reference or write the value \
+         instead, then start again"
+    )]
+    Unresolved(String),
     /// A directory or file of an instance couldn't be moved to the instance's id.
     #[error("cannot move {} to {}: {source}", .from.display(), .to.display())]
     Move {
@@ -112,6 +119,9 @@ pub struct ChannelImport {
     /// The tables whose `config` is ignored: those of instances that aren't awaiting their
     /// import. Empty on the start that imports.
     pub ignored: Vec<IgnoredConfig>,
+    /// The tables whose instances still await the import of their settings: Doozers keeps
+    /// reading the `config` of each, references included, until its plugin has answered.
+    pub awaiting: Vec<InstanceName>,
 }
 
 /// What [`import_tables`] needs.
@@ -159,6 +169,24 @@ async fn ignored_configs(
     Ok(ignored)
 }
 
+/// The tables whose instances are awaiting the import of their settings, which still read the
+/// table's `config`, references included.
+async fn awaiting_tables(store: &Store, config: &Config) -> Result<Vec<InstanceName>, ImportError> {
+    let mut awaiting = Vec::new();
+    for table in config.channels.values() {
+        let row = store
+            .instance(Kind::Channel, table.name.as_str())
+            .await?
+            .filter(|row| !row.plugin.is_empty());
+        if let Some(row) = row
+            && store.instance_awaiting_import(row.id).await?
+        {
+            awaiting.push(table.name.clone());
+        }
+    }
+    Ok(awaiting)
+}
+
 /// Imports the channel tables of `options.config` that aren't instances yet, and records that
 /// the import ran; lists the `config` tables that are ignored. Each table other than the web
 /// channel's becomes an instance awaiting the import of its settings, which
@@ -177,7 +205,13 @@ pub async fn import_tables(options: ImportOptions<'_>) -> Result<ChannelImport, 
         return Ok(ChannelImport {
             imported: 0,
             ignored: ignored_configs(store, config).await?,
+            awaiting: awaiting_tables(store, config).await?,
         });
+    }
+    for table in config.channels.values() {
+        if let Some(unresolved) = table.config.unresolved().first() {
+            return Err(ImportError::Unresolved(unresolved.to_string()));
+        }
     }
 
     let mut moves = Vec::new();
@@ -216,6 +250,7 @@ pub async fn import_tables(options: ImportOptions<'_>) -> Result<ChannelImport, 
     Ok(ChannelImport {
         imported,
         ignored: Vec::new(),
+        awaiting: awaiting_tables(store, config).await?,
     })
 }
 
@@ -238,6 +273,13 @@ pub async fn complete_import(
     table: &ChannelInstance,
     described: &DescribeInfo,
 ) -> Result<Option<Instance>, String> {
+    // The values of references are what is imported, so a reference that can't be resolved now
+    // (a secret that was removed from `secrets.toml` since the first start) waits for a fix.
+    if let Some(unresolved) = table.config.unresolved().first() {
+        return Err(format!(
+            "{unresolved}; fix the reference or write the value instead"
+        ));
+    }
     let Some(fields) = &described.instance_fields else {
         return Err(
             "its plugin doesn't declare its settings (`instance_fields` in `Describe`), so \
@@ -602,6 +644,7 @@ mod tests {
         .unwrap();
         assert_eq!(imported.imported, 2);
         assert!(imported.ignored.is_empty());
+        assert_eq!(imported.awaiting, [InstanceName::new("irc").unwrap()]);
 
         let irc = store.instance(Kind::Channel, "irc").await.unwrap().unwrap();
         assert_eq!(
@@ -627,6 +670,7 @@ mod tests {
         .unwrap();
         assert_eq!(again.imported, 0);
         assert!(again.ignored.is_empty());
+        assert_eq!(again.awaiting, [InstanceName::new("irc").unwrap()]);
     }
 
     #[tokio::test]
@@ -681,6 +725,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(next.ignored.len(), 1);
+        assert!(next.awaiting.is_empty());
     }
 
     #[tokio::test]
@@ -732,5 +777,96 @@ mod tests {
         assert!(error.contains("doesn't declare its settings"), "{error}");
         assert!(store.instance_awaiting_import(irc.id).await.unwrap());
         assert!(secrets.list(None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reference_that_cannot_be_resolved_stops_the_import_and_records_nothing() {
+        // `MISSING` isn't in the environment: importing without it would lose the password.
+        let (_dir, root, config) = irc("{ password = { env = \"MISSING\" } }");
+        let (store, secrets) = stores(&root, &config).await;
+        let error = import_tables(ImportOptions {
+            store: &store,
+            config: &config,
+            root: &root,
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ImportError::Unresolved(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("channel.irc.config.password"), "{message}");
+        assert!(message.contains("MISSING"), "{message}");
+        // Nothing was recorded, so the next start imports it once the variable is set.
+        assert!(!store.instances_imported(Kind::Channel).await.unwrap());
+        assert!(
+            store
+                .instance(Kind::Channel, "irc")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(secrets.list(None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reference_that_stopped_resolving_keeps_the_instance_awaiting_and_loses_nothing() {
+        let (_dir, root, config) =
+            irc("{ server = \"irc.example\", password = { env = \"PASSWORD\" } }");
+        let (store, secrets) = stores(&root, &config).await;
+        import_tables(ImportOptions {
+            store: &store,
+            config: &config,
+            root: &root,
+        })
+        .await
+        .unwrap();
+        let irc = store.instance(Kind::Channel, "irc").await.unwrap().unwrap();
+
+        // The variable is gone by the time the plugin answers: the import waits for a fix.
+        let unset = Config::load_with(
+            &root,
+            &crate::config::LoadOptions {
+                builtins: crate::config::Builtins::V1,
+                env: &|_| None,
+                doozers_exe: None,
+            },
+        )
+        .unwrap();
+        let error = complete_import(
+            &store,
+            secrets.as_ref(),
+            irc.id,
+            &unset.channels["irc"],
+            &irc_fields(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("channel.irc.config.password"), "{error}");
+        assert!(error.contains("PASSWORD"), "{error}");
+        assert!(error.contains("fix the reference"), "{error}");
+        assert!(store.instance_awaiting_import(irc.id).await.unwrap());
+        assert!(secrets.list(None).await.unwrap().is_empty());
+
+        // It still awaits, so the warnings keep the reference in use.
+        let again = import_tables(ImportOptions {
+            store: &store,
+            config: &unset,
+            root: &root,
+        })
+        .await
+        .unwrap();
+        assert_eq!(again.awaiting, [InstanceName::new("irc").unwrap()]);
+
+        // Once it resolves again, the same instance imports.
+        let done = complete_import(
+            &store,
+            secrets.as_ref(),
+            irc.id,
+            &config.channels["irc"],
+            &irc_fields(),
+        )
+        .await
+        .unwrap();
+        assert!(done.is_some());
+        assert_eq!(secrets.list(None).await.unwrap().len(), 1);
     }
 }

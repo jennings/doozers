@@ -8,7 +8,7 @@ use doozers_types::UserId;
 use serde_json::json;
 
 use super::*;
-use crate::config::LoadOptions;
+use crate::config::{LoadOptions, Purpose, Secret};
 use crate::secrets::{KeyFile, LocalSecrets};
 use crate::sessions::SystemClock;
 
@@ -121,7 +121,8 @@ async fn a_stdio_table_becomes_an_instance_with_its_env_as_field_values() {
     assert_eq!((files.plugin.as_str(), &files.owner), ("files", &None));
     // A text value of a field is a setting; a reference to a secret field is in the secret store;
     // a reference to a field that isn't a secret isn't imported (its value would be plain text);
-    // an `env` entry no field declares stays with the plugin.
+    // an `env` entry no field declares stays with the plugin, unless it is a reference, which
+    // nothing reads any more.
     assert_eq!(files.settings, json!({ "MODE": "slow" }));
     assert_eq!(
         f.secret(&format!("instances/{}/token", files.id))
@@ -132,8 +133,21 @@ async fn a_stdio_table_becomes_an_instance_with_its_env_as_field_values() {
     assert!(!files.settings.to_string().contains("acme"));
     let plugin = &f.config.toolset_plugins["files"];
     let env: Vec<_> = plugin.server.env.keys().cloned().collect();
-    assert_eq!(env, ["LEGACY", "LOG"]);
-    assert_eq!(plugin.secret_env, ["LEGACY"]);
+    assert_eq!(env, ["LOG"]);
+    let references: Vec<_> = f
+        .config
+        .legacy_references
+        .iter()
+        .map(|reference| (reference.key.to_string(), reference.purpose))
+        .collect();
+    assert_eq!(
+        references,
+        [
+            ("toolset.files.env.TOKEN".to_owned(), Purpose::Import),
+            ("toolset.files.env.LEGACY".to_owned(), Purpose::Ignored),
+            ("toolset.files.env.ORG".to_owned(), Purpose::Import),
+        ]
+    );
 
     let shell = f.row("shell").await;
     assert_eq!(
@@ -152,27 +166,91 @@ async fn a_stdio_table_becomes_an_instance_with_its_env_as_field_values() {
     );
     assert!(!old_dir.exists());
 
-    // The undeclared secret is warned about at every start; the entries a field declares are
-    // ignored after the first.
-    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
-    assert!(
-        imported.warnings[0].contains("env.LEGACY"),
-        "{:?}",
-        imported.warnings
-    );
+    // The entries a field declares are ignored after the first start, as text. The references
+    // are warned about with the others, and not here.
+    assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
     let again = f.import().await;
     assert_eq!(again.imported, None);
-    assert_eq!(again.warnings.len(), 4, "{:?}", again.warnings);
-    for key in ["TOKEN", "MODE", "ORG", "LEGACY"] {
-        assert!(
-            again
-                .warnings
-                .iter()
-                .any(|w| w.contains(&format!("env.{key}"))),
-            "{key}: {:?}",
-            again.warnings
-        );
-    }
+    assert_eq!(again.warnings.len(), 1, "{:?}", again.warnings);
+    assert!(
+        again.warnings[0].contains("env.MODE"),
+        "{:?}",
+        again.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_reference_that_cannot_be_resolved_stops_the_import_and_loses_nothing() {
+    // The secret `gh` is gone from `secrets.toml`: importing without it would drop the token.
+    let f = fixture(TABLES).await;
+    std::fs::write(f.root.secrets_file(), "client = \"cs-1\"\n").unwrap();
+    let config = Config::load_with(
+        &f.root,
+        &LoadOptions {
+            env: &|name| (name == "ORG_VALUE").then(|| "acme".into()),
+            doozers_exe: None,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    let error = import(&f.store, f.secrets.as_ref(), &config, &f.root)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ImportError::Unresolved(_)), "{error}");
+    assert!(
+        error.to_string().contains("toolset.files.env.TOKEN"),
+        "{error}"
+    );
+    // Nothing was recorded, so the next start imports it once the secret is back.
+    assert!(!f.store.instances_imported(Kind::Toolset).await.unwrap());
+    std::fs::write(f.root.secrets_file(), "gh = \"ghp-1\"\n").unwrap();
+    let config = Config::load_with(
+        &f.root,
+        &LoadOptions {
+            env: &|name| (name == "ORG_VALUE").then(|| "acme".into()),
+            doozers_exe: None,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    let imported = import(&f.store, f.secrets.as_ref(), &config, &f.root)
+        .await
+        .unwrap();
+    assert_eq!(imported.imported, Some(2));
+    let files = f.row("files").await;
+    assert_eq!(
+        f.secret(&format!("instances/{}/token", files.id))
+            .await
+            .as_deref(),
+        Some("ghp-1")
+    );
+}
+
+#[tokio::test]
+async fn an_unresolved_reference_in_a_field_that_is_not_a_secret_does_not_stop_the_import() {
+    // `ORG` is not a secret field, so its reference would be dropped even if it resolved.
+    let f = fixture(TABLES).await;
+    let config = Config::load_with(
+        &f.root,
+        &LoadOptions {
+            env: &|_| None,
+            doozers_exe: None,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    let imported = import(&f.store, f.secrets.as_ref(), &config, &f.root)
+        .await
+        .unwrap();
+    assert_eq!(imported.imported, Some(2));
+    let files = f.row("files").await;
+    assert_eq!(files.settings, json!({ "MODE": "slow" }));
+    assert_eq!(
+        f.secret(&format!("instances/{}/token", files.id))
+            .await
+            .as_deref(),
+        Some("ghp-1")
+    );
 }
 
 #[tokio::test]

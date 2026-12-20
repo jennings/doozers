@@ -1,5 +1,4 @@
-//! Configuration: `doozers.toml`, `secrets.toml`, and `agents/<agent>/agent.toml` (PLAN sections
-//! 7.7 and 11.2).
+//! Configuration: `doozers.toml` and `agents/<agent>/agent.toml` (PLAN sections 7.7 and 11.2).
 //!
 //! [`Config::load`] reads and validates everything once, at startup; changes need a restart (PLAN
 //! section 1.1), except agents created, edited, or removed in the web UI, which change the running
@@ -9,9 +8,10 @@
 //! ([`Config::unknown_keys`]), except inside an instance's free-form `config` table, which belongs
 //! to the component; a recognized key with a value of the wrong type is an error. A
 //! `[toolset.<name>]` table with `url` is ignored whatever else it holds, and reported separately
-//! ([`Config::ignored_toolset_tables`]): remote toolsets are stored in the database. Secret
-//! references are resolved during loading; resolved values are held as [`Secret`]s or in a
-//! [`PluginConfig`], whose `Debug` output is redacted.
+//! ([`Config::ignored_toolset_tables`]): remote toolsets are stored in the database. Credentials
+//! aren't in the configuration: they are in the secret store. The `{ secret }` and `{ env }`
+//! references and `secrets.toml` of earlier versions are read only to import their values the
+//! first time ([`legacy`]), and ignored otherwise ([`Config::legacy_references`]).
 
 mod agent;
 mod discovery;
@@ -19,6 +19,7 @@ mod doozers;
 mod error;
 mod hash;
 mod instances;
+mod legacy;
 mod live;
 mod model;
 mod names;
@@ -61,15 +62,16 @@ pub use instances::{
     OAuthClientCredentials, ProviderInstance, Remote, RemoteAddress, Sandbox, StdioServer,
     TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport, UserOAuth,
 };
+pub use legacy::{LegacyReference, LegacySecrets, Purpose, ReferenceName};
 pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,
 };
 pub use model::ModelRef;
 pub use names::{Builtins, Component, InstanceName, MCP_TOOLSET, is_valid_name, plugin_binary};
-pub use plugin_config::PluginConfig;
+pub use plugin_config::{PluginConfig, UnresolvedReference};
 pub use plugins::{Plugin, PluginLocation, PluginSource};
 pub use sandbox::{Grants, NetworkGrant, SandboxSpec, check_grant};
-pub use secrets::{MIN_SCRUB_LEN, REDACTED, Secret, Secrets, scrub};
+pub use secrets::{MIN_SCRUB_LEN, REDACTED, Secret, scrub};
 pub(crate) use toolset::instance_hash;
 pub use toolset::{RemoteContext, ToolsetError, remote_toolset};
 
@@ -78,8 +80,8 @@ pub use toolset::{RemoteContext, ToolsetError, remote_toolset};
 pub struct LoadOptions<'a> {
     /// The components compiled into this core.
     pub builtins: Builtins,
-    /// Looks up an environment variable, for `{ env = "NAME" }` references and the `PATH` that
-    /// plugin binaries and toolset commands are found on.
+    /// Looks up an environment variable: the `{ env = "NAME" }` references that the first start
+    /// imports, and the `PATH` that plugin binaries and toolset commands are found on.
     pub env: &'a dyn Fn(&str) -> Option<OsString>,
     /// The running `doozers` binary, whose directory no grant may write to. `None` skips that
     /// check.
@@ -143,6 +145,14 @@ pub struct Config {
     /// imported once into the web UI's credentials by [`Plugins::open`](crate::plugins::Plugins::open)
     /// and only reported after that. Tables without `auth` have no entry.
     pub legacy_plugin_auth: BTreeMap<(Kind, InstanceName), LegacyAuth>,
+    /// Every `{ secret = "name" }` and `{ env = "NAME" }` reference that `doozers.toml` still has,
+    /// in file order. The first start imports the value of those in tables that aren't imported
+    /// yet, an environment's `config` resolves them at every start, and everything else ignores
+    /// them: [`legacy_warnings`](Self::legacy_warnings) has a warning for each.
+    pub legacy_references: Vec<LegacyReference>,
+    /// The `secrets.toml` of the data root, if there is one. Nothing reads it but the imports of
+    /// the tables, and the `config` of environments.
+    pub legacy_secrets_file: Option<PathBuf>,
     /// Every `agents/<agent>/agent.toml`, by agent id.
     pub agents: BTreeMap<AgentId, AgentConfig>,
     /// The built-in components this core has, which [`plugins`](Self::plugins) lists.
@@ -227,11 +237,8 @@ impl Config {
             toolset_specs.insert(name, spec);
         }
         ignored_toolsets.sort_by_key(IgnoredToolsetTable::order);
-        let secrets = secrets::Secrets::load(&root.secrets_file())?;
-        let resolver = secrets::Resolver {
-            secrets: &secrets,
-            env: options.env,
-        };
+        let legacy_secrets = LegacySecrets::new(root.secrets_file());
+        let resolver = legacy::Resolver::new(&legacy_secrets, options.env);
 
         // Compared case-insensitively within a kind: on a case-insensitive file system (the macOS
         // default), `Libera` and `libera` would share a data directory and pid file. A provider,
@@ -261,6 +268,7 @@ impl Config {
             secret_key_file: &core.secret_key_file,
             builtins: &options.builtins,
             resolver: &resolver,
+            purpose: Purpose::Import,
             unknown: RefCell::default(),
             legacy_auth: RefCell::default(),
         };
@@ -301,6 +309,7 @@ impl Config {
         let (agents, agent_unknown) = load_agents(root, &environment_names)?;
 
         let legacy_plugin_auth = ctx.legacy_auth.into_inner();
+        let legacy_references = resolver.references(file, source);
         // In file order, as they are logged: `doozers.toml`, then each agent's file.
         let mut unknown_keys: Vec<UnknownKey> = unknown
             .into_iter()
@@ -335,9 +344,35 @@ impl Config {
             legacy_routes: std::mem::take(&mut raw.routes),
             legacy_owner: raw.owner.take(),
             legacy_plugin_auth,
+            legacy_references,
+            legacy_secrets_file: fs::symlink_metadata(root.secrets_file())
+                .is_ok()
+                .then(|| root.secrets_file()),
             agents,
             builtins: options.builtins,
         })
+    }
+
+    /// The warnings about what `doozers.toml` and `secrets.toml` still have of the old credential
+    /// sources, in the order to log them: one for each reference, then one for the file.
+    /// `awaiting_import` are the channels whose tables still await the import of their settings
+    /// (`Channels::awaiting_import`): their references stay in use, and the warnings don't advise
+    /// removing them or `secrets.toml` while any is. Known once the channels have started, which
+    /// is when `doozers serve` logs them.
+    pub fn legacy_warnings(&self, awaiting_import: &[InstanceName]) -> Vec<String> {
+        let mut warnings: Vec<String> = self
+            .legacy_references
+            .iter()
+            .map(|reference| reference.warning(awaiting_import))
+            .collect();
+        if let Some(file) = &self.legacy_secrets_file {
+            warnings.push(legacy::secrets_file_warning(
+                file,
+                &self.legacy_references,
+                awaiting_import,
+            ));
+        }
+        warnings
     }
 
     /// The `[toolset.<name>]` tables of `doozers.toml` with `url`, in file order. Loading ignores

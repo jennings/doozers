@@ -37,7 +37,7 @@ use tracing::{info, warn};
 
 use super::credentials::{self, legacy};
 use super::spec::duration_text;
-use crate::config::{Config, Secret, Secrets, ToolsetPlugin, ToolsetSpec};
+use crate::config::{Config, LegacySecrets, ToolsetPlugin, ToolsetSpec};
 use crate::instances::settings::{secret_path, secret_text, secrets_root, set};
 use crate::paths::DataRoot;
 use crate::secrets::{SecretError, SecretPath, SecretProvider};
@@ -52,6 +52,13 @@ pub enum ImportError {
     /// The secret store failed.
     #[error("cannot keep the secrets of the toolsets: {0}")]
     Secrets(#[from] SecretError),
+    /// A `{ secret }` or `{ env }` reference of a table that has to be imported can't be
+    /// resolved. Its value would be lost, so nothing is imported until it is fixed.
+    #[error(
+        "cannot import the toolsets of doozers.toml: {0}; fix the reference or write the value \
+         instead, then start again"
+    )]
+    Unresolved(String),
 }
 
 /// A stored MCP server that wasn't imported, and why.
@@ -71,36 +78,36 @@ pub struct ToolsetImport {
     pub imported: Option<usize>,
     /// What `doozers.toml` still says that the instances replaced, and the stored servers that
     /// aren't imported, one warning each, for `serve` to log. A stdio table's `env` entry that a
-    /// field declares is ignored once the import has run, so those are listed only after it. An
-    /// `env` entry that is a secret and that no field declares is listed at every start.
+    /// field declares is ignored once the import has run, so those are listed only after it. The
+    /// references of `env` are listed with the others ([`Config::legacy_references`]).
     pub warnings: Vec<String>,
     /// The stored MCP servers that aren't instances, for the MCP servers page.
     pub not_imported: Vec<NotImported>,
 }
 
 /// The warnings about the `env` of the stdio tables. `after` says the import ran on an earlier
-/// start, so the entries that fields declare are ignored now.
+/// start, so the entries that fields declare are ignored now. A reference is left to the warning
+/// for references.
 fn env_warnings(config: &Config, after: bool) -> Vec<String> {
     let mut warnings = Vec::new();
+    if !after {
+        return warnings;
+    }
     for plugin in config.toolset_plugins.values() {
         let name = &plugin.name;
-        if after {
-            warnings.extend(plugin.field_env.keys().map(|key| {
-                format!(
-                    "`[toolset.{name}] env.{key}` in doozers.toml is ignored: the setting `{key}` \
-                     is kept on each instance of the plugin `{name}` and changed on the MCP \
-                     servers page. Remove it from `env`"
-                )
-            }));
-        }
-        warnings.extend(plugin.secret_env.iter().map(|key| {
-            format!(
-                "`[toolset.{name}] env.{key}` in doozers.toml is a secret that every instance of \
-                 the plugin `{name}` gets. Declare it in `fields` with `secret = true` so that \
-                 each instance keeps a value of its own, then enter the value on the MCP \
-                 servers page"
-            )
-        }));
+        warnings.extend(
+            plugin
+                .field_env
+                .iter()
+                .filter(|(_, entry)| !entry.reference)
+                .map(|(key, _)| {
+                    format!(
+                        "`[toolset.{name}] env.{key}` in doozers.toml is ignored: the setting \
+                         `{key}` is kept on each instance of the plugin `{name}` and changed on \
+                         the MCP servers page. Remove it from `env`"
+                    )
+                }),
+        );
     }
     warnings
 }
@@ -173,7 +180,7 @@ async fn import_stored(
     secrets: &dyn SecretProvider,
     root: &DataRoot,
 ) -> Result<(usize, Vec<NotImported>), ImportError> {
-    let mut file_secrets: Option<Secrets> = None;
+    let file_secrets = LegacySecrets::new(root.secrets_file());
     let mut imported = 0;
     let mut left = Vec::new();
     for row in store.toolsets().await? {
@@ -203,8 +210,7 @@ async fn import_stored(
             left.push(taken(&row.name));
             continue;
         }
-        let settings =
-            import_remote(secrets, root, &mut file_secrets, &row, &spec, instance.id).await?;
+        let settings = import_remote(secrets, &file_secrets, &row, &spec, instance.id).await?;
         match store
             .toolset_import(&row.name, "mcp", &settings, Timestamp::now())
             .await
@@ -280,20 +286,26 @@ async fn import_stdio(
         let Some(entry) = plugin.field_env.get(&field.key) else {
             continue;
         };
-        let value = entry.value.expose();
-        if value.trim().is_empty() {
-            continue;
-        }
-        if field.secret {
-            put_secret(secrets, id, &field.key, &Value::String(value.to_owned())).await?;
-        } else if entry.reference {
-            // Its value would be plain text in the settings.
+        if entry.reference && !field.secret {
+            // Its value would be plain text in the settings, so it isn't imported, resolved or
+            // not.
             warn!(
                 "`[toolset.{0}] env.{1}` is a reference, but the field `{1}` isn't a secret, so \
                  its value isn't imported: enter it on the MCP servers page, or declare the \
                  field with `secret = true`",
                 plugin.name, field.key,
             );
+            continue;
+        }
+        let value = match &entry.value {
+            Ok(value) => value.expose(),
+            Err(reason) => return Err(ImportError::Unresolved(reason.clone())),
+        };
+        if value.trim().is_empty() {
+            continue;
+        }
+        if field.secret {
+            put_secret(secrets, id, &field.key, &Value::String(value.to_owned())).await?;
         } else {
             settings.insert(field.key.clone(), Value::String(value.to_owned()));
         }
@@ -305,8 +317,7 @@ async fn import_stdio(
 /// its credentials and its users' tokens written to the secret store.
 async fn import_remote(
     secrets: &dyn SecretProvider,
-    root: &DataRoot,
-    file_secrets: &mut Option<Secrets>,
+    file_secrets: &LegacySecrets,
     row: &StoredToolset,
     spec: &ToolsetSpec,
     id: InstanceId,
@@ -338,9 +349,9 @@ async fn import_remote(
         );
     }
     let auth = spec.auth.as_ref().and_then(toml::Value::as_table);
-    let mut credential = async |key: &str, value: Option<&toml::Value>| {
+    let credential = async |key: &str, value: Option<&toml::Value>| {
         let Some(value) = value else { return Ok(false) };
-        match legacy_credential(secrets, root, file_secrets, &row.name, value).await? {
+        match legacy_credential(secrets, file_secrets, &row.name, value).await? {
             Some(text) => {
                 put_secret(secrets, id, key, &Value::String(text)).await?;
                 Ok::<_, ImportError>(true)
@@ -408,8 +419,7 @@ async fn import_remote(
 /// secret store, or the value in `secrets.toml` it referred to. `None` if it is gone.
 async fn legacy_credential(
     secrets: &dyn SecretProvider,
-    root: &DataRoot,
-    file_secrets: &mut Option<Secrets>,
+    file_secrets: &LegacySecrets,
     name: &str,
     value: &toml::Value,
 ) -> Result<Option<String>, ImportError> {
@@ -429,19 +439,13 @@ async fn legacy_credential(
         return Ok(None);
     }
     // The way before the secret store: a name in `secrets.toml`.
-    if file_secrets.is_none() {
-        match Secrets::load(&root.secrets_file()) {
-            Ok(loaded) => *file_secrets = Some(loaded),
-            Err(error) => {
-                warn!(toolset = %name, %error, "cannot read secrets.toml to import a credential");
-                return Ok(None);
-            }
+    match file_secrets.get(reference) {
+        Ok(secret) => Ok(Some(secret.expose().to_owned())),
+        Err(reason) => {
+            warn!(toolset = %name, %reason, "cannot import a credential from secrets.toml");
+            Ok(None)
         }
     }
-    Ok(file_secrets
-        .as_ref()
-        .and_then(|loaded| loaded.get(reference))
-        .map(|secret: &Secret| secret.expose().to_owned()))
 }
 
 /// Deletes what an interrupted import left under the instance's secret paths: it isn't what the

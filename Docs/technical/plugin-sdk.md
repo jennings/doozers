@@ -65,7 +65,7 @@ The core reports the exit and its stderr as a failed launch.
   list. Both sources, or either with `--no-auth`, is an error, as is neither without `--no-auth`. A
   token must be one non-empty line of visible ASCII, the same rule as a launched plugin's; its
   trailing newline is dropped. A token file with any `0o077` mode bit set is refused, as the core
-  refuses a `secrets.toml` that others can read.
+  refuses a secret key file inside the data root that others can read.
 - OAuth (`RemoteAuth::Verify`) needs issuer and key settings that differ per deployment, so `serve`
   supports only a static token. A plugin that wants OAuth calls `serve_remote` itself.
 - After binding, `serve` prints `listening on <address>` to stdout (useful with port 0), then runs

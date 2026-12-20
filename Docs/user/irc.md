@@ -18,7 +18,6 @@ component = "irc"
 server = "irc.libera.chat"
 network = "libera.chat"
 nick = "jeeves"
-sasl = { password = { secret = "libera" } }
 ```
 
 Talk to the agent in a private message (a query) to its nick. Doozers only accepts messages from a
@@ -56,8 +55,8 @@ the key, for example `invalid config: nick: not a valid IRC nick`.
 `network` names the network in identities. It isn't taken from `server`, so you can change servers
 within a network and keep your identities. It can't contain `:` or spaces.
 
-Put passwords and keys in [secrets](configuration.md#secrets), such as `{ secret = "libera" }`,
-rather than writing them into `doozers.toml`.
+Enter passwords and keys in the secret boxes of the channel's form in the web UI. Doozers keeps them
+encrypted and never shows them again.
 
 ### TLS
 
@@ -73,8 +72,8 @@ with `insecure`.
 
 ### SASL
 
-`sasl = { password = { secret = "libera" } }` logs in with SASL PLAIN. The account is
-`sasl.username`, which defaults to the nick.
+Setting the SASL password (`sasl.password`) logs in with SASL PLAIN. The account is `sasl.username`,
+which defaults to the nick.
 
 `sasl = { mechanism = "external" }` logs in with the client certificate in `client_cert` and
 `client_key`. Register the certificate with the network's services first, for example with NickServ

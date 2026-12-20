@@ -158,8 +158,8 @@ stay the same, so agents' models, usage history, and routes don't change.
 The marker makes the import run once. On every later start `Runtime::ignored_provider_config` lists
 the tables that still have a `config`, and `serve` logs a warning for each. The tables themselves
 stay, because a `[provider.<name>]` table defines the plugin `<name>`. A `{ secret }` or `{ env }`
-reference in an ignored `config` that can't be resolved still fails loading the configuration, until
-the references are removed ([#229](https://github.com/jennings/doozers/issues/229)).
+reference in an ignored `config` is ignored too, and never fails loading: `serve` logs a warning for
+it ([Configuration](config.md#secrets)).
 
 Each stdio `[toolset.<name>]` table is imported the same way, as the instance `<name>` of the plugin
 `<name>`, and the remote MCP servers stored in the `toolsets` table become instances of the built-in
