@@ -91,7 +91,7 @@ impl RemotePlugin {
         async move {
             if !self.closed.is_cancelled() {
                 let mut client = self.connection.plugin();
-                let shutdown = client.shutdown(ShutdownRequest {});
+                let shutdown = client.shutdown(ShutdownRequest::default());
                 match tokio::time::timeout(grace, shutdown).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(status)) => tracing::debug!(%status, "Shutdown failed"),

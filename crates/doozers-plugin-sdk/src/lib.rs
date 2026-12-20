@@ -15,7 +15,7 @@
 //!   `doozers.environment.v1.EnvironmentService`), all with 16 MiB message limits;
 //! - at-least-once event delivery: every event from [`Channel::events`] is written to the data
 //!   directory before it's sent, and sent again until the core acks it, across restarts (a remote
-//!   plugin's connection starts clean, with a channel and data directory of its own);
+//!   plugin keeps this for each instance, and sends it again after a reconnect);
 //! - blobs: attachments in both directions through [`Blobs`];
 //! - exiting when the core goes away (stdin closes) or asks it to (`Shutdown`).
 //!
@@ -70,4 +70,4 @@ pub use channel::ChannelPlugin;
 pub use configure::Configure;
 pub use doozers_types;
 pub use environment::EnvironmentPlugin;
-pub use remote::{RemoteAuth, RemoteServer};
+pub use remote::{RemoteAuth, RemoteServer, instance_data_dir};

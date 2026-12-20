@@ -413,6 +413,7 @@ impl Kind for EnvironmentKind {
     async fn configure(
         &self,
         instance: String,
+        _instance_key: Vec<u8>,
         config: serde_json::Value,
     ) -> Result<String, Status> {
         let shared = &self.0;
@@ -473,7 +474,11 @@ impl Kind for EnvironmentKind {
         Ok(String::new())
     }
 
-    fn core_detached(&self) {}
+    fn blobs(&self) -> Result<Blobs, Status> {
+        Ok(self.0.blobs.clone())
+    }
+
+    fn core_detached(&self, _forget: bool) {}
 }
 
 /// `EnvironmentService`.

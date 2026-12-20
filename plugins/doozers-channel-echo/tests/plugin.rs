@@ -204,6 +204,7 @@ impl Plugin {
             .configure(ConfigureRequest {
                 instance: "test".into(),
                 config_json: config.to_string(),
+                ..ConfigureRequest::default()
             })
             .await?;
         Ok(response.into_inner().identity_namespace)
@@ -658,7 +659,11 @@ async fn shutdown_drains_and_exits() {
     let mut plugin = Plugin::launch(data.path()).await;
     plugin.configure(json!({})).await.unwrap();
     let (_acks, mut events) = plugin.events().await;
-    plugin.plugin().shutdown(ShutdownRequest {}).await.unwrap();
+    plugin
+        .plugin()
+        .shutdown(ShutdownRequest::default())
+        .await
+        .unwrap();
     let ended = tokio::time::timeout(WAIT, events.message()).await.unwrap();
     assert!(matches!(ended, Ok(None)), "{ended:?}");
     // Stdin stays open: the plugin leaves because it was asked to.
