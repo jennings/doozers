@@ -361,6 +361,30 @@ impl Blobs {
     }
 }
 
+/// What a call that uses blobs the core put holds until it ends. The core's blobs are valid until
+/// the call ends, however it ends, and dropping this drops one reference to each distinct one
+/// (another call may share the bytes) with [`Blobs::drop_outbound`].
+pub(crate) struct OutboundBlobs {
+    blobs: Blobs,
+    ids: Vec<MediaId>,
+}
+
+impl OutboundBlobs {
+    /// The references of a call that uses `ids`, which may repeat.
+    pub(crate) fn new(blobs: Blobs, ids: impl IntoIterator<Item = MediaId>) -> Self {
+        let mut ids: Vec<MediaId> = ids.into_iter().collect();
+        ids.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        ids.dedup();
+        Self { blobs, ids }
+    }
+}
+
+impl Drop for OutboundBlobs {
+    fn drop(&mut self) {
+        self.blobs.drop_outbound(std::mem::take(&mut self.ids));
+    }
+}
+
 /// Deletes an inbound blob, then its sidecar (the reverse of `put_reader`).
 fn remove_inbound(dirs: &SdkDirs, id: &MediaId) -> io::Result<()> {
     remove_if_exists(&dirs.blobs.join(id.as_str()))?;
