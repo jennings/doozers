@@ -8,8 +8,9 @@ variable as `doozers serve`.
 
 Most of them need Doozers to be running. If it isn't, they fail with
 `doozers is not running (nothing listens on <data root>/run/admin.sock)`. The commands that rename
-an instance work differently. `doozers channel rename` and `doozers provider rename` need Doozers
-stopped. `doozers toolset rename` works either way.
+an instance work differently. `doozers channel rename` and `doozers environment rename` need Doozers
+stopped. `doozers toolset rename` works either way. You rename a provider on the
+[Model providers](web.md#renaming-a-provider) page of the web UI.
 
 ## `doozers status`
 
@@ -363,38 +364,3 @@ Renamed environment instance "docker" to "sandbox".
   moved data/environment/docker -> data/environment/sandbox
 Start doozers again to use the new name.
 ```
-
-## `doozers provider rename <old> <new>`
-
-Renames a provider, such as `anthropic` in `[provider.anthropic]`, with Doozers stopped. Usage
-records and the provider's data are stored under the provider's name, and your agents' files name
-its models (`anthropic/claude`). Use this command instead of renaming the table in `doozers.toml`.
-
-Stop Doozers first. Otherwise the command fails with `doozers is already running ... stop it first`.
-
-```console
-$ doozers provider rename anthropic claude
-Renamed provider instance "anthropic" to "claude".
-  database: 0 sessions, 0 inbox rows, 0 outbox rows, 0 workspaces, 212 usage rows, 1840 messages, 0 routes
-  doozers.toml: [provider.anthropic] -> [provider.claude]
-  agents/jeeves/agent.toml: 2 reference(s) updated
-Start doozers again to use the new name.
-```
-
-The command renames:
-
-- the provider's usage rows, and the provider named in the history of its replies
-- the provider's directories
-- the `[provider.<old>]` table in `doozers.toml`, keeping its comments and formatting
-- references in each agent's `agent.toml` to models starting with `<old>/`
-
-It renames a provider and nothing else. These work as they do for
-[`doozers channel rename`](#doozers-channel-rename-old-new):
-
-- the `component` key
-- a table you renamed by hand
-- the names the command accepts
-- what makes the command refuse
-- what the command does when a step fails
-
-A channel or toolset with the same name keeps its own table and data.

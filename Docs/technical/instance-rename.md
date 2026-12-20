@@ -4,10 +4,11 @@ An instance name is how you refer to an instance of a plugin, and it can change 
 The database rows and the group memories refer to an instance by its id, so they stay as they are.
 The directories and config stored under the name move with it. `doozers_core::rename` renames one,
 `rename_instance`, which `doozers channel rename <old> <new>`,
-`doozers environment rename <old> <new>`, `doozers provider rename <old> <new>`, and
-`doozers toolset rename <old> <new>` (with Doozers stopped) call, each for its own kind.
-`ToolsetManager::rename` renames a toolset stored in the database while Doozers runs. This page
-covers what a name keys, the order of the steps, and what a failure leaves behind.
+`doozers environment rename <old> <new>`, and `doozers toolset rename <old> <new>` (with Doozers
+stopped) call, each for its own kind. `ToolsetManager::rename` renames a toolset stored in the
+database while Doozers runs, and `InstanceManager::rename` does the same for a provider, which has
+no command ([Renaming a stored instance](#renaming-a-stored-instance)). This page covers what a name
+keys, the order of the steps, and what a failure leaves behind.
 
 ## What a name keys
 
@@ -96,13 +97,12 @@ renamed. If the file already has a `[<kind>.<new>]` table when the renamed table
 (only an ignored `[toolset.<new>]` can be there), the rename is refused rather than overwriting it:
 `doozers.toml already has a [toolset.<new>] table: remove it, then run the command again`.
 
-A provider or channel with no `component` key runs the component named like the instance
-(`[channel.web]` is the built-in web channel), so a plain rename would change what runs, and for a
-channel also the identity namespace, which must start with the component's name. When the renamed
-provider or channel table lacks `component`, the edit adds `component = "<old>"`, and so does it for
-an environment. The check after editing compares the component the old and the new table resolve to
-and refuses if they differ. A toolset runs its `command` and has no component, so its table is
-renamed as written.
+A channel with no `component` key runs the component named like the instance (`[channel.web]` is the
+built-in web channel), so a plain rename would change what runs, and also the identity namespace,
+which must start with the component's name. When the renamed channel table lacks `component`, the
+edit adds `component = "<old>"`, and so does it for an environment. The check after editing compares
+the component the old and the new table resolve to and refuses if they differ. A toolset runs its
+`command` and has no component, so its table is renamed as written.
 
 ## The steps
 
@@ -110,8 +110,10 @@ renamed as written.
 argument: the caller proves the core is stopped by holding the same `flock` `doozers serve` holds,
 so no admin socket probing is needed and a core that starts mid-rename is refused instead. The kind
 comes from the command (`doozers channel rename`, `doozers environment rename`,
-`doozers provider rename`, `doozers toolset rename`), not from the name, so one driver
-(`rename::run` in the `doozers` crate) serves all four.
+`doozers toolset rename`), not from the name, so one driver (`rename::run` in the `doozers` crate)
+serves all three. A provider instance is a row the web UI renames, so `rename_instance` refuses
+`Kind::Provider` (`RenameError::Provider`), and a `[provider.<name>]` table of `doozers.toml` that
+names an instance isn't a reason to point at a command.
 
 1. **Validate, read-only.** Both names must be `[a-zA-Z0-9-]+`, and different ignoring case unless
    `old` is a stored toolset (see [Stored toolsets](#stored-toolsets)). `new` must not differ only

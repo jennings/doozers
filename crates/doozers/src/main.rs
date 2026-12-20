@@ -17,7 +17,7 @@ use clap::Parser;
 
 use doozers_core::config::Kind;
 
-use crate::cli::{AdminCommand, ChannelCommand, Cli, Command, EnvironmentCommand, ProviderCommand};
+use crate::cli::{AdminCommand, ChannelCommand, Cli, Command, EnvironmentCommand};
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -61,12 +61,6 @@ fn main() -> anyhow::Result<()> {
             logging?;
             match args.command {
                 EnvironmentCommand::Rename(args) => rename::run(home, Kind::Environment, &args),
-            }
-        }
-        Command::Provider(args) => {
-            logging?;
-            match args.command {
-                ProviderCommand::Rename(args) => rename::run(home, Kind::Provider, &args),
             }
         }
         Command::SandboxExec(args) => sandbox_exec::run(&args, logging),

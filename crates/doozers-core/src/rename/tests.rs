@@ -429,41 +429,6 @@ async fn a_failing_rename_leaves_the_stored_routes_where_they_were() {
     assert_eq!(home.rows().await["libera"].sessions, 2);
 }
 
-#[tokio::test]
-async fn renaming_a_provider_rewrites_the_models_that_use_it() {
-    let home = Home::populated().await;
-    let report = home
-        .rename(Kind::Provider, "ollama", "local")
-        .await
-        .unwrap();
-
-    assert_eq!(report.kind, Kind::Provider);
-    assert_eq!(report.rows.usage, 1);
-    assert_eq!(report.agent_files.len(), 1);
-    assert_eq!(
-        report.agent_files[0].0,
-        home.path("agents/jeeves/agent.toml")
-    );
-    assert_eq!(report.agent_files[0].1, 1);
-    assert_eq!(
-        home.read("agents/jeeves/agent.toml"),
-        JEEVES.replace("ollama/", "local/")
-    );
-    assert_eq!(home.read("agents/bunter/agent.toml"), BUNTER);
-    assert_eq!(
-        home.read("doozers.toml"),
-        DOOZERS_TOML.replace("[provider.ollama]", "[provider.local]")
-    );
-    let config = home.load();
-    assert_eq!(
-        config.agents[&AgentId::new("jeeves").unwrap()].models[0]
-            .provider
-            .as_str(),
-        "local"
-    );
-    assert_eq!(home.rows().await["local"].usage, 1);
-}
-
 /// An agent removed in the web UI is moved to `trash/agents/<agent>-<time>/`, outside `agents/`:
 /// a rename doesn't read it, rewrite it, or move the group directories in it, and doesn't mind
 /// that the agent is gone.
@@ -474,15 +439,12 @@ async fn an_agent_removed_in_the_web_ui_is_left_alone_by_a_rename() {
     fs::create_dir_all(trashed.parent().unwrap()).unwrap();
     fs::rename(home.path("agents/jeeves"), &trashed).unwrap();
 
-    let report = home
-        .rename(Kind::Provider, "ollama", "local")
-        .await
-        .unwrap();
+    let report = home.rename(Kind::Toolset, "github", "gh").await.unwrap();
     assert!(report.agent_files.is_empty(), "{:?}", report.agent_files);
     assert_eq!(
         fs::read_to_string(trashed.join("agent.toml")).unwrap(),
         JEEVES,
-        "the trashed copy still says ollama"
+        "the trashed copy still says github"
     );
     assert_eq!(home.read("agents/bunter/agent.toml"), BUNTER);
     assert!(
@@ -498,7 +460,7 @@ async fn an_agent_removed_in_the_web_ui_is_left_alone_by_a_rename() {
 
     // Nothing in `agents/` at all is fine too.
     fs::remove_dir_all(home.path("agents")).unwrap();
-    home.rename(Kind::Toolset, "github", "gh").await.unwrap();
+    home.rename(Kind::Channel, "web", "chat").await.unwrap();
     assert!(trashed.join("agent.toml").is_file());
 }
 
@@ -732,14 +694,11 @@ async fn an_instance_without_data_is_just_renamed_in_the_config() {
 
 #[tokio::test]
 async fn renaming_keeps_the_component_an_instance_was_named_after() {
-    // `[channel.web]` and `[provider.anthropic]` name no `component`, so they run the components
-    // called `web` and `anthropic` only because of their own names.
+    // `[channel.web]` names no `component`, so it runs the component called `web` only because of
+    // its own name.
     let home = Home::new(DOOZERS_TOML).await;
     home.write("agents/jeeves/agent.toml", JEEVES);
     home.rename(Kind::Channel, "web", "chat").await.unwrap();
-    home.rename(Kind::Provider, "anthropic", "claude")
-        .await
-        .unwrap();
 
     let config = home.load();
     let chat = &config.channels["chat"];
@@ -749,7 +708,6 @@ async fn renaming_keeps_the_component_an_instance_was_named_after() {
         "{:?}",
         chat.runtime
     );
-    assert_eq!(config.providers["claude"].component, "anthropic");
     assert!(
         home.read("doozers.toml")
             .contains("[channel.chat]\ncomponent = \"web\"\n")
@@ -810,14 +768,11 @@ async fn a_name_only_another_kind_has_is_an_unknown_instance() {
     add_stored(&home, "notes", NOTES).await;
 
     for (kind, old) in [
-        (Kind::Provider, "libera"),
         (Kind::Toolset, "libera"),
         (Kind::Channel, "ollama"),
         (Kind::Toolset, "ollama"),
         (Kind::Channel, "github"),
-        (Kind::Provider, "github"),
         (Kind::Channel, "notes"),
-        (Kind::Provider, "NOTES"),
     ] {
         let err = refused(&home, kind, old, "fresh").await;
         assert!(
@@ -859,22 +814,19 @@ async fn an_unknown_instance_says_where_the_name_is_configured() {
          data/channel/ or agents/*/groups/)"
     );
 
-    // More than one other kind has the name.
+    // A provider with the name has no command to point at.
     let home = Home::new(&format!("{DOOZERS_TOML}\n[provider.libera]\n")).await;
     let message = refused(&home, Kind::Toolset, "libera", "fresh")
         .await
         .to_string();
     assert!(
-        message.ends_with(
-            "(doozers.toml has `[provider.libera]` and `[channel.libera]`; use `doozers provider \
-             rename` or `doozers channel rename`)"
-        ),
+        message.ends_with("(doozers.toml has `[channel.libera]`; use `doozers channel rename`)"),
         "{message}"
     );
 }
 
-/// A provider, a channel, and a toolset that share a name stay apart: renaming one of them moves
-/// that kind's table, rows, directories, files, and references, and nothing of the other two.
+/// A channel rename or a toolset rename of a name that a provider shares moves that kind's table,
+/// rows, directories, files, and references, and nothing of the other two.
 #[tokio::test]
 async fn renaming_one_kinds_instance_leaves_the_same_name_of_the_other_kinds_alone() {
     const SHARED: &str = r##"[owner]
@@ -914,41 +866,6 @@ agent = "jeeves"
     async fn channel_sessions(home: &Home, name: &str) -> u64 {
         home.store.instance_rows(Kind::Channel).await.unwrap()[name].sessions
     }
-
-    // The provider.
-    let home = shared_home().await;
-    home.rename(Kind::Provider, "aperture", "gateway")
-        .await
-        .unwrap();
-    let doozers = home.read("doozers.toml");
-    assert!(doozers.contains("[provider.gateway]"), "{doozers}");
-    assert!(doozers.contains("[channel.aperture]"), "{doozers}");
-    assert!(doozers.contains("[toolset.aperture]"), "{doozers}");
-    assert!(doozers.contains("channel = \"aperture\""), "{doozers}");
-    // Only the model references are the provider's.
-    assert_eq!(
-        home.read("agents/jeeves/agent.toml"),
-        AGENT.replace("aperture/gpt", "gateway/gpt")
-    );
-    assert_eq!(home.read("data/provider/gateway/state"), "provider");
-    assert!(!home.path("data/provider/aperture").exists());
-    assert_eq!(home.read("data/channel/aperture/state"), "channel");
-    assert_eq!(home.read("data/toolset/aperture/state"), "toolset");
-    assert!(home.path("run/pids/provider/gateway.pid").is_file());
-    assert!(home.path("run/pids/channel/aperture.pid").is_file());
-    assert!(home.path("run/pids/toolset/aperture.pid").is_file());
-    assert!(home.path("cache/describe/provider/gateway.json").is_file());
-    assert!(home.path("cache/describe/channel/aperture.json").is_file());
-    assert!(home.path("cache/toolsets/aperture.json").is_file());
-    assert!(home.path("agents/jeeves/groups/aperture").is_dir());
-    assert_eq!(channel_sessions(&home, "aperture").await, 2);
-    let usage = home.store.instance_rows(Kind::Provider).await.unwrap();
-    assert_eq!(usage["gateway"].usage, 1);
-    assert!(!usage.contains_key("aperture"));
-    let config = home.load();
-    assert!(config.providers.contains_key("gateway"));
-    assert!(config.channels.contains_key("aperture"));
-    assert!(config.toolsets.contains_key("aperture"));
 
     // The channel.
     let home = shared_home().await;
@@ -1062,7 +979,7 @@ async fn left_behind_data_cannot_move_to_a_name_only_another_kind_has() {
 
 /// A toolset stored in the database is a toolset: its name can't be given to a `[toolset.*]` table
 /// of `doozers.toml`, ignoring case, which would take the name from it at the next start. A
-/// channel or a provider has its own names, so it may take the name.
+/// channel has its own names, so it may take the name.
 #[tokio::test]
 async fn a_new_name_that_a_stored_toolset_has_is_refused_for_a_toolset_only() {
     let home = Home::populated().await;
@@ -1081,15 +998,11 @@ async fn a_new_name_that_a_stored_toolset_has_is_refused_for_a_toolset_only() {
             "{new}: {err}"
         );
     }
-    // The other kinds take the name, and the stored toolset stays as it is.
+    // A channel takes the name, and the stored toolset stays as it is.
     home.rename(Kind::Channel, "libera", "notes").await.unwrap();
-    home.rename(Kind::Provider, "ollama", "NOTES")
-        .await
-        .unwrap();
     assert_eq!(stored_names(&home).await, ["Notes"]);
     let config = home.load();
     assert!(config.channels.contains_key("notes"));
-    assert!(config.providers.contains_key("NOTES"));
 }
 
 const NOTES: &str = r#"{ "url": "https://notes.example.com/mcp" }"#;
@@ -1777,10 +1690,10 @@ async fn a_missing_or_broken_doozers_toml_is_refused() {
     let err = refused(&home, Kind::Channel, "libera", "libera-chat").await;
     assert!(matches!(err, RenameError::Io { .. }), "{err}");
 
-    // An agent.toml that isn't TOML blocks a provider rename before anything moves.
+    // An agent.toml that isn't TOML blocks a rename before anything moves.
     let home = Home::populated().await;
     home.write("agents/bunter/agent.toml", "models = [");
-    let err = refused(&home, Kind::Provider, "ollama", "local").await;
+    let err = refused(&home, Kind::Toolset, "github", "gh").await;
     assert!(
         matches!(&err, RenameError::Edit { path, .. } if path.ends_with("agents/bunter/agent.toml")),
         "{err}"
@@ -1815,7 +1728,7 @@ async fn a_failing_step_undoes_the_steps_before_it() {
     let home = Home::populated().await;
     // Rewriting `agents/jeeves/agent.toml` works; `agents/zed/agent.toml` is in a directory the
     // rename can't write to.
-    home.write("agents/zed/agent.toml", "models = [\"ollama/x\"]\n");
+    home.write("agents/zed/agent.toml", "tools = [\"github__x\"]\n");
     let zed = home.path("agents/zed");
     fs::set_permissions(&zed, fs::Permissions::from_mode(0o500)).unwrap();
     let writable_anyway = fs::File::create(zed.join("probe")).is_ok();
@@ -1827,7 +1740,7 @@ async fn a_failing_step_undoes_the_steps_before_it() {
 
     let before = home.snapshot().await;
     let err = home
-        .rename(Kind::Provider, "ollama", "local")
+        .rename(Kind::Toolset, "github", "gh")
         .await
         .unwrap_err();
     fs::set_permissions(&zed, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2265,18 +2178,18 @@ async fn a_rename_leaves_the_files_other_kinds_keep_under_the_same_name() {
     }
 }
 
-/// A group directory is a channel's, wherever it lives: a provider or toolset rename of the same
-/// name leaves it, and the memories its group owns, alone.
+/// A group directory is a channel's, wherever it lives: a toolset rename of the same name leaves
+/// it, and the memories its group owns, alone.
 #[tokio::test]
-async fn a_provider_rename_leaves_the_groups_and_memories_of_a_channel_of_that_name() {
+async fn a_toolset_rename_leaves_the_groups_and_memories_of_a_channel_of_that_name() {
     use doozers_store::{MemoryOwner, MemoryViewer};
 
     let home = Home::populated().await;
-    home.write("agents/jeeves/groups/ollama/c/MEMORY.md", "left behind");
+    home.write("agents/jeeves/groups/github/c/MEMORY.md", "left behind");
     let db = home.path("agents/jeeves/memory.db");
     let viewer = MemoryViewer::new(
         MemoryOwner::Group {
-            instance: "ollama".to_owned(),
+            instance: "github".to_owned(),
             conversation: ConversationId::new("c").unwrap(),
         },
         false,
@@ -2298,14 +2211,11 @@ async fn a_provider_rename_leaves_the_groups_and_memories_of_a_channel_of_that_n
     let memory = memories.add(&viewer, new, 2200, now).await.unwrap();
     drop(memories);
 
-    let report = home
-        .rename(Kind::Provider, "ollama", "local")
-        .await
-        .unwrap();
+    let report = home.rename(Kind::Toolset, "github", "local").await.unwrap();
 
-    assert_eq!(report.kind, Kind::Provider);
+    assert_eq!(report.kind, Kind::Toolset);
     assert!(
-        home.path("agents/jeeves/groups/ollama/c/MEMORY.md")
+        home.path("agents/jeeves/groups/github/c/MEMORY.md")
             .is_file()
     );
     assert!(!home.path("agents/jeeves/groups/local").exists());
@@ -2320,30 +2230,37 @@ async fn a_provider_rename_leaves_the_groups_and_memories_of_a_channel_of_that_n
     assert_eq!(
         owner,
         MemoryOwner::Group {
-            instance: "ollama".to_owned(),
+            instance: "github".to_owned(),
             conversation: ConversationId::new("c").unwrap(),
         }
     );
 }
 
-/// A group directory under the new name belongs to a channel of that name, not to the provider
-/// or toolset being renamed to it.
+/// A group directory under the new name belongs to a channel of that name, not to the toolset
+/// being renamed to it.
 #[tokio::test]
-async fn a_group_directory_of_the_new_name_does_not_stop_a_provider_or_toolset_rename() {
+async fn a_group_directory_of_the_new_name_does_not_stop_a_toolset_rename() {
     let home = Home::populated().await;
-    home.write("agents/x/groups/local/c/MEMORY.md", "a channel's");
+    home.write("agents/x/groups/local-tools/c/MEMORY.md", "a channel's");
 
-    let report = home
-        .rename(Kind::Provider, "ollama", "local")
-        .await
-        .unwrap();
-    assert_eq!(report.kind, Kind::Provider);
     let report = home
         .rename(Kind::Toolset, "github", "local-tools")
         .await
         .unwrap();
     assert_eq!(report.kind, Kind::Toolset);
 
-    assert!(home.path("agents/x/groups/local/c/MEMORY.md").is_file());
+    assert!(
+        home.path("agents/x/groups/local-tools/c/MEMORY.md")
+            .is_file()
+    );
     assert!(home.path("data/toolset/local-tools/token-cache").is_file());
+}
+
+/// A provider is a database row that the web UI renames while Doozers runs, so no offline command
+/// renames one.
+#[tokio::test]
+async fn a_provider_is_not_renamed_here() {
+    let home = Home::populated().await;
+    let err = refused(&home, Kind::Provider, "ollama", "local").await;
+    assert!(matches!(err, RenameError::Provider), "{err}");
 }

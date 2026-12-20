@@ -250,11 +250,12 @@ Providers, channels, environments, and toolsets are configured as instances, one
 - `[toolset.<name>]`
 
 An instance name is how you refer to the instance in routes, agent settings, commands, and tool
-names (`<instance>__<tool>`). To change a name, use the rename command for its kind:
+names (`<instance>__<tool>`). To change the name of a provider, use its
+[page in the web UI](web.md#renaming-a-provider). To change the name of another kind, use the rename
+command for its kind:
 
 - [`doozers channel rename`](cli.md#doozers-channel-rename-old-new)
 - [`doozers environment rename`](cli.md#doozers-environment-rename-old-new)
-- [`doozers provider rename`](cli.md#doozers-provider-rename-old-new)
 - [`doozers toolset rename`](cli.md#rename-a-toolset)
 
 Renaming the table in `doozers.toml` alone starts a new instance with none of the old one's history

@@ -10,7 +10,7 @@ subcommand, each carrying its own `clap::Args` struct (`Serve(ServeArgs)`,
 `SandboxExec(SandboxExecArgs)`, ...). `status`, `usage`, `backup`, and `admin login-link` call the
 running daemon's admin service ([Admin service](admin.md)) through `admin_client::call`, which
 builds a current-thread Tokio runtime and words connection and token errors for the operator.
-`channel rename` and `provider rename` are the opposite: they work on the data root with the core
+`channel rename` and `environment rename` are the opposite: they work on the data root with the core
 stopped, taking the same single-instance lock `serve` takes ([Instance rename](instance-rename.md)).
 `toolset rename` takes the lock to find out which it is: if it gets it, no core runs and the command
 does the same offline rename; if a core holds it, the command asks the core's admin service. Later
