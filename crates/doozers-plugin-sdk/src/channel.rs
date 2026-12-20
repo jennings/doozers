@@ -32,7 +32,7 @@ use tonic_health::ServingStatus;
 use tonic_health::server::HealthReporter;
 
 use crate::base::{Grants, Kind, internal};
-use crate::blobs::Blobs;
+use crate::blobs::{Blobs, OutboundBlobs};
 use crate::configure::Configure;
 use crate::convert::fields::instance_field_to_proto;
 use crate::convert::{
@@ -837,13 +837,10 @@ impl ChannelService for ChannelServer {
         let message = outbound_from_proto(request.into_inner()).map_err(status_from_error)?;
         // The core's blobs are valid until this RPC ends, however it ends; then it releases its
         // reference to each distinct one (another Send may share the bytes).
-        let mut ids: Vec<MediaId> = message.attachments.iter().map(|m| m.id.clone()).collect();
-        ids.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        ids.dedup();
-        let _outbound = OutboundBlobs {
-            blobs: blobs.clone(),
-            ids,
-        };
+        let _outbound = OutboundBlobs::new(
+            blobs.clone(),
+            message.attachments.iter().map(|m| m.id.clone()),
+        );
         for media in &message.attachments {
             if !blobs.exists(&media.id).await.map_err(internal)? {
                 return Err(Status::invalid_argument(format!(
@@ -861,18 +858,6 @@ impl ChannelService for ChannelServer {
         Ok(Response::new(SendResponse {
             message_id: message_id.to_string(),
         }))
-    }
-}
-
-/// Deletes the core's blobs used by a `Send` when dropped.
-struct OutboundBlobs {
-    blobs: Blobs,
-    ids: Vec<MediaId>,
-}
-
-impl Drop for OutboundBlobs {
-    fn drop(&mut self) {
-        self.blobs.drop_outbound(std::mem::take(&mut self.ids));
     }
 }
 
