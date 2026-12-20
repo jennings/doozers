@@ -110,8 +110,7 @@ pub enum ToolsetCommand {
     Set(SetToolsetArgs),
     /// Remove a stored toolset.
     Remove(ToolsetNameArgs),
-    /// Rename a toolset, with its tool prefix and the agents' globs. A stored toolset can be
-    /// renamed while Doozers runs; a `doozers.toml` toolset needs Doozers stopped.
+    /// Rename a toolset, with its tool prefix and the agents' globs. Doozers must be running.
     Rename(RenameArgs),
     /// Restart a toolset's server now.
     Restart(ToolsetNameArgs),

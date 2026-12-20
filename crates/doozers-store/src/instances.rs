@@ -18,8 +18,8 @@
 //!   `messages.provider_instance_id` (the provider of an assistant message).
 //! - An environment is referred to by `workspaces.environment_instance_id` and
 //!   `ssh_known_hosts.environment_instance_id` (the host keys its workspaces trust).
-//! - A toolset is referred to by none of them. A stored toolset is a row of its own
-//!   ([`Store::toolset_rename`]), and the agents' files that mention it aren't the database's.
+//! - A toolset is referred to by none of them, and the agents' files that mention it aren't the
+//!   database's.
 //!
 //! A memory database refers to the channel instance of a group in `memories.owner_instance`
 //! ([`crate::MemoryStore`]). No other column or JSON payload holds an instance

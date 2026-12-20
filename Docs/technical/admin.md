@@ -132,7 +132,7 @@ stores, which is how `show` writes it, so a credential nobody retyped is kept.
 
 `RenameToolset` takes `old` and `new`. `old` matches ignoring case, and `NOT_FOUND` is about it. The
 manager renames any toolset instance, rewriting the agents' globs
-([Instance rename](instance-rename.md#renaming-while-doozers-runs)). The response's agents are the
+([Instance rename](instance-rename.md#renaming-a-stored-instance)). The response's agents are the
 manager's `ToolsetRenamed::agents`, ordered by agent id, and its `old` is `ToolsetRenamed::from`,
 the name the toolset had as stored.
 
@@ -146,12 +146,12 @@ the daemon answers `NOT_FOUND` to a call that sent a time (a copy of another too
 output), `set` says to remove the comment. `restart` looks the toolset up with `GetToolset` and
 restarts it under the name that answers, so it restarts only toolsets and gets the spelling right.
 
-`rename` with a running daemon prints the old and the new name as the daemon stored them
-(`RenameToolsetResponse.old` and `toolset.name`, which can differ in case from the arguments), each
-glob of each agent that was rewritten, and says that running sessions keep the old tool names. A
-toolset that couldn't start under its new name is reported on standard error, since the rename
-itself is done. A refusal is printed with the daemon's reason. With no daemon running (the command
-can take the data root's lock), it doesn't use the RPC and does the offline rename instead.
+`rename` prints the old and the new name as the daemon stored them (`RenameToolsetResponse.old` and
+`toolset.name`, which can differ in case from the arguments), each glob of each agent that was
+rewritten, and says that running sessions keep the old tool names. A toolset that couldn't start
+under its new name is reported on standard error, since the rename itself is done. A refusal is
+printed with the daemon's reason. With no daemon running, it fails like the other commands that call
+the admin service.
 
 ### Plugin instances
 

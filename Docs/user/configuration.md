@@ -237,8 +237,8 @@ These built-in plugins are always available under their own names, with no table
 - Toolset `mcp`, a remote MCP server.
 
 The [Plugins page](web.md#plugins) of the web UI lists every plugin with the component or address it
-runs and whether it's connected. You create provider instances in the web UI. A channel's or
-toolset's table still holds the settings of its one instance, as described below.
+runs and whether it's connected. You create provider and toolset instances in the web UI. A
+channel's table still holds the settings of its one instance, as described below.
 
 ### Instances
 
@@ -250,13 +250,12 @@ Providers, channels, environments, and toolsets are configured as instances, one
 - `[toolset.<name>]`
 
 An instance name is how you refer to the instance in routes, agent settings, commands, and tool
-names (`<instance>__<tool>`). To change the name of a provider, use its
-[page in the web UI](web.md#renaming-a-provider). To change the name of another kind, use the rename
-command for its kind:
+names (`<instance>__<tool>`). To change the name of a provider or a toolset, use its page in the web
+UI: [Model providers](web.md#renaming-a-provider) or [MCP servers](web.md#renaming-an-mcp-server).
+To change the name of a channel or an environment, use the rename command for its kind:
 
 - [`doozers channel rename`](cli.md#doozers-channel-rename-old-new)
 - [`doozers environment rename`](cli.md#doozers-environment-rename-old-new)
-- [`doozers toolset rename`](cli.md#rename-a-toolset)
 
 Renaming the table in `doozers.toml` alone starts a new instance with none of the old one's history
 or data.

@@ -1,7 +1,7 @@
-//! The renames done with Doozers stopped: `doozers channel rename`, `doozers environment rename`,
-//! and `doozers toolset rename` (when no daemon runs). One driver serves
-//! them all; the command gives the kind. It renames an instance in the database, the data
-//! directories, and the configuration (PLAN section 7.2).
+//! The renames done with Doozers stopped: `doozers channel rename` and
+//! `doozers environment rename`. One driver serves them all; the command gives the kind. It
+//! renames an instance in the database, the data directories, and the configuration (PLAN
+//! section 7.2).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -94,7 +94,7 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
     let rows = &report.rows;
     let mut text = format!("Renamed {} instance {old:?} to {new:?}.\n", report.kind);
     match report.kind {
-        // A toolset has no rows of its own, and a provider is never renamed here.
+        // A provider or a toolset is renamed in the web UI, never here.
         Kind::Toolset | Kind::Provider => {}
         Kind::Environment => {
             let _ = writeln!(
@@ -121,12 +121,7 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
             );
         }
     }
-    if report.stored_toolset {
-        let _ = writeln!(
-            text,
-            "  database: the stored toolset {old:?} is now {new:?}"
-        );
-    } else if report.config_table {
+    if report.config_table {
         let _ = writeln!(
             text,
             "  doozers.toml: [{kind}.{old}] -> [{kind}.{new}]",
@@ -195,7 +190,6 @@ mod tests {
             },
             config_table: true,
             plugin_credentials: false,
-            stored_toolset: false,
             legacy_routes: 2,
             agent_files: vec![(Path::new("/g/agents/jeeves/agent.toml").to_owned(), 1)],
             moved: vec![(
@@ -234,7 +228,6 @@ mod tests {
             },
             config_table: true,
             plugin_credentials: true,
-            stored_toolset: false,
             legacy_routes: 0,
             agent_files: Vec::new(),
             moved: Vec::new(),
@@ -249,32 +242,6 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("sessions"), "{text}");
-    }
-
-    #[test]
-    fn a_stored_toolset_is_reported_as_a_renamed_row() {
-        let report = RenameReport {
-            kind: Kind::Toolset,
-            rows: RenamedRows::default(),
-            config_table: false,
-            plugin_credentials: false,
-            stored_toolset: true,
-            legacy_routes: 0,
-            agent_files: vec![(Path::new("/g/agents/jeeves/agent.toml").to_owned(), 2)],
-            moved: Vec::new(),
-        };
-        let text = format_report(&root(), "notes", "memos", &report);
-        assert!(text.starts_with("Renamed toolset instance \"notes\" to \"memos\".\n"));
-        assert!(
-            text.contains("  database: the stored toolset \"notes\" is now \"memos\"\n"),
-            "{text}"
-        );
-        assert!(!text.contains("doozers.toml"), "{text}");
-        assert!(!text.contains("sessions"), "a toolset has no rows: {text}");
-        assert!(
-            text.contains("agent.toml: 2 reference(s) updated"),
-            "{text}"
-        );
     }
 
     #[test]
