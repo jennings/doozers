@@ -1,9 +1,19 @@
-// Provider plugins (PLAN section 8.4). Only the capabilities that
-// doozers.plugin.v1.DescribeResponse refers to are defined for now: provider plugins are deferred,
-// and ProviderService is added here, additively, when they are built.
+// Provider plugins (PLAN section 8.4).
 syntax = "proto3";
 
 package doozers.provider.v1;
+
+import "doozers/types/v1/types.proto";
+
+service ProviderService {
+  // The models the provider serves, with what each accepts and can do.
+  rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
+  // Starts a completion and streams its events. Media in the request are the plugin's blob
+  // handles, uploaded with PutBlob before the call and valid until it ends. Dropping the call
+  // cancels the completion. Fails with UNAVAILABLE for a failure that may pass on its own (rate
+  // limited, overloaded, a timeout), when the call, or the stream later, fails that way.
+  rpc Complete(CompleteRequest) returns (stream CompleteResponse);
+}
 
 // What a provider plugin can do, reported in Describe.
 message ProviderCapabilities {
@@ -11,4 +21,102 @@ message ProviderCapabilities {
   repeated string media_types = 1;
   // Whether its models can produce reasoning blocks.
   bool reasoning = 2;
+}
+
+message ListModelsRequest {}
+
+message ListModelsResponse {
+  repeated ModelInfo models = 1;
+}
+
+// A model a provider serves.
+message ModelInfo {
+  // The model id, as used in CompleteRequest.model.
+  string id = 1;
+  // A human-readable name.
+  optional string display_name = 2;
+  // The context window in tokens, if known.
+  optional uint32 context_window = 3;
+  // The maximum output tokens per request, if known.
+  optional uint32 max_output_tokens = 4;
+  // Media types the model accepts as input blocks, e.g. "image/png".
+  repeated string media_types = 5;
+  // Whether the model can produce reasoning blocks.
+  bool reasoning = 6;
+}
+
+// One request to a model.
+message CompleteRequest {
+  // The model id, without the provider instance prefix.
+  string model = 1;
+  // The system prompt blocks.
+  repeated doozers.types.v1.Block system = 2;
+  // The conversation history.
+  repeated doozers.types.v1.Message messages = 3;
+  // The tools offered, names already prefixed and sorted.
+  repeated doozers.types.v1.ToolSpec tools = 4;
+  // Generation settings.
+  doozers.types.v1.GenerationParams params = 5;
+}
+
+// One event of a streamed completion, in the order of doozers_types::CompletionEvent: each content
+// block is a BlockStart, deltas for its index, and a BlockStop with the complete block. Blocks
+// never overlap, indexes start at 0 and grow by one, Usage carries running totals for the whole
+// request (the last one wins), and Stop comes last.
+message CompleteResponse {
+  oneof event {
+    BlockStart block_start = 1;
+    TextDelta text_delta = 2;
+    ToolInputDelta tool_input_delta = 3;
+    ReasoningDelta reasoning_delta = 4;
+    // Carries the complete block, which is what the core stores, not the deltas.
+    BlockStop block_stop = 5;
+    doozers.types.v1.Usage usage = 6;
+    Stop stop = 7;
+  }
+}
+
+// A content block begins.
+message BlockStart {
+  // The block's position in the response.
+  uint32 index = 1;
+  // What kind of block it is.
+  doozers.types.v1.BlockKind kind = 2;
+  // For a tool use: the call id and the tool name.
+  optional ToolUseStart tool = 3;
+}
+
+// The call id and the tool name of a tool use block that begins.
+message ToolUseStart {
+  string id = 1;
+  string name = 2;
+}
+
+// More text of a text block.
+message TextDelta {
+  uint32 index = 1;
+  string text = 2;
+}
+
+// More of a tool use block's input, as a fragment of its JSON text.
+message ToolInputDelta {
+  uint32 index = 1;
+  string partial_json = 2;
+}
+
+// More reasoning text of a reasoning block.
+message ReasoningDelta {
+  uint32 index = 1;
+  string text = 2;
+}
+
+// A content block is complete.
+message BlockStop {
+  uint32 index = 1;
+  doozers.types.v1.Block block = 2;
+}
+
+// The response is complete.
+message Stop {
+  doozers.types.v1.StopReason reason = 1;
 }

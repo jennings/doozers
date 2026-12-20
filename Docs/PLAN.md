@@ -1363,8 +1363,10 @@ message ReleaseBlobResponse {}
 
 ### 8.4 Provider
 
-Not built in v1: provider plugins are deferred, and both v1 providers are built in. This is the
-intended shape for when they're added; adding it later is additive within `v1` (section 7.8).
+A provider plugin serves `ProviderService` next to `PluginService`. Each instance has its own
+process or connection (section 7.2), and its settings are the ones its `Describe` declares
+(`instance_fields`, section 8.2). `ConfigureResponse.identity_namespace` is empty. The core calls
+`ListModels` whenever it needs the models, and `Complete` once per request.
 
 ```proto
 package doozers.provider.v1;
@@ -1379,6 +1381,15 @@ message ProviderCapabilities {
   bool reasoning = 2;
 }
 
+message ModelInfo {
+  string id = 1;
+  optional string display_name = 2;
+  optional uint32 context_window = 3;
+  optional uint32 max_output_tokens = 4;
+  repeated string media_types = 5;
+  bool reasoning = 6;
+}
+
 message CompleteRequest {
   string model = 1;
   repeated doozers.types.v1.Block system = 2;
@@ -1389,7 +1400,7 @@ message CompleteRequest {
 
 message CompleteResponse {
   oneof event {
-    BlockStart block_start = 1;
+    BlockStart block_start = 1;        // index, kind, and for a tool use its id and name
     TextDelta text_delta = 2;
     ToolInputDelta tool_input_delta = 3;
     ReasoningDelta reasoning_delta = 4;
@@ -1399,6 +1410,20 @@ message CompleteResponse {
   }
 }
 ```
+
+- The events are those of the `Provider` trait (section 4.4) and keep its order: a block is a
+  `BlockStart`, deltas for its index, and a `BlockStop` with the whole block, and the `Stop` comes
+  last.
+- Media in the request are blobs (section 8.3). The core uploads each distinct blob with `PutBlob`
+  before `Complete`, puts the returned handles in the blocks, and the plugin keeps them until the
+  call ends, which is also when the stream is dropped.
+- Failures are statuses. `UNAVAILABLE` is a failure that may pass on its own, whether `Complete`
+  fails to start or the stream ends in it. The core treats `CANCELLED`, `DEADLINE_EXCEEDED`, and
+  `UNKNOWN` the same, since a plugin that restarts mid-call gives it those. `INVALID_ARGUMENT` and
+  `NOT_FOUND` are not retryable.
+- Dropping the call cancels the completion. The core calls `ListModels` and each `Complete` with a
+  deadline, and limits how many `Complete` calls an instance has open (the plugin table's `deadline`
+  and `concurrency`).
 
 ### 8.5 Channel
 
