@@ -25,6 +25,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
+use doozers_types::UserId;
 use serde::Serialize;
 use tracing::{debug, info};
 
@@ -70,6 +71,8 @@ pub struct NewAgent {
     pub id: String,
     /// The display name; empty for none.
     pub name: String,
+    /// The user who owns the agent and is the only one who uses it; `None` for a global agent.
+    pub owner: Option<UserId>,
     /// `<provider>/<model>`, in order.
     pub models: Vec<String>,
     /// Tool globs the agent may call.
@@ -170,6 +173,8 @@ pub fn agent_toml(agent: &NewAgent) -> String {
     struct AgentToml<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner: Option<&'a str>,
         models: &'a [String],
         #[serde(skip_serializing_if = "Option::is_none")]
         compaction_model: Option<&'a str>,
@@ -198,6 +203,7 @@ pub fn agent_toml(agent: &NewAgent) -> String {
     let advanced = &agent.advanced;
     toml::to_string(&AgentToml {
         name: present(&agent.name),
+        owner: agent.owner.as_ref().map(UserId::as_str),
         models: &agent.models,
         compaction_model: present(&advanced.compaction_model),
         tools: &agent.tools,
@@ -442,7 +448,7 @@ mod tests {
         let parsed: toml::Table = toml::from_str(&source).unwrap();
         assert_eq!(parsed["name"].as_str(), Some("Bunter \"the\" Butler\n[x]"));
         assert_eq!(parsed["models"].as_array().unwrap().len(), 2, "{source}");
-        for key in ["tools", "ask", "environments", "soul", "id"] {
+        for key in ["tools", "ask", "environments", "soul", "id", "owner"] {
             assert!(!parsed.contains_key(key), "{key} in {source}");
         }
         let full = agent_toml(&NewAgent {
@@ -458,6 +464,17 @@ mod tests {
         assert_eq!(parsed["environments"][0].as_str(), Some("docker"));
         assert_eq!(parsed["environments"][1].as_str(), Some("box"));
         assert!(!parsed.contains_key("name"), "{full}");
+    }
+
+    #[test]
+    fn a_user_agents_toml_has_its_owner() {
+        let source = agent_toml(&NewAgent {
+            owner: Some(UserId::new("ann").unwrap()),
+            models: vec!["anthropic/claude".into()],
+            ..NewAgent::default()
+        });
+        let parsed: toml::Table = toml::from_str(&source).unwrap();
+        assert_eq!(parsed["owner"].as_str(), Some("ann"), "{source}");
     }
 
     #[test]

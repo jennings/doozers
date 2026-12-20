@@ -681,6 +681,7 @@ editing `agent.toml` by hand instead. The form has every key except `[[jobs]]`.
 | Key                   | Default         | Meaning                                                           |
 | --------------------- | --------------- | ----------------------------------------------------------------- |
 | `name`                |                 | Display name                                                      |
+| `owner`               | none: a global agent | The id of the user who owns the agent and is the only one who uses it. A user agent can't have `[[jobs]]` |
 | `models`              | required        | Models in order; v1 uses the first                                |
 | `compaction_model`    | `models`        | The model that summarizes old history when a session gets long    |
 | `tools`               | `[]`            | Tools the agent may use: globs over tool names, e.g. `"github__*"`, `"memory_*"` |

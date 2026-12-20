@@ -7,7 +7,7 @@ use std::time::Duration;
 use croner::Cron;
 use croner::parser::{CronParser, Seconds, Year};
 use doozers_plugin_sdk::config::HumanDuration;
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use jiff::civil::Time;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,9 @@ pub struct AgentConfig {
     pub dir: PathBuf,
     /// The display name, if set.
     pub name: Option<String>,
+    /// The user who created the agent and is the only one who uses it. `None`: a global agent,
+    /// which every user uses and only an admin changes. A user agent has no `[[jobs]]`.
+    pub owner: Option<UserId>,
     /// The models, in order (PLAN section 6.10). Never empty; v1 uses the first.
     pub models: Vec<ModelRef>,
     /// The model that writes compaction summaries. `None`: use `models`.
@@ -61,6 +64,19 @@ pub struct AgentConfig {
     pub idle_reset: Option<Duration>,
     /// Config jobs (PLAN section 6.11), in file order.
     pub jobs: Vec<Job>,
+}
+
+impl AgentConfig {
+    /// Whether every user uses the agent: it has no [owner](Self::owner).
+    pub fn is_global(&self) -> bool {
+        self.owner.is_none()
+    }
+
+    /// Whether `user` may use the agent: a global agent is for every user, a user agent for its
+    /// owner alone.
+    pub fn usable_by(&self, user: &UserId) -> bool {
+        self.owner.as_ref().is_none_or(|owner| owner == user)
+    }
 }
 
 /// What happens to the requester's new messages while a turn runs (PLAN section 6.3).
@@ -198,6 +214,7 @@ pub fn parse_cron(pattern: &str) -> Result<Cron, String> {
 #[derive(Debug, Deserialize)]
 struct RawAgent {
     name: Option<String>,
+    owner: Option<String>,
     models: Vec<ModelRef>,
     compaction_model: Option<ModelRef>,
     #[serde(default)]
@@ -314,6 +331,18 @@ pub(crate) fn parse(
         nonzero("approval_timeout", raw.approval_timeout)?.unwrap_or(DEFAULT_APPROVAL_TIMEOUT);
     let idle_reset = nonzero("idle_reset", raw.idle_reset)?;
 
+    let owner = raw
+        .owner
+        .as_deref()
+        .map(|owner| UserId::new(owner).map_err(|e| err(root.key("owner"), e.to_string())))
+        .transpose()?;
+    if owner.is_some() && !raw.jobs.is_empty() {
+        return Err(err(
+            root.key("jobs"),
+            "a user agent has no `[[jobs]]`: its owner schedules jobs in the web UI".into(),
+        ));
+    }
+
     let mut ids = BTreeSet::new();
     let mut jobs = Vec::with_capacity(raw.jobs.len());
     for (i, job) in raw.jobs.into_iter().enumerate() {
@@ -376,6 +405,7 @@ pub(crate) fn parse(
         id: AgentId::new(id).map_err(|e| ConfigError::file(&file, e.to_string()))?,
         dir: dir.to_path_buf(),
         name: raw.name,
+        owner,
         models: raw.models,
         compaction_model: raw.compaction_model,
         tools: raw.tools,

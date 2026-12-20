@@ -31,7 +31,7 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use sha2::{Digest, Sha256};
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
@@ -55,6 +55,8 @@ pub struct AgentForm {
     pub id: String,
     /// `name`, empty if unset.
     pub name: String,
+    /// `owner`: the user who owns the agent, or `None` for a global agent.
+    pub owner: Option<UserId>,
     /// `models`.
     pub models: Vec<String>,
     /// `tools`.
@@ -81,6 +83,9 @@ pub struct AgentEdit {
     pub id: String,
     /// The display name; empty for none.
     pub name: String,
+    /// The user who owns the agent, or `None` to make it global. A member's edit carries the
+    /// agent's own owner; only an admin's changes it.
+    pub owner: Option<UserId>,
     /// `<provider>/<model>`, in order.
     pub models: Vec<String>,
     /// Tool globs the agent may call; empty for none.
@@ -189,6 +194,7 @@ impl DiskFiles {
 
 /// The settings the form manages, read from the text of an `agent.toml`.
 struct Managed {
+    owner: Option<UserId>,
     name: String,
     models: Vec<String>,
     tools: Vec<String>,
@@ -234,6 +240,7 @@ fn managed_of(source: &str) -> Result<Managed, EditError> {
     };
     Ok(Managed {
         name: string("name"),
+        owner: UserId::new(string("owner")).ok(),
         models: list("models"),
         tools: list("tools"),
         ask: list("ask"),
@@ -278,6 +285,7 @@ pub fn edited_toml(source: &str, edit: &AgentEdit) -> Result<String, EditError> 
     let changed = [
         set_list(root, "models", &edit.models, true),
         set_string(root, "name", edit.name.trim()),
+        set_owner(root, edit.owner.as_ref()),
         set_list(root, "tools", &edit.tools, false),
         set_list(root, "ask", &edit.ask, false),
         set_members(root, "environments", &edit.environments),
@@ -296,6 +304,11 @@ pub fn edited_toml(source: &str, edit: &AgentEdit) -> Result<String, EditError> 
         (true, false) => doc.to_string(),
         (true, true) => doc.to_string().replace('\n', "\r\n"),
     })
+}
+
+/// Sets `owner` to `value`, or removes it for a global agent. Whether it changed anything.
+fn set_owner(table: &mut Table, value: Option<&UserId>) -> bool {
+    set_string(table, "owner", value.map_or("", UserId::as_str))
 }
 
 /// Sets `key` to the string `value`, or removes it if `value` is empty. Whether it changed
@@ -626,6 +639,7 @@ impl AgentManager {
         Ok(AgentForm {
             id: agent.id.to_string(),
             name: managed.name,
+            owner: managed.owner,
             models: managed.models,
             tools: managed.tools,
             ask: managed.ask,
@@ -726,6 +740,7 @@ prompt = "Summarize the week."
         AgentEdit {
             id: "jeeves".into(),
             name: managed.name,
+            owner: managed.owner,
             models: managed.models,
             tools: managed.tools,
             ask: managed.ask,
@@ -738,6 +753,32 @@ prompt = "Summarize the week."
 
     fn lines(text: &str) -> Vec<&str> {
         text.lines().collect()
+    }
+
+    #[test]
+    fn the_owner_is_set_changed_and_removed_with_the_agents_other_keys_kept() {
+        let source = "# Ann's helper\nmodels = [\"a/b\"]\nowner = \"ann\"  # who uses it\n";
+        // The owner of the file is what the form shows, and an edit that keeps it changes nothing.
+        let mut edit = edit_of(source);
+        assert_eq!(edit.owner, Some(UserId::new("ann").unwrap()));
+        assert_eq!(edited_toml(source, &edit).unwrap(), source);
+
+        edit.owner = Some(UserId::new("bob").unwrap());
+        assert_eq!(
+            edited_toml(source, &edit).unwrap(),
+            "# Ann's helper\nmodels = [\"a/b\"]\nowner = \"bob\"  # who uses it\n"
+        );
+
+        // A global agent has no `owner` key, and an admin can give one an owner.
+        edit.owner = None;
+        let global = edited_toml(source, &edit).unwrap();
+        assert!(!global.contains("owner"), "{global}");
+        let mut edit = edit_of(&global);
+        assert_eq!(edit.owner, None);
+        edit.owner = Some(UserId::new("ann").unwrap());
+        let owned = edited_toml(&global, &edit).unwrap();
+        let parsed: toml::Table = toml::from_str(&owned).unwrap();
+        assert_eq!(parsed["owner"].as_str(), Some("ann"));
     }
 
     #[test]

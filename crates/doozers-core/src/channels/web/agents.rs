@@ -502,6 +502,7 @@ async fn create(
     let agent = NewAgent {
         id: form.id.clone(),
         name: form.name.clone(),
+        owner: None,
         models: split_list(&form.models),
         tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
         ask: split_list(&form.ask),
@@ -692,6 +693,10 @@ async fn edit(
     let change = AgentEdit {
         id: agent.clone(),
         name: form.name.clone(),
+        owner: AgentId::new(&agent)
+            .ok()
+            .and_then(|id| config.agents.get(&id))
+            .and_then(|configured| configured.owner.clone()),
         models: split_list(&form.models),
         tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
         ask: split_list(&form.ask),
