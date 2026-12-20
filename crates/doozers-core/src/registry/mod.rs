@@ -16,6 +16,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -88,6 +89,23 @@ pub struct ResolvedModel {
     pub provider: Arc<dyn Provider>,
     /// The model id, passed to the provider unchanged.
     pub model: String,
+    /// The settings the provider was built from, for the text that mentions them (a provider's
+    /// error, scrubbed of its secrets) and the context window its configuration sets. `None` for
+    /// a provider registered without them.
+    pub settings: Option<Arc<ProviderInstance>>,
+    /// Which registration of the instance this is. It changes whenever the instance is registered
+    /// again, so what is cached about a model (its info) can tell a provider that was replaced.
+    pub generation: u64,
+}
+
+impl ResolvedModel {
+    /// `text` with the secrets of the provider instance's settings replaced by `<redacted>`.
+    pub fn scrub(&self, text: &str) -> String {
+        match &self.settings {
+            Some(settings) => settings.config.scrub(text),
+            None => text.to_owned(),
+        }
+    }
 }
 
 impl fmt::Debug for ResolvedModel {
@@ -186,6 +204,15 @@ struct EnvironmentState {
 
 type Map<T> = RwLock<BTreeMap<InstanceName, Arc<T>>>;
 
+/// A registered provider and what it was built from.
+#[derive(Clone)]
+struct ProviderEntry {
+    provider: Arc<dyn Provider>,
+    /// `None` for a provider registered without settings (a test's fake).
+    settings: Option<Arc<ProviderInstance>>,
+    generation: u64,
+}
+
 fn get<T: ?Sized>(map: &Map<T>, name: &str) -> Option<Arc<T>> {
     map.read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -214,7 +241,9 @@ pub struct Registry {
     /// The users and their identities, which the router, the web login, and the time zone and
     /// delivery lookups read.
     users: UserList,
-    providers: Map<dyn Provider>,
+    providers: RwLock<BTreeMap<InstanceName, ProviderEntry>>,
+    /// The last [`ProviderEntry::generation`] handed out.
+    provider_generations: AtomicU64,
     channels: Map<dyn Channel>,
     toolsets: Map<dyn Toolset>,
     environments: RwLock<BTreeMap<InstanceName, EnvironmentState>>,
@@ -235,7 +264,15 @@ impl fmt::Debug for Registry {
         }
         f.debug_struct("Registry")
             .field("root", &self.root)
-            .field("providers", &names(&self.providers))
+            .field(
+                "providers",
+                &self
+                    .providers
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .keys()
+                    .collect::<Vec<_>>(),
+            )
             .field("channels", &names(&self.channels))
             .field("toolsets", &names(&self.toolsets))
             .field(
@@ -261,6 +298,7 @@ impl Registry {
             users: UserList::default(),
             config: LiveConfig::new(config),
             providers: RwLock::default(),
+            provider_generations: AtomicU64::new(0),
             channels: RwLock::default(),
             toolsets: RwLock::default(),
             environments: RwLock::default(),
@@ -299,7 +337,7 @@ impl Registry {
                     .key(key);
                 registry.doozers_toml_error(path, reason)
             })?;
-            insert(&registry.providers, &instance.name, provider);
+            registry.set_provider(&instance.name, provider, Some(Arc::new(instance.clone())));
             let at = KeyPath::root()
                 .key("provider")
                 .key(instance.name.as_str())
@@ -452,7 +490,30 @@ impl Registry {
         provider: Arc<dyn Provider>,
     ) -> Result<Option<Arc<dyn Provider>>, RegistryError> {
         self.check_configured(Kind::Provider, name)?;
-        Ok(insert(&self.providers, name, provider))
+        Ok(self.set_provider(name, provider, None))
+    }
+
+    /// Registers `provider` under `name` with the settings it was built from, replacing (and
+    /// returning) any earlier one. Each registration gets a generation of its own.
+    fn set_provider(
+        &self,
+        name: &InstanceName,
+        provider: Arc<dyn Provider>,
+        settings: Option<Arc<ProviderInstance>>,
+    ) -> Option<Arc<dyn Provider>> {
+        let generation = self.provider_generations.fetch_add(1, Ordering::Relaxed) + 1;
+        self.providers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                name.clone(),
+                ProviderEntry {
+                    provider,
+                    settings,
+                    generation,
+                },
+            )
+            .map(|old| old.provider)
     }
 
     /// Registers the channel for the configured channel instance `name` (the plugin host's
@@ -604,7 +665,22 @@ impl Registry {
 
     /// The provider registered for instance `name`.
     pub fn provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
-        get(&self.providers, name)
+        self.provider_entry(name).map(|entry| entry.provider)
+    }
+
+    fn provider_entry(&self, name: &str) -> Option<ProviderEntry> {
+        self.providers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    /// The settings the provider registered for instance `name` was built from: what scrubs its
+    /// errors, and where the instance's configured context windows are. `None` if no provider is
+    /// registered, or it was registered without settings.
+    pub fn provider_settings(&self, name: &str) -> Option<Arc<ProviderInstance>> {
+        self.provider_entry(name)?.settings
     }
 
     /// The channel registered for instance `name`.
@@ -660,7 +736,12 @@ impl Registry {
 
     /// Every registered provider, by instance name.
     pub fn providers(&self) -> Vec<(InstanceName, Arc<dyn Provider>)> {
-        all(&self.providers)
+        self.providers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.provider.clone()))
+            .collect()
     }
 
     /// Every registered channel, by instance name.
@@ -750,13 +831,15 @@ impl Registry {
     ///
     /// [`RegistryError::UnknownProvider`] if no provider is registered for its instance.
     pub fn resolve_model(&self, model: &ModelRef) -> Result<ResolvedModel, RegistryError> {
-        let provider = self
-            .provider(model.provider.as_str())
+        let entry = self
+            .provider_entry(model.provider.as_str())
             .ok_or_else(|| RegistryError::UnknownProvider(model.provider.clone()))?;
         Ok(ResolvedModel {
             instance: model.provider.clone(),
-            provider,
+            provider: entry.provider,
             model: model.model.clone(),
+            settings: entry.settings,
+            generation: entry.generation,
         })
     }
 
