@@ -13,6 +13,7 @@ pub(super) enum Nav {
     Agents,
     MyProviders,
     Jobs,
+    MyMcpServers,
     Connections,
     SshKeys,
     Account,
@@ -32,10 +33,11 @@ pub(super) enum Nav {
 }
 
 /// The links of the "You" group, then of the "Admin" group: (page, label, href).
-const YOU: [(Nav, &str, &str); 7] = [
+const YOU: [(Nav, &str, &str); 8] = [
     (Nav::Chats, "Chats", "/"),
     (Nav::Agents, "Agents", "/agents"),
     (Nav::MyProviders, "Model providers", "/providers"),
+    (Nav::MyMcpServers, "MCP servers", "/mcp-servers"),
     (Nav::Jobs, "Scheduled jobs", "/jobs"),
     (Nav::Connections, "Connections", "/connections"),
     (Nav::SshKeys, "SSH keys", "/ssh-keys"),
@@ -66,12 +68,13 @@ const ADMIN: [(Nav, &str, &str); 13] = [
 ];
 
 /// What a screen reader adds to the link's label when another link has the same label: the "SSH
-/// keys" and "Agents" of the "Admin" group list everyone's, the "Model providers" the global ones,
-/// and the ones of "You" only yours.
+/// keys" and "Agents" of the "Admin" group list everyone's, the "Model providers" and "MCP
+/// servers" the global ones, and the ones of "You" only yours.
 fn hint(nav: Nav) -> Option<&'static str> {
     match nav {
         Nav::AdminSshKeys | Nav::AdminAgents => Some("all users"),
         Nav::Providers => Some("global"),
+        Nav::McpServers => Some("shared by all users"),
         _ => None,
     }
 }
@@ -185,6 +188,7 @@ mod tests {
                         "Chats",
                         "Agents",
                         "Model providers",
+                        "MCP servers",
                         "Scheduled jobs",
                         "Connections",
                         "SSH keys",
@@ -237,6 +241,7 @@ mod tests {
                     "Chats",
                     "Agents",
                     "Model providers",
+                    "MCP servers",
                     "Scheduled jobs",
                     "Connections",
                     "SSH keys",

@@ -5,11 +5,15 @@
 {% block content %}
 <div class="page-head">
 <h1>MCP servers</h1>
-<a class="button button-primary" href="/admin/mcp-servers/new">New MCP server</a>
+<a class="button button-primary" href="{{ base }}/new">New MCP server</a>
 </div>
-<p class="lede">An MCP server gives agents more tools. Its tools are named <code>&lt;server&gt;__&lt;tool&gt;</code>, and an agent can use them once you tick the server in the agent's form. A remote server is an instance of the <code>mcp</code> plugin, and a server that Doozers runs on this machine is an instance of a plugin you configure in doozers.toml. A change here applies at once, without a restart.</p>
+{%- if mine %}
+<p class="lede">An MCP server gives your agents more tools. Only your agents can use yours. Its tools are named <code>my_&lt;server&gt;__&lt;tool&gt;</code>, and an agent can use them once you tick the server in the agent's form. A remote server is an instance of the <code>mcp</code> plugin. A change here applies at once.</p>
+{%- else %}
+<p class="lede">An MCP server gives agents more tools. Its tools are named <code>&lt;server&gt;__&lt;tool&gt;</code>, and an agent can use them once you tick the server in the agent's form. A remote server is an instance of the <code>mcp</code> plugin, and a server that Doozers runs on this machine is an instance of a plugin you configure in doozers.toml. A change here applies at once, without a restart. These servers are shared by every user. Each user's own servers are on their <a href="/mcp-servers">MCP servers</a> page.</p>
+{%- endif %}
 {%- if toolsets.is_empty() %}
-<p>No MCP servers yet. Add one with <a href="/admin/mcp-servers/new">New MCP server</a>.</p>
+<p>No MCP servers yet. Add one with <a href="{{ base }}/new">New MCP server</a>.</p>
 {%- else %}
 <div class="table-wrap">
 <table class="table table-wide">
@@ -17,14 +21,14 @@
 <tbody>
 {%- for toolset in toolsets %}
 <tr id="toolset-{{ toolset.name }}">
-<td data-label="Name" class="m-title"><strong><a href="/admin/mcp-servers/{{ toolset.name }}">{{ toolset.name }}</a></strong></td>
+<td data-label="Name" class="m-title"><strong><a href="{{ base }}/{{ toolset.name }}">{{ toolset.name }}</a></strong></td>
 <td data-label="Plugin" class="secondary m-meta"><code>{{ toolset.plugin }}</code></td>
 <td data-label="State" class="m-aside"><span class="pill pill-{{ toolset.class }}">{{ toolset.state }}</span></td>
 <td data-label="Tools" class="secondary m-meta m-label">{% if let Some(tools) = toolset.tools %}{{ tools }}{% else %}<span class="muted">unknown</span>{% endif %}</td>
 <td data-label="Last error" class="long m-body m-label">{% if let Some(error) = toolset.error %}<span class="warn-text">{{ error }}</span>{% endif %}</td>
 <td class="row-actions">
-<a class="button button-small" href="/admin/mcp-servers/{{ toolset.name }}/edit" aria-label="Edit {{ toolset.name }}">Edit</a>
-<a class="button button-small button-danger" href="/admin/mcp-servers/{{ toolset.name }}/remove" aria-label="Remove {{ toolset.name }}">Remove</a>
+<a class="button button-small" href="{{ base }}/{{ toolset.name }}/edit" aria-label="Edit {{ toolset.name }}">Edit</a>
+<a class="button button-small button-danger" href="{{ base }}/{{ toolset.name }}/remove" aria-label="Remove {{ toolset.name }}">Remove</a>
 </td>
 </tr>
 {%- endfor %}

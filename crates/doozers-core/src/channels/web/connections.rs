@@ -23,6 +23,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use doozers_types::UserId;
 use tracing::warn;
 
 use super::WebChannel;
@@ -30,6 +31,7 @@ use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::{TimeView, Times};
+use crate::config::TOOL_USER_PREFIX;
 use crate::http::{self, RouterBuilder};
 use crate::toolsets::{SignInError, SignInView, SignIns};
 
@@ -39,6 +41,12 @@ pub(super) fn callback_path(name: &str) -> String {
     format!("/connections/{name}/callback")
 }
 
+/// [`callback_path`] for the toolset `name` that the signed-in user owns: its routes are the ones
+/// of `my_<name>`, which no global toolset's name can be, because names never have a `_`.
+pub(super) fn mine_callback_path(name: &str) -> String {
+    callback_path(&format!("{TOOL_USER_PREFIX}{name}"))
+}
+
 #[derive(Clone)]
 struct ConnectionPages {
     app: WebApp,
@@ -46,11 +54,48 @@ struct ConnectionPages {
     channel: Arc<WebChannel>,
 }
 
+/// The server a route's name is about: the instance `<name>` of the signed-in user's own if the
+/// route says `my_<name>`, and the global one otherwise.
+struct Target<'a> {
+    owner: Option<&'a UserId>,
+    /// The instance's name.
+    name: &'a str,
+}
+
+impl<'a> Target<'a> {
+    fn of(user: &'a WebUser, route_name: &'a str) -> Self {
+        match route_name.strip_prefix(TOOL_USER_PREFIX) {
+            Some(name) => Self {
+                owner: Some(&user.user),
+                name,
+            },
+            None => Self {
+                owner: None,
+                name: route_name,
+            },
+        }
+    }
+
+    /// What an agent calls the server `name` of this owner: the name, or `my_<name>` for a user's
+    /// own.
+    fn label(&self, name: &str) -> String {
+        match self.owner {
+            Some(_) => format!("{TOOL_USER_PREFIX}{name}"),
+            None => name.to_owned(),
+        }
+    }
+}
+
 impl ConnectionPages {
-    /// The absolute callback URL of the toolset `name`, which the authorization server must
-    /// accept.
-    fn redirect_uri(&self, name: &str) -> String {
-        format!("{}{}", self.channel.link_base(), callback_path(name))
+    /// The absolute callback URL of the toolset `name` of `owner`, which the authorization server
+    /// must accept.
+    fn redirect_uri(&self, owner: Option<&UserId>, name: &str) -> String {
+        let path = if owner.is_some() {
+            mine_callback_path(name)
+        } else {
+            callback_path(name)
+        };
+        format!("{}{path}", self.channel.link_base())
     }
 }
 
@@ -93,16 +138,25 @@ struct ListPage<'a> {
 
 /// One server on the page.
 struct ServerRow {
-    name: String,
+    /// What the server is called: its name, or `my_<name>` for one the user owns.
+    label: String,
+    /// The address of the server's sign-in routes, without the action.
+    base: String,
     /// When the user's tokens were last stored, if they're signed in.
     signed_in: Option<TimeView>,
     failure: Option<String>,
 }
 
 impl ServerRow {
-    fn new(view: SignInView, times: &Times) -> Self {
+    fn new(view: SignInView, times: &Times, mine: bool) -> Self {
+        let label = if mine {
+            format!("{TOOL_USER_PREFIX}{}", view.name)
+        } else {
+            view.name
+        };
         Self {
-            name: view.name,
+            base: format!("/connections/{label}"),
+            label,
             signed_in: view.signed_in.map(|at| times.show(at)),
             failure: view.failure,
         }
@@ -121,16 +175,18 @@ async fn list_page(
     user: WebUser,
     Query(notice): Query<Notice>,
 ) -> Response {
-    let servers = match pages.sign_ins.sign_ins(&user.user).await {
-        Ok(servers) => {
-            let times = pages.app.times(&user.user);
-            servers
-                .into_iter()
-                .map(|view| ServerRow::new(view, &times))
-                .collect()
+    let times = pages.app.times(&user.user);
+    let mut servers = Vec::new();
+    for owner in [None, Some(&user.user)] {
+        match pages.sign_ins.sign_ins_of(owner, &user.user).await {
+            Ok(views) => servers.extend(
+                views
+                    .into_iter()
+                    .map(|view| ServerRow::new(view, &times, owner.is_some())),
+            ),
+            Err(err) => return failed(&err),
         }
-        Err(err) => return failed(&err),
-    };
+    }
     let notice = match (notice.signed_in, notice.signed_out) {
         (Some(name), _) => Some(format!("Signed in to {name}.")),
         (None, Some(name)) => Some(format!("Signed out of {name}.")),
@@ -161,9 +217,12 @@ async fn sign_in(
     if let Err(rejected) = check_csrf(&user, &headers, query.csrf.as_deref()) {
         return rejected.into_response();
     }
+    let target = Target::of(&user, &name);
     match pages
         .sign_ins
-        .begin_sign_in(&name, &user.user, &|name| pages.redirect_uri(name))
+        .begin_sign_in_of(target.owner, target.name, &user.user, &|name| {
+            pages.redirect_uri(target.owner, name)
+        })
         .await
     {
         Ok(url) => Redirect::to(&url).into_response(),
@@ -207,12 +266,23 @@ async fn callback(
             "The server sent no code back. Start again from Connections.",
         );
     };
+    let target = Target::of(&user, &name);
     match pages
         .sign_ins
-        .finish_sign_in(&name, &user.user, &state, &code, callback.iss.as_deref())
+        .finish_sign_in_of(
+            target.owner,
+            target.name,
+            &user.user,
+            &state,
+            &code,
+            callback.iss.as_deref(),
+        )
         .await
     {
-        Ok(name) => Redirect::to(&format!("/connections?signed_in={name}")).into_response(),
+        Ok(name) => {
+            let name = target.label(&name);
+            Redirect::to(&format!("/connections?signed_in={name}")).into_response()
+        }
         Err(err) => failed(&err),
     }
 }
@@ -227,8 +297,16 @@ async fn sign_out(
     if let Err(rejected) = check_csrf(&user, &headers, fields.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    match pages.sign_ins.sign_out(&name, &user.user).await {
-        Ok(name) => Redirect::to(&format!("/connections?signed_out={name}")).into_response(),
+    let target = Target::of(&user, &name);
+    match pages
+        .sign_ins
+        .sign_out_of(target.owner, target.name, &user.user)
+        .await
+    {
+        Ok(name) => {
+            let name = target.label(&name);
+            Redirect::to(&format!("/connections?signed_out={name}")).into_response()
+        }
         Err(err) => failed(&err),
     }
 }

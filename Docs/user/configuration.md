@@ -472,6 +472,16 @@ An instance with no value for a required field doesn't run, and the page names t
 of only spaces counts as not set, and the server doesn't get the variable. A secret has no
 `default`. A field can't use a name Doozers sets for the server, such as `HOME`.
 
+Members can create instances of these plugins too, on their own
+[MCP servers page](web.md#your-mcp-servers). Each instance launches the program as a process of its
+own, with the member's values for the fields, and the member can't change the `command`, the `args`,
+the `env`, or the sandbox. But every member's instance gets each plain-text `env` value of the
+table, so a credential written there reaches every member's process. A `{ secret }` or `{ env }`
+reference in `env` is never passed on. With `unsandboxed = true`, each member's instance runs with
+no sandbox, and with values the member chose. **Define a `[toolset.<name>]` table only for a program
+you're willing to let every member run, with no secret in its `env` text and, with
+`unsandboxed = true`, no sandbox.**
+
 On the first start after upgrading, Doozers creates the instance `<name>` from each table, so the
 tool names agents use don't change. An `env` entry that a field declares becomes that instance's
 value, and Doozers then ignores that entry and logs a warning at every start. An `env` entry that no

@@ -3,7 +3,7 @@
 {% block title %}Rename {{ name }} - MCP servers - Doozers{% endblock %}
 
 {% block content %}
-<a class="back" href="/admin/mcp-servers/{{ name }}">{{ name }}</a>
+<a class="back" href="{{ base }}/{{ name }}">{{ name }}</a>
 <h1>Rename {{ name }}</h1>
 {%- if let Some(error) = error %}
 <p class="banner banner-error" role="alert">{{ error }}</p>
@@ -23,8 +23,8 @@
 {%- endif %}
 </div>
 {%- endif %}
-<p class="lede">The name is the prefix of the MCP server's tools (<code>{{ name }}__read</code>). Renaming rewrites the <code>{{ name }}__</code> entries in every agent's tools and ask-first lists. Running conversations keep the old tool names, and calls to them fail until you start a new conversation.</p>
-<form class="card form" method="get" action="/admin/mcp-servers/{{ name }}/rename">
+<p class="lede">The name is the prefix of the MCP server's tools (<code>{{ prefix }}__read</code>). Renaming rewrites the <code>{{ prefix }}__</code> entries in {% if mine %}your agents'{% else %}every agent's{% endif %} tools and ask-first lists. Running conversations keep the old tool names, and calls to them fail until you start a new conversation.</p>
+<form class="card form" method="get" action="{{ base }}/{{ name }}/rename">
 <div class="field">
 <label for="new">New name</label>
 <input id="new" name="new" value="{{ new }}" required class="mono">
@@ -32,19 +32,19 @@
 </div>
 <div class="form-actions">
 <button type="submit">Show the changes</button>
-<a class="button button-quiet" href="/admin/mcp-servers/{{ name }}">Cancel</a>
+<a class="button button-quiet" href="{{ base }}/{{ name }}">Cancel</a>
 </div>
 </form>
 {%- if let Some(agents) = preview %}
 <section class="card form">
 <h2>What changes</h2>
 {%- if agents.is_empty() %}
-<p>No agent's tools or ask-first list mentions <code>{{ name }}__</code>, so no agent changes.</p>
+<p>No agent's tools or ask-first list mentions <code>{{ prefix }}__</code>, so no agent changes.</p>
 {%- else %}
 <p>{% if agents.len() == 1 %}This agent's entry changes{% else %}These agents' entries change{% endif %}:</p>
 <ul>
 {%- for agent in agents %}
-<li><a href="/admin/agents/{{ agent.id }}/edit">{{ agent.label }}</a>
+<li><a href="{{ agents_base }}/{{ agent.id }}/edit">{{ agent.label }}</a>
 <ul>
 {%- for glob in agent.globs %}
 <li>{{ glob.key }}: <code>{{ glob.from }}</code> becomes <code>{{ glob.to }}</code></li>
@@ -55,7 +55,7 @@
 </ul>
 {%- endif %}
 <div class="form-actions">
-<form method="post" action="/admin/mcp-servers/{{ name }}/rename">
+<form method="post" action="{{ base }}/{{ name }}/rename">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="new" value="{{ new }}">
 <button type="submit" class="button-primary">Rename to {{ new }}</button>

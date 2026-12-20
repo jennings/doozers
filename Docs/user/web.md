@@ -403,8 +403,9 @@ when you start a chat.
 
 **New agent** opens the form that admins use to [create an agent](#agents), without the **Id**
 field. Doozers makes the id from the name, and adds a number, such as `helper-2`, if another agent
-has it. The agent is yours. An agent can use the model providers and MCP servers that admins set up,
-your own [model providers](#your-model-providers), and the environments that admins set up.
+has it. The agent is yours. An agent can use the model providers, MCP servers, and environments that
+admins set up, and your own [model providers](#your-model-providers) and
+[MCP servers](#your-mcp-servers).
 
 An agent of yours has no `[[jobs]]` in its `agent.toml`. Schedule its jobs on the
 [scheduled jobs](#scheduled-jobs) page.
@@ -441,6 +442,68 @@ models or add a provider with the same name.
 
 A provider's API key and headers are secrets. Doozers keeps them in your own space of the secret
 store, and no page shows them again.
+
+## Your MCP servers
+
+**MCP servers** in the **You** group of the sidebar lists the MCP servers you added. Only your
+agents can use them. The servers an admin set up, which every agent can use, are on the
+[admin MCP servers page](#mcp-servers).
+
+A server's page shows its settings, its state, and the name and description of each tool. **Edit**,
+**Rename**, **Restart**, and **Remove** work as they do for an admin, in
+[Editing and removing an MCP server](#editing-and-removing-an-mcp-server) and
+[Renaming an MCP server](#renaming-an-mcp-server). A change applies at once.
+
+### Adding a server
+
+1. Select **New MCP server**.
+2. Choose the plugin. `mcp` reaches a server on the network by its URL. Another plugin is one your
+   admin set up in `doozers.toml` to run a program on the machine Doozers runs on. Select
+   **Continue**.
+3. Enter a **Name**, such as `notes`. Your agents use its tools as `my_notes__<tool>`.
+4. For `mcp`, enter the **URL** and choose the **Authentication** the server needs: none, a bearer
+   token, a user name and password, or OAuth. For another plugin, fill in the settings the form
+   lists. Doozers keeps a token, a password, and every other secret encrypted and never shows it
+   again.
+5. Select **Add**.
+
+The server's page opens and shows its state. If Doozers can't connect, the page says why. The name
+only has to be different from your own other MCP servers. An admin's server or another user's can
+have the same name.
+
+Your server's URL must start with `https://` and reach a public address. Doozers refuses `http://`,
+`localhost`, and addresses on a private network, and the form shows the reason next to the URL. Ask
+an admin to allow a network with [`[core] user_networks`](configuration.md#user_networks) if your
+server is on one.
+
+### Connecting an OAuth account
+
+Some servers act as you, such as one that reads your GitHub repositories. Choose
+**OAuth: each user signs in** under **Authentication** for those. Only you can sign in to your
+server.
+
+1. Add the server. If the server's provider needs a registered OAuth app, register one first and
+   enter its **OAuth client ID** and **OAuth client secret**. Leave both blank if the server
+   registers clients itself.
+2. Open the server's page. Its **Sign-in callback** is the redirect URI to register with the
+   provider, such as `https://doozers.example.com/connections/my_notes/callback`. Select the copy
+   button next to it. If you register the app after adding the server, select **Edit** and enter the
+   client ID and secret.
+3. Open [Connections](#connections). Your server is listed as `my_notes`. Select **Sign in**, and
+   approve the access on the server's page.
+
+The server shows as failed until you sign in. Select **Sign out** on Connections to delete your
+sign-in from Doozers.
+
+### Using a server in an agent
+
+A tool of your server is named `my_<name>__<tool>`, such as `my_notes__search`. On the form of one
+of your agents, the **Your MCP servers** box allows all of a server's tools. To allow only some, or
+to ask first, write the names or globs, such as `my_notes__search*`, under **Other tools** or
+**Ask first**.
+
+An agent an admin made can't use your servers, and Doozers refuses to save one that names a `my_`
+tool. Renaming a server rewrites your agents' entries and no one else's.
 
 ## Admin pages
 
@@ -634,8 +697,9 @@ no **Chat** button.
   saves.
 - **Tools**: tick the tools the agent may use. An agent can't use a tool you leave unticked, so a
   new agent has none until you tick some. Each [MCP server](#mcp-servers) is one box that allows all
-  of its tools. The environment tools (`bash`, `read`, and the rest that say they need an
-  environment) work only for an agent with an environment.
+  of its tools. An agent of a user also has a box for each of its owner's own
+  [MCP servers](#your-mcp-servers). The environment tools (`bash`, `read`, and the rest that say
+  they need an environment) work only for an agent with an environment.
 - **Other tools**: optional names or globs the boxes can't show, such as `github__create_*`,
   separated by commas or spaces. A box that one of these already allows is ticked and greyed out.
 - **Ask first**: optional tool names or globs that need your approval before each call, separated by
@@ -974,10 +1038,11 @@ later turn, in a conversation that is already going too, uses the new name.
 
 ## MCP servers
 
-**MCP servers** in the sidebar lists the MCP servers that give your agents more tools. Each row
-shows the plugin the server is an instance of, its state, how many tools it offers, and its last
-error. A server's page shows its settings and the name and description of each tool, and has a
-**Restart** button.
+**MCP servers** in the **Admin** group of the sidebar lists the MCP servers that give every agent
+more tools. Members add their own on [Your MCP servers](#your-mcp-servers). Each row shows the
+plugin the server is an instance of, its state, how many tools it offers, and its last error. A
+server's page shows its settings and the name and description of each tool, and has a **Restart**
+button.
 
 Here you add, edit, rename, and remove servers, and the change applies at once, without a restart. A
 conversation that is already going keeps the tools it started with. New conversations get the new
@@ -1071,9 +1136,10 @@ they are.
 
 ### Connections
 
-**Connections** lists the MCP servers that ask you to sign in with your own account. Select
-**Sign in** to go to the server's sign-in page. Once you approve, the server sends you back to
-Doozers, and the page shows you as signed in.
+**Connections** lists the MCP servers that ask you to sign in with your own account. A server an
+admin set up is listed by its name, and one of your own as `my_<name>`. Select **Sign in** to go to
+the server's sign-in page. Once you approve, the server sends you back to Doozers, and the page
+shows you as signed in.
 
 - Doozers keeps your sign-in encrypted and refreshes it as needed. You don't have to sign in again
   unless the server revokes it.

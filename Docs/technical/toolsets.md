@@ -401,6 +401,11 @@ tool-list cache, the same sign-in. What differs:
 - **Reporting.** The admin service (`doozers status`, the plugins page) lists the global instances
   only. A user's instance reports its state through `InstanceHost::status`, from its supervisor
   (`ToolsetHost::runtime_of(owner, name)`), on the owner's own page.
+- **Pages.** A member manages their own instances on `/mcp-servers` and signs in to an OAuth one on
+  `/connections/my_<name>/…` ([Toolset pages](web-channel.md#toolset-pages),
+  [Connections page](web-channel.md#connections-page)). The agent forms of the owner have a
+  `my_<name>__*` box for each instance (`ToolPicker::own_toolsets`), and the forms of a global agent
+  have none.
 
 ## Tool-list cache
 
@@ -499,3 +504,11 @@ failed write is logged.
   only; a disabled user's instances are disabled with the reason and start again when the user is
   active. The dispatcher's tests call `my_par__run` of two users and the global `par`, each reaching
   its own toolset. `config/tests.rs` covers the live configuration's owner keys.
+- The member's web pages (`channels/web/tests/user_toolsets.rs`): a member adds, edits, renames, and
+  removes a server on `/mcp-servers`, with `skills` and `insecure` left out of the form and ignored
+  when posted, and no other member or admin list shows it, or reaches its pages; the addresses a
+  user may not reach are refused on the form at `url`, for a new and an edited server; an instance
+  of a stdio plugin is added with the plugin's fields; the OAuth server shows its own callback with
+  a copy button, is listed on Connections as `my_notes` beside a shared `notes`, and no one else can
+  sign in to it or out of it; and the agent forms have a box for the owner's servers only, which
+  saves and loads as `my_notes__*`. The tool picker's tests cover the owner's boxes.

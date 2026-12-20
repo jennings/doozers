@@ -611,6 +611,24 @@ fn model_owner(pages: &AgentPages, user: &WebUser, owner: &str) -> Option<UserId
     }
 }
 
+/// The user whose own MCP servers get a checkbox on a form: the signed-in user's, in their own
+/// section, and in the admin's the owner the form names (`posted`), or else the agent's `current`
+/// one. None for a global agent.
+fn picker_owner(
+    pages: &AgentPages,
+    user: &WebUser,
+    posted: Option<&str>,
+    current: Option<UserId>,
+) -> Option<UserId> {
+    if pages.section.is_mine() {
+        return Some(user.user.clone());
+    }
+    match posted {
+        Some(posted) => parse_owner(posted).ok().flatten(),
+        None => current,
+    }
+}
+
 async fn render_form(
     pages: &AgentPages,
     user: &WebUser,
@@ -618,7 +636,13 @@ async fn render_form(
     error: Option<String>,
 ) -> Response {
     let config = pages.manager.config().get();
-    let picker = ToolPicker::new(&config, &picked(&form.checks), &split_list(&form.tools));
+    let owner = picker_owner(pages, user, Some(&form.owner), None);
+    let picker = ToolPicker::new(
+        &config,
+        owner.as_ref(),
+        &picked(&form.checks),
+        &split_list(&form.tools),
+    );
     let (environments, notes) = environment_boxes(&config, &form.checks, &picker);
     http::render(&NewAgentPage {
         shell: Shell::new(user, pages.section.nav()),
@@ -720,12 +744,18 @@ async fn create(
             return with_status(response, StatusCode::BAD_REQUEST);
         }
     };
+    let tools = tool_picker::compose(
+        &config,
+        owner.as_ref(),
+        &picked(&form.checks),
+        &split_list(&form.tools),
+    );
     let mut agent = NewAgent {
         id: form.id.clone(),
         name: form.name.clone(),
         owner,
         models: split_list(&form.models),
-        tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
+        tools,
         ask: split_list(&form.ask),
         environments: environment_picker::compose(&picked_environments(&form.checks)),
         advanced,
@@ -800,7 +830,7 @@ impl EditForm {
     /// rest in the text box, and the environments it names ticked.
     fn of(agent: AgentForm, config: &Config) -> Self {
         let list = |items: &[String]| items.join(", ");
-        let (tools, other) = tool_picker::split(config, &agent.tools);
+        let (tools, other) = tool_picker::split(config, agent.owner.as_ref(), &agent.tools);
         Self {
             csrf: None,
             models: list(&agent.models),
@@ -855,7 +885,17 @@ async fn render_edit_form(
     let label = AgentId::new(id)
         .map(|agent| agent_label(&config, &agent))
         .unwrap_or_else(|_| id.to_owned());
-    let picker = ToolPicker::new(&config, &picked(&form.checks), &split_list(&form.tools));
+    let current = AgentId::new(id)
+        .ok()
+        .and_then(|agent| config.agents.get(&agent))
+        .and_then(|agent| agent.owner.clone());
+    let owner = picker_owner(pages, user, form.owner.as_deref(), current);
+    let picker = ToolPicker::new(
+        &config,
+        owner.as_ref(),
+        &picked(&form.checks),
+        &split_list(&form.tools),
+    );
     let (environments, notes) = environment_boxes(&config, &form.checks, &picker);
     let owner = form.owner.clone().unwrap_or_else(|| {
         AgentId::new(id)
@@ -968,6 +1008,12 @@ async fn edit(
         },
         _ => found.owner.clone(),
     };
+    let tools = tool_picker::compose(
+        &config,
+        owner.as_ref(),
+        &picked(&form.checks),
+        &split_list(&form.tools),
+    );
     let change = AgentEdit {
         id: agent.clone(),
         name: form.name.clone(),
@@ -978,7 +1024,7 @@ async fn edit(
             form.disabled.is_some()
         },
         models: split_list(&form.models),
-        tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
+        tools,
         ask: split_list(&form.ask),
         environments: environment_picker::compose(&picked_environments(&form.checks)),
         advanced,
