@@ -150,6 +150,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0032_instances_awaiting_import",
         sql: include_str!("migrations/0032_instances_awaiting_import.sql"),
     },
+    Migration {
+        name: "0033_instance_keys",
+        sql: include_str!("migrations/0033_instance_keys.sql"),
+    },
 ];
 
 /// The schema version this binary writes.
@@ -1136,5 +1140,47 @@ mod tests {
             [],
         );
         assert!(unknown.is_err(), "the method is one the store knows");
+    }
+
+    #[test]
+    fn the_instance_key_migration_gives_every_existing_row_its_own_key() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..32], None).unwrap();
+        conn.execute_batch(
+            "INSERT INTO instances (kind, name, deleted_at)
+             VALUES ('channel', 'libera', NULL), ('channel', 'old', 5), ('provider', 'local', NULL);",
+        )
+        .unwrap();
+
+        assert_eq!(migrate(&mut conn, MIGRATIONS, None).unwrap(), 32);
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        let keys: Vec<Vec<u8>> = conn
+            .prepare("SELECT instance_key FROM instances ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.iter().all(|key| key.len() == 16));
+        assert!(keys.iter().all(|key| key.iter().any(|byte| *byte != 0)));
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[1], keys[2]);
+
+        // A row inserted afterwards gets one too, however it is inserted.
+        conn.execute(
+            "INSERT INTO instances (kind, name) VALUES ('channel', 'oftc')",
+            [],
+        )
+        .unwrap();
+        let key: Vec<u8> = conn
+            .query_row(
+                "SELECT instance_key FROM instances WHERE name = 'oftc'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(key.len(), 16);
+        assert!(!keys.contains(&key));
     }
 }

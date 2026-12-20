@@ -184,6 +184,9 @@ row_id!(
     InstanceId
 );
 
+/// An instance's key: 128 random bits.
+pub type InstanceKey = [u8; 16];
+
 /// A row in `instances`: one plugin instance of a [`Kind`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
@@ -207,6 +210,9 @@ pub struct Instance {
     /// When the instance was last changed (settings or name), or `0` if it never was: the token
     /// that tells an edit the instance is no longer what the form showed.
     pub updated_at: Timestamp,
+    /// The instance's key: 128 random bits given to the row when it was created, never changed,
+    /// and never another instance's. What a remote plugin keeps the instance's state under.
+    pub key: InstanceKey,
     /// When the instance was removed. A removed instance is a tombstone: it keeps its row so the
     /// rows that refer to it still resolve, and its name is free again.
     pub deleted_at: Option<Timestamp>,
@@ -220,9 +226,10 @@ fn parse_kind(value: &str) -> Result<Kind> {
 }
 
 pub(crate) const SELECT_INSTANCE: &str = "SELECT id, kind, name, deleted_at, plugin, owner, \
-     settings, created_at, updated_at FROM instances";
+     settings, created_at, updated_at, instance_key FROM instances";
 
 pub(crate) fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
+    let key: Vec<u8> = row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default();
     Ok(Instance {
         id: row.get(0)?,
         kind: parse_kind(&row.get::<_, String>(1)?)?,
@@ -236,6 +243,8 @@ pub(crate) fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
         settings: serde_json::from_str(&row.get::<_, String>(6)?)?,
         created_at: get_time(row, 7)?,
         updated_at: get_time(row, 8)?,
+        key: InstanceKey::try_from(key.as_slice())
+            .map_err(|_| Error::corrupt("an instance without a 16-byte key"))?,
     })
 }
 
@@ -1804,5 +1813,59 @@ mod tests {
                 .unwrap(),
             removed.id
         );
+    }
+
+    #[tokio::test]
+    async fn an_instance_keeps_its_key_for_life_and_no_two_share_one() {
+        let (_dir, store) = store().await;
+        let libera = store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        let oftc = store.ensure_instance(Kind::Channel, "oftc").await.unwrap();
+        // The same name of another kind is another instance.
+        let provider = store
+            .ensure_instance(Kind::Provider, "libera")
+            .await
+            .unwrap();
+        assert_ne!(libera.key, oftc.key);
+        assert_ne!(libera.key, provider.key);
+        assert_ne!(libera.key, [0; 16]);
+        // Reading it again, and ensuring it again, change nothing.
+        let again = store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        assert_eq!(again.key, libera.key);
+
+        // A rename is the same instance. A removal leaves the key with the tombstone, and a new
+        // instance of the name has a key of its own.
+        store
+            .rename_instance(Kind::Channel, "libera", "freenode", at(2), |_| Ok(()))
+            .await
+            .unwrap();
+        let renamed = store
+            .instance(Kind::Channel, "freenode")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((renamed.id, renamed.key), (libera.id, libera.key));
+        store
+            .remove_instance(Kind::Channel, "freenode", at(3))
+            .await
+            .unwrap();
+        let successor = store
+            .ensure_instance(Kind::Channel, "freenode")
+            .await
+            .unwrap();
+        assert_ne!(successor.key, libera.key);
+        let tombstone = store
+            .instances()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == libera.id)
+            .unwrap();
+        assert_eq!(tombstone.key, libera.key);
     }
 }
