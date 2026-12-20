@@ -20,7 +20,6 @@
 //! restarted but not removed or renamed, and can't be added again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -39,7 +38,7 @@ use crate::config::{
 use crate::instances::{Candidate, InstanceHost, InstanceManager, InstanceStatus, Rewrite};
 use crate::plugin_host::{
     ChannelLimits, DescribeInfo, DescribedHook, Descriptions, Launcher, PluginHost, PluginState,
-    Stamp,
+    Stamp, remove_instance_files,
 };
 use crate::registry::Registry;
 use crate::routes::Routes;
@@ -403,30 +402,6 @@ impl ChannelHost {
         lock(&self.builtin).remove(&id);
         self.registry.live_config().remove_channel_instance(name);
     }
-
-    /// The directories and files of the instance `id` that the plugin host keeps: its data
-    /// directory, pid file, sandbox spec, and `Describe` cache.
-    fn files_of(&self, id: InstanceId) -> Vec<PathBuf> {
-        let root = self.registry.root();
-        let key = id.to_string();
-        let mut files = Vec::new();
-        if let Ok(path) = root.plugin_data_dir(Kind::Channel, &key) {
-            files.push(path);
-        }
-        if let Ok(path) = root.pid_file(Kind::Channel, &key) {
-            files.push(path);
-        }
-        if let Ok(path) = root.sandbox_spec_file(Kind::Channel, &key) {
-            files.push(path);
-        }
-        files.push(
-            root.cache_dir()
-                .join("describe")
-                .join(Kind::Channel.as_str())
-                .join(format!("{key}.json")),
-        );
-        files
-    }
 }
 
 #[async_trait]
@@ -677,18 +652,7 @@ impl InstanceHost for ChannelHost {
     }
 
     async fn removed(&self, id: InstanceId) {
-        for path in self.files_of(id) {
-            let removed = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if let Err(error) = removed
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(path = %path.display(), %error, "cannot delete what a removed channel instance kept");
-            }
-        }
+        remove_instance_files(self.registry.root(), Kind::Channel, id);
     }
 
     async fn disabled(
