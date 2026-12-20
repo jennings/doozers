@@ -271,11 +271,14 @@ For each kind there is:
 3. An adapter in the core that implements the trait for an out-of-process component: `Remote*`
    adapters over gRPC for providers and channels, and an MCP client adapter for toolsets (section
    7.10).
-4. A plugin SDK (`doozers-plugin-sdk`) that serves a channel implementation as a plugin binary.
+4. A plugin SDK (`doozers-plugin-sdk`) that serves a channel, environment, or provider
+   implementation as a plugin binary.
 
 v1 doesn't promise that one component can ship either built-in or as a plugin; each component is one
-or the other. Provider plugins are deferred: both v1 providers are built in, and Ollama uses the
-OpenAI-compatible client. The `Provider` trait stays, so provider plugins can be added later.
+or the other. Both v1 providers are built in, and Ollama uses the OpenAI-compatible client. A
+`[provider.<name>]` table whose component isn't built in defines a provider plugin instead: the core
+adapts it to the `Provider` trait (`RemoteProvider`), and its instances are kept and run like those
+of any provider (sections 7.2, 8.4, and 11.2).
 
 ### 4.2 v1 packaging
 
@@ -290,6 +293,7 @@ OpenAI-compatible client. The `Provider` trait stays, so provider plugins can be
 | WhatsApp channel                      | `doozers-channel-whatsapp`             | Protocol library, crash isolation      |
 | Discord channel                       | `doozers-channel-discord`              | Long-lived connection, crash isolation |
 | Toolsets                              | MCP servers, one per instance          | Any MCP server works unchanged         |
+| Other providers                       | `doozers-provider-<component>`         | A model API with no built-in client    |
 
 Built-in components run unsandboxed in the core process. Sandboxing applies to plugins only.
 

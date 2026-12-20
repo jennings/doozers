@@ -3092,6 +3092,15 @@ impl doozers_types::Provider for SlowProvider {
 /// the only agent, which every message is routed to. Cancel `env.shutdown` and wait for the
 /// sessions to close at the end.
 async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sessions::Sessions) {
+    let (env, sessions, _) = daemon_with(provider, "").await;
+    (env, sessions)
+}
+
+/// [`daemon`], with `extra` (TOML) appended to `doozers.toml`, and the runtime.
+async fn daemon_with(
+    provider: Arc<dyn doozers_types::Provider>,
+    extra: &str,
+) -> (Env, crate::sessions::Sessions, crate::runtime::Runtime) {
     let dir = tempfile::tempdir().unwrap();
     let root = crate::paths::DataRoot::new(dir.path(), &dir.path().join("tmp")).unwrap();
     root.create_layout().unwrap();
@@ -3102,11 +3111,13 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
     };
     write(
         "doozers.toml",
-        "[core]\nhttp_listen = \"127.0.0.1:0\"\n\
-         [owner]\nidentities = [\"web:owner\"]\n\
-         [provider.fake]\ncomponent = \"openai\"\nconfig = { base_url = \"http://127.0.0.1:9/v1\" }\n\
-         [channel.web]\n\
-         [[routes]]\nagent = \"jeeves\"\n",
+        &format!(
+            "[core]\nhttp_listen = \"127.0.0.1:0\"\n\
+             [owner]\nidentities = [\"web:owner\"]\n\
+             [provider.fake]\ncomponent = \"openai\"\nconfig = {{ base_url = \"http://127.0.0.1:9/v1\" }}\n\
+             [channel.web]\n\
+             [[routes]]\nagent = \"jeeves\"\n{extra}"
+        ),
     );
     write(
         "agents/jeeves/agent.toml",
@@ -3156,7 +3167,7 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
         secrets: runtime.secrets.clone(),
         _dir: dir,
     };
-    (env, sessions)
+    (env, sessions, runtime)
 }
 
 /// A post becomes a turn whose streamed text reaches the open page live, then the transcript.

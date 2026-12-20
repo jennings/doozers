@@ -169,24 +169,26 @@ its plugin is missing, because there are no fields to build the form from.
 
 | Method                      | Provider                                                          |
 | --------------------------- | ----------------------------------------------------------------- |
-| `plugins`, `fields`         | The built-ins and the `[provider.<name>]` tables of `doozers.toml` |
+| `plugins`, `fields`         | The built-ins and the `[provider.<name>]` tables of `doozers.toml`; a provider plugin's fields are what its `Describe` declared |
 | `extra_keys`                | `models` for `openai`                                             |
-| `check`                     | Builds the provider from the settings                             |
+| `check`                     | Builds a built-in provider from the settings; a provider plugin checks its own when it is configured |
 | `refused_key`               | `models` when the provider's parser refuses the `models` setting, so the form shows the reason in that section |
-| `start(id, candidate)`      | Registers it in the registry with the settings it was built from  |
-| `stop(id, name)`, `disabled(id, name, reason)` | Unregisters it; `disabled` also records the reason, in the same step |
-| `status(id)`                | Nothing: the manager's record of the last start is the status     |
-| `refresh(plugin)`           | Nothing: a provider's fields are compiled in                      |
-| `retry(plugin)`             | Nothing: there is nothing to ask                                  |
+| `start(id, candidate)`      | Registers a built-in provider in the registry with the settings it was built from; for a provider plugin, supervises it in the plugin host, which registers its provider once the plugin is up |
+| `stop(id, name)`, `disabled(id, name, reason)` | Unregisters it, and stops its plugin; `disabled` also records the reason, in the same step |
+| `status(id)`                | A provider plugin's supervision; nothing for a built-in, whose status is the manager's record of the last start |
+| `starts_later(plugin)`, `deferred(id, owner, name)` | A provider plugin's instances until the plugin host is bound |
+| `refresh(plugin)`           | Asks a provider plugin what its settings are, once for each binary or address; nothing for a built-in |
+| `retry(plugin)`             | Forgets a failed ask of a provider plugin                         |
 | `locked(plugin)`            | Nothing: any provider can be removed or renamed                   |
-| `removed(id)`               | Nothing: a provider keeps no files                                |
+| `removed(id)`               | Deletes a provider plugin instance's data directory, pid file, sandbox spec, and `Describe` cache entry; nothing for a built-in |
 
-A provider is a client of an HTTP API, so starting one launches nothing. A toolset's host
+A built-in provider is a client of an HTTP API, so starting one launches nothing. A toolset's host
 (`toolsets::instances::ToolsetInstanceHost`) adds the instance to the live configuration and to the
 `ToolsetHost`, which launches a stdio server or connects to a remote one and reports its state
-through `status` ([Toolsets](toolsets.md#toolset-instances)). It uses the two hooks that a provider
-doesn't: `adjust` and `changed`. A channel puts its process or remote connection here too. What runs
-keeps changing, so `status` lets the host report it. `InstanceStatus` is `Running`, `Starting`,
+through `status` ([Toolsets](toolsets.md#toolset-instances)). It uses the two hooks that a built-in
+provider doesn't: `adjust` and `changed`. A channel puts its process or remote connection here too,
+and so does a provider plugin ([Provider plugins](providers.md#provider-plugins)). What runs keeps
+changing, so `status` lets the host report it. `InstanceStatus` is `Running`, `Starting`,
 `BackingOff { until, error }`, `Failed(error)`, or `Disabled(reason)`. A kind whose plugins say what
 their settings are by being asked (a launched plugin's `Describe`) asks in `refresh`, which the
 manager calls before it reads the fields to add or start an instance, and which a form for a new
@@ -198,14 +200,17 @@ out those buttons and say why.
 ### Starting later
 
 A host whose instances run in something that doesn't exist yet when `InstanceManager::start` runs
-says so in `InstanceHost::starts_later(plugin)`. `start` leaves the instances of such a plugin out,
-records them as `Starting`, and tells the host about each one with `deferred(id, owner, name)`, so
-that it can say why a model on the instance doesn't work yet. A turn that runs before then fails
-with that reason, so a caller that runs turns at its own start holds them until the host is ready
-([`HeldRunner`](sessions.md#holding-turns)). `start_deferred` starts the left-out instances, as
-`start` does, once the caller says the host is ready, and does nothing when none waited. It never
-fails: an instance that can't start is disabled with the reason. The instances added after that
-start at once.
+says so in `InstanceHost::starts_later(plugin)`. The provider plugins' instances are such: they run
+in the plugin host, which `serve` makes after the runtime. `start` leaves those rows out, records
+them as `Starting`, and tells the host about each one with `deferred(id, owner, name)`, which the
+provider host answers by telling the registry the instance's plugin is starting, so a model on it
+says that and isn't unknown. A turn that runs before then fails with that reason. So `serve` runs
+its turns on a `HeldRunner` ([Sessions](sessions.md#holding-turns)), which a message queued before a
+restart and a job that is due at startup go through as well, and opens it once the plugin host is
+bound, the instances are started, and every plugin has had its first launch attempt.
+`start_deferred` starts the left-out instances, as `start` does, once the host is bound, and does
+nothing when none waited. It never fails: an instance that can't start is disabled with the reason.
+The instances added after that start at once.
 
 An instance the manager would refuse whatever its plugin does (a user's instance whose owner is
 disabled, or that an admin disabled) isn't left out: `start` disables it at once, with the reason,
@@ -302,8 +307,8 @@ is still launching waits for the old plugin's stop, so two copies never share a 
 A restart or a change of the plugin's connection credentials goes through the manager
 (`restart_plugin`), so an instance that was disabled for want of an answer from its plugin is tried
 again, and one that waits for its import is relaunched at once. `PluginRestarts` is what
-`Plugins::reconnect_through` holds: it does that for channels and leaves environments to the plugin
-host.
+`Plugins::reconnect_through` holds: it does that for channels and provider plugins and leaves
+environments to the plugin host.
 
 ### User channels
 
@@ -326,12 +331,14 @@ manager keeps a user's secrets at `users/<user>/instances/<id>/<field>`.
   member can point a channel's server setting at an address the plugin's machine can reach, such as
   a loopback or LAN address. [Issue #243](https://github.com/jennings/doozers/issues/243) tracks it.
 - **Owners that can't be served.** `InstanceHost::owner_unavailable(owner)` gives the reason a
-  user's instances can't run: `ChannelHost` says "its owner is disabled" (or doesn't exist). The
-  manager doesn't start such an instance, shows it disabled with that reason, and remembers it in
-  `owner_stopped`. `Runtime::start_channels` spawns a task that calls `InstanceManager::sync_owners`
-  each time the users change (`UserList::subscribe`): it loads again every user instance whose
-  owner's state no longer matches `owner_stopped`, so disabling a user stops their channels and
-  enabling them starts the channels again, and nothing else is touched.
+  user's instances can't run: `ChannelHost` and `ProviderHost` say "its owner is disabled" (or
+  doesn't exist). The manager doesn't start such an instance, shows it disabled with that reason,
+  and remembers it in `owner_stopped`. `Runtime` spawns a task for the channel manager and one for
+  the provider manager (`follow_owners`) that calls `InstanceManager::sync_owners` each time the
+  users change (`UserList::subscribe`): it loads again every user instance whose owner's state no
+  longer matches `owner_stopped`, so disabling a user stops their channels and the plugins of their
+  providers, enabling them starts both again, and nothing else is touched. The provider manager
+  starts after the users are loaded, since the users say whose instances can run.
 - **Removing.** `stop_removed` deletes the instance's routes (`routes_remove_instance`) as well as
   disconnecting it, so a tombstone's name never keeps a route that a later channel of that name
   would match. The manager deletes the secrets, and `removed` the files, as for any instance.

@@ -16,6 +16,14 @@ for the setting is [Configuration](../user/configuration.md#user_networks).
 - **User instances** get `AddressPolicy::user(networks)`, from
   `CoreConfig::addresses_for(Some(owner))`. It allows public addresses and the addresses in
   `networks` (`[core] user_networks`, a list of `net::Cidr`), over HTTPS.
+- **Plugin instances**, of a channel, an environment, or a provider, are outside the policy whoever
+  owns them. A plugin makes its own connections from its own process, and the core can't see or
+  restrict them. A launched plugin is limited by its sandbox grants, and a remote plugin by its
+  host. A user who owns an instance of a provider or channel plugin that an admin defined can aim it
+  at internal addresses, within what the plugin allows. Users' plugin instances stay open to that
+  until
+  [#243 Users' channel plugins can reach internal addresses](https://github.com/jennings/doozers/issues/243)
+  is fixed.
 
 The policy is a value that the code creating a client holds, and it has no default: every
 constructor that makes a connection takes it, so a caller that passes the wrong one does so in plain
@@ -86,6 +94,9 @@ the user policy.
 - **OpenAI-compatible and Anthropic providers.** `AnthropicProvider::new` and `OpenAiProvider::new`
   take the policy, and `providers::http::client` refuses a `base_url` with `check_url`
   ([Providers](providers.md#http)).
+- **Provider plugins.** None. `ProviderHost` doesn't apply the policy to an instance of a plugin,
+  neither in `check_saved` nor when it starts it, because the plugin makes the connections
+  ([Providers](providers.md#provider-plugins)).
 - **OAuth for MCP servers.** `toolsets::oauth::OAuthHttp` takes the policy with
   `OAuthHttp::for_server`. A user server's discovery, registration, and token requests, and each
   redirect, get the user policy, and `check_saved` runs on the URL of each request

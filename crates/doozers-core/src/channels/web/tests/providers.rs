@@ -1334,3 +1334,155 @@ fn global_provider(name: &str) -> [(&str, &str); 4] {
         ("f.max_tokens", "100"),
     ]
 }
+
+/// The provider of the plugin [`serve_plugin`] runs: one model, which answers with nothing.
+struct TaggedProvider;
+
+#[async_trait]
+impl doozers_types::Provider for TaggedProvider {
+    async fn list_models(&self) -> doozers_types::Result<Vec<doozers_types::ModelInfo>> {
+        Ok(vec![doozers_types::ModelInfo {
+            id: "tagged-1".to_owned(),
+            display_name: None,
+            context_window: None,
+            max_output_tokens: None,
+            media_types: Vec::new(),
+            reasoning: false,
+        }])
+    }
+
+    async fn complete(
+        &self,
+        _: doozers_types::CompletionRequest,
+    ) -> doozers_types::Result<
+        futures::stream::BoxStream<'static, doozers_types::Result<doozers_types::CompletionEvent>>,
+    > {
+        Err(doozers_types::Error::other("this plugin completes nothing"))
+    }
+}
+
+/// Runs a remote provider plugin `tagged` in this process, with one setting `tag`, and says where
+/// it listens. Cancel the token to stop it.
+async fn serve_plugin(
+    state: &std::path::Path,
+) -> (std::net::SocketAddr, tokio_util::sync::CancellationToken) {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Config {
+        #[allow(dead_code)]
+        tag: String,
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stop = CancellationToken::new();
+    let server = doozers_plugin_sdk::RemoteServer::new(
+        listener,
+        state.join("state"),
+        doozers_plugin_sdk::RemoteAuth::None,
+    )
+    .shutdown_on(stop.clone().cancelled_owned());
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(
+        doozers_plugin_sdk::ProviderPlugin::new("tagged", "1.0.0")
+            .instance_fields([doozers_types::InstanceField::string("tag").label("Tag")])
+            .serve_remote(server, |ctx: doozers_plugin_sdk::Configure| async move {
+                let _: Config = ctx.parse_config()?;
+                Ok(TaggedProvider)
+            }),
+    );
+    (addr, stop)
+}
+
+/// A plugin that has no instance yet has never been asked what its settings are, and the pages
+/// still offer it and show its form, so that its first instance can be added there.
+#[tokio::test]
+async fn the_first_instance_of_a_provider_plugin_is_added_on_the_pages() {
+    let state = tempfile::tempdir().unwrap();
+    let (addr, stop) = serve_plugin(state.path()).await;
+    let (env, sessions, runtime) = daemon_with(
+        Arc::new(SlowProvider),
+        &format!("[provider.tagged]\ncomponent = \"tagged\"\naddress = \"http://{addr}\"\n"),
+    )
+    .await;
+    // What the daemon does when its plugin host exists: credentials of the remote plugin (none
+    // are needed), then the host is bound and the instances that waited start.
+    runtime
+        .plugins
+        .set(
+            crate::config::Kind::Provider,
+            "tagged",
+            crate::plugins::ConnectionUpdate::new(crate::plugins::AuthMethod::None),
+            None,
+        )
+        .await
+        .unwrap();
+    let host = Arc::new(crate::plugin_host::PluginHost::new(
+        crate::plugin_host::Launcher::new(
+            env.root().clone(),
+            std::path::PathBuf::from("/nonexistent/doozers"),
+            Ok(()),
+        )
+        .env(|_| None),
+        crate::plugin_host::ChannelWiring {
+            registry: env.registry.clone(),
+            sessions: sessions.clone(),
+            blobs: env.blobs.clone(),
+        },
+        runtime.plugins.clone(),
+    ));
+    runtime
+        .providers
+        .host()
+        .bind_plugins(host.clone(), runtime.store.clone());
+    runtime.providers.start_deferred().await;
+    // The plugin has no instance, so nothing has asked it what its settings are.
+    let listed = runtime.providers.list().await.unwrap();
+    assert!(listed.iter().all(|view| view.plugin != "tagged"));
+    let t = Providers {
+        app: env.app.clone(),
+        manager: runtime.providers.clone(),
+    };
+
+    // The picker offers the plugin, and the form of the plugin asks for its settings.
+    let (status, html) = t.get("/admin/providers/new").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("/admin/providers/new?plugin=tagged"),
+        "{html}"
+    );
+    let (status, html) = t.get("/admin/providers/new?plugin=tagged").await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains(r#"name="f.tag""#) && html.contains(r#"name="plugin" value="tagged""#),
+        "{html}"
+    );
+
+    // Posting the form adds the instance, which runs once the plugin has answered.
+    let (status, html, location) = t
+        .post(
+            "/admin/providers",
+            &[("plugin", "tagged"), ("name", "first"), ("f.tag", "a")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(location.as_deref(), Some("/admin/providers/first"));
+    let view = t.manager.get("first").await.unwrap();
+    assert_eq!(view.plugin, "tagged");
+    assert_eq!(view.settings, serde_json::json!({ "tag": "a" }));
+    let model = "first/tagged-1".parse().unwrap();
+    tokio::time::timeout(WAIT, async {
+        while env.registry.resolve_model(None, &model).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the plugin never registered its provider");
+    assert_eq!(
+        t.manager.get("first").await.unwrap().status,
+        InstanceStatus::Running
+    );
+
+    host.stop_all().await;
+    stop.cancel();
+    env.shutdown.cancel();
+    sessions.closed().await;
+}

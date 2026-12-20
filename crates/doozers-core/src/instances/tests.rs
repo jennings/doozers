@@ -125,6 +125,13 @@ async fn over(
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let registry = Arc::new(Registry::new(root.clone(), Arc::new(config)));
+    // The users whose instances the tests keep: an instance of a user who doesn't exist isn't
+    // started.
+    registry.users().set(
+        ["ann", "bob"]
+            .map(|id| crate::users::User::member(id, &[]))
+            .into(),
+    );
     let manager = InstanceManager::start(InstanceManagerOptions {
         store: store.clone(),
         root: root.clone(),
