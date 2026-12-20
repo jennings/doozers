@@ -35,6 +35,13 @@ pub(crate) fn secrets_root(id: InstanceId) -> SecretPath {
     SecretPath::new(format!("{INSTANCES}/{id}")).expect("an instance's secret root is valid")
 }
 
+/// The value at the dotted `key`, if every group on the way is an object.
+#[cfg(feature = "channel-web")]
+pub(crate) fn get<'v>(settings: &'v Value, key: &str) -> Option<&'v Value> {
+    key.split('.')
+        .try_fold(settings, |at, name| at.as_object()?.get(name))
+}
+
 /// Sets the dotted `key`, making the groups on the way.
 pub(crate) fn set(settings: &mut Value, key: &str, value: Value) {
     let mut at = settings;
