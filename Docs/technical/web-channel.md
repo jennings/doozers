@@ -1699,104 +1699,93 @@ every POST. [Environment workspaces](environments.md#calls) describes the calls 
 
 ## Toolset pages
 
-The web UI calls stored toolsets MCP servers: the sidebar entry, the pages, and their addresses
+The web UI calls toolset instances MCP servers: the sidebar entry, the pages, and their addresses
 (`/admin/mcp-servers`). The code and the rest of the docs keep the name toolset.
 
-In `toolsets.rs`: `web.install_toolsets(builder, manager, admin, registry)`, which `serve` calls
-last, with the `Arc<ToolsetManager>`, the `Arc<dyn AdminService>` the admin socket serves, and the
-runtime's `Arc<Registry>`. Like the route pages: the same authentication middleware,
+In `toolsets.rs`: `web.install_toolsets(builder, manager, admin, registry, not_imported)`, which
+`serve` calls last, with the `Arc<InstanceManager<ToolsetInstanceHost>>`, the
+`Arc<dyn AdminService>` the admin socket serves, the runtime's `Arc<Registry>`, and the stored
+servers the start couldn't import. Like the route pages: the same authentication middleware,
 `may_administer` on every route including the POSTs, `no-store` on every answer, and `check_csrf`
-(header or field) on every POST. Every change is one `ToolsetManager` call, which validates the
-spec, stores it, and starts, restarts, or stops the server before it returns
-([Toolsets](toolsets.md)), so the next conversation has the new tool list. The agent form's tool
-picker reads the same `LiveConfig` and shows the new box at once. The pages take the admin service
-for what `ListPlugins` knows (state, last error, and tool count, built by the plugins page's
-`plugin_row`) and the registry for the tool list, because the manager has neither.
+(header or field) on every POST. Every change is one manager call, which validates the settings,
+stores them, and starts, restarts, or stops the server before it returns
+([Toolsets](toolsets.md#toolset-instances)), so the next conversation has the new tool list. The
+agent form's tool picker reads the same `LiveConfig` and shows the new box at once. The pages take
+the admin service for what `ListPlugins` knows (state, last error, and tool count, built by the
+plugins page's `plugin_row`) and the registry for the tool list, because the manager has neither.
 
-| Route                                    | Does                                                    |
-| ---------------------------------------- | ------------------------------------------------------- |
-| `GET /admin/mcp-servers`                 | every toolset: name, transport, location, state, tools  |
-| `GET /admin/mcp-servers/new`             | the form                                                |
-| `POST /admin/mcp-servers`                | `ToolsetManager::add`, then 303 to the toolset's page   |
-| `GET /admin/mcp-servers/<name>`          | the settings, the tools (name and description), buttons |
-| `GET /admin/mcp-servers/<name>/edit`     | the form, filled in, with `updated_at`                  |
-| `POST /admin/mcp-servers/<name>/edit`    | `ToolsetManager::update`, then 303 to the page          |
-| `GET /admin/mcp-servers/<name>/remove`   | the confirmation                                        |
-| `POST /admin/mcp-servers/<name>/remove`  | `ToolsetManager::remove`, then 303 to the list          |
-| `GET /admin/mcp-servers/<name>/rename`   | the form; with `?new=`, `rename_preview` and the button |
-| `POST /admin/mcp-servers/<name>/rename`  | `ToolsetManager::rename`, then 303 to the new page      |
-| `POST /admin/mcp-servers/<name>/restart` | `RestartPlugin` (`Toolset`), then 303 to the page       |
+| Route                                    | Does                                                          |
+| ---------------------------------------- | ------------------------------------------------------------- |
+| `GET /admin/mcp-servers`                 | every instance: name, plugin, state, tools, and the stored servers that weren't imported |
+| `GET /admin/mcp-servers/new`             | the plugins to choose from, or with `?plugin=`, its blank form |
+| `POST /admin/mcp-servers`                | `InstanceManager::add`, then 303 to the instance's page       |
+| `GET /admin/mcp-servers/<name>`          | the settings, the tools (name and description), buttons       |
+| `GET /admin/mcp-servers/<name>/edit`     | the form, filled in, with `updated_at`                        |
+| `POST /admin/mcp-servers/<name>/edit`    | `InstanceManager::update`, then 303 to the page               |
+| `GET /admin/mcp-servers/<name>/remove`   | the confirmation                                              |
+| `POST /admin/mcp-servers/<name>/remove`  | `InstanceManager::remove`, then 303 to the list               |
+| `GET /admin/mcp-servers/<name>/rename`   | the form; with `?new=`, `rename_preview` and the button       |
+| `POST /admin/mcp-servers/<name>/rename`  | `InstanceManager::rename`, then 303 to the new page           |
+| `POST /admin/mcp-servers/<name>/restart` | `RestartPlugin` (`Toolset`), then 303 to the page             |
 
-- **The list** has one row per `ToolsetManager::list` entry, with Edit and Remove for stored
-  toolsets only, which are remote servers. A toolset of `doozers.toml` (`ToolsetSource::File`), a
-  stdio server, is listed with how it runs (from the running configuration), marked, and read-only,
-  and a page for editing, renaming, or removing one is a 409 with the manager's `Unsupported`
-  message. The state and tool count come from `ListPlugins` by instance name; a stored toolset that
-  failed to start is there as `Failed` with its reason, because `serve` merges the manager into the
+- **The list** has one row per instance, with its plugin, whether it is a remote server or an
+  instance of a stdio plugin, and Edit and Remove. The state and tool count come from `ListPlugins`
+  by instance name; an instance that is disabled (its plugin is gone, or its settings stopped
+  validating) is there as `Failed` with its reason, because `serve` merges the toolset host into the
   admin service's `PluginControl`. Where the service has nothing, the row shows the manager's
-  `failure`.
-- **The toolset page** shows the settings from the stored spec (a toolset of `doozers.toml` has no
-  spec to show), the state, the tools the viewer's new conversations get (`Registry::tools_for`,
-  prefixed name and description), and a Restart form when the service knows the instance. The
-  restart route exists next to the others so it can return to this page; `RestartPlugin` is the same
-  call as on the plugins page. The route looks the name up in the manager first (any case) and
-  answers 404 for a name that isn't a toolset, so it can't restart a channel or a provider.
-- **The form** is one template for add and edit, and it describes a remote server only, because the
-  manager stores nothing else: name, `url`, `insecure`, `auth` (none, a bearer token, basic
-  authentication with a user name and a password, or OAuth), `deadline`, `parallel`, and `skills`
-  (one per line). The `insecure` box ("Allow insecure connections") applies only to a URL that
-  starts with `http:` (ASCII case ignored): the page renders it `hidden` for any other URL,
-  `mcp-server-form.js` shows and hides it as the owner types, and `ToolsetForm::spec` drops it for
-  any other URL, so a box left ticked behind a changed URL stores nothing. `auth` works the same
-  way: `ToolsetForm::spec` reads the bearer token only for `token`, the user name and password only
-  for `basic`, and the OAuth fields only for `oauth`, and ignores the others, so a token typed
-  before the choice changed stores nothing. The token field, the basic fields, and the OAuth fields
-  carry `data-show-when="auth=…"`, and `choice-fields.js` hides and disables the ones the choice
-  doesn't use, so the browser doesn't submit them (they all show without the script). The posted
-  form is read as a map of names to text, and names the form doesn't have are ignored, so a post
-  shaped like a stdio server has no `url` and the manager refuses it at `url`. `ToolsetForm::spec`
-  turns the text into JSON with the keys of a `[toolset.<name>]` table and parses it with
-  `ToolsetSpec::from_json`, so a value of the wrong type comes back with the key, as does everything
-  the manager and `validate_toolset` find. The manager refuses `new` as a toolset's name, because it
-  is the address of the form.
-- **Errors** come back on the form with what was typed and `<key>: <reason>` from the manager or the
-  form: 400 for a value that isn't valid, 409 for a name that is taken (`Exists`, an instance of
-  `doozers.toml`) or a toolset the manager can't start as a whole, and 409 for a stale edit.
-  Anything else is logged and answered 500, and a toolset that is gone is a 404.
+  status. A stored server that the import left in the `toolsets` table is listed under "Not
+  imported" with the reason.
+- **The toolset page** shows the settings (a secret only as stored or not), the state, the tools the
+  viewer's new conversations get (`Registry::tools_for`, prefixed name and description), and a
+  Restart form when the service knows the instance. The restart route exists next to the others so
+  it can return to this page; `RestartPlugin` is the same call as on the plugins page. The route
+  looks the name up in the manager first (any case) and answers 404 for a name that isn't a toolset,
+  so it can't restart a channel or a provider.
+- **The form** is one template for add and edit, built by `instance_form` from the plugin's settings
+  fields, as the Model providers form is. For `mcp` they are `mcp_fields()`: the URL, the
+  authentication (a select), the settings of each method, "Allow insecure connections", the
+  deadline, parallel tools, and skill directories. The fields of one authentication method carry
+  `data-show-when="field-auth_method=…"`, and `choice-fields.js` hides and disables the ones the
+  choice doesn't use, so the browser doesn't submit them (they all show without the script). The
+  manager's `adjust` hook drops them anyway. The "Allow insecure connections" select (default, yes,
+  or no) is always shown. An instance of a stdio plugin has the plugin's fields, each an environment
+  variable of the server. A disabled instance whose plugin is missing has no fields to build the
+  form from, so it can't be edited. The manager refuses `new` as a name, because it is the address
+  of the form.
+- **Errors** come back on the form with what was typed and `<key>: <reason>` from the manager: 400
+  for a value that isn't valid, 409 for a name that is taken (`Exists`) or a toolset the manager
+  can't start as a whole, and 409 for a stale edit. Anything else is logged and answered 500, and a
+  toolset that is gone is a 404.
 - **Stale edits.** The edit form carries the `updated_at` the toolset had when the form was made.
-  The post gives it to `ToolsetManager::update` as `expected_updated_at`. A toolset changed
+  The post gives it to `InstanceManager::update` as `expected_updated_at`. A toolset changed
   meanwhile gives `Stale`, shown as a 409 with the typed values, the old `updated_at`, and a link
   that reloads the form, so submitting the same form again can't overwrite the change.
-- **Credentials.** A bearer token and a basic password are write-only fields. The form posts the
-  value typed, or a hidden `bearer_stored` or `basic_stored` flag that turns into a reference to the
-  toolset's own secret (`toolsets/<name>/bearer-token` or `toolsets/<name>/basic-password`), so a
-  blank field keeps the stored secret; the manager refuses that reference once the URL points at
-  another server. The password isn't trimmed. The page only says that one is stored, and the user
-  name is shown, because it isn't a secret. Nothing reads a secret's value. A stored spec whose
-  token isn't a secret reference (only an older database can hold one) fills the form with no token,
-  and its token is never shown.
+- **Credentials.** A bearer token, a basic password, an OAuth client secret, and a secret field of a
+  stdio plugin are write-only boxes. A blank box keeps the stored secret, and the page only says
+  that one is stored. An edit that points the URL at another scheme, host, or port needs the token
+  or the password typed again, and drops a stored OAuth client secret
+  ([Toolsets](toolsets.md#credentials)). The password isn't trimmed. The user name is shown, because
+  it isn't a secret. Nothing reads a secret's value.
 - **Removal.** The confirmation lists the agents whose `tools` or `ask` have an entry that starts
-  with `<name>__`. The manager leaves them alone, and the page says so. A stored toolset has no data
-  directory, so nothing else is removed.
+  with `<name>__`. The manager leaves them alone, and the page says so. Removing deletes the
+  instance's secrets, its users' tokens, and its data directory.
 - **Renaming.** The form is a plain `GET` with the new name in `?new=`, so the preview needs no
-  script and no state between steps: `ToolsetManager::rename_preview` runs every check of the rename
-  and lists, per agent, the `tools` and `ask` globs that change, and the page shows them with a
-  CSRF-checked POST form that carries the name. The POST calls `ToolsetManager::rename` (the checks
-  run again under the manager's lock, so a change between the two steps is caught) and answers 303
-  to the page under the new name. The Rename link is shown for stored toolsets only. A toolset of
-  `doozers.toml` is the same 409 as for edit. What the manager refuses comes back on the form with
+  script and no state between steps: `InstanceManager::rename_preview` runs every check of the
+  rename and lists, per agent, the `tools` and `ask` globs that change, and the page shows them with
+  a CSRF-checked POST form that carries the name. The POST calls `InstanceManager::rename` (the
+  checks run again under the manager's lock, so a change between the two steps is caught) and
+  answers 303 to the page under the new name. What the manager refuses comes back on the form with
   the typed name, or on the error page:
 
   - On the form, 400 for a name that isn't valid and for `Refused` (a glob that would stop matching,
     or an `agent.toml` that isn't valid TOML or that the edit form can't edit, with the agents and
     globs listed by the manager).
-  - On the form, 409 for a name that can't be used: another stored toolset, an instance of
-    `doozers.toml`, or the toolset's own name (all `Problem::of`).
+  - On the form, 409 for a name that can't be used: another instance's, or the toolset's own name
+    (all `Problem::of`).
   - On the form, 500 for `Failed`, which shows the step, the error, and the undo errors if there are
     any. The preview can show it too, for an agent file that can't be read, and says nothing was
     changed.
-  - On the error page, 404 for a toolset that is gone, 409 for a toolset of `doozers.toml`, and 500
-    for a database error (`Store`).
+  - On the error page, 404 for a toolset that is gone, and 500 for a database error (`Store`).
 
   The page says that running conversations keep the old tool names.
 
@@ -2631,34 +2620,34 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   use, and the turn's next `open` fails), is finished later when the environment is down, and leaves
   the page without the workspace; ids that are gone, invalid, or still being created, and a stop
   with the environment down, answer as described above.
-- Toolset pages (`tests/toolsets.rs`, over the test configuration, a real `ToolsetManager` whose
-  remote servers never answer, and the admin tests' fake service): anonymous requests get 401 and a
-  member 403 on every route including the POSTs, with nothing changed; every POST needs the CSRF
-  token (field or header); the list shows state, tool count, and error from the service, in order,
-  with escaped values, and the stdio toolset of `doozers.toml` without Edit or Remove; the form has
-  only the settings of a remote server; creating stores the spec, adds the toolset to the running
-  configuration, and the agent form offers its box; a post shaped like a stdio server is a 400 at
-  `url` and stores nothing; an invalid form (a missing secret, a bad duration, a bad URL, plain
-  `http` to another machine) is a 400 on the form with the key and the typed values and stores
-  nothing; a stored name, a name of `doozers.toml`, and a channel's name are 409, and `new` and an
-  invalid name are 400; an edit replaces the settings and one made from an older `updated_at` is a
-  409 with a reload link; editing or removing a toolset of `doozers.toml` is a 409; the removal page
-  lists the agents that mention the toolset and removing takes the box away; values are escaped on
-  every page; a secret's value and a token stored as text never appear, and saving that toolset with
-  a secret starts it; Restart goes through the admin service and returns to the page, and refuses a
-  name that is not a toolset; a failed stored toolset shows its reason and starts when saved with a
-  working setting; a stored spec that can't be read gets an empty form and can be removed.
+- Toolset pages (`channels/web/tests/toolsets.rs`, over the test configuration, a real
+  `InstanceManager<ToolsetInstanceHost>` whose remote servers never answer, and the admin tests'
+  fake service): anonymous requests get 401 and a member 403 on every route including the POSTs,
+  with nothing changed; every POST needs the CSRF token (field or header); the list shows state,
+  tool count, and error from the service, with escaped values, and the stored servers that weren't
+  imported; the form is built from the plugin's fields and has the chosen authentication method's
+  settings only; creating stores the instance, adds it to the running configuration, and the agent
+  form offers its box; an invalid form (a missing secret, a bad duration, a bad URL, plain `http` to
+  another machine) is a 400 on the form with the key and the typed values and stores nothing; a name
+  another instance has is a 409, and `new` and an invalid name are 400; an edit replaces the
+  settings and one made from an older `updated_at` is a 409 with a reload link; the credentials a
+  chosen method doesn't use are dropped and their secrets deleted, and a URL that points at another
+  server needs the token or the password typed again; the removal page lists the agents that mention
+  the toolset and removing takes the box away; values are escaped on every page; a secret's value
+  never appears; Restart goes through the admin service and returns to the page, and refuses a name
+  that is not a toolset; a disabled instance shows its reason and starts when saved with a working
+  setting.
 - Renaming a toolset: the preview lists the agents whose globs change and changes nothing; posting
   renames the toolset, rewrites the agent's file, and redirects to the new name, and the old name is
   a 404; a glob such as `box*` is a 400 with the manager's reason and the typed name, on the preview
-  and on the post, and nothing changes; a stored name, a name of `doozers.toml`, and an invalid name
-  come back on the form; the name is escaped; a toolset of `doozers.toml` has no Rename link and is
-  a 409; every rename route is 401 without a login and 403 for a member, and the POST needs the CSRF
-  token. An agent's `agent.toml` made unreadable (skipped when running as root) fails the check: the
-  preview and the post are a 500 on the form with the step, the reason, "Nothing was changed", and
-  the typed name, and the toolset and the agent are as they were. Undoing a failed step can't be
-  provoked from the router, so a unit test in `toolsets.rs` renders the page for a `Failed` error
-  with undo errors: the list to put right by hand, escaped, and no "Nothing was changed".
+  and on the post, and nothing changes; a name another instance has and an invalid name come back on
+  the form; the name is escaped; every rename route is 401 without a login and 403 for a member, and
+  the POST needs the CSRF token. An agent's `agent.toml` made unreadable (skipped when running as
+  root) fails the check: the preview and the post are a 500 on the form with the step, the reason,
+  "Nothing was changed", and the typed name, and the toolset and the agent are as they were. Undoing
+  a failed step can't be provoked from the router, so a unit test in `toolsets.rs` renders the page
+  for a `Failed` error with undo errors: the list to put right by hand, escaped, and no "Nothing was
+  changed".
 - The user pages (`tests/admin_users.rs`, with the fake environment as `box`): every route is 401
   without a login and 403 for a member; the list shows each user's username, display name, role, and
   state, a Remove link each, and the Users link marked current; the confirmation counts a user's

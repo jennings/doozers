@@ -166,14 +166,14 @@ async fn list_page(State(pages): State<ProviderPages>, user: WebUser) -> Respons
     })
 }
 
-/// One row of a provider's settings: a label and what it is set to.
-struct Setting {
-    label: String,
-    value: String,
+/// One row of an instance's settings: a label and what it is set to.
+pub(super) struct Setting {
+    pub(super) label: String,
+    pub(super) value: String,
 }
 
 /// What a setting is shown as, for its page: the value, or only whether a secret is stored.
-fn settings_of(view: &InstanceView) -> Vec<Setting> {
+pub(super) fn settings_of(view: &InstanceView) -> Vec<Setting> {
     let mut out = Vec::new();
     for field in &view.fields {
         if field.secret {
@@ -187,18 +187,9 @@ fn settings_of(view: &InstanceView) -> Vec<Setting> {
                 value: value.to_owned(),
             });
         } else if let Some(value) = settings::get(&view.settings, &field.key) {
-            let text = match value {
-                Value::String(text) => text.clone(),
-                Value::Array(items) => items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                other => other.to_string(),
-            };
             out.push(Setting {
                 label: field.label.clone(),
-                value: text,
+                value: shown(value),
             });
         }
     }
@@ -208,12 +199,25 @@ fn settings_of(view: &InstanceView) -> Vec<Setting> {
             for (key, value) in object.iter().filter(|(key, _)| key.as_str() != "models") {
                 out.push(Setting {
                     label: key.clone(),
-                    value: value.to_string(),
+                    value: shown(value),
                 });
             }
         }
     }
     out
+}
+
+/// A setting's value as text: a string as it is, a list comma-separated.
+fn shown(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
+    }
 }
 
 /// A model of the provider's `models` setting, for the detail page.

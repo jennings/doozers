@@ -46,10 +46,9 @@ pub struct AgentManagerOptions {
     pub jobs: JobChanges,
     /// Whether an agent is being worked on, which keeps it from being removed.
     pub activity: Arc<dyn AgentActivity>,
-    /// Held for a whole change to an agent's files. Build one and give it to the
-    /// [`ToolsetManagerOptions`](crate::toolsets::ToolsetManagerOptions) too: a toolset rename
-    /// rewrites agents' `agent.toml` files and has to wait for an edit of one, and the other way
-    /// round.
+    /// Held for a whole change to an agent's files. Build one and give it to the instance manager
+    /// (`InstanceManagerOptions`) too: a provider or toolset rename rewrites agents' `agent.toml`
+    /// files and has to wait for an edit of one, and the other way round.
     pub lock: Arc<tokio::sync::Mutex<()>>,
 }
 

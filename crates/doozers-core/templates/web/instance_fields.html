@@ -1,5 +1,5 @@
 {%- for field in view.fields %}
-<div class="field">
+<div class="field"{% if let Some(when) = field.show_when %} data-show-when="{{ when }}"{% endif %}>
 {%- if field.kind == "select" %}
 <label for="{{ field.id }}">{{ field.label }}</label>
 <select id="{{ field.id }}" name="{{ field.name }}">

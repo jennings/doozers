@@ -34,28 +34,25 @@ service AdminService {
   rpc UsageReport(UsageReportRequest) returns (UsageReportResponse);
   // Writes a consistent snapshot of the data root to a directory (PLAN section 11.4).
   rpc Backup(BackupRequest) returns (BackupResponse);
-  // Every toolset: the ones stored in the database and the ones in doozers.toml, by name.
+  // Every toolset instance, remote servers and instances of stdio plugins, by name.
   rpc ListToolsets(ListToolsetsRequest) returns (ListToolsetsResponse);
-  // One toolset, with its spec as TOML. NOT_FOUND if there is no such toolset.
+  // One toolset, with the spec of a remote server as TOML. NOT_FOUND if there is no such toolset.
   rpc GetToolset(GetToolsetRequest) returns (GetToolsetResponse);
-  // Creates a stored toolset, a remote MCP server, or replaces the spec of the one with that name,
-  // with no Doozers restart. Status codes: INVALID_ARGUMENT (the message starts with the key of the
-  // spec at fault, such as url for a stdio server), ALREADY_EXISTS (another call created the name
-  // first), NOT_FOUND (expected_updated_at is set and there is no such toolset),
-  // FAILED_PRECONDITION (the toolset changed since expected_updated_at, or it is configured in
-  // doozers.toml), and UNAVAILABLE (no toolset management).
+  // Creates a remote MCP server, an instance of the built-in mcp plugin, or replaces the spec of
+  // the one with that name, with no Doozers restart. Status codes: INVALID_ARGUMENT (the message
+  // starts with the key of the spec at fault, such as url for a stdio server, or the name is an
+  // instance of a stdio plugin), ALREADY_EXISTS (another call created the name first), NOT_FOUND
+  // (expected_updated_at is set and there is no such toolset), FAILED_PRECONDITION (the toolset
+  // changed since expected_updated_at), and UNAVAILABLE (no toolset management).
   rpc SetToolset(SetToolsetRequest) returns (SetToolsetResponse);
-  // Removes a stored toolset. NOT_FOUND if there is none; FAILED_PRECONDITION if it is configured
-  // in doozers.toml.
+  // Removes a toolset instance, with its secrets and its users' tokens. NOT_FOUND if there is none.
   rpc RemoveToolset(RemoveToolsetRequest) returns (RemoveToolsetResponse);
-  // Renames a stored toolset, with its tool prefix and the globs of every agent that names it,
+  // Renames a toolset instance, with its tool prefix and the globs of every agent that names it,
   // with no Doozers restart. Running sessions keep the old tool names. Status codes: NOT_FOUND (no
-  // such toolset), ALREADY_EXISTS (another stored toolset has the new name), INVALID_ARGUMENT (the
-  // new name is the same, invalid, reserved, taken by a doozers.toml instance, or retired; or an
-  // agent has globs that match the toolset's tools without starting with "<old>__", which the
-  // message lists), FAILED_PRECONDITION (the toolset is configured in doozers.toml), INTERNAL (a
-  // step failed: the message says which, and what could not be undone), and UNAVAILABLE (no toolset
-  // management).
+  // such toolset), ALREADY_EXISTS (another toolset has the new name), INVALID_ARGUMENT (the new
+  // name is the same, invalid, reserved, or retired; or an agent has globs that match the toolset's
+  // tools without starting with "<old>__", which the message lists), INTERNAL (a step failed: the
+  // message says which, and what could not be undone), and UNAVAILABLE (no toolset management).
   rpc RenameToolset(RenameToolsetRequest) returns (RenameToolsetResponse);
 }
 
@@ -318,33 +315,35 @@ message ListToolsetsResponse {
   repeated Toolset toolsets = 1;
 }
 
-// An MCP toolset (PLAN section 7.10): a remote server stored in the database, or a
-// [toolset.<name>] table of doozers.toml.
+// A toolset instance (PLAN section 7.10): a remote MCP server (an instance of the built-in mcp
+// plugin), or an instance of a stdio plugin that a [toolset.<name>] table of doozers.toml defines.
 message Toolset {
   // The name, as it was written. It is also the prefix of the toolset's tools.
   string name = 1;
   // Where the toolset is configured.
   ToolsetSource source = 2;
-  // The spec as TOML text: the keys of a [toolset.<name>] table at the top level. The bearer token
-  // is a reference ({ secret = "name" }), as it was written, never resolved.
-  // Unset for a doozers.toml toolset, and for a stored one whose spec can't be read (failure says
-  // why).
+  // The spec of a remote server as TOML text: the keys of a [toolset.<name>] table with url at the
+  // top level. Each credential is a reference to its stored secret ({ secret = "name" }), never
+  // its value. Unset for an instance of a stdio plugin, whose settings are changed in the web UI,
+  // and for one whose settings can't be shown as a spec (failure says why).
   optional string spec_toml = 3;
-  // When the stored toolset was last changed. Send it back as SetToolsetRequest.expected_updated_at
-  // to replace the spec only if nothing changed meanwhile. Unset for a doozers.toml toolset.
+  // When the toolset was last changed. Send it back as SetToolsetRequest.expected_updated_at to
+  // replace the spec only if nothing changed meanwhile.
   google.protobuf.Timestamp updated_at = 4;
-  // Why a stored toolset isn't running (it failed validation at startup, or the change that
-  // should have started it failed). Never contains a secret value. Unset otherwise.
+  // Why a toolset isn't running (it failed validation at startup, or the change that should have
+  // started it failed). Never contains a secret value. Unset otherwise.
   optional string failure = 5;
 }
 
-// Where a toolset is configured.
+// Where a toolset is configured. Every toolset is an instance in the database now, so the service
+// only sends STORED. DOOZERS_TOML stays for the wire format.
 enum ToolsetSource {
   TOOLSET_SOURCE_UNSPECIFIED = 0;
-  // A remote server in the database, made in the web UI or with SetToolset. Can be changed,
-  // renamed, and removed.
+  // An instance in the database, made in the web UI or with SetToolset. Can be changed, renamed,
+  // and removed.
   TOOLSET_SOURCE_STORED = 1;
-  // A [toolset.<name>] table of doozers.toml, which can only be changed there.
+  // A [toolset.<name>] table of doozers.toml, from when a stdio server was configured there. A
+  // table only defines a plugin now, so the service doesn't send it.
   TOOLSET_SOURCE_DOOZERS_TOML = 2;
 }
 
@@ -358,12 +357,12 @@ message GetToolsetResponse {
 }
 
 message SetToolsetRequest {
-  // The toolset name. Naming a stored toolset (ignoring ASCII case) replaces its spec; any other
-  // name creates a toolset.
+  // The toolset name. Naming a toolset instance (ignoring ASCII case) replaces its spec; any other
+  // name creates a remote server.
   string name = 1;
   // The spec as TOML text, with the keys of a remote server's [toolset.<name>] table at the top
-  // level: url, auth, insecure, deadline, parallel, and skills. A stdio server (command) is refused:
-  // it is configured in doozers.toml.
+  // level: url, auth, insecure, deadline, parallel, and skills. A stdio server (command) is
+  // refused: the program is the plugin's, and its instances are made in the web UI.
   string spec_toml = 2;
   // The updated_at of the toolset as the caller last read it. If set, the call is refused
   // (FAILED_PRECONDITION) when the toolset has changed since, and NOT_FOUND when there is no such

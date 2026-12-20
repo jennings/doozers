@@ -295,6 +295,16 @@ async fn call(
 }
 
 impl Env {
+    /// Runs each stdio `[toolset.<name>]` table of the test configuration as the instance of the
+    /// same name, as the toolset host does once Doozers has started.
+    fn run_stdio_toolsets(&self) {
+        let mut running = crate::config::Config::clone(&self.registry.config());
+        crate::config::test_toolsets::run_plugins(&mut running);
+        for toolset in running.toolsets.into_values() {
+            self.registry.live_config().add_toolset(toolset).unwrap();
+        }
+    }
+
     /// The whole application as the main listener serves it.
     fn main_app(&self) -> axum::Router {
         self.app.install(RouterBuilder::new()).build()

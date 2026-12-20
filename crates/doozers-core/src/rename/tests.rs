@@ -478,7 +478,7 @@ async fn renaming_a_toolset_rewrites_the_tool_globs_and_moves_its_directory() {
     assert!(home.path("data/toolset/gh/token-cache").is_file());
     assert!(home.path("cache/toolsets/gh.json").is_file());
     let config = home.load();
-    assert!(config.toolsets.contains_key("gh"));
+    assert!(config.toolset_plugins.contains_key("gh"));
     assert_eq!(
         config.agents[&AgentId::new("jeeves").unwrap()].ask,
         ["gh__create_issue"]
@@ -896,7 +896,7 @@ agent = "jeeves"
     let config = home.load();
     assert!(config.providers.contains_key("aperture"));
     assert!(config.channels.contains_key("chat"));
-    assert!(config.toolsets.contains_key("aperture"));
+    assert!(config.toolset_plugins.contains_key("aperture"));
 
     // The toolset.
     let home = shared_home().await;
@@ -928,7 +928,7 @@ agent = "jeeves"
     let config = home.load();
     assert!(config.providers.contains_key("aperture"));
     assert!(config.channels.contains_key("aperture"));
-    assert!(config.toolsets.contains_key("tools"));
+    assert!(config.toolset_plugins.contains_key("tools"));
 }
 
 /// Data a removed instance left behind is moved by the command of its kind, whatever another

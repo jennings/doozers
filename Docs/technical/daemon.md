@@ -67,9 +67,9 @@ logged under these spans with target `doozers_core::plugin_host::stderr` or
    the remote plugins' credentials, importing the `auth` of the `doozers.toml` tables on the first
    start ([Secret store](secret-store.md#plugin-credentials)). Any error ends the process. Then
    register every toolset (`ToolsetHost::start`, [Toolsets](toolsets.md)), each offering its cached
-   tools, with its first start running in the background. Then load the stored toolsets
-   (`ToolsetManager::start`, [Toolsets](toolsets.md#stored-toolsets)): each is validated and added
-   beside them, one that fails is logged and kept as failed, and only a database error ends the
+   tools, with its first start running in the background. Then load the toolset instances
+   (`InstanceManager::start`, [Toolsets](toolsets.md#toolset-instances)): each is validated and
+   added beside them, one that fails is logged and disabled, and only a database error ends the
    process. Log a warning for each remote plugin's `auth` that `doozers.toml` still has (ignored
    since the import), then what is registered (`registry ready`) and each instance still pending.
 7. Bind the HTTP listener on `core.http_listen` (a busy address fails startup here). Then write a
@@ -84,9 +84,9 @@ logged under these spans with target `doozers_core::plugin_host::stderr` or
    its own task ([HTTP Server](http.md#lifecycle)) and the admin service on another
    ([Admin service](admin.md)), and start supervising every plugin channel (`PluginHost::start`,
    [Plugin Host](plugin-host.md#supervision)), which waits for each one's first launch attempt,
-   while also waiting for the first start of each toolset of `doozers.toml` (`ToolsetHost::started`;
-   a stored toolset starts in the background); both waits end if a shutdown signal arrives first.
-   Each plugin is registered with the registry and attached to the sessions as it comes up; one that
+   while also waiting for the first start of each stdio toolset instance (`ToolsetHost::started`; a
+   remote server starts in the background); both waits end if a shutdown signal arrives first. Each
+   plugin is registered with the registry and attached to the sessions as it comes up; one that
    fails is logged and relaunched with backoff, or once its binary changes. A toolset that fails to
    start is logged and retried with backoff ([Toolsets](toolsets.md#lifecycle)). The admin service
    reports plugin and toolset supervision through one `admin::PluginControl` (`admin::MergedControl`

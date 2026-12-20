@@ -128,6 +128,10 @@ pub struct InstanceField {
     /// area. Only a string can.
     #[serde(default)]
     pub multiline: bool,
+    /// What a form shows for each choice of an enum field, in the order of the choices, for a
+    /// choice whose value isn't what a person would read. Empty: the form shows the values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_labels: Vec<String>,
 }
 
 impl InstanceField {
@@ -142,6 +146,7 @@ impl InstanceField {
             default: None,
             secret: false,
             multiline: false,
+            choice_labels: Vec::new(),
         }
     }
 
@@ -234,6 +239,13 @@ impl InstanceField {
         self.multiline = true;
         self
     }
+
+    /// Sets what a form shows for each choice of an enum field, in the order of the choices.
+    #[must_use]
+    pub fn choice_labels<S: Into<String>>(mut self, labels: impl IntoIterator<Item = S>) -> Self {
+        self.choice_labels = labels.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 /// Checks a list of declarations, the way the core checks what a plugin reported in `Describe`.
@@ -295,6 +307,15 @@ pub fn check_fields(fields: &[InstanceField]) -> Result<(), String> {
                     ));
                 }
             }
+            if !field.choice_labels.is_empty() && field.choice_labels.len() != choices.len() {
+                return Err(format!(
+                    "enum field {key:?} has {} choice labels for {} choices",
+                    field.choice_labels.len(),
+                    choices.len()
+                ));
+            }
+        } else if !field.choice_labels.is_empty() {
+            return Err(format!("field {key:?} has choice labels but isn't an enum"));
         }
         if field.secret && !matches!(field.ty, FieldType::String | FieldType::StringMap) {
             return Err(format!(

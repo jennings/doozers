@@ -17,7 +17,6 @@ use super::launch::ToolsetLauncher;
 use super::lifecycle::{Connection, Connector, Control, Managed, Report};
 use crate::admin::{PluginControl, PluginRuntime};
 use crate::config::{Auth, InstanceName, Kind, ToolsetInstance, ToolsetTransport};
-use crate::net::AddressPolicy;
 use crate::registry::{Registry, RegistryError};
 
 /// The configured toolsets of a running core (PLAN section 7.5): each is registered at boot
@@ -28,7 +27,8 @@ use crate::registry::{Registry, RegistryError};
 pub struct ToolsetHost {
     shutdown: CancellationToken,
     tasks: Mutex<JoinSet<()>>,
-    started: Mutex<Vec<oneshot::Receiver<()>>>,
+    /// The first starts that [`started`](Self::started) waits for, until it has been called.
+    started: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
     controls: Mutex<BTreeMap<InstanceName, Control>>,
     dynamic: Dynamic,
 }
@@ -83,7 +83,7 @@ impl ToolsetHost {
         let host = Self {
             shutdown: CancellationToken::new(),
             tasks: Mutex::new(JoinSet::new()),
-            started: Mutex::new(Vec::new()),
+            started: Mutex::new(Some(Vec::new())),
             controls: Mutex::new(BTreeMap::new()),
             dynamic: Dynamic {
                 registry: registry.clone(),
@@ -96,7 +96,7 @@ impl ToolsetHost {
             let mut supervised = host.dynamic.supervised.lock().await;
             for instance in registry.config().toolsets.values() {
                 match host.launch(&mut supervised, instance).await {
-                    Ok(started) => lock(&host.started).push(started),
+                    Ok(started) => host.expect_start(started),
                     Err(error) => {
                         warn!(toolset = %instance.name, %error, "cannot register the toolset");
                     }
@@ -169,8 +169,15 @@ impl ToolsetHost {
     /// Waits until every toolset's first start has succeeded or failed (a failed one keeps
     /// retrying in the background).
     pub async fn started(&self) {
-        let started = std::mem::take(&mut *lock(&self.started));
+        let started = lock(&self.started).take().unwrap_or_default();
         futures::future::join_all(started).await;
+    }
+
+    /// Has [`started`](Self::started) wait for `started`, if it hasn't been called yet.
+    fn expect_start(&self, started: oneshot::Receiver<()>) {
+        if let Some(waiting) = lock(&self.started).as_mut() {
+            waiting.push(started);
+        }
     }
 
     /// Stops every toolset: stdio servers are killed with their process groups, and remote
@@ -199,7 +206,12 @@ impl ToolsetHost {
         if self.shutdown.is_cancelled() {
             return Ok(());
         }
-        self.launch(&mut supervised, instance).await?;
+        let started = self.launch(&mut supervised, instance).await?;
+        // At startup, `started` waits for each stdio server's first start. A remote server's is
+        // never waited for, so a slow one can't hold Doozers up.
+        if matches!(instance.transport, ToolsetTransport::Stdio(_)) {
+            self.expect_start(started);
+        }
         info!(toolset = %instance.name, "toolset added");
         Ok(())
     }
@@ -239,6 +251,11 @@ impl ToolsetHost {
         lock(&self.controls).remove(name);
         self.dynamic.registry.unregister_toolset(name);
         info!(toolset = %name, "toolset removed");
+    }
+
+    /// Deletes the tool-list cache entry of the removed toolset instance `id`.
+    pub fn forget(&self, id: doozers_store::InstanceId) {
+        self.dynamic.cache.remove(id);
     }
 }
 
@@ -304,7 +321,7 @@ async fn cached_tools(
             return Vec::new();
         }
     };
-    match cache.lookup(&instance.name, &source, &instance.config_hash) {
+    match cache.lookup(instance.id, &source, &instance.config_hash) {
         Some(tools) => {
             info!(toolset = %instance.name, tools = tools.len(), "offering the cached tools");
             tools
@@ -351,24 +368,12 @@ impl Connector for LaunchConnector {
                 // The digest of exactly the program launched.
                 let resolved = self.launcher.resolve(&instance.name, server)?;
                 let source = program_digest(&instance.name, resolved.program.clone()).await?;
-                let toolset = self
-                    .launcher
-                    .launch(&instance.name, server, &resolved)
-                    .await?;
+                let toolset = self.launcher.launch(instance, server, &resolved).await?;
                 (toolset, source, Some(resolved.program))
             }
             ToolsetTransport::Http(remote) => {
                 if let Some(Auth::UserOAuth(oauth)) = &remote.auth {
-                    // Every toolset the host connects is one an admin created.
-                    let toolset = self
-                        .launcher
-                        .connect_oauth(
-                            &instance.name,
-                            remote,
-                            &AddressPolicy::unrestricted(),
-                            oauth,
-                        )
-                        .await?;
+                    let toolset = self.launcher.connect_oauth(instance, remote, oauth).await?;
                     let server_version = toolset.server_version();
                     let toolset = Arc::new(toolset);
                     let watched = toolset.clone();
@@ -385,10 +390,7 @@ impl Connector for LaunchConnector {
                     });
                 }
                 (
-                    // Every toolset the host connects is one an admin created.
-                    self.launcher
-                        .connect(instance, &AddressPolicy::unrestricted())
-                        .await?,
+                    self.launcher.connect(instance).await?,
                     remote.url.to_string(),
                     None,
                 )

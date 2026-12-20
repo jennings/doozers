@@ -1,6 +1,6 @@
 //! The tool-list cache (PLAN section 7.9): each toolset's last tool list, in
-//! `<root>/cache/toolsets/<instance>.json`, so a stdio server that is stopped (idle, crashed, or
-//! not started yet) still has its tools offered.
+//! `<root>/cache/toolsets/<id>.json`, keyed by the instance's id, so a stdio server that is stopped
+//! (idle, crashed, or not started yet) still has its tools offered.
 //!
 //! An entry records its key: the source (`sha256:<hex>` of a stdio server's program, or a remote
 //! server's URL), the instance's config hash, and the version the server reported. The version is
@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
-use crate::config::{ConfigHash, InstanceName};
+use doozers_store::InstanceId;
+
+use crate::config::ConfigHash;
 use crate::plugin_host::write_private;
 
 /// The file format's version; an entry with another one is ignored.
@@ -59,7 +61,7 @@ impl ToolCache {
         Self { dir }
     }
 
-    fn file(&self, instance: &InstanceName) -> PathBuf {
+    fn file(&self, instance: InstanceId) -> PathBuf {
         self.dir.join(format!("{instance}.json"))
     }
 
@@ -67,7 +69,7 @@ impl ToolCache {
     /// unreadable, or stale entry is `None` (all but a missing one logged).
     pub(crate) fn lookup(
         &self,
-        instance: &InstanceName,
+        instance: InstanceId,
         source: &str,
         config_hash: &ConfigHash,
     ) -> Option<Vec<ToolSpec>> {
@@ -96,11 +98,21 @@ impl ToolCache {
 
     /// Stores `tools` as `instance`'s list for `key`, atomically (mode 0600). A failure is logged:
     /// the cache only matters while the server is stopped.
-    pub(crate) fn store(&self, instance: &InstanceName, key: &CacheKey, tools: &[ToolSpec]) {
+    pub(crate) fn store(&self, instance: InstanceId, key: &CacheKey, tools: &[ToolSpec]) {
         let file = self.file(instance);
         let entry = serde_json::json!({ "format": FORMAT, "key": key, "tools": tools });
         if let Err(error) = write_private(&file, entry.to_string().as_bytes()) {
             warn!(toolset = %instance, file = %file.display(), %error, "cannot write the tool cache");
+        }
+    }
+
+    /// Deletes `instance`'s entry, for an instance that was removed.
+    pub(crate) fn remove(&self, instance: InstanceId) {
+        let file = self.file(instance);
+        if let Err(error) = fs::remove_file(&file)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            warn!(toolset = %instance, file = %file.display(), %error, "cannot delete the tool cache");
         }
     }
 }
@@ -154,35 +166,32 @@ mod tests {
     fn a_stored_list_is_found_for_its_source_and_config_only() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ToolCache::new(dir.path().join("cache/toolsets"));
-        let files = InstanceName::new("files").unwrap();
+        let files = InstanceId::new(1);
         let config = hash("command = \"x\"");
-        assert_eq!(cache.lookup(&files, "sha256:aa", &config), None);
+        assert_eq!(cache.lookup(files, "sha256:aa", &config), None);
 
-        cache.store(&files, &key("sha256:aa", &config, "1.0"), &[tool("read")]);
+        cache.store(files, &key("sha256:aa", &config, "1.0"), &[tool("read")]);
         assert_eq!(
-            cache.lookup(&files, "sha256:aa", &config),
+            cache.lookup(files, "sha256:aa", &config),
             Some(vec![tool("read")])
         );
         // Another binary or another config: stale.
-        assert_eq!(cache.lookup(&files, "sha256:bb", &config), None);
+        assert_eq!(cache.lookup(files, "sha256:bb", &config), None);
         assert_eq!(
-            cache.lookup(&files, "sha256:aa", &hash("command = \"y\"")),
+            cache.lookup(files, "sha256:aa", &hash("command = \"y\"")),
             None
         );
         // Another instance has its own entry.
-        assert_eq!(
-            cache.lookup(&InstanceName::new("other").unwrap(), "sha256:aa", &config),
-            None
-        );
+        assert_eq!(cache.lookup(InstanceId::new(2), "sha256:aa", &config), None);
         // A start stores again, replacing the entry.
-        cache.store(&files, &key("sha256:bb", &config, "1.1"), &[tool("write")]);
-        assert_eq!(cache.lookup(&files, "sha256:aa", &config), None);
+        cache.store(files, &key("sha256:bb", &config, "1.1"), &[tool("write")]);
+        assert_eq!(cache.lookup(files, "sha256:aa", &config), None);
         assert_eq!(
-            cache.lookup(&files, "sha256:bb", &config),
+            cache.lookup(files, "sha256:bb", &config),
             Some(vec![tool("write")])
         );
         let mode = std::os::unix::fs::PermissionsExt::mode(
-            &fs::metadata(dir.path().join("cache/toolsets/files.json"))
+            &fs::metadata(dir.path().join("cache/toolsets/1.json"))
                 .unwrap()
                 .permissions(),
         );
@@ -193,17 +202,17 @@ mod tests {
     fn a_damaged_or_foreign_entry_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ToolCache::new(dir.path().to_path_buf());
-        let files = InstanceName::new("files").unwrap();
+        let files = InstanceId::new(1);
         let config = hash("");
-        fs::write(dir.path().join("files.json"), "{not json").unwrap();
-        assert_eq!(cache.lookup(&files, "s", &config), None);
+        fs::write(dir.path().join("1.json"), "{not json").unwrap();
+        assert_eq!(cache.lookup(files, "s", &config), None);
         let entry = json!({
             "format": FORMAT + 1,
             "key": key("s", &config, "1"),
             "tools": [tool("x")],
         });
-        fs::write(dir.path().join("files.json"), entry.to_string()).unwrap();
-        assert_eq!(cache.lookup(&files, "s", &config), None);
+        fs::write(dir.path().join("1.json"), entry.to_string()).unwrap();
+        assert_eq!(cache.lookup(files, "s", &config), None);
     }
 
     #[test]

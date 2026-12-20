@@ -12,12 +12,13 @@ use doozers_core::agent_loop::AgentLoop;
 use doozers_core::approvals::{ApprovalBoard, ChannelPresenter};
 use doozers_core::config::Config;
 use doozers_core::http;
+use doozers_core::instances::{InstanceManager, InstanceManagerOptions};
 use doozers_core::paths::DataRoot;
 use doozers_core::plugin_host::{ChannelWiring, Launcher, PluginHost};
 use doozers_core::runtime::Runtime;
 use doozers_core::sandbox::{self, HostReport};
 use doozers_core::sessions::SystemClock;
-use doozers_core::toolsets::{ToolsetHost, ToolsetLauncher, ToolsetManager, ToolsetManagerOptions};
+use doozers_core::toolsets::{SignIns, ToolsetHost, ToolsetInstanceHost, ToolsetLauncher};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -80,21 +81,40 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         )
         .await,
     );
-    // The toolsets stored in the database, validated and added beside the ones of `doozers.toml`.
-    // One that fails isn't started and shows as failed; startup never fails on one. The manager is
-    // also what changes them while Doozers runs. A rename rewrites agents' files, so it holds the
-    // lock that the agent manager holds for a change to an agent.
+    // The toolset instances stored in the database (the stdio `[toolset.<name>]` tables and the
+    // MCP servers of earlier versions were imported as instances at startup), started in the
+    // toolset host. One that can't run is disabled with the reason and doesn't stop startup. The
+    // manager is also what changes them while Doozers runs. A rename rewrites agents' files, so it
+    // holds the lock that the agent manager holds for a change to an agent.
     let agent_lock = runtime.agent_lock.clone();
-    let toolset_manager = ToolsetManager::start(ToolsetManagerOptions {
+    let toolset_host = ToolsetInstanceHost::new(
+        runtime.registry.clone(),
+        toolsets.clone(),
+        root.clone(),
+        runtime.secrets.clone(),
+    );
+    let toolset_instances = InstanceManager::start(InstanceManagerOptions {
         store: runtime.store.clone(),
         root: root.clone(),
         secrets: runtime.secrets.clone(),
         config: runtime.registry.live_config().clone(),
-        host: toolsets.clone(),
+        host: toolset_host.clone(),
         agent_lock: agent_lock.clone(),
     })
     .await
     .context("cannot read the stored toolsets")?;
+    toolset_host.bind(&toolset_instances);
+    // Each user's OAuth sign-in to the toolsets that need one.
+    let sign_ins = SignIns::new(
+        toolset_instances.clone(),
+        runtime.registry.clone(),
+        runtime.secrets.clone(),
+        toolsets.clone(),
+    );
+    // What doozers.toml still says that the toolset instances replaced.
+    for warning in &runtime.toolset_warnings {
+        warn!("{warning}");
+    }
     // What is left of the remote plugins' `auth` after the import is ignored, at every start.
     for ignored in runtime.plugins.ignored_auth() {
         warn!("{ignored}");
@@ -182,17 +202,17 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         sandbox,
         started_at,
         channels: Arc::new(sessions.clone()),
-        // The plugin host's channel plugins, the toolset host's toolsets, and the stored toolsets
-        // that failed to start, as one.
+        // The plugin host's channel plugins, the toolset host's toolsets, and the toolset
+        // instances that are disabled, as one.
         plugins: Some(Arc::new(MergedControl::new(vec![
             plugins.clone() as Arc<dyn PluginControl>,
             toolsets.clone() as Arc<dyn PluginControl>,
-            toolset_manager.clone() as Arc<dyn PluginControl>,
+            toolset_host.clone() as Arc<dyn PluginControl>,
         ]))),
         invite_links,
         users: runtime.users.clone(),
-        // Every toolset RPC goes through the manager, as the web pages do.
-        toolsets: Some(toolset_manager.clone() as Arc<dyn ToolsetAdmin>),
+        // Every toolset RPC goes through the instance manager, as the web pages do.
+        toolsets: Some(toolset_instances.clone() as Arc<dyn ToolsetAdmin>),
         clock: Arc::new(SystemClock),
     }));
     let builder = http::RouterBuilder::new();
@@ -233,13 +253,14 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
             );
             let builder = web.install_routes(builder, runtime.routes.clone());
             let builder = web.install_oidc(builder, runtime.secrets.clone());
-            let builder = web.install_connections(builder, toolset_manager.clone());
+            let builder = web.install_connections(builder, sign_ins.clone());
             let builder = web.install_providers(builder, runtime.providers.clone());
             let builder = web.install_toolsets(
                 builder,
-                toolset_manager.clone(),
+                toolset_instances.clone(),
                 admin.clone(),
                 runtime.registry.clone(),
+                runtime.toolsets_not_imported.clone(),
             );
             let builder = web.install_ssh_keys(builder, runtime.ssh_keys.clone());
             let builder = web.install_identities(builder, runtime.links.clone());

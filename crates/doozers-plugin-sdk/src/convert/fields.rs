@@ -35,6 +35,7 @@ pub fn instance_field_to_proto(field: &InstanceField) -> PbField {
         secret: field.secret,
         choices,
         multiline: field.multiline,
+        choice_labels: field.choice_labels.clone(),
     }
 }
 
@@ -74,6 +75,7 @@ pub fn instance_field_from_proto(field: PbField) -> Result<InstanceField> {
     converted.default = default;
     converted.secret = field.secret;
     converted.multiline = field.multiline;
+    converted.choice_labels = field.choice_labels;
     Ok(converted)
 }
 

@@ -20,16 +20,14 @@ use tokio_util::sync::CancellationToken;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint, Uri};
 
+use super::toolsets::{AgentGlobChange, ToolsetRenamed, ToolsetView};
 use super::*;
-use crate::config::test_toolsets::add_toolsets;
-use crate::config::{Config, InstanceName, KeyPath, Kind, LiveConfig, LoadOptions, ToolsetSpec};
+use crate::config::test_toolsets::{add_toolsets, run_plugins};
+use crate::config::{Config, InstanceName, Kind, LiveConfig, LoadOptions, ToolsetSpec};
+use crate::instances::{InstanceError, ReferenceChange};
 use crate::paths::DataRoot;
 use crate::sandbox::HostReport;
 use crate::sessions::{ChannelStatusRecord, Clock};
-use crate::toolsets::{
-    AgentGlobChange, GlobChange, Removed, ToolsetManagerError, ToolsetRenamed, ToolsetSource,
-    ToolsetView,
-};
 use crate::users::{UserList, Users};
 use doozers_store::{InviteKind, NewUser, Role, UserState};
 
@@ -122,8 +120,8 @@ impl InviteLinks for FakeLinks {
 }
 
 /// A toolset manager over a map, with the answers of the real one that the RPCs depend on:
-/// names match ignoring case, a `doozers.toml` toolset can't be changed, an update is refused as
-/// stale when it expects another `updated_at`, and a spec without `url` is refused.
+/// names match ignoring case, an instance of a stdio plugin has no spec to set, an update is
+/// refused as stale when it expects another `updated_at`, and a spec without `url` is refused.
 #[derive(Default)]
 struct FakeToolsets {
     state: Mutex<FakeToolsetState>,
@@ -131,10 +129,10 @@ struct FakeToolsets {
 
 #[derive(Default)]
 struct FakeToolsetState {
-    /// By name: the spec and when it changed, in seconds after [`at`]`(0)`.
+    /// The remote servers by name: the spec and when it changed, in seconds after [`at`]`(0)`.
     stored: BTreeMap<String, (ToolsetSpec, i64)>,
-    /// The toolsets of `doozers.toml`.
-    file: Vec<String>,
+    /// The instances of stdio plugins, which have no spec.
+    stdio: Vec<String>,
     /// The seconds of the last change.
     clock: i64,
     /// Another call creates the name between `update` and `add`: `update` finds nothing and
@@ -158,7 +156,7 @@ fn spec(text: &str) -> ToolsetSpec {
 }
 
 impl FakeToolsets {
-    fn new(stored: &[(&str, &str)], file: &[&str]) -> Arc<Self> {
+    fn new(stored: &[(&str, &str)], stdio: &[&str]) -> Arc<Self> {
         let fake = Self::default();
         {
             let mut state = fake.state.lock().unwrap();
@@ -167,7 +165,7 @@ impl FakeToolsets {
                 let clock = state.clock;
                 state.stored.insert((*name).to_owned(), (spec(text), clock));
             }
-            state.file = file.iter().map(|name| (*name).to_owned()).collect();
+            state.stdio = stdio.iter().map(|name| (*name).to_owned()).collect();
         }
         Arc::new(fake)
     }
@@ -183,9 +181,9 @@ impl FakeToolsets {
 }
 
 impl FakeToolsetState {
-    fn check(&self) -> Result<(), ToolsetManagerError> {
+    fn check(&self) -> Result<(), InstanceError> {
         if self.broken {
-            return Err(ToolsetManagerError::Store(doozers_store::Error::Io(
+            return Err(InstanceError::Store(doozers_store::Error::Io(
                 std::io::Error::other("disk on fire"),
             )));
         }
@@ -199,85 +197,81 @@ impl FakeToolsetState {
             .cloned()
     }
 
-    fn is_file(&self, name: &str) -> bool {
-        self.file
+    fn stdio_name(&self, name: &str) -> Option<String> {
+        self.stdio
             .iter()
-            .any(|other| other.eq_ignore_ascii_case(name))
+            .find(|other| other.eq_ignore_ascii_case(name))
+            .cloned()
     }
 
     fn view(&self, name: &str) -> ToolsetView {
         match self.stored.get(name) {
             Some((spec, changed)) => ToolsetView {
                 name: name.to_owned(),
-                source: ToolsetSource::Stored {
-                    created_at: at(0),
-                    updated_at: at(*changed),
-                },
+                plugin: "mcp".to_owned(),
                 spec: Some(spec.clone()),
+                updated_at: at(*changed),
                 failure: (name == "broken").then(|| "no secret \"broken\"".to_owned()),
             },
             None => ToolsetView {
                 name: name.to_owned(),
-                source: ToolsetSource::File,
+                plugin: name.to_ascii_lowercase(),
                 spec: None,
+                updated_at: at(0),
                 failure: None,
             },
         }
     }
 
-    fn refuse_stdio(spec: &ToolsetSpec) -> Result<(), ToolsetManagerError> {
+    fn refuse_stdio(spec: &ToolsetSpec) -> Result<(), InstanceError> {
         if spec.url.is_none() {
-            return Err(ToolsetManagerError::Invalid {
-                key: KeyPath::root().key("url"),
+            return Err(InstanceError::Invalid {
+                key: "url".to_owned(),
                 reason: "a stored toolset is a remote server: set `url`".to_owned(),
             });
         }
         Ok(())
     }
+
+    /// What the real one says about changing the settings of an instance of a stdio plugin.
+    fn web_only(name: &str) -> InstanceError {
+        InstanceError::Invalid {
+            key: String::new(),
+            reason: format!(
+                "`{name}` is an instance of the plugin `{}`, whose settings are changed in the \
+                 web UI",
+                name.to_ascii_lowercase()
+            ),
+        }
+    }
 }
 
 #[tonic::async_trait]
 impl ToolsetAdmin for FakeToolsets {
-    async fn list(&self) -> Result<Vec<ToolsetView>, ToolsetManagerError> {
+    async fn list(&self) -> Result<Vec<ToolsetView>, InstanceError> {
         self.with(|state| {
             state.check()?;
-            let mut names: Vec<&String> = state.stored.keys().chain(&state.file).collect();
+            let mut names: Vec<&String> = state.stored.keys().chain(&state.stdio).collect();
             names.sort_by_key(|name| name.to_ascii_lowercase());
             Ok(names.into_iter().map(|name| state.view(name)).collect())
         })
     }
 
-    async fn get(&self, name: &str) -> Result<ToolsetView, ToolsetManagerError> {
+    async fn get(&self, name: &str) -> Result<ToolsetView, InstanceError> {
         self.with(|state| {
             state.check()?;
-            let own = state.stored_name(name).or_else(|| {
-                state
-                    .file
-                    .iter()
-                    .find(|other| other.eq_ignore_ascii_case(name))
-                    .cloned()
-            });
+            let own = state.stored_name(name).or_else(|| state.stdio_name(name));
             own.map(|own| state.view(&own))
-                .ok_or(ToolsetManagerError::NotFound)
+                .ok_or(InstanceError::NotFound)
         })
     }
 
-    async fn add(
-        &self,
-        name: &str,
-        spec: &ToolsetSpec,
-    ) -> Result<ToolsetView, ToolsetManagerError> {
+    async fn add(&self, name: &str, spec: &ToolsetSpec) -> Result<ToolsetView, InstanceError> {
         self.with(|state| {
             state.check()?;
-            if state.racing || state.stored_name(name).is_some() {
-                return Err(ToolsetManagerError::Exists);
-            }
-            // A name that a toolset of doozers.toml has.
-            if name == "taken" {
-                return Err(ToolsetManagerError::Invalid {
-                    key: KeyPath::root(),
-                    reason: "the name is taken by `[toolset.taken]` in doozers.toml".to_owned(),
-                });
+            if state.racing || state.stored_name(name).is_some() || state.stdio_name(name).is_some()
+            {
+                return Err(InstanceError::Exists);
             }
             FakeToolsetState::refuse_stdio(spec)?;
             state.clock += 1;
@@ -292,16 +286,18 @@ impl ToolsetAdmin for FakeToolsets {
         name: &str,
         spec: &ToolsetSpec,
         expected_updated_at: Option<Timestamp>,
-    ) -> Result<ToolsetView, ToolsetManagerError> {
+    ) -> Result<ToolsetView, InstanceError> {
         self.with(|state| {
             state.check()?;
             let own = match state.stored_name(name) {
                 Some(own) if !state.racing => own,
-                _ if state.is_file(name) => return Err(ToolsetManagerError::Unsupported),
-                _ => return Err(ToolsetManagerError::NotFound),
+                _ if state.stdio_name(name).is_some() => {
+                    return Err(FakeToolsetState::web_only(name));
+                }
+                _ => return Err(InstanceError::NotFound),
             };
             if expected_updated_at.is_some_and(|expected| expected != at(state.stored[&own].1)) {
-                return Err(ToolsetManagerError::Stale);
+                return Err(InstanceError::Stale);
             }
             FakeToolsetState::refuse_stdio(spec)?;
             state.clock += 1;
@@ -311,36 +307,28 @@ impl ToolsetAdmin for FakeToolsets {
         })
     }
 
-    async fn remove(&self, name: &str) -> Result<Removed, ToolsetManagerError> {
+    async fn remove(&self, name: &str) -> Result<String, InstanceError> {
         self.with(|state| {
             state.check()?;
-            let Some(own) = state.stored_name(name) else {
-                return Err(if state.is_file(name) {
-                    ToolsetManagerError::Unsupported
-                } else {
-                    ToolsetManagerError::NotFound
-                });
-            };
-            state.stored.remove(&own);
-            Ok(Removed { name: own })
+            if let Some(own) = state.stored_name(name) {
+                state.stored.remove(&own);
+                return Ok(own);
+            }
+            let own = state.stdio_name(name).ok_or(InstanceError::NotFound)?;
+            state.stdio.retain(|other| *other != own);
+            Ok(own)
         })
     }
 
-    /// The checks of the real one that the RPC maps, by name: `taken` is the name of a toolset of
-    /// doozers.toml, `globby` is refused for an agent's glob, `stuck` fails a step that can't be
+    /// The checks of the real one that the RPC maps, by name: `taken` is the name of another
+    /// instance, `globby` is refused for an agent's glob, `stuck` fails a step that can't be
     /// undone. Renaming `files` rewrites two globs of the agent `main`.
-    async fn rename(&self, old: &str, new: &str) -> Result<ToolsetRenamed, ToolsetManagerError> {
+    async fn rename(&self, old: &str, new: &str) -> Result<ToolsetRenamed, InstanceError> {
         self.with(|state| {
             state.check()?;
-            let Some(own) = state.stored_name(old) else {
-                return Err(if state.is_file(old) {
-                    ToolsetManagerError::Unsupported
-                } else {
-                    ToolsetManagerError::NotFound
-                });
-            };
-            let invalid = |reason: &str| ToolsetManagerError::Invalid {
-                key: KeyPath::root(),
+            let own = state.stored_name(old).ok_or(InstanceError::NotFound)?;
+            let invalid = |reason: &str| InstanceError::Invalid {
+                key: String::new(),
                 reason: reason.to_owned(),
             };
             if own == new {
@@ -349,26 +337,23 @@ impl ToolsetAdmin for FakeToolsets {
             if InstanceName::new(new).is_err() {
                 return Err(invalid("the name can only have letters, digits, and `-`"));
             }
-            if new == "taken" {
-                return Err(invalid(
-                    "the name is taken by `[toolset.taken]` in doozers.toml",
-                ));
-            }
-            if state.stored_name(new).is_some_and(|other| other != own) {
-                return Err(ToolsetManagerError::Exists);
+            if state.stored_name(new).is_some_and(|other| other != own)
+                || state.stdio_name(new).is_some()
+            {
+                return Err(InstanceError::Exists);
             }
             if new == "globby" {
-                return Err(ToolsetManagerError::Refused {
+                return Err(InstanceError::Refused {
                     reason: "agent `main` has the glob `fi*` in tools, which matches the tools of \
                              `files` without starting with `files__`"
                         .to_owned(),
                 });
             }
             if new == "stuck" {
-                return Err(ToolsetManagerError::Failed {
+                return Err(InstanceError::Failed {
                     step: "rewriting /agents/main/agent.toml".to_owned(),
                     error: "permission denied".to_owned(),
-                    undo_errors: vec!["put the toolset's row back: busy".to_owned()],
+                    undo_errors: vec!["put the instance's row back: busy".to_owned()],
                 });
             }
             let (spec, _) = state.stored.remove(&own).unwrap();
@@ -376,8 +361,8 @@ impl ToolsetAdmin for FakeToolsets {
             let clock = state.clock;
             state.stored.insert(new.to_owned(), (spec, clock));
             let agents = if own == "files" {
-                let glob = |key: &'static str, suffix: &str| GlobChange {
-                    key,
+                let glob = |key: &str, suffix: &str| ReferenceChange {
+                    key: key.to_owned(),
                     from: format!("files__{suffix}"),
                     to: format!("{new}__{suffix}"),
                 };
@@ -440,6 +425,7 @@ impl Harness {
             },
         )
         .unwrap_or_else(|e| panic!("{e}"));
+        run_plugins(&mut config);
         add_toolsets(&root, &mut config, [GITHUB]);
         let store = Store::open(root.database_file()).await.unwrap();
         let blobs = BlobStore::open(root.blobs_dir(), store.clone())
@@ -1796,10 +1782,10 @@ async fn toolsets_are_listed_and_shown_as_toml_with_references_as_written() {
     // A stored toolset that isn't running says why.
     assert_eq!(listed[0].failure.as_deref(), Some("no secret \"broken\""));
 
-    // A toolset of doozers.toml has a source and nothing else.
+    // An instance of a stdio plugin has no spec: its settings are made in the web UI.
     let github = &listed[2];
-    assert_eq!(github.source(), pb::ToolsetSource::DoozersToml);
-    assert_eq!((&github.spec_toml, &github.updated_at), (&None, &None));
+    assert_eq!(github.source(), pb::ToolsetSource::Stored);
+    assert_eq!(github.spec_toml, None);
 
     // `GetToolset` finds it ignoring case, under the name it has.
     let got = client
@@ -1822,7 +1808,7 @@ async fn toolsets_are_listed_and_shown_as_toml_with_references_as_written() {
         .toolset
         .unwrap();
     assert_eq!(github.name, "Github");
-    assert_eq!(github.source(), pb::ToolsetSource::DoozersToml);
+    assert_eq!(github.source(), pb::ToolsetSource::Stored);
     let err = client
         .get_toolset(pb::GetToolsetRequest {
             name: "ghost".into(),
@@ -1894,13 +1880,13 @@ async fn set_toolset_refuses_a_change_made_since_it_was_read() {
     assert_eq!(err.code(), Code::NotFound);
     assert_eq!(toolsets.stored("ghost"), None);
 
-    // A toolset of doozers.toml can't be changed, with or without the time.
+    // An instance of a stdio plugin has no spec to set, with or without the time.
     for expected in [None, Some(1)] {
         let err = set_toolset(&mut client, set_request("github", FILES_SPEC, expected))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), Code::FailedPrecondition, "{expected:?}");
-        assert!(err.message().contains("doozers.toml"), "{}", err.message());
+        assert_eq!(err.code(), Code::InvalidArgument, "{expected:?}");
+        assert!(err.message().contains("web UI"), "{}", err.message());
     }
 
     // An `expected_updated_at` that isn't a time.
@@ -1939,13 +1925,6 @@ async fn set_toolset_names_the_key_of_a_spec_that_is_refused() {
             "new",
             "command = \"/bin/files\"\n",
             "url: a stored toolset is a remote server",
-        ),
-        // Or as a whole.
-        (
-            "a taken name",
-            "taken",
-            "url = \"https://taken.example.com/mcp\"\n",
-            "the name is taken by `[toolset.taken]` in doozers.toml",
         ),
         // The text isn't a spec.
         (
@@ -2073,9 +2052,13 @@ async fn remove_toolset_removes_a_stored_toolset() {
     let err = client.remove_toolset(remove("files")).await.unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
     assert!(err.message().contains("`files`"), "{}", err.message());
-    let err = client.remove_toolset(remove("github")).await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert!(err.message().contains("doozers.toml"), "{}", err.message());
+    // An instance of a stdio plugin is removed like any other.
+    let removed = client
+        .remove_toolset(remove("github"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(removed.name, "github");
     h.stop().await;
 }
 
@@ -2171,24 +2154,21 @@ async fn rename_toolset_answers_each_refusal_with_its_status() {
     assert_eq!(err.code(), Code::AlreadyExists);
     assert!(err.message().contains("`NOTES`"), "{}", err.message());
 
-    for (new, reason) in [
-        ("files", "the same"),
-        ("not a name", "letters, digits"),
-        ("taken", "`[toolset.taken]`"),
-    ] {
+    for (new, reason) in [("files", "the same"), ("not a name", "letters, digits")] {
         let err = rename("files", new).await;
         assert_eq!(err.code(), Code::InvalidArgument, "{new}");
         assert!(err.message().contains(reason), "{new}: {}", err.message());
     }
 
+    // Another instance's name, a stdio instance's too.
+    let err = rename("files", "GITHUB").await;
+    assert_eq!(err.code(), Code::AlreadyExists);
+    assert!(err.message().contains("`GITHUB`"), "{}", err.message());
+
     // A glob that can't be rewritten is named.
     let err = rename("files", "globby").await;
     assert_eq!(err.code(), Code::InvalidArgument);
     assert!(err.message().contains("`fi*`"), "{}", err.message());
-
-    let err = rename("github", "code").await;
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert!(err.message().contains("doozers.toml"), "{}", err.message());
 
     // A failed step says which, why, and what could not be undone.
     let err = rename("files", "stuck").await;
@@ -2196,7 +2176,7 @@ async fn rename_toolset_answers_each_refusal_with_its_status() {
     for part in [
         "rewriting /agents/main/agent.toml",
         "permission denied",
-        "put the toolset's row back: busy",
+        "put the instance's row back: busy",
     ] {
         assert!(err.message().contains(part), "{part}: {}", err.message());
     }

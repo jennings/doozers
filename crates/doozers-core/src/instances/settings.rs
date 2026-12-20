@@ -36,7 +36,6 @@ pub(crate) fn secrets_root(id: InstanceId) -> SecretPath {
 }
 
 /// The value at the dotted `key`, if every group on the way is an object.
-#[cfg(feature = "channel-web")]
 pub(crate) fn get<'v>(settings: &'v Value, key: &str) -> Option<&'v Value> {
     key.split('.')
         .try_fold(settings, |at, name| at.as_object()?.get(name))

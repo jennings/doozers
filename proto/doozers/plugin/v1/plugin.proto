@@ -103,6 +103,9 @@ message InstanceField {
   // Whether a string value can span lines (a PEM certificate), so a form offers a text area. Only
   // a string field can be.
   bool multiline = 9;
+  // What a form shows for each of an enum field's choices, in the same order, when the value isn't
+  // what a person would read. Empty: the form shows the values. Otherwise one per choice.
+  repeated string choice_labels = 10;
 }
 
 // The type of an instance field's value.

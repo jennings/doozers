@@ -104,14 +104,12 @@ section 7.10).
   it looks inside `StreamableHttpError::Client`) and reports `InvalidRequest`.
 - Sessions, the `GET` event stream, and session re-creation after an expired session (HTTP 404) are
   `rmcp`'s defaults.
-- **Instance settings.** `mcp::instance_fields()` declares the settings of a remote server for the
-  forms that create instances and for the check of an instance's settings (PLAN section 8.2). The
-  keys are those of a remote `ToolsetSpec`, dotted where the spec nests them, so a settings object
-  is a spec as it is: `url` (required), `insecure`, `auth.bearer` (a secret), `auth.basic.username`,
-  `auth.basic.password` (a secret), `auth.oauth.client_id`, `auth.oauth.client_secret` (a secret),
-  `auth.oauth.scopes`, `deadline`, and `parallel`. Which of none, bearer, basic, and OAuth an
-  instance uses follows from which `auth` keys are set, because `auth` is the group they live in and
-  can't also be a field.
+- **Instance settings.** The settings of a remote server are the fields of the built-in `mcp` plugin
+  (`mcp_fields()` in `toolsets/instances.rs`): `url`, `auth_method` (none, bearer, basic, or OAuth),
+  the credentials of the method, `insecure`, `deadline`, `parallel`, and `skills`.
+  `toolsets/spec.rs` turns them into a `ToolsetSpec`, which the launcher connects with an
+  `HttpServer`. Which credentials an instance keeps follows from `auth_method`
+  ([Toolsets](toolsets.md#credentials)).
 
 ## Mapping MCP to the toolset trait
 
@@ -216,10 +214,11 @@ counts against, unlike an `ask` approval) ends the call, which cancels the quest
 **Media inputs** (PLAN sections 5 and 7.10). The dispatcher resolves each `{"$media": "<id>"}` in a
 tool input against the session's media and puts the media in `ToolCall::media`
 ([Agent loop](agent-loop.md)). For a connection made with `McpMedia::files_in(dir)` (the toolset
-launcher passes the stdio server's `TMPDIR`, `data/toolset/<instance>/tmp/`), `call` copies each
-blob into `dir` and replaces every reference object with the copy's absolute path, as a string,
-before sending `tools/call`; an id missing from `ToolCall::media` is `InvalidRequest`
-(`unknown media <id>`), and so is an input that is a reference itself. The copies (`mcp/files.rs`):
+launcher passes the stdio server's `TMPDIR`, `data/toolset/<id>/tmp/`, keyed by the instance's id),
+`call` copies each blob into `dir` and replaces every reference object with the copy's absolute
+path, as a string, before sending `tools/call`; an id missing from `ToolCall::media` is
+`InvalidRequest` (`unknown media <id>`), and so is an input that is a reference itself. The copies
+(`mcp/files.rs`):
 
 - are named `doozers-media-<16 random hex>-<name>`: the media's name reduced to its last path
   component and ASCII letters, digits, `.`, `-`, `_` (others become `_`), at most 100 bytes keeping

@@ -22,10 +22,10 @@ use super::toolsets::{
 };
 use crate::backup::{self, BackupError};
 use crate::config::{ChannelRuntime, Config, InstanceName, Kind, LiveConfig, ToolsetSpec};
+use crate::instances::InstanceError;
 use crate::paths::DataRoot;
 use crate::sandbox::HostReport;
 use crate::sessions::{ChannelStatusRecord, Clock, Sessions};
-use crate::toolsets::ToolsetManagerError;
 use crate::users::{LoginTarget, LoginUserError, Users};
 
 /// The latest status each channel reported since startup. Implemented by [`Sessions`], which
@@ -206,8 +206,8 @@ impl AdminRpc for AdminService {
             }
         };
         let instance = request.instance;
-        // `ListPlugins` lists the configured instances, and a stored toolset that failed to start,
-        // which the configuration doesn't have but supervision reports.
+        // `ListPlugins` lists the configured instances, and a disabled toolset instance, which the
+        // configuration doesn't have but supervision reports.
         let listed = configured(&self.options.config.get())
             .iter()
             .any(|c| c.kind == kind && c.instance.as_str() == instance)
@@ -462,9 +462,7 @@ impl AdminRpc for AdminService {
         // A stored name is replaced (refused if it changed since `expected`). Any other name is
         // created, unless the caller expected to find the toolset.
         let view = match toolsets.update(&name, &spec, expected).await {
-            Err(ToolsetManagerError::NotFound) if expected.is_none() => {
-                toolsets.add(&name, &spec).await
-            }
+            Err(InstanceError::NotFound) if expected.is_none() => toolsets.add(&name, &spec).await,
             result => result,
         }
         .map_err(|err| manager_status("SetToolset", &name, err))?;
@@ -484,10 +482,8 @@ impl AdminRpc for AdminService {
             .remove(&name)
             .await
             .map_err(|err| manager_status("RemoveToolset", &name, err))?;
-        info!(toolset = %removed.name, "toolset removed through the admin service");
-        Ok(Response::new(pb::RemoveToolsetResponse {
-            name: removed.name,
-        }))
+        info!(toolset = %removed, "toolset removed through the admin service");
+        Ok(Response::new(pb::RemoveToolsetResponse { name: removed }))
     }
 
     async fn rename_toolset(

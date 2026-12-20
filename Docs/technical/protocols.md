@@ -44,7 +44,7 @@ core checks an instance's settings against the list only for a plugin that decla
 built before the field existed isn't refused for settings it never declared.
 
 An `InstanceField` has a `key`, a `label`, `help`, a `type`, `required`, `default_json`, `secret`,
-`choices`, and `multiline`:
+`choices`, `multiline`, and `choice_labels`:
 
 | `doozers_types::FieldType` | `InstanceFieldType`                  | A value is                                |
 | -------------------------- | ------------------------------------ | ----------------------------------------- |
@@ -61,7 +61,9 @@ An `InstanceField` has a `key`, a `label`, `help`, a `type`, `required`, `defaul
 `default_json` is empty for no default, and otherwise JSON of the field's type. A key is a name in
 the instance's config object, or a dotted path to a name in nested objects. A secret is a string or
 a string map. `multiline` says a string can span lines, such as a PEM certificate, so a form offers
-a text area. The rules a list of fields must follow are in `doozers_types::check_fields`.
+a text area. `choice_labels` is empty, or has one label for each choice, in the order of `choices`,
+for a form to show instead of the value. The rules a list of fields must follow are in
+`doozers_types::check_fields`.
 
 A receiver that doesn't know a field's type (a type added after it was built) reads it as `Unknown`
 and doesn't check the value's type. The field is kept, can still be required, and its key isn't

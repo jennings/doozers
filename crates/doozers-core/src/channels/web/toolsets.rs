@@ -1,26 +1,30 @@
-//! The toolset pages: every toolset, one toolset's settings and tools, and the forms that add,
-//! edit, rename, and remove a stored toolset while the core runs. Next to the admin pages
-//! (`admin.rs`), the agent pages (`agents.rs`), and the route pages (`routes.rs`), and like them:
-//! behind the login, admins only, every answer `no-store`, every change a CSRF-checked form
-//! post.
+//! The MCP server pages: every toolset instance, one instance's settings and tools, and the forms
+//! that add, edit, rename, restart, and remove one while the core runs. Next to the Providers pages
+//! (`providers.rs`), and like them: behind the login, admins only, every answer `no-store`, every
+//! change a CSRF-checked form post.
 //!
-//! A change is made by the [`ToolsetManager`], which validates it, stores it, and starts, restarts,
-//! or stops the server. What the pages say about a toolset's state and tool count comes from the
-//! admin service, as it does on the plugins page. The tools listed on a toolset's page are the ones
-//! new conversations get now.
+//! A toolset is an instance of a plugin of the toolset kind: the built-in `mcp` (a remote MCP
+//! server) or a stdio `[toolset.<name>]` table of `doozers.toml`. A change is made by the
+//! [`InstanceManager`] over the [`ToolsetInstanceHost`], which validates it, stores it, and
+//! starts, replaces, or stops the server. The forms are built from the plugin's settings fields by
+//! [`instance_form`](super::instance_form): each instance of a stdio plugin has the plugin's
+//! fields (its environment variables) filled in on its own. What the pages say about an instance's
+//! state and tool count comes from the admin service, as it does on the plugins page. The tools
+//! listed on an instance's page are the ones new conversations get now.
 //!
-//! The form adds and edits remote MCP servers only, as the manager stores nothing else: a server
-//! Doozers runs on the host is configured in `doozers.toml`, and the pages list it read-only.
+//! No page shows a secret value. A bearer token, a basic authentication password, an OAuth client
+//! secret, or a secret field of a stdio plugin is typed into a write-only box, which the manager
+//! stores in the secret store; the pages only say whether one is stored, and an edit that leaves
+//! the box blank keeps it. A server with OAuth signs each user in on the Connections page
+//! (`connections.rs`); its page shows the callback URL to register with the server.
 //!
-//! No page shows a secret value. A bearer token, a basic authentication password, or an OAuth
-//! client secret is typed into a write-only field, which the manager stores in the secret store;
-//! the pages only say whether one is stored, and an edit that leaves the field blank keeps it. A
-//! server with OAuth signs each user in on the Connections page (`connections.rs`); its page shows
-//! the callback URL to register with the server.
+//! An instance that doesn't run (its plugin was removed from `doozers.toml`, or its settings
+//! stopped validating) is listed as disabled with the reason, keeps its values, and can be
+//! restarted, renamed, or removed. It can't be edited while its plugin is missing, because there
+//! are no fields to build the form from.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
 
 use askama::Template;
 use axum::Router;
@@ -31,8 +35,8 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use doozers_proto::admin::v1 as pb;
 use doozers_proto::admin::v1::admin_service_server::AdminService as AdminRpc;
-use doozers_types::{AgentId, Timestamp, UserId};
-use serde_json::{Map, Value};
+use doozers_types::{Timestamp, UserId};
+use serde_json::Value;
 use tonic::Request;
 use tracing::error;
 
@@ -40,30 +44,32 @@ use super::WebChannel;
 use super::admin::{PluginRow, call_failed, forbidden, may_administer, plugin_row};
 use super::auth::{WebUser, check_csrf};
 use super::connections::callback_path;
+use super::instance_form::{self, FieldError, FormView, KindLabels};
 use super::pages::{WebApp, agent_label, error_page, no_store};
+use super::providers::{Setting, settings_of};
 use super::shell::{Nav, Shell};
 use super::times::{TimeView, Times};
-use crate::config::{
-    Config, InstanceName, KeyPath, LiveConfig, ToolsetError, ToolsetInstance, ToolsetSpec,
-    ToolsetTransport,
-};
+use crate::config::{Config, LiveConfig, MCP_TOOLSET};
 use crate::http::{self, RouterBuilder};
-use crate::registry::{Registry, ToolTarget};
-use crate::toolsets::credentials;
-use crate::toolsets::{
-    AgentGlobChange, RESERVED_TOOLSET_NAME, ToolsetManager, ToolsetManagerError, ToolsetSource,
-    ToolsetView,
+use crate::instances::{
+    AgentRewritten, InstanceError, InstanceManager, InstanceStatus, InstanceView, Settings,
 };
+use crate::registry::{Registry, ToolTarget};
+use crate::toolsets::{NotImported, ToolsetInstanceHost};
 
-/// The toolset pages' state.
+type Manager = InstanceManager<ToolsetInstanceHost>;
+
+/// The MCP server pages' state.
 #[derive(Clone)]
 struct ToolsetPages {
     app: WebApp,
-    manager: Arc<ToolsetManager>,
+    manager: Arc<Manager>,
     admin: Arc<dyn AdminRpc>,
     registry: Arc<Registry>,
     config: LiveConfig,
     channel: Arc<WebChannel>,
+    /// The stored servers this start couldn't import, and why.
+    not_imported: Arc<Vec<NotImported>>,
 }
 
 impl ToolsetPages {
@@ -91,18 +97,20 @@ impl ToolsetPages {
 }
 
 impl WebApp {
-    /// Adds the toolset pages to `builder`, changing toolsets with `manager`, behind the same
-    /// authentication middleware as the chat pages. `admin` (in `doozers serve`, the
-    /// [`AdminService`](crate::admin::AdminService)) says how each toolset is doing, and
+    /// Adds the MCP server pages to `builder`, changing toolset instances with `manager`, behind
+    /// the same authentication middleware as the chat pages. `admin` (in `doozers serve`, the
+    /// [`AdminService`](crate::admin::AdminService)) says how each instance is doing, and
     /// `registry` holds the tools new conversations get. The pages read this app's running
-    /// configuration, which should be the one `manager` changes. Every answer on these routes is
-    /// `no-store`.
+    /// configuration, which should be the one `manager` renames the agents' tool globs in. Every
+    /// answer on these routes is `no-store`. `not_imported` are the stored MCP servers that the
+    /// start couldn't turn into instances: the list page shows each with why.
     pub fn install_toolsets(
         &self,
         builder: RouterBuilder,
-        manager: Arc<ToolsetManager>,
+        manager: Arc<InstanceManager<ToolsetInstanceHost>>,
         admin: Arc<dyn AdminRpc>,
         registry: Arc<Registry>,
+        not_imported: Vec<NotImported>,
     ) -> RouterBuilder {
         let auth = from_fn_with_state(self.clone(), super::login::authenticate);
         let pages = ToolsetPages {
@@ -112,6 +120,7 @@ impl WebApp {
             registry,
             config: self.inner.agents.clone(),
             channel: self.inner.channel.clone(),
+            not_imported: Arc::new(not_imported),
         };
         builder.merge(
             Router::new()
@@ -138,11 +147,11 @@ impl WebApp {
     }
 }
 
-/// The page for a failed read, or a change that has no form to show: 404 for a toolset that is
-/// gone, the reason as a 409 for what the owner can act on, a logged 500 for anything else.
-fn failed(err: &ToolsetManagerError, title: &str) -> Response {
+/// The page for a failed read, or a change that has no form to show: 404 for an instance that is
+/// gone, the reason as a 409 for what the admin can act on, a logged 500 for anything else.
+fn failed(err: &InstanceError, title: &str) -> Response {
     match err {
-        ToolsetManagerError::NotFound => error_page(
+        InstanceError::NotFound => error_page(
             StatusCode::NOT_FOUND,
             "No such MCP server",
             "That MCP server no longer exists. It may have been removed on another page. Go back to the list of MCP servers.",
@@ -159,45 +168,45 @@ fn failed(err: &ToolsetManagerError, title: &str) -> Response {
     }
 }
 
-/// How a toolset runs, as the list says it, and where.
-fn describe_spec(spec: &ToolsetSpec) -> (&'static str, String) {
-    match (&spec.url, &spec.command) {
-        (Some(url), _) => ("remote URL", url.clone()),
-        (None, Some(command)) => ("command", command.clone()),
-        (None, None) => ("unknown", String::new()),
+/// How an instance is doing: the word and the pill's class, what the admin service says about
+/// its supervision, and its last error. A disabled instance isn't supervised, so the reason it
+/// was disabled is what is shown.
+struct Standing {
+    state: String,
+    class: &'static str,
+    plugin: Option<PluginRow>,
+    error: Option<String>,
+}
+
+fn standing(status: &InstanceStatus, plugin: Option<PluginRow>) -> Standing {
+    if let InstanceStatus::Disabled(reason) = status {
+        return Standing {
+            state: "disabled".to_owned(),
+            class: "warn",
+            plugin: None,
+            error: Some(reason.clone()),
+        };
+    }
+    match plugin {
+        Some(plugin) => Standing {
+            state: plugin.state_word.to_owned(),
+            class: plugin.class,
+            error: plugin.error.clone(),
+            plugin: Some(plugin),
+        },
+        None => Standing {
+            state: "unknown".to_owned(),
+            class: "unknown",
+            plugin: None,
+            error: None,
+        },
     }
 }
 
-/// [`describe_spec`] for a toolset of `doozers.toml`.
-fn describe_instance(toolset: &ToolsetInstance) -> (&'static str, String) {
-    match &toolset.transport {
-        ToolsetTransport::Http(remote) => ("remote URL", remote.url.to_string()),
-        ToolsetTransport::Stdio(server) => ("command", server.command.clone()),
-    }
-}
-
-/// How `view` runs and where: from its spec if it has one, else from the running configuration.
-fn describe(view: &ToolsetView, config: &Config) -> (&'static str, String) {
-    if let Some(spec) = &view.spec {
-        return describe_spec(spec);
-    }
-    match config
-        .toolsets
-        .values()
-        .find(|toolset| toolset.name.as_str() == view.name)
-    {
-        Some(toolset) => describe_instance(toolset),
-        None => ("unknown", String::new()),
-    }
-}
-
-/// A toolset in the list.
+/// An instance in the list.
 struct ToolsetRow {
     name: String,
-    /// Configured in `doozers.toml`, so shown read-only.
-    from_file: bool,
-    transport: &'static str,
-    location: String,
+    plugin: String,
     state: String,
     class: &'static str,
     tools: Option<u32>,
@@ -209,10 +218,11 @@ struct ToolsetRow {
 struct ToolsetsPage {
     shell: Shell,
     toolsets: Vec<ToolsetRow>,
+    not_imported: Vec<NotImported>,
 }
 
-/// `GET /admin/mcp-servers`: every toolset with how it runs, its state, its tool count, and its last
-/// error. Toolsets of `doozers.toml` are listed without Edit and Remove.
+/// `GET /admin/mcp-servers`: every instance with its plugin, its state, its tool count, and its
+/// last error or the reason it is disabled.
 async fn list_page(State(pages): State<ToolsetPages>, user: WebUser) -> Response {
     if !may_administer(&user) {
         return forbidden();
@@ -226,52 +236,34 @@ async fn list_page(State(pages): State<ToolsetPages>, user: WebUser) -> Response
         Ok(plugins) => plugins,
         Err(response) => return *response,
     };
-    let config = pages.config.get();
     let toolsets = views
         .into_iter()
         .map(|view| {
-            let (transport, location) = describe(&view, &config);
-            let plugin = plugins.remove(&view.name);
-            let (state, class, tools, error) = match plugin {
-                Some(plugin) => (
-                    plugin.state_word.to_owned(),
-                    plugin.class,
-                    plugin.tools,
-                    plugin.error,
-                ),
-                None => ("unknown".to_owned(), "unknown", None, None),
-            };
+            let standing = standing(&view.status, plugins.remove(&view.name));
             ToolsetRow {
-                from_file: view.source == ToolsetSource::File,
+                tools: standing.plugin.as_ref().and_then(|plugin| plugin.tools),
                 name: view.name,
-                transport,
-                location,
-                state,
-                class,
-                tools,
-                error: error.or(view.failure),
+                plugin: view.plugin,
+                state: standing.state,
+                class: standing.class,
+                error: standing.error,
             }
         })
         .collect();
     http::render(&ToolsetsPage {
         shell: Shell::new(&user, Nav::McpServers),
         toolsets,
+        not_imported: pages.not_imported.as_ref().clone(),
     })
 }
 
-/// One row of a toolset's settings: a label and what it is set to, one value per line.
-struct Setting {
-    label: &'static str,
-    values: Vec<String>,
-}
-
-/// A tool in the toolset's tool list.
+/// A tool in the instance's tool list.
 struct ToolRow {
     name: String,
     description: String,
 }
 
-/// The tools `user`'s new conversations get from the toolset `name`, by name.
+/// The tools `user`'s new conversations get from the instance `name`, by name.
 async fn tools_of(registry: &Registry, user: &UserId, name: &str) -> Vec<ToolRow> {
     registry
         .tools_for(Some(user))
@@ -288,28 +280,35 @@ async fn tools_of(registry: &Registry, user: &UserId, name: &str) -> Vec<ToolRow
         .collect()
 }
 
+/// Whether the instance signs each user in: it is of the `mcp` plugin and its authentication is
+/// OAuth.
+fn signs_in(view: &InstanceView) -> bool {
+    view.plugin.eq_ignore_ascii_case(MCP_TOOLSET)
+        && view.settings.get("auth_method").and_then(Value::as_str) == Some("oauth")
+}
+
 #[derive(Template)]
 #[template(path = "web/admin_toolset.html")]
 struct ToolsetPage<'a> {
     shell: Shell,
     csrf: &'a str,
     name: String,
-    /// Stored in Doozers, so it can be edited and removed.
-    stored: bool,
-    created: Option<TimeView>,
-    updated: Option<TimeView>,
-    transport: &'static str,
-    plugin: Option<PluginRow>,
+    plugin: String,
+    created: TimeView,
+    updated: TimeView,
+    state: String,
+    class: &'static str,
+    running: Option<PluginRow>,
     error: Option<String>,
-    restartable: bool,
+    disabled: Option<String>,
     settings: Vec<Setting>,
     /// The sign-in callback URL to register with the server, if it signs users in.
     callback: Option<String>,
     tools: Vec<ToolRow>,
 }
 
-/// `GET /admin/mcp-servers/<name>`: the settings (references by name), how it is doing, the tools it
-/// offers now with their descriptions, and the buttons.
+/// `GET /admin/mcp-servers/<name>`: the settings (a secret only as stored or not), how it is
+/// doing, the tools it offers now with their descriptions, and the buttons.
 async fn detail_page(
     State(pages): State<ToolsetPages>,
     user: WebUser,
@@ -327,585 +326,281 @@ async fn detail_page(
         Ok(plugins) => plugins,
         Err(response) => return *response,
     };
-    let plugin = plugins.remove(&view.name);
-    let (transport, _) = describe(&view, &pages.config.get());
-    let (stored, created, updated) = match view.source {
-        ToolsetSource::Stored {
-            created_at,
-            updated_at,
-        } => (
-            true,
-            Some(times.show(created_at)),
-            Some(times.show(updated_at)),
-        ),
-        ToolsetSource::File => (false, None, None),
-    };
-    let form = view
-        .spec
-        .as_ref()
-        .map(|spec| ToolsetForm::from_spec(&view.name, spec, None));
-    let settings = form.as_ref().map(settings).unwrap_or_default();
-    let callback = form
-        .as_ref()
-        .filter(|form| form.auth == "oauth")
-        .map(|form| format!("{}{}", pages.channel.link_base(), callback_path(&form.name)));
-    let error = plugin
-        .as_ref()
-        .and_then(|plugin| plugin.error.clone())
-        .or_else(|| view.failure.clone());
+    let standing = standing(&view.status, plugins.remove(&view.name));
+    let callback = signs_in(&view)
+        .then(|| format!("{}{}", pages.channel.link_base(), callback_path(&view.name)));
     let tools = tools_of(&pages.registry, &user.user, &view.name).await;
     http::render(&ToolsetPage {
         shell: Shell::new(&user, Nav::McpServers),
         csrf: &user.csrf,
-        restartable: plugin.as_ref().is_some_and(|plugin| plugin.restartable),
+        settings: settings_of(&view),
+        created: times.show(view.created_at),
+        updated: times.show(view.updated_at),
+        disabled: match &view.status {
+            InstanceStatus::Disabled(reason) => Some(reason.clone()),
+            InstanceStatus::Running => None,
+        },
         tools,
         name: view.name,
-        stored,
-        created,
-        updated,
-        transport,
-        plugin,
-        error,
-        settings,
+        plugin: view.plugin,
+        state: standing.state,
+        class: standing.class,
+        running: standing.plugin,
+        error: standing.error,
         callback,
     })
 }
 
-/// The form's fields, as posted (and shown again after an error), and as a stored spec fills them
-/// in. Everything is the text the owner typed; [`spec`](Self::spec) turns it into a
-/// [`ToolsetSpec`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ToolsetForm {
-    /// The `updated_at` the form was filled from, to refuse an edit of a toolset that changed.
-    updated_at: String,
+/// A plugin to pick on the page that adds an instance.
+struct PluginChoice {
     name: String,
-    url: String,
-    insecure: bool,
-    /// `none`, `token`, `basic`, or `oauth`.
-    auth: String,
-    /// The token as typed. Never filled in from a stored toolset, and never shown again.
-    bearer_token: String,
-    /// Whether the toolset has a token stored, which a blank `bearer_token` keeps.
-    bearer_stored: bool,
-    /// The user name for basic authentication.
-    basic_username: String,
-    /// The password as typed, like `bearer_token`.
-    basic_password: String,
-    /// Whether the toolset has a password stored, which a blank `basic_password` keeps.
-    basic_stored: bool,
-    /// The OAuth client id; blank to register a client dynamically.
-    oauth_client_id: String,
-    /// The OAuth client secret as typed, like `bearer_token`.
-    oauth_client_secret: String,
-    /// Whether the toolset has a client secret stored, which a blank `oauth_client_secret` keeps.
-    oauth_secret_stored: bool,
-    /// The OAuth scopes, separated by spaces.
-    oauth_scopes: String,
-    deadline: String,
-    parallel: bool,
-    /// One directory per line.
-    skills: String,
-}
-
-/// Non-empty lines of `text`, trimmed.
-fn trimmed_lines(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// A duration as the largest whole unit that holds it: `5m`, `90s`, `1500ms`.
-fn humanize(duration: Duration) -> String {
-    let millis = duration.as_millis();
-    for (unit, scale) in [
-        ("d", 86_400_000),
-        ("h", 3_600_000),
-        ("m", 60_000),
-        ("s", 1_000),
-    ] {
-        if millis >= scale && millis.is_multiple_of(scale) {
-            return format!("{}{unit}", millis / scale);
-        }
-    }
-    format!("{millis}ms")
-}
-
-/// A stored `auth`'s method: `token`, `basic`, `oauth`, or `none`. A stored toolset's credentials
-/// are always references to its own secrets.
-fn auth_method(auth: Option<&toml::Value>) -> &'static str {
-    match auth.and_then(toml::Value::as_table) {
-        Some(table) if table.contains_key("bearer") => "token",
-        Some(table) if table.contains_key("basic") => "basic",
-        Some(table) if table.contains_key("oauth") => "oauth",
-        _ => "none",
-    }
-}
-
-/// The reference to the toolset `name`'s own secret `leaf`, or the reason it can't have one.
-fn own_reference(name: &str, leaf: &str, key: KeyPath) -> Result<Value, ToolsetError> {
-    let own =
-        credentials::toolset_path(name, leaf).map_err(|reason| ToolsetError { key, reason })?;
-    let mut reference = Map::new();
-    reference.insert("secret".to_owned(), Value::String(own.to_string()));
-    Ok(Value::Object(reference))
-}
-
-impl ToolsetForm {
-    /// The form for a new toolset.
-    fn blank() -> Self {
-        Self {
-            updated_at: String::new(),
-            name: String::new(),
-            url: String::new(),
-            insecure: false,
-            auth: "none".to_owned(),
-            bearer_token: String::new(),
-            bearer_stored: false,
-            basic_username: String::new(),
-            basic_password: String::new(),
-            basic_stored: false,
-            oauth_client_id: String::new(),
-            oauth_client_secret: String::new(),
-            oauth_secret_stored: false,
-            oauth_scopes: String::new(),
-            deadline: String::new(),
-            parallel: false,
-            skills: String::new(),
-        }
-    }
-
-    /// The form of the stored toolset `name` with `spec`, last changed at `updated_at`.
-    fn from_spec(name: &str, spec: &ToolsetSpec, updated_at: Option<Timestamp>) -> Self {
-        let auth = auth_method(spec.auth.as_ref());
-        let oauth = spec
-            .auth
-            .as_ref()
-            .and_then(|auth| auth.get("oauth"))
-            .and_then(toml::Value::as_table);
-        let oauth_text = |key: &str| {
-            oauth
-                .and_then(|oauth| oauth.get(key))
-                .and_then(toml::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let basic = spec
-            .auth
-            .as_ref()
-            .and_then(|auth| auth.get("basic"))
-            .and_then(toml::Value::as_table);
-        Self {
-            updated_at: updated_at.map(|at| at.to_string()).unwrap_or_default(),
-            name: name.to_owned(),
-            url: spec.url.clone().unwrap_or_default(),
-            insecure: spec.insecure == Some(true),
-            auth: auth.to_owned(),
-            bearer_token: String::new(),
-            bearer_stored: auth == "token",
-            basic_username: basic
-                .and_then(|basic| basic.get("username"))
-                .and_then(toml::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            basic_password: String::new(),
-            basic_stored: basic.is_some_and(|basic| basic.contains_key("password")),
-            oauth_client_id: oauth_text("client_id"),
-            oauth_client_secret: String::new(),
-            oauth_secret_stored: oauth.is_some_and(|oauth| oauth.contains_key("client_secret")),
-            oauth_scopes: oauth
-                .and_then(|oauth| oauth.get("scopes"))
-                .and_then(toml::Value::as_array)
-                .map(|scopes| {
-                    scopes
-                        .iter()
-                        .filter_map(toml::Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default(),
-            deadline: spec
-                .deadline
-                .map(|deadline| humanize(deadline.0))
-                .unwrap_or_default(),
-            parallel: spec.parallel == Some(true),
-            skills: spec
-                .skills
-                .as_ref()
-                .map(|skills| {
-                    skills
-                        .iter()
-                        .map(|path| path.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default(),
-        }
-    }
-
-    /// The form as posted. Names the form doesn't have are ignored, and an authentication choice it
-    /// doesn't offer is none.
-    fn posted(fields: &HashMap<String, String>) -> Self {
-        let text = |key: &str| fields.get(key).cloned().unwrap_or_default();
-        let flag = |key: &str| fields.contains_key(key);
-        let auth = match text("auth").as_str() {
-            "token" => "token",
-            "basic" => "basic",
-            "oauth" => "oauth",
-            _ => "none",
-        };
-        Self {
-            updated_at: text("updated_at").trim().to_owned(),
-            name: text("name").trim().to_owned(),
-            url: text("url").trim().to_owned(),
-            insecure: flag("insecure"),
-            auth: auth.to_owned(),
-            bearer_token: text("bearer_token").trim().to_owned(),
-            bearer_stored: flag("bearer_stored"),
-            basic_username: text("basic_username").trim().to_owned(),
-            basic_password: text("basic_password"),
-            basic_stored: flag("basic_stored"),
-            oauth_client_id: text("oauth_client_id").trim().to_owned(),
-            oauth_client_secret: text("oauth_client_secret").trim().to_owned(),
-            oauth_secret_stored: flag("oauth_secret_stored"),
-            oauth_scopes: text("oauth_scopes").trim().to_owned(),
-            deadline: text("deadline").trim().to_owned(),
-            parallel: flag("parallel"),
-            skills: text("skills"),
-        }
-    }
-
-    /// Whether the URL is plain `http:`, the only case "Allow insecure connections" applies to:
-    /// the form shows the box for such a URL, and the box counts for no other.
-    fn plain_http(&self) -> bool {
-        self.url
-            .get(..5)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http:"))
-    }
-
-    /// The spec the form describes. A typed token is in it as the value, for the manager to store;
-    /// a blank one is the reference to the toolset's stored token.
-    ///
-    /// # Errors
-    ///
-    /// The key and the reason, as validation gives them, for a setting that isn't valid, and a
-    /// token that is needed and not typed.
-    fn spec(&self) -> Result<ToolsetSpec, ToolsetError> {
-        let text = |text: &str| Value::String(text.to_owned());
-        let mut map = Map::new();
-        if !self.url.is_empty() {
-            map.insert("url".to_owned(), text(&self.url));
-        }
-        if self.auth == "token" {
-            let key = KeyPath::root().key("auth").key("bearer");
-            let bearer = if !self.bearer_token.is_empty() {
-                text(&self.bearer_token)
-            } else if self.bearer_stored {
-                own_reference(&self.name, credentials::BEARER_TOKEN, key)?
-            } else {
-                return Err(ToolsetError {
-                    key,
-                    reason: "enter the token".to_owned(),
-                });
-            };
-            let mut auth = Map::new();
-            auth.insert("bearer".to_owned(), bearer);
-            map.insert("auth".to_owned(), Value::Object(auth));
-        }
-        if self.auth == "basic" {
-            let key = KeyPath::root().key("auth").key("basic").key("password");
-            let password = if !self.basic_password.is_empty() {
-                text(&self.basic_password)
-            } else if self.basic_stored {
-                own_reference(&self.name, credentials::BASIC_PASSWORD, key)?
-            } else {
-                return Err(ToolsetError {
-                    key,
-                    reason: "enter the password".to_owned(),
-                });
-            };
-            let mut basic = Map::new();
-            basic.insert("username".to_owned(), text(&self.basic_username));
-            basic.insert("password".to_owned(), password);
-            let mut auth = Map::new();
-            auth.insert("basic".to_owned(), Value::Object(basic));
-            map.insert("auth".to_owned(), Value::Object(auth));
-        }
-        if self.auth == "oauth" {
-            let mut oauth = Map::new();
-            if !self.oauth_client_id.is_empty() {
-                oauth.insert("client_id".to_owned(), text(&self.oauth_client_id));
-            }
-            if !self.oauth_client_secret.is_empty() {
-                oauth.insert("client_secret".to_owned(), text(&self.oauth_client_secret));
-            } else if self.oauth_secret_stored && !self.oauth_client_id.is_empty() {
-                let key = KeyPath::root()
-                    .key("auth")
-                    .key("oauth")
-                    .key("client_secret");
-                oauth.insert(
-                    "client_secret".to_owned(),
-                    own_reference(&self.name, credentials::OAUTH_CLIENT_SECRET, key)?,
-                );
-            }
-            let scopes: Vec<Value> = self.oauth_scopes.split_whitespace().map(&text).collect();
-            if !scopes.is_empty() {
-                oauth.insert("scopes".to_owned(), Value::Array(scopes));
-            }
-            let mut auth = Map::new();
-            auth.insert("oauth".to_owned(), Value::Object(oauth));
-            map.insert("auth".to_owned(), Value::Object(auth));
-        }
-        if self.insecure && self.plain_http() {
-            map.insert("insecure".to_owned(), Value::Bool(true));
-        }
-        if !self.deadline.is_empty() {
-            map.insert("deadline".to_owned(), text(&self.deadline));
-        }
-        if self.parallel {
-            map.insert("parallel".to_owned(), Value::Bool(true));
-        }
-        let skills = trimmed_lines(&self.skills);
-        if !skills.is_empty() {
-            map.insert(
-                "skills".to_owned(),
-                Value::Array(skills.into_iter().map(Value::String).collect()),
-            );
-        }
-        ToolsetSpec::from_json(&Value::Object(map).to_string())
-    }
-}
-
-/// The settings of the toolset the form describes, for its page: the ones the owner set. A token,
-/// password, or client secret is never shown, only that there is one.
-fn settings(form: &ToolsetForm) -> Vec<Setting> {
-    fn add(out: &mut Vec<Setting>, label: &'static str, values: Vec<String>) {
-        if !values.is_empty() {
-            out.push(Setting { label, values });
-        }
-    }
-    fn one(text: &str) -> Vec<String> {
-        if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![text.to_owned()]
-        }
-    }
-    let mut out = Vec::new();
-    add(&mut out, "URL", one(&form.url));
-    if form.auth == "token" {
-        add(
-            &mut out,
-            "Authentication",
-            vec!["bearer token (stored)".to_owned()],
-        );
-    }
-    if form.auth == "basic" {
-        add(
-            &mut out,
-            "Authentication",
-            vec![format!(
-                "basic, user name {} (password stored)",
-                form.basic_username
-            )],
-        );
-    }
-    if form.auth == "oauth" {
-        add(
-            &mut out,
-            "Authentication",
-            vec!["OAuth: each user signs in".to_owned()],
-        );
-        let client = if form.oauth_client_id.is_empty() {
-            "registered when a user signs in".to_owned()
-        } else if form.oauth_secret_stored {
-            format!("{} (secret stored)", form.oauth_client_id)
-        } else {
-            form.oauth_client_id.clone()
-        };
-        add(&mut out, "OAuth client", vec![client]);
-        add(&mut out, "OAuth scopes", one(&form.oauth_scopes));
-    }
-    if form.insecure && form.plain_http() {
-        add(&mut out, "Insecure connections", vec!["allowed".to_owned()]);
-    }
-    add(&mut out, "Deadline", one(&form.deadline));
-    if form.parallel {
-        add(&mut out, "Parallel tools", vec!["allowed".to_owned()]);
-    }
-    add(
-        &mut out,
-        "Skills",
-        form.skills.lines().map(str::to_owned).collect(),
-    );
-    out
+    selected: bool,
+    /// Why it can't be used, if it can't.
+    unavailable: Option<String>,
 }
 
 #[derive(Template)]
-#[template(path = "web/admin_toolset_form.html")]
-struct ToolsetFormPage<'a> {
+#[template(path = "web/admin_toolset_new.html")]
+struct PickPage {
     shell: Shell,
-    csrf: &'a str,
-    title: String,
-    action: String,
-    submit: &'a str,
-    /// Edits a stored toolset (else the form adds one).
-    editing: bool,
-    /// The toolset changed since the form was loaded.
-    stale: bool,
-    error: Option<String>,
-    notice: Option<String>,
-    form: &'a ToolsetForm,
+    plugins: Vec<PluginChoice>,
 }
 
 /// What is wrong with a posted form, and the status that says so.
 struct Problem {
     status: StatusCode,
     message: String,
-    /// The toolset was changed since the form was loaded.
     stale: bool,
 }
 
 impl Problem {
-    /// A setting that isn't valid: 400.
-    fn invalid(error: &ToolsetError) -> Self {
+    fn invalid(message: String) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
-            message: error.to_string(),
+            message,
             stale: false,
         }
     }
 
-    /// What the manager refused, if the form can show it: 400 for a setting or a name that isn't
-    /// valid, 409 for a name that is taken, a toolset that changed meanwhile, and a toolset the
-    /// name of which is fine but that can't be used as a whole. `None` for the rest, which
-    /// [`failed`] answers.
-    fn of(err: &ToolsetManagerError, name: &str) -> Option<Self> {
+    /// What the manager refused, if the form can show it. `None` for the rest, which [`failed`]
+    /// answers.
+    fn of(err: &InstanceError) -> Option<Self> {
         let status = match err {
-            ToolsetManagerError::Invalid { key, .. }
-                if key.is_root()
-                    && InstanceName::new(name).is_ok()
-                    && !name.eq_ignore_ascii_case(RESERVED_TOOLSET_NAME) =>
-            {
-                StatusCode::CONFLICT
-            }
-            ToolsetManagerError::Invalid { .. } => StatusCode::BAD_REQUEST,
-            ToolsetManagerError::Exists | ToolsetManagerError::Stale => StatusCode::CONFLICT,
+            InstanceError::Invalid { .. } => StatusCode::BAD_REQUEST,
+            InstanceError::Exists | InstanceError::Stale => StatusCode::CONFLICT,
             _ => return None,
         };
         Some(Self {
             status,
             message: err.to_string(),
-            stale: matches!(err, ToolsetManagerError::Stale),
+            stale: matches!(err, InstanceError::Stale),
         })
     }
 }
 
-/// The form for `form`, with `problem` if it is shown again after an error. `editing` says whether
-/// it edits the stored toolset `form.name`; otherwise it adds one.
-fn render_form(
-    user: &WebUser,
-    form: &ToolsetForm,
-    editing: bool,
+/// What the MCP server pages say on the form that adds or edits an instance.
+const KIND: KindLabels = KindLabels {
+    nav: Nav::McpServers,
+    plural: "MCP servers",
+    path: "/admin/mcp-servers",
+    noun: "MCP server",
+    new_title: "New MCP server",
+    name_help_new: "Letters, digits, and <code>-</code>, such as <code>search</code>. It is the prefix of the server's tools (<code>search__query</code>). It can't be <code>new</code>.",
+    name_help_edit: "The name can't be changed here. It is the prefix of the MCP server's tools (<code>{name}__&lt;tool&gt;</code>).",
+};
+
+/// What the form is shown as: the values, and what is wrong with them.
+struct FormState {
+    name: String,
+    plugin: String,
+    updated_at: String,
+    fields: Vec<instance_form::FieldView>,
     problem: Option<Problem>,
     notice: Option<String>,
-) -> Response {
-    let (title, action, submit) = if editing {
-        (
-            format!("Edit {}", form.name),
-            format!("/admin/mcp-servers/{}/edit", form.name),
-            "Save",
-        )
-    } else {
-        (
-            "New MCP server".to_owned(),
-            "/admin/mcp-servers".to_owned(),
-            "Add",
-        )
-    };
-    let status = problem.as_ref().map(|problem| problem.status);
-    let mut response = http::render(&ToolsetFormPage {
-        shell: Shell::new(user, Nav::McpServers),
-        csrf: &user.csrf,
-        title,
-        action,
-        submit,
-        editing,
-        stale: problem.as_ref().is_some_and(|problem| problem.stale),
-        error: problem.map(|problem| problem.message),
-        notice,
-        form,
-    });
-    if let Some(status) = status
-        && response.status().is_success()
-    {
-        *response.status_mut() = status;
-    }
-    response
 }
 
-/// `GET /admin/mcp-servers/new`: the form.
-async fn new_page(user: WebUser) -> Response {
+/// The authentication method that uses the setting `key` of an `mcp` instance, if one does.
+fn method_of(key: &str) -> Option<&'static str> {
+    match key {
+        "bearer_token" => Some("bearer"),
+        _ if key.starts_with("basic.") => Some("basic"),
+        _ if key.starts_with("oauth.") => Some("oauth"),
+        _ => None,
+    }
+}
+
+fn render_form(user: &WebUser, editing: bool, state: FormState) -> Response {
+    let mut fields = state.fields;
+    if state.plugin.eq_ignore_ascii_case(MCP_TOOLSET) {
+        // Only the chosen authentication method's settings are shown, and submitted.
+        for field in &mut fields {
+            field.show_when =
+                method_of(&field.key).map(|method| format!("field-auth_method={method}"));
+        }
+    }
+    instance_form::render(
+        user,
+        &KIND,
+        editing,
+        FormView {
+            name: state.name,
+            plugin: state.plugin,
+            updated_at: state.updated_at,
+            fields,
+            extra: None,
+            stale: state.problem.as_ref().is_some_and(|problem| problem.stale),
+            problem: state
+                .problem
+                .map(|problem| (problem.status, problem.message)),
+            notice: state.notice,
+        },
+    )
+}
+
+/// `GET /admin/mcp-servers/new`: the plugin to choose, or with `?plugin=` the form for one, blank.
+async fn new_page(
+    State(pages): State<ToolsetPages>,
+    user: WebUser,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if !may_administer(&user) {
         return forbidden();
     }
-    render_form(&user, &ToolsetForm::blank(), false, None, None)
+    let manager = &pages.manager;
+    if let Some(plugin) = query.get("plugin") {
+        return match manager.fields(plugin) {
+            Ok(fields) => render_form(
+                &user,
+                false,
+                FormState {
+                    name: String::new(),
+                    plugin: plugin.clone(),
+                    updated_at: String::new(),
+                    fields: instance_form::from_settings(&fields, &Value::Null, &BTreeSet::new()),
+                    problem: None,
+                    notice: None,
+                },
+            ),
+            Err(reason) => error_page(StatusCode::BAD_REQUEST, "No such plugin", &reason),
+        };
+    }
+    let plugins = manager
+        .plugins()
+        .into_iter()
+        .map(|name| PluginChoice {
+            selected: name == MCP_TOOLSET,
+            unavailable: manager.fields(&name).err(),
+            name,
+        })
+        .collect();
+    http::render(&PickPage {
+        shell: Shell::new(&user, Nav::McpServers),
+        plugins,
+    })
 }
 
-/// `POST /admin/mcp-servers` (CSRF-checked): adds the toolset, then 303 to its page. A form that
+/// What a posted form makes of the settings of an instance of `plugin`, or the form shown again
+/// with the problems.
+fn read_form(
+    pages: &ToolsetPages,
+    plugin: &str,
+    posted: &HashMap<String, String>,
+    stored: &BTreeSet<String>,
+) -> Result<Settings, Box<FormState>> {
+    let fields = match pages.manager.fields(plugin) {
+        Ok(fields) => fields,
+        Err(reason) => {
+            return Err(Box::new(FormState {
+                name: String::new(),
+                plugin: plugin.to_owned(),
+                updated_at: String::new(),
+                fields: Vec::new(),
+                problem: Some(Problem::invalid(reason)),
+                notice: None,
+            }));
+        }
+    };
+    match instance_form::parse(&fields, posted) {
+        Ok(values) => Ok(Settings {
+            values,
+            clear: instance_form::cleared(&fields, posted),
+        }),
+        Err(errors) => {
+            let message = errors
+                .iter()
+                .map(|error| format!("{}: {}", error.key, error.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(Box::new(FormState {
+                name: posted.get("name").cloned().unwrap_or_default(),
+                plugin: plugin.to_owned(),
+                updated_at: posted.get("updated_at").cloned().unwrap_or_default(),
+                fields: instance_form::from_posted(&fields, posted, stored, &errors),
+                problem: Some(Problem::invalid(message)),
+                notice: None,
+            }))
+        }
+    }
+}
+
+/// The form shown again after the manager refused `err`, with what was posted.
+fn refused(
+    pages: &ToolsetPages,
+    plugin: &str,
+    posted: &HashMap<String, String>,
+    stored: &BTreeSet<String>,
+    err: &InstanceError,
+) -> Option<FormState> {
+    let problem = Problem::of(err)?;
+    let fields = pages.manager.fields(plugin).unwrap_or_default();
+    let key_errors: Vec<FieldError> = match err {
+        InstanceError::Invalid { key, reason } => instance_form::error_of(key, reason),
+        _ => Vec::new(),
+    };
+    Some(FormState {
+        name: posted.get("name").cloned().unwrap_or_default(),
+        plugin: plugin.to_owned(),
+        updated_at: posted.get("updated_at").cloned().unwrap_or_default(),
+        fields: instance_form::from_posted(&fields, posted, stored, &key_errors),
+        problem: Some(problem),
+        notice: None,
+    })
+}
+
+/// `POST /admin/mcp-servers` (CSRF-checked): adds the instance, then 303 to its page. A form that
 /// isn't valid is shown again with the key and the reason; nothing is stored.
 async fn create(
     State(pages): State<ToolsetPages>,
     user: WebUser,
     headers: HeaderMap,
-    Form(fields): Form<HashMap<String, String>>,
+    Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
     if !may_administer(&user) {
         return forbidden();
     }
-    if let Err(rejected) = check_csrf(&user, &headers, fields.get("csrf").map(String::as_str)) {
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let form = ToolsetForm::posted(&fields);
-    let spec = match form.spec() {
-        Ok(spec) => spec,
-        Err(error) => {
-            let problem = Problem::invalid(&error);
-            return render_form(&user, &form, false, Some(problem), None);
-        }
+    let plugin = posted
+        .get("plugin")
+        .map_or("", |plugin| plugin.trim())
+        .to_owned();
+    let name = posted.get("name").map_or("", |name| name.trim()).to_owned();
+    let settings = match read_form(&pages, &plugin, &posted, &BTreeSet::new()) {
+        Ok(read) => read,
+        Err(state) => return render_form(&user, false, *state),
     };
-    match pages.manager.add(&form.name, &spec).await {
+    match pages.manager.add(&plugin, &name, settings).await {
         Ok(view) => Redirect::to(&format!("/admin/mcp-servers/{}", view.name)).into_response(),
-        Err(err) => match Problem::of(&err, &form.name) {
-            Some(problem) => render_form(&user, &form, false, Some(problem), None),
+        Err(err) => match refused(&pages, &plugin, &posted, &BTreeSet::new(), &err) {
+            Some(state) => render_form(&user, false, state),
             None => failed(&err, "MCP server not added"),
         },
     }
 }
 
-/// The stored toolset `name` for a form, or the page that says why there is none: gone, or in
-/// `doozers.toml`.
-async fn stored_view(
-    pages: &ToolsetPages,
-    name: &str,
-) -> Result<(ToolsetView, Timestamp), Box<Response>> {
-    let view = pages
-        .manager
-        .get(name)
-        .await
-        .map_err(|err| Box::new(failed(&err, "MCP server not changed")))?;
-    match view.source {
-        ToolsetSource::Stored { updated_at, .. } => Ok((view, updated_at)),
-        ToolsetSource::File => Err(Box::new(failed(
-            &ToolsetManagerError::Unsupported,
-            "MCP server not changed",
-        ))),
-    }
-}
-
-/// `GET /admin/mcp-servers/<name>/edit`: the form, filled in from the stored spec, with the
-/// `updated_at` it was read at.
+/// `GET /admin/mcp-servers/<name>/edit`: the form, filled in from the stored settings (a secret
+/// only as stored), with the `updated_at` it was read at.
 async fn edit_page(
     State(pages): State<ToolsetPages>,
     user: WebUser,
@@ -914,92 +609,112 @@ async fn edit_page(
     if !may_administer(&user) {
         return forbidden();
     }
-    let (view, updated_at) = match stored_view(&pages, &name).await {
-        Ok(found) => found,
-        Err(response) => return *response,
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "MCP server not changed"),
     };
-    let (form, notice) = match &view.spec {
-        Some(spec) => (
-            ToolsetForm::from_spec(&view.name, spec, Some(updated_at)),
-            None,
-        ),
-        None => {
-            let mut form = ToolsetForm::blank();
-            form.name.clone_from(&view.name);
-            form.updated_at = updated_at.to_string();
-            let notice = view
-                .failure
-                .map(|reason| format!("{reason}. Fill in the form to replace it."));
-            (form, notice)
-        }
+    if let InstanceStatus::Disabled(reason) = &view.status
+        && view.fields.is_empty()
+    {
+        return error_page(
+            StatusCode::CONFLICT,
+            "MCP server not changed",
+            &format!("It can't be edited until its plugin is back: {reason}"),
+        );
+    }
+    let notice = match &view.status {
+        InstanceStatus::Disabled(reason) => Some(format!(
+            "This MCP server is disabled: {reason}. Saving starts it if the settings are valid."
+        )),
+        InstanceStatus::Running => None,
     };
-    render_form(&user, &form, true, None, notice)
+    render_form(
+        &user,
+        true,
+        FormState {
+            fields: instance_form::from_settings(&view.fields, &view.settings, &view.secrets_set),
+            name: view.name,
+            plugin: view.plugin,
+            updated_at: view.updated_at.to_string(),
+            problem: None,
+            notice,
+        },
+    )
 }
 
 /// `POST /admin/mcp-servers/<name>/edit` (CSRF-checked): replaces the settings and restarts the
-/// toolset with them, then 303 to its page. A form that isn't valid is shown again with the key
-/// and the reason; one for a toolset that changed since the form was loaded is a 409 with a
+/// instance with them, then 303 to its page. A form that isn't valid is shown again with the key
+/// and the reason; one for an instance that changed since the form was loaded is a 409 with a
 /// link to reload it.
 async fn update(
     State(pages): State<ToolsetPages>,
     user: WebUser,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Form(fields): Form<HashMap<String, String>>,
+    Form(mut posted): Form<HashMap<String, String>>,
 ) -> Response {
     if !may_administer(&user) {
         return forbidden();
     }
-    if let Err(rejected) = check_csrf(&user, &headers, fields.get("csrf").map(String::as_str)) {
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let (view, _) = match stored_view(&pages, &name).await {
-        Ok(found) => found,
-        Err(response) => return *response,
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "MCP server not changed"),
     };
-    let mut form = ToolsetForm::posted(&fields);
-    form.name.clone_from(&view.name);
-    let expected = if form.updated_at.is_empty() {
-        None
-    } else {
-        match form.updated_at.parse::<Timestamp>() {
+    posted.insert("name".to_owned(), view.name.clone());
+    let expected = match posted.get("updated_at").map(|at| at.trim()) {
+        None | Some("") => None,
+        Some(at) => match at.parse::<Timestamp>() {
             Ok(at) => Some(at),
             Err(_) => {
-                let problem = Problem::invalid(&ToolsetError {
-                    key: KeyPath::root(),
-                    reason: "the form's updated_at isn't a time: reload the form".to_owned(),
-                });
-                return render_form(&user, &form, true, Some(problem), None);
+                let state = FormState {
+                    name: view.name.clone(),
+                    plugin: view.plugin.clone(),
+                    updated_at: posted.get("updated_at").cloned().unwrap_or_default(),
+                    fields: instance_form::from_posted(
+                        &view.fields,
+                        &posted,
+                        &view.secrets_set,
+                        &[],
+                    ),
+                    problem: Some(Problem::invalid(
+                        "the form's updated_at isn't a time: reload the form".to_owned(),
+                    )),
+                    notice: None,
+                };
+                return render_form(&user, true, state);
             }
+        },
+    };
+    let settings = match read_form(&pages, &view.plugin, &posted, &view.secrets_set) {
+        Ok(read) => read,
+        Err(mut state) => {
+            state.name.clone_from(&view.name);
+            return render_form(&user, true, *state);
         }
     };
-    let spec = match form.spec() {
-        Ok(spec) => spec,
-        Err(error) => {
-            let problem = Problem::invalid(&error);
-            return render_form(&user, &form, true, Some(problem), None);
-        }
-    };
-    match pages.manager.update(&view.name, &spec, expected).await {
+    match pages.manager.update(&view.name, settings, expected).await {
         Ok(updated) => {
             Redirect::to(&format!("/admin/mcp-servers/{}", updated.name)).into_response()
         }
-        Err(err) => match Problem::of(&err, &view.name) {
-            Some(problem) => render_form(&user, &form, true, Some(problem), None),
+        Err(err) => match refused(&pages, &view.plugin, &posted, &view.secrets_set, &err) {
+            Some(state) => render_form(&user, true, state),
             None => failed(&err, "MCP server not changed"),
         },
     }
 }
 
-/// An agent that mentions the toolset's tools.
+/// An agent that mentions the instance's tools.
 struct Mention {
     id: String,
     label: String,
-    /// The `tools` and `ask` entries that start with `<toolset>__`.
+    /// The `tools` and `ask` entries that start with `<instance>__`.
     entries: Vec<String>,
 }
 
-/// The agents whose `tools` or `ask` mention tools of the toolset `name` (entries that start with
+/// The agents whose `tools` or `ask` mention tools of the instance `name` (entries that start with
 /// `<name>__`), by id.
 fn mentions(config: &Config, name: &str) -> Vec<Mention> {
     let prefix = format!("{name}__");
@@ -1032,8 +747,8 @@ struct RemovePage<'a> {
     agents: Vec<Mention>,
 }
 
-/// `GET /admin/mcp-servers/<name>/remove`: what removing does, the agents that mention the toolset's
-/// tools, and the button. Nothing happens until the form is posted.
+/// `GET /admin/mcp-servers/<name>/remove`: what removing does, the agents that mention the
+/// instance's tools, and the button. Nothing happens until the form is posted.
 async fn remove_page(
     State(pages): State<ToolsetPages>,
     user: WebUser,
@@ -1042,9 +757,9 @@ async fn remove_page(
     if !may_administer(&user) {
         return forbidden();
     }
-    let (view, _) = match stored_view(&pages, &name).await {
-        Ok(found) => found,
-        Err(response) => return *response,
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "MCP server not removed"),
     };
     http::render(&RemovePage {
         shell: Shell::new(&user, Nav::McpServers),
@@ -1054,33 +769,30 @@ async fn remove_page(
     })
 }
 
-/// `POST /admin/mcp-servers/<name>/remove` (CSRF-checked): removes the toolset, then 303 to the list.
+/// `POST /admin/mcp-servers/<name>/remove` (CSRF-checked): removes the instance and its secrets,
+/// then 303 to the list.
 async fn remove(
     State(pages): State<ToolsetPages>,
     user: WebUser,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Form(fields): Form<HashMap<String, String>>,
+    Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
     if !may_administer(&user) {
         return forbidden();
     }
-    if let Err(rejected) = check_csrf(&user, &headers, fields.get("csrf").map(String::as_str)) {
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let (view, _) = match stored_view(&pages, &name).await {
-        Ok(found) => found,
-        Err(response) => return *response,
-    };
-    match pages.manager.remove(&view.name).await {
-        Ok(_) => Redirect::to("/admin/mcp-servers").into_response(),
+    match pages.manager.remove(&name).await {
+        Ok(()) => Redirect::to("/admin/mcp-servers").into_response(),
         Err(err) => failed(&err, "MCP server not removed"),
     }
 }
 
 /// A tool glob an agent has, before and after a rename.
 struct GlobRow {
-    key: &'static str,
+    key: String,
     from: String,
     to: String,
 }
@@ -1117,7 +829,7 @@ struct RenamePage<'a> {
     shell: Shell,
     csrf: &'a str,
     name: String,
-    /// What the owner typed as the new name.
+    /// What the admin typed as the new name.
     new: String,
     error: Option<String>,
     failure: Option<RenameFailure>,
@@ -1125,31 +837,26 @@ struct RenamePage<'a> {
 }
 
 /// The agents of a rename's change list, labeled as the other pages label them.
-fn agent_rows(config: &Config, changes: &[AgentGlobChange]) -> Vec<AgentRow> {
-    let mut rows = Vec::new();
-    for change in changes {
-        let label = match AgentId::new(change.agent.as_str()) {
-            Ok(id) => agent_label(config, &id),
-            Err(_) => change.agent.clone(),
-        };
-        rows.push(AgentRow {
-            id: change.agent.clone(),
-            label,
+fn agent_rows(config: &Config, changes: &[AgentRewritten]) -> Vec<AgentRow> {
+    changes
+        .iter()
+        .map(|change| AgentRow {
+            id: change.agent.to_string(),
+            label: agent_label(config, &change.agent),
             globs: change
-                .globs
+                .details
                 .iter()
                 .map(|glob| GlobRow {
-                    key: glob.key,
+                    key: glob.key.clone(),
                     from: glob.from.clone(),
                     to: glob.to.clone(),
                 })
                 .collect(),
-        });
-    }
-    rows
+        })
+        .collect()
 }
 
-/// The rename page for the toolset `name` and the new name `new`, in `state`.
+/// The rename page for the instance `name` and the new name `new`, in `state`.
 fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> Response {
     let (status, error, failure, preview) = match state {
         RenameState::Form => (StatusCode::OK, None, None, None),
@@ -1176,14 +883,14 @@ fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> R
 
 /// The answer to a rename the manager refused or that failed: the form again with the typed name
 /// and the reason (400 for a name or a glob that isn't valid, 409 for a name that is taken, 500
-/// for a failed step), or [`failed`]'s page for a toolset that is gone or can't be renamed.
-fn rename_problem(user: &WebUser, name: &str, new: &str, err: &ToolsetManagerError) -> Response {
+/// for a failed step), or [`failed`]'s page for an instance that is gone.
+fn rename_problem(user: &WebUser, name: &str, new: &str, err: &InstanceError) -> Response {
     let state = match err {
-        ToolsetManagerError::Refused { reason } => {
+        InstanceError::Refused { reason } => {
             RenameState::Refused(StatusCode::BAD_REQUEST, reason.clone())
         }
-        // The manager logs a failed rename, and the page tells the owner why a check couldn't run.
-        ToolsetManagerError::Failed {
+        // The manager logs a failed rename, and the page tells the admin why a check couldn't run.
+        InstanceError::Failed {
             step,
             error,
             undo_errors,
@@ -1192,7 +899,7 @@ fn rename_problem(user: &WebUser, name: &str, new: &str, err: &ToolsetManagerErr
             error: error.clone(),
             undo_errors: undo_errors.clone(),
         }),
-        err => match Problem::of(err, new) {
+        err => match Problem::of(err) {
             Some(problem) => RenameState::Refused(problem.status, problem.message),
             None => return failed(err, "MCP server not renamed"),
         },
@@ -1211,9 +918,9 @@ async fn rename_page(
     if !may_administer(&user) {
         return forbidden();
     }
-    let (view, _) = match stored_view(&pages, &name).await {
-        Ok(found) => found,
-        Err(response) => return *response,
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "MCP server not renamed"),
     };
     let new = query.get("new").map_or("", |new| new.trim());
     if new.is_empty() {
@@ -1228,27 +935,27 @@ async fn rename_page(
     }
 }
 
-/// `POST /admin/mcp-servers/<name>/rename` (CSRF-checked): renames the toolset to the form's `new`,
-/// then 303 to its page under the new name. A name or glob that is refused is shown on the form
-/// again with the typed name; nothing is changed.
+/// `POST /admin/mcp-servers/<name>/rename` (CSRF-checked): renames the instance to the form's
+/// `new`, then 303 to its page under the new name. A name or glob that is refused is shown on the
+/// form again with the typed name; nothing is changed.
 async fn rename(
     State(pages): State<ToolsetPages>,
     user: WebUser,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Form(fields): Form<HashMap<String, String>>,
+    Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
     if !may_administer(&user) {
         return forbidden();
     }
-    if let Err(rejected) = check_csrf(&user, &headers, fields.get("csrf").map(String::as_str)) {
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let (view, _) = match stored_view(&pages, &name).await {
-        Ok(found) => found,
-        Err(response) => return *response,
+    let view = match pages.manager.get(&name).await {
+        Ok(view) => view,
+        Err(err) => return failed(&err, "MCP server not renamed"),
     };
-    let new = fields.get("new").map_or("", |new| new.trim());
+    let new = posted.get("new").map_or("", |new| new.trim());
     if new.is_empty() {
         let state = RenameState::Refused(
             StatusCode::BAD_REQUEST,
@@ -1264,35 +971,24 @@ async fn rename(
     }
 }
 
-/// `POST /admin/mcp-servers/<name>/restart` (CSRF-checked): `RestartPlugin` for the toolset, then 303
-/// back to its page. A name that isn't a toolset is a 404, whatever else has the name.
+/// `POST /admin/mcp-servers/<name>/restart` (CSRF-checked): validates the instance again and
+/// starts it over, then 303 back to its page, which says why if it is still disabled.
 async fn restart(
     State(pages): State<ToolsetPages>,
     user: WebUser,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Form(fields): Form<HashMap<String, String>>,
+    Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
     if !may_administer(&user) {
         return forbidden();
     }
-    if let Err(rejected) = check_csrf(&user, &headers, fields.get("csrf").map(String::as_str)) {
+    if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let view = match pages.manager.get(&name).await {
-        Ok(view) => view,
-        Err(err) => return failed(&err, "MCP server not restarted"),
-    };
-    match pages
-        .admin
-        .restart_plugin(Request::new(pb::RestartPluginRequest {
-            instance: view.name.clone(),
-            kind: pb::InstanceKind::Toolset.into(),
-        }))
-        .await
-    {
-        Ok(_) => Redirect::to(&format!("/admin/mcp-servers/{}", view.name)).into_response(),
-        Err(status) => call_failed("RestartPlugin", "Restart failed", &status),
+    match pages.manager.restart(&name).await {
+        Ok(view) => Redirect::to(&format!("/admin/mcp-servers/{}", view.name)).into_response(),
+        Err(err) => failed(&err, "MCP server not restarted"),
     }
 }
 
@@ -1300,11 +996,7 @@ async fn restart(
 mod tests {
     use super::*;
 
-    fn spec(json: &str) -> ToolsetSpec {
-        ToolsetSpec::from_json(json).unwrap_or_else(|e| panic!("{e}"))
-    }
-
-    /// What the rename page says when undoing the earlier steps failed too: the owner is told to
+    /// What the rename page says when undoing the earlier steps failed too: the admin is told to
     /// put each thing right by hand, and that the rename is partly done.
     #[tokio::test]
     async fn a_rename_that_could_not_be_undone_lists_what_to_put_right() {
@@ -1316,13 +1008,13 @@ mod tests {
             display_name: "Test user".into(),
             login: super::super::auth::Login::Test,
         };
-        let err = ToolsetManagerError::Failed {
+        let err = InstanceError::Failed {
             step: "rewriting /agents/zed/agent.toml".to_owned(),
             error: "permission denied".to_owned(),
             undo_errors: vec![
                 "put /agents/jeeves/agent.toml back: the file changed while the rename ran"
                     .to_owned(),
-                "put the toolset's row back: <busy>".to_owned(),
+                "put the instance's row back: <busy>".to_owned(),
             ],
         };
         let response = rename_problem(&user, "box", "chest", &err);
@@ -1341,74 +1033,5 @@ mod tests {
             assert!(html.contains(expected), "{expected}\n{html}");
         }
         assert!(!html.contains("Nothing was changed"), "{html}");
-    }
-
-    /// A spec filled into the form and built again is the same spec.
-    #[test]
-    fn a_spec_survives_the_form() {
-        for json in [
-            r#"{ "url": "http://example.com/mcp",
-                 "auth": { "bearer": { "secret": "toolsets/search/bearer-token" } },
-                 "insecure": true,
-                 "deadline": "90s", "parallel": true, "skills": ["/srv/skills"] }"#,
-            r#"{ "url": "https://example.com/mcp" }"#,
-            r#"{ "url": "https://example.com/mcp",
-                 "auth": { "oauth": { "client_id": "doozers",
-                     "client_secret": { "secret": "toolsets/search/oauth-client-secret" },
-                     "scopes": ["repo", "read:org"] } } }"#,
-            r#"{ "url": "https://example.com/mcp", "auth": { "oauth": {} } }"#,
-        ] {
-            let original = spec(json);
-            let form = ToolsetForm::from_spec("search", &original, None);
-            assert_eq!(form.spec().unwrap(), original, "{json}");
-        }
-    }
-
-    /// What the browser posts for a form is what `from_spec` filled in.
-    #[test]
-    fn a_posted_form_reads_back_what_was_shown() {
-        let original = spec(
-            r#"{ "url": "https://example.com/mcp",
-                 "auth": { "bearer": { "secret": "toolsets/search/bearer-token" } },
-                 "deadline": "2m", "skills": ["/a", "/b"] }"#,
-        );
-        let form = ToolsetForm::from_spec("search", &original, None);
-        assert!(form.bearer_stored);
-        let fields: HashMap<String, String> = [
-            ("name", form.name.clone()),
-            ("url", form.url.clone()),
-            ("auth", form.auth.clone()),
-            ("bearer_stored", "1".to_owned()),
-            ("bearer_token", String::new()),
-            ("deadline", form.deadline.clone()),
-            ("skills", form.skills.clone()),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect();
-        let posted = ToolsetForm::posted(&fields);
-        assert_eq!(posted.spec().unwrap(), original);
-    }
-
-    #[test]
-    fn problems_with_a_value_name_the_key() {
-        let mut form = ToolsetForm::blank();
-        form.url = "https://example.com/mcp".to_owned();
-        form.deadline = "soon".to_owned();
-        assert_eq!(form.spec().unwrap_err().key.to_string(), "deadline");
-    }
-
-    #[test]
-    fn durations_are_shown_in_the_largest_whole_unit() {
-        for (millis, shown) in [
-            (300_000, "5m"),
-            (90_000, "90s"),
-            (3_600_000, "1h"),
-            (1_500, "1500ms"),
-            (172_800_000, "2d"),
-            (0, "0ms"),
-        ] {
-            assert_eq!(humanize(Duration::from_millis(millis)), shown);
-        }
     }
 }

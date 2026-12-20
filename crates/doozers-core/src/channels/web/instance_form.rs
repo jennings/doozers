@@ -146,6 +146,11 @@ pub(super) struct FieldView {
     pub(super) name: String,
     /// The name of the "remove the stored value" box.
     pub(super) clear_name: String,
+    /// The setting's key.
+    pub(super) key: String,
+    /// `<select id>=<value>`: the field applies, and is shown, only while that select has that
+    /// value (`choice-fields.js`). A kind sets it for the settings of one choice.
+    pub(super) show_when: Option<String>,
     pub(super) label: String,
     pub(super) help: String,
     /// How the value is typed, for the line under the help: `One per line.`
@@ -264,7 +269,10 @@ pub(super) fn views(
                     };
                     blank
                         .into_iter()
-                        .chain(choices.iter().map(|c| choice(c, c, &shown)))
+                        .chain(choices.iter().enumerate().map(|(i, c)| {
+                            let label = field.choice_labels.get(i).unwrap_or(c);
+                            choice(c, label, &shown)
+                        }))
                         .collect()
                 }
                 FieldType::Boolean => vec![
@@ -284,6 +292,8 @@ pub(super) fn views(
                 kind,
                 value: shown,
                 required: field.required && !is_stored,
+                key: field.key.clone(),
+                show_when: None,
                 placeholder: placeholder(field),
                 stored: is_stored,
                 clearable: is_stored && !field.required,

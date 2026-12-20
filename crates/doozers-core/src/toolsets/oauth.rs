@@ -2,7 +2,7 @@
 //! authorization spec): the authorization code grant with PKCE, against endpoints discovered from
 //! the server's URL, through `rmcp`'s `auth` module.
 //!
-//! A user's tokens are one secret of their own space, `users/<user>/toolsets/<name>/oauth-token`
+//! A user's tokens are one secret of their own space, `users/<user>/instances/<id>/oauth-token`
 //! ([`credentials::user_token_path`]): `rmcp`'s `StoredCredentials` as JSON, written when they
 //! sign in and each time a token is refreshed ([`UserTokens`]), with the authorization server's
 //! issuer and token endpoint as they were at sign-in. A connection is refused when the server now
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::Response;
-use doozers_store::BlobStore;
+use doozers_store::{BlobStore, InstanceId};
 use doozers_types::{
     CallContext, Error, Result, Skill, SkillSummary, ToolCall, ToolCallHandle, ToolSpec, Toolset,
     UserId,
@@ -42,7 +42,7 @@ use url::Url;
 
 use self::address::{Policy, Resolver};
 use super::credentials;
-use crate::config::{InstanceName, Remote, Secret, UserOAuth};
+use crate::config::{InstanceName, Remote, Secret, ToolsetInstance, UserOAuth};
 use crate::mcp::{HttpServer, McpToolset};
 use crate::net::AddressPolicy;
 use crate::secrets::{SecretError, SecretPath, SecretProvider};
@@ -213,10 +213,10 @@ impl OAuthContext {
         }
     }
 
-    /// The tokens of `user` for the toolset `name`, as `rmcp` stores them, issued by the
+    /// The tokens of `user` for the toolset instance `id`, as `rmcp` stores them, issued by the
     /// authorization server `endpoints` names.
-    fn tokens(&self, user: &UserId, name: &str, endpoints: Endpoints) -> Result<UserTokens> {
-        let path = credentials::user_token_path(user, name).map_err(Error::InvalidRequest)?;
+    fn tokens(&self, user: &UserId, id: InstanceId, endpoints: Endpoints) -> Result<UserTokens> {
+        let path = credentials::user_token_path(user, id).map_err(Error::InvalidRequest)?;
         let lock = self
             .refreshing
             .lock()
@@ -247,23 +247,19 @@ impl OAuthContext {
         AuthorizationManager::new_with_oauth_http_client(url.as_str(), http).await
     }
 
-    /// The users signed in to the toolset `name`, ordered by id.
+    /// The users signed in to the toolset instance `id`, ordered by id.
     ///
     /// # Errors
     ///
     /// The secret store failed.
     pub(crate) async fn signed_in(
         &self,
-        name: &str,
+        id: InstanceId,
     ) -> std::result::Result<Vec<UserId>, SecretError> {
-        Ok(credentials::owned(self.secrets.as_ref(), name)
-            .await?
-            .iter()
-            .filter_map(credentials::token_owner)
-            .collect())
+        credentials::signed_in(self.secrets.as_ref(), id).await
     }
 
-    /// Starts `user`'s sign-in to the toolset `name` at `url`: discovers the authorization
+    /// Starts `user`'s sign-in to the toolset instance `id` at `url`: discovers the authorization
     /// server, registers a client if `oauth` names none, and makes the authorization URL to send
     /// the user to, which comes back to `redirect_uri`. The tokens are stored only when the sign-in
     /// is finished ([`SignIn::finish`]). `addresses` limits the requests, as the toolset's
@@ -275,7 +271,7 @@ impl OAuthContext {
     /// metadata failed.
     pub(crate) async fn begin_sign_in(
         &self,
-        name: &str,
+        id: InstanceId,
         url: &Url,
         addresses: &AddressPolicy,
         oauth: &UserOAuth,
@@ -292,7 +288,7 @@ impl OAuthContext {
             .map_err(|error| format!("cannot find the server's sign-in endpoints: {error}"))?;
         let endpoints = Endpoints::of(&resolution.metadata);
         let tokens = self
-            .tokens(user, name, endpoints)
+            .tokens(user, id, endpoints)
             .map_err(|error| error.to_string())?;
         manager.set_metadata(resolution.metadata);
         manager.set_credential_store(tokens);
@@ -320,19 +316,20 @@ impl OAuthContext {
         Ok(SignIn { state, session })
     }
 
-    /// `user`'s connection to the toolset `name` at `url`, with their stored tokens, or `None`
+    /// `user`'s connection to the toolset `instance` at `url`, with their stored tokens, or `None`
     /// if they haven't signed in. The connection refreshes the access token as needed and stores
     /// the new tokens.
     async fn connect_user(
         &self,
-        name: &InstanceName,
+        instance: &ToolsetInstance,
         server: &HttpServer,
         oauth: &UserOAuth,
         user: &UserId,
         blobs: &BlobStore,
     ) -> Result<Option<McpToolset>> {
+        let name = &instance.name;
         let path =
-            credentials::user_token_path(user, name.as_str()).map_err(Error::InvalidRequest)?;
+            credentials::user_token_path(user, instance.id).map_err(Error::InvalidRequest)?;
         let Some(stored) = stored_tokens(self.secrets.as_ref(), &path)
             .await
             .map_err(auth_error(name))?
@@ -354,7 +351,7 @@ impl OAuthContext {
             )));
         }
         manager.set_metadata(resolution.metadata);
-        manager.set_credential_store(self.tokens(user, name.as_str(), stored.endpoints)?);
+        manager.set_credential_store(self.tokens(user, instance.id, stored.endpoints)?);
         // Drops tokens of another issuer, and configures the client the tokens were issued to.
         if !manager
             .initialize_from_store()
@@ -543,6 +540,7 @@ impl CredentialStore for UserTokens {
 /// for the supervisor.
 pub(crate) struct UserOAuthToolset {
     name: InstanceName,
+    instance: ToolsetInstance,
     server: HttpServer,
     oauth: UserOAuth,
     context: Arc<OAuthContext>,
@@ -563,35 +561,37 @@ impl fmt::Debug for UserOAuthToolset {
 }
 
 impl UserOAuthToolset {
-    /// Connects the toolset `name` at `remote`, whose connections and OAuth requests `addresses`
-    /// limits, over the connection of the first signed-in user whose connection works.
+    /// Connects the toolset `instance` at `remote`, whose connections and OAuth requests the
+    /// instance's `addresses` limit, over the connection of the first signed-in user whose
+    /// connection works.
     ///
     /// # Errors
     ///
     /// [`Error::Unavailable`] if no user is signed in, or no signed-in user's connection works
     /// (the last one's error).
     pub(crate) async fn connect(
-        name: &InstanceName,
+        instance: &ToolsetInstance,
         remote: &Remote,
-        addresses: &AddressPolicy,
         oauth: &UserOAuth,
         context: Arc<OAuthContext>,
         blobs: BlobStore,
     ) -> Result<Self> {
-        let server = HttpServer::new(remote.url.clone(), addresses.clone());
+        let name = &instance.name;
+        let server = HttpServer::new(remote.url.clone(), instance.addresses.clone());
         let users = context
-            .signed_in(name.as_str())
+            .signed_in(instance.id)
             .await
             .map_err(|error| Error::unavailable(format!("toolset {name}: {error}")))?;
         let mut last = None;
         for user in users {
             match context
-                .connect_user(name, &server, oauth, &user, &blobs)
+                .connect_user(instance, &server, oauth, &user, &blobs)
                 .await
             {
                 Ok(Some(connection)) => {
                     return Ok(Self {
                         name: name.clone(),
+                        instance: instance.clone(),
                         server,
                         oauth: oauth.clone(),
                         context,
@@ -637,7 +637,7 @@ impl UserOAuthToolset {
         users.remove(user);
         let Some(connection) = self
             .context
-            .connect_user(&self.name, &self.server, &self.oauth, user, &self.blobs)
+            .connect_user(&self.instance, &self.server, &self.oauth, user, &self.blobs)
             .await?
         else {
             return Ok(None);

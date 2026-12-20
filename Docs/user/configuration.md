@@ -433,20 +433,30 @@ Toolsets have no `config` table. Configure a server through its `args`.
 
 ##### Toolset fields
 
-A server that needs settings, such as an access token, declares them in `fields`. Each field is an
-environment variable, and you set its value in `env`. A field has these keys, all optional:
+A `[toolset.<name>]` table defines a plugin, and each instance of it is created on the
+[MCP servers page](web.md#mcp-servers). A server that needs settings, such as an access token,
+declares them in `fields`. Each field is an environment variable, and each instance fills in its own
+value on the page, so two instances of one plugin can use two accounts. A field has these keys, all
+optional:
 
 | Key        | Default                         | Meaning                                              |
 | ---------- | ------------------------------- | ---------------------------------------------------- |
 | `label`    | the variable's name             | A short name                                         |
 | `help`     |                                 | What the variable does and what to enter             |
 | `secret`   | `false`                         | The value is a credential                            |
-| `default`  |                                 | The value the server gets when `env` doesn't set one |
-| `required` | `true`, or `false` with a `default` | `env` must set it                                |
+| `default`  |                                 | The value the server gets when the instance sets none |
+| `required` | `true`, or `false` with a `default` | The instance must set it                         |
 
-Doozers refuses to start when `env` doesn't set a required field, and names the variable. A value of
-only spaces counts as not set, and the server doesn't get the variable. A secret has no `default`. A
-field can't use a name Doozers sets for the server, such as `HOME`.
+An instance with no value for a required field doesn't run, and the page names the variable. A value
+of only spaces counts as not set, and the server doesn't get the variable. A secret has no
+`default`. A field can't use a name Doozers sets for the server, such as `HOME`.
+
+On the first start after upgrading, Doozers creates the instance `<name>` from each table, so the
+tool names agents use don't change. An `env` entry that a field declares becomes that instance's
+value. Doozers then ignores that entry and logs a warning at every start. A secret `env` entry that
+no field declares stays with every instance, and a warning at every start says to declare a field
+for it. For a table you add later, make its instances under **New MCP server** on the
+[MCP servers](web.md#mcp-servers) page.
 
 ```toml
 [toolset.github]
@@ -483,9 +493,10 @@ interpreter.
   `DOOZERS_PLUGIN_DATA` (its data directory), and a `PATH` of the directories above followed by
   `/usr/bin:/bin`. `env` can't set `HOME`, `TMPDIR`, `PATH`, or `DOOZERS_PLUGIN_DATA`.
 
-Doozers starts every toolset when it starts, and [keeps it running](running.md#running-the-daemon).
-A server's tools stay offered while the server is stopped. If a server changes its list of tools
-while it runs, conversations that start afterwards get the new list.
+Doozers starts every toolset instance when it starts, and
+[keeps it running](running.md#running-the-daemon). A server's tools stay offered while the server is
+stopped. If a server changes its list of tools while it runs, conversations that start afterwards
+get the new list.
 
 Images, audio, and files a tool returns are kept like attachments, up to 50 MiB each. The model sees
 them if its provider takes that type, and can send them on with `send_attachment`.

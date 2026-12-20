@@ -2,6 +2,10 @@
 
 {% block title %}{{ title }} - {{ kind.plural }} - Doozers{% endblock %}
 
+{% block head %}
+<script src="{{ crate::http::assets::choice_fields_script_path() }}" defer></script>
+{% endblock %}
+
 {% block content %}
 {%- if editing %}
 <a class="back" href="{{ kind.path }}/{{ view.name }}">{{ view.name }}</a>

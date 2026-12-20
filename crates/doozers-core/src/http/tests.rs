@@ -70,11 +70,6 @@ async fn every_response_has_the_security_headers() {
         ),
         (
             Method::GET,
-            assets::mcp_server_form_script_path(),
-            StatusCode::OK,
-        ),
-        (
-            Method::GET,
             assets::oidc_provider_form_script_path(),
             StatusCode::OK,
         ),
