@@ -123,6 +123,12 @@ pub(crate) trait Launch: Send + Sync {
     /// plugin that is up (or the next one, if a launch is in progress) is stopped, so that the
     /// stop can say so.
     fn forget(&self) {}
+
+    /// Whether a user owns the instance. A user's instance can have the name of a global one, and
+    /// restarting or looking up an instance by its name is about the global one.
+    fn owned(&self) -> bool {
+        false
+    }
 }
 
 /// A launched plugin, or a connected remote plugin, as supervision sees it.
@@ -219,14 +225,15 @@ impl Supervision {
     }
 
     /// Starts supervising `instance` (of `component`, config hash `config_hash`) under `key`,
-    /// unless supervision has stopped. An instance supervised under the key is replaced: its
-    /// supervisor stops it, and the new one launches once it has gone. The receiver completes
-    /// after the first launch attempt, whatever its outcome (or when supervision stops first, or
-    /// the instance is replaced or removed first).
+    /// unless supervision has stopped, logging under `label`. An instance supervised under the
+    /// key is replaced: its supervisor stops it, and the new one launches once it has gone. The
+    /// receiver completes after the first launch attempt, whatever its outcome (or when
+    /// supervision stops first, or the instance is replaced or removed first).
     pub(crate) fn supervise(
         &self,
         key: String,
         instance: InstanceName,
+        label: &str,
         component: String,
         config_hash: ConfigHash,
         launch: Arc<dyn Launch>,
@@ -266,8 +273,9 @@ impl Supervision {
         );
         // Launches log under their own `launch` span inside this one.
         let span = match self.cache.kind() {
-            Kind::Environment => tracing::info_span!("environment", name = %instance),
-            _ => tracing::info_span!("channel", name = %instance),
+            Kind::Environment => tracing::info_span!("environment", name = %label),
+            Kind::Provider => tracing::info_span!("provider", name = %label),
+            _ => tracing::info_span!("channel", name = %label),
         };
         let supervisor = Supervisor {
             key,
@@ -291,10 +299,16 @@ impl Supervision {
             .collect()
     }
 
-    /// The status of the instance named `instance`.
+    /// The status of the instance named `instance`. A global instance's name is looked up among
+    /// the global instances: a user's instance can have the same name, and isn't found by it
+    /// ([`status_of`](Self::status_of) takes its key). A user's own name (`<owner>:<name>`) finds
+    /// its instance.
     pub(crate) fn status(&self, instance: &str) -> Option<PluginStatus> {
-        self.statuses()
-            .into_iter()
+        let asked_owned = is_owned_name(instance);
+        lock(&self.entries)
+            .values()
+            .filter(|entry| asked_owned || !entry.launch.0.owned())
+            .map(|entry| lock(&entry.status).clone())
             .find(|status| status.instance.as_str() == instance)
     }
 
@@ -304,13 +318,18 @@ impl Supervision {
         Some(lock(&entries.get(key)?.status).clone())
     }
 
-    /// Asks the supervisor of `instance` to relaunch it now: stopping it if it runs, skipping
-    /// the backoff or the wait for a new binary otherwise. A request during a launch takes
-    /// effect once that launch is up. `false` if `instance` isn't supervised.
+    /// Asks the supervisor of the instance named `instance` to relaunch it now: stopping it if it
+    /// runs, skipping the backoff or the wait for a new binary otherwise. A global instance's name
+    /// is looked up among the global instances, since a user's instance can have the same name
+    /// ([`restart_key`](Self::restart_key) restarts that one by its key). A user's own name
+    /// (`<owner>:<name>`) restarts its instance. A request during a launch takes effect once that
+    /// launch is up. `false` if no such instance is supervised.
     pub(crate) fn restart(&self, instance: &str) -> bool {
+        let asked_owned = is_owned_name(instance);
         let entries = lock(&self.entries);
         let found = entries
             .values()
+            .filter(|entry| asked_owned || !entry.launch.0.owned())
             .find(|entry| lock(&entry.status).instance.as_str() == instance);
         found.map(|entry| entry.restart.notify_one()).is_some()
     }
@@ -590,6 +609,13 @@ fn later(delay: Duration) -> Timestamp {
 /// Locks a std mutex, ignoring poisoning: every update is a single assignment.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `name` is a user's instance's own name (`<owner>:<name>`, as
+/// [`InstanceName::is_owned`](crate::config::InstanceName::is_owned) says), which no global
+/// instance has.
+fn is_owned_name(name: &str) -> bool {
+    name.contains(':')
 }
 
 #[cfg(test)]

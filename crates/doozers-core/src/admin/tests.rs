@@ -950,6 +950,50 @@ async fn what_a_users_channel_reported_when_it_failed_is_not_listed() {
     h.stop().await;
 }
 
+#[tokio::test]
+async fn what_a_users_provider_plugin_reported_when_it_failed_is_not_listed() {
+    let crashed = |instance: &str, error: &str| PluginRuntime {
+        instance: InstanceName::from_key(instance).unwrap(),
+        last_error: Some(error.to_owned()),
+        ..failed(Kind::Provider, "ollama")
+    };
+    let control = Arc::new(FakeControl {
+        plugins: vec![
+            crashed("ollama", "global crashed"),
+            crashed(
+                "alice:ollama",
+                "dial https://llm.example/?token=ALICE-TOKEN failed",
+            ),
+        ],
+        ..FakeControl::default()
+    });
+    let h = Harness::start(Fakes {
+        control: Some(control),
+        ..Fakes::default()
+    })
+    .await;
+    let list = h
+        .client()
+        .await
+        .list_plugins(pb::ListPluginsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let find = |name: &str| {
+        list.plugins
+            .iter()
+            .find(|plugin| plugin.instance == name)
+            .unwrap_or_else(|| panic!("{name} isn't listed: {:?}", list.plugins))
+    };
+    // The operator's own provider keeps its error. A user's shows the state and nothing it said.
+    assert_eq!(find("ollama").last_error.as_deref(), Some("global crashed"));
+    let users = find("alice:ollama");
+    assert_eq!(users.state, pb::PluginState::Failed as i32);
+    assert_eq!(users.last_error, None);
+    assert!(!format!("{:?}", list.plugins).contains("ALICE-TOKEN"));
+    h.stop().await;
+}
+
 async fn restart(h: &Harness, kind: pb::InstanceKind, instance: &str) -> Result<(), Code> {
     restart_as(h, kind.into(), instance).await
 }
@@ -1054,7 +1098,7 @@ async fn restart_plugin_needs_the_kind_of_a_plugin_the_core_runs() {
         restart(&h, pb::InstanceKind::Channel, "files").await,
         Err(Code::NotFound)
     );
-    // Providers are built in, so they have no plugin to restart.
+    // A built-in provider has no plugin to restart, and `libera` isn't a provider.
     assert_eq!(
         restart(&h, pb::InstanceKind::Provider, "libera").await,
         Err(Code::NotFound)
