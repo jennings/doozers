@@ -423,10 +423,10 @@ fn validate(spec: &RouteSpec, config: &Config) -> Result<Route, RouteError> {
         name => {
             let name =
                 InstanceName::new(name).map_err(|reason| invalid(RouteField::Channel, reason))?;
-            if !config.channels.contains_key(&name) {
+            if !config.channel_instances.contains_key(&name) {
                 return Err(invalid(
                     RouteField::Channel,
-                    format!("no channel instance `{name}` (`[channel.{name}]`)"),
+                    format!("no channel instance `{name}`"),
                 ));
             }
             Some(name)
@@ -594,7 +594,7 @@ fn describe(entries: &[Entry], config: &Config) -> Vec<RouteView> {
                 });
             }
             if let Some(channel) = &route.channel
-                && !config.channels.contains_key(channel)
+                && !config.channel_instances.contains_key(channel)
             {
                 problems.push(format!("There is no channel instance {channel}."));
             }

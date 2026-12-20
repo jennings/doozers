@@ -55,11 +55,11 @@ pub use error::{ConfigError, IgnoredToolsetTable, KeyPath, Position, Segment, Un
 pub use hash::ConfigHash;
 pub(crate) use instances::parse_remote_url;
 pub use instances::{
-    Auth, ChannelInstance, ChannelRuntime, DEFAULT_DELETE_AFTER, DEFAULT_MAX_BLOB,
-    DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance, EnvironmentRuntime, Launch,
-    LegacyAuth, OAuthClientCredentials, ProviderInstance, Remote, RemoteAddress, Sandbox,
-    StdioServer, TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport,
-    UserOAuth,
+    Auth, ChannelInstance, ChannelInstanceRecord, ChannelRuntime, DEFAULT_DELETE_AFTER,
+    DEFAULT_MAX_BLOB, DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance,
+    EnvironmentRuntime, Launch, LegacyAuth, OAuthClientCredentials, ProviderInstance, Remote,
+    RemoteAddress, Sandbox, StdioServer, TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec,
+    ToolsetTransport, UserOAuth,
 };
 pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,
@@ -112,6 +112,11 @@ pub struct Config {
     pub providers: BTreeMap<InstanceName, ProviderInstance>,
     /// `[channel.<instance>]`, by instance name.
     pub channels: BTreeMap<InstanceName, ChannelInstance>,
+    /// The channel instances, by name. As loaded, one instance per `[channel.<name>]` table, of
+    /// the plugin `<name>`: what the first start imports. After that the channel host replaces
+    /// them with the instances stored in the database, and keeps them current as an admin adds,
+    /// renames, and removes them, through [`LiveConfig`].
+    pub channel_instances: BTreeMap<InstanceName, ChannelInstanceRecord>,
     /// `[environment.<instance>]`, by instance name.
     pub environments: BTreeMap<InstanceName, EnvironmentInstance>,
     /// The toolsets that run: the instances of the toolset kind stored in the database, which the
@@ -305,10 +310,23 @@ impl Config {
         unknown_keys.sort_by_key(UnknownKey::order);
         unknown_keys.extend(agent_unknown);
 
+        // What the import of the tables makes: an instance named like each table, of its plugin.
+        let channel_instances = channels
+            .values()
+            .map(|table| {
+                let record = ChannelInstanceRecord::new(
+                    table.name.clone(),
+                    table.name.clone(),
+                    table.component.clone(),
+                );
+                (table.name.clone(), record)
+            })
+            .collect();
         Ok(Self {
             core,
             providers,
             channels,
+            channel_instances,
             environments,
             toolsets: BTreeMap::new(),
             toolset_plugins,

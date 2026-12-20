@@ -128,18 +128,20 @@ pub(super) struct Configured<'a> {
 }
 
 /// Every configured instance that runs as a plugin, sorted by kind and then name. v1 providers are
-/// all built in, and built-in channels run in the core, so neither is listed.
+/// all built in, and built-in channels run in the core, so neither is listed. A channel instance is
+/// listed where its plugin's table says it runs, and not at all while that table is missing.
 pub(super) fn configured(config: &Config) -> Vec<Configured<'_>> {
-    let channels = config.channels.values().filter_map(|c| {
-        let (location, sandbox) = match &c.runtime {
+    let channels = config.channel_instances.values().filter_map(|instance| {
+        let table = config.channels.get(&instance.plugin)?;
+        let (location, sandbox) = match &table.runtime {
             ChannelRuntime::Plugin(launch) => (launch.binary.clone(), Some(&launch.sandbox)),
             ChannelRuntime::Remote(remote) => (remote.url.to_string(), None),
             ChannelRuntime::BuiltIn => return None,
         };
         Some(Configured {
-            instance: &c.name,
+            instance: &instance.name,
             kind: Kind::Channel,
-            component: &c.component,
+            component: &instance.component,
             location,
             sandbox,
         })
