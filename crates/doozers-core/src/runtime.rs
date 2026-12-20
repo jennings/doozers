@@ -12,7 +12,7 @@ use crate::blobs::{BlobMedia, BlobSweep, SweepSchedule};
 use crate::channels::{self, ChannelHost};
 use crate::config::{Config, InstanceName};
 use crate::core_tools;
-use crate::instances::{InstanceError, InstanceManager, InstanceManagerOptions};
+use crate::instances::{InstanceError, InstanceHost, InstanceManager, InstanceManagerOptions};
 use crate::links::Links;
 use crate::memory_dbs::MemoryDbs;
 use crate::outbox::Outbox;
@@ -276,15 +276,6 @@ impl Runtime {
         // The live configuration's own lock, so a job's creation and the agent manager's changes
         // take turns.
         let agent_lock = registry.live_config().agent_lock().clone();
-        let providers = InstanceManager::start(InstanceManagerOptions {
-            store: store.clone(),
-            root: root.clone(),
-            secrets: secrets.clone(),
-            config: registry.live_config().clone(),
-            host: Arc::new(ProviderHost::new(registry.clone(), media)),
-            agent_lock: agent_lock.clone(),
-        })
-        .await?;
         // The stdio toolset tables and the MCP servers stored by earlier versions become instances
         // once. The toolset manager starts them in `serve`, which has what launching needs.
         let toolsets = crate::toolsets::import(&store, secrets.as_ref(), &config, &root).await?;
@@ -306,6 +297,18 @@ impl Runtime {
             )
             .await?,
         );
+        // After the users, which say whose instances can run. The providers of users who are
+        // disabled don't start, and those of the others start again when the users change.
+        let providers = InstanceManager::start(InstanceManagerOptions {
+            store: store.clone(),
+            root: root.clone(),
+            secrets: secrets.clone(),
+            config: registry.live_config().clone(),
+            host: Arc::new(ProviderHost::new(registry.clone(), media)),
+            agent_lock: agent_lock.clone(),
+        })
+        .await?;
+        follow_owners(&providers, &registry);
         let routes = Arc::new(Routes::open(store.clone(), registry.live_config().clone()).await?);
         let links = Arc::new(Links::new(
             store.clone(),
@@ -518,19 +521,8 @@ impl Runtime {
         })
         .await
         .map_err(StartError::Channels)?;
-        // A user's channels follow their owner: a disabled user's stop, and start again when the
-        // user is enabled.
-        let (weak, mut changes) = (Arc::downgrade(&manager), self.registry.users().subscribe());
-        tokio::spawn(async move {
-            while changes.changed().await.is_ok() {
-                let Some(manager) = weak.upgrade() else {
-                    return;
-                };
-                if let Err(error) = manager.sync_owners().await {
-                    tracing::warn!(%error, "cannot start or stop users' channels after the users changed");
-                }
-            }
-        });
+        // A user's channels follow their owner.
+        follow_owners(&manager, &self.registry);
         Ok(Channels {
             manager,
             host,
@@ -538,6 +530,23 @@ impl Runtime {
             awaiting_import: imported.awaiting,
         })
     }
+}
+
+/// Keeps the instances users own in `manager` in line with their owners: they stop when the user
+/// is disabled or gone, and start again when the user is enabled. Runs until `manager` is dropped.
+fn follow_owners<H: InstanceHost>(manager: &Arc<InstanceManager<H>>, registry: &Registry) {
+    let (weak, mut changes) = (Arc::downgrade(manager), registry.users().subscribe());
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
+            if let Err(error) = manager.sync_owners().await {
+                let kind = manager.host().kind();
+                tracing::warn!(%kind, %error, "cannot start or stop users' instances after the users changed");
+            }
+        }
+    });
 }
 
 /// Every environment `config` defines, and every channel while the channels of `doozers.toml`

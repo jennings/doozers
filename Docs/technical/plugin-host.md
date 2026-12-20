@@ -690,6 +690,12 @@ launch in progress, killing its process group), and waits for them; nothing is r
 afterwards. A plugin that crashed stays registered (its `RemoteChannel` fails every call) until its
 relaunch replaces it.
 
+The instances of provider plugins start later than channels. The runtime starts the provider manager
+before the plugin host exists, so it leaves them out, and `serve` binds the host
+(`ProviderHost::bind_plugins`) once `start_channels` is done and then calls
+`InstanceManager::start_deferred`, which starts each of them through `start_provider`
+([Providers](providers.md#provider-plugins)). `started()` then waits for their first attempts too.
+
 ## Environment plugins
 
 `[environment.<instance>]` plugins (PLAN section 8.8) use the same launch, remote connection,
@@ -767,7 +773,11 @@ withdrawals.
   again after its relaunch, and restart and removal. `tests/remote.rs`: the same plugin as a remote
   plugin, its state under the instance's key and deleted when the instance is removed for good, and
   two instances (a global one and a user's of one name) on one plugin server, each with its own
-  connection, key, and settings.
+  connection, key, and settings. `tests/instances.rs`: the same plugins through the instance manager
+  and a real agent loop turn, launched and remote, on a global instance and a user's own (`my:`),
+  covering a streamed reply, a tool call and its result, an attachment, a refused key, the access
+  list through edits and restarts, and instances stored before a start that come up after
+  `bind_plugins`.
 - `plugin_host/settings_tests.rs`: the check of an instance's config against the declared fields,
   against a fake plugin served in-process over a socket pair: settings that fit reach `Configure`
   with secrets resolved; a missing required field, a value of the wrong type, and an unknown key are

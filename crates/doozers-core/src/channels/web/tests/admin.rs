@@ -890,6 +890,68 @@ async fn a_remote_plugin_without_credentials_says_it_needs_them() {
     assert!(!html.contains("stored; leave blank"), "{html}");
 }
 
+/// A remote provider plugin `far`.
+const FAR: &str = "[provider.far]\ncomponent = \"echo\"\n\
+                   address = \"https://far.example.com:7443\"\n";
+
+#[tokio::test]
+async fn a_remote_provider_plugin_has_credentials_set_on_the_page_of_its_kind() {
+    let env = env_with_toml(WebConfig::default(), &["web:owner"], FAR).await;
+    let admin = Arc::new(FakeAdmin::default());
+    let host = Arc::new(Reconnects::default());
+    env.plugins.reconnect_through(
+        Arc::downgrade(&host) as std::sync::Weak<dyn crate::admin::PluginControl>
+    );
+
+    // The plugins page lists it with the link to its credentials, as it does a channel.
+    let (status, html) = env.admin_page(&admin, "/admin/plugins").await;
+    let html = without_now(&html);
+    assert_eq!(status, StatusCode::OK);
+    let (_, far) = html.split_once(r#"<tr id="def-provider-far">"#).unwrap();
+    let far = far.split_once("</tr>").unwrap().0;
+    for expected in [
+        "<code>https://far.example.com:7443/</code>",
+        r#"<a href="/admin/plugins/provider/far/credentials""#,
+        r#"<span class="pill pill-warn">needs connection credentials</span>"#,
+    ] {
+        assert!(far.contains(expected), "{expected}\n{far}");
+    }
+    // A provider that is built into Doozers has none.
+    let (_, fake) = html.split_once(r#"<tr id="def-provider-fake">"#).unwrap();
+    assert!(!fake.split_once("</tr>").unwrap().0.contains("/credentials"));
+
+    let (status, form) = env
+        .admin_page(&admin, "/admin/plugins/provider/far/credentials")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        "Connection credentials of far",
+        r#"action="/admin/plugins/provider/far/credentials""#,
+    ] {
+        assert!(form.contains(expected), "{expected}\n{form}");
+    }
+
+    // Saving stores the token under the provider kind's path and reconnects the plugin.
+    let response = call(
+        env.admin_router(&admin, Some(owner())),
+        Method::POST,
+        "/admin/plugins/provider/far/credentials",
+        &[("x-csrf-token", CSRF)],
+        Some(&format!(
+            "csrf={CSRF}&auth=bearer&bearer_token=s3cret-t0ken"
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[LOCATION], "/admin/plugins");
+    let path = crate::secrets::SecretPath::new("plugins/provider/far/bearer-token").unwrap();
+    assert_eq!(
+        env.secrets.get(&path).await.unwrap().unwrap().expose(),
+        "s3cret-t0ken"
+    );
+    assert_eq!(*host.0.lock().unwrap(), ["provider/far"]);
+}
+
 #[tokio::test]
 async fn saving_a_bearer_token_stores_it_write_only_and_reconnects_the_plugin() {
     let env = env_with_toml(WebConfig::default(), &["web:owner"], MAIL).await;

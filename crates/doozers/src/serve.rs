@@ -18,7 +18,7 @@ use doozers_core::paths::DataRoot;
 use doozers_core::plugin_host::{ChannelWiring, Launcher, PluginHost};
 use doozers_core::runtime::Runtime;
 use doozers_core::sandbox::{self, HostReport};
-use doozers_core::sessions::SystemClock;
+use doozers_core::sessions::{HeldRunner, SystemClock};
 use doozers_core::toolsets::{SignIns, ToolsetHost, ToolsetInstanceHost, ToolsetLauncher};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -174,11 +174,14 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         runtime.registry.clone(),
     ))));
     let runner = Arc::new(AgentLoop::from_runtime(&runtime, approvals.clone()));
+    // Turns wait until the plugins have been started (below): resumed turns and the scheduler's
+    // first runs would find the models of the provider plugins not registered yet.
+    let turns = Arc::new(HeldRunner::new(runner.clone()));
     let sessions = runtime
-        .start_sessions(runner.clone(), approvals.clone(), shutdown.clone())
+        .start_sessions(turns.clone(), approvals.clone(), shutdown.clone())
         .await?;
     // Config and runtime jobs; their replies and approval prompts go through the outbox.
-    let scheduler = runtime.start_scheduler(sessions.clone(), runner.clone(), shutdown.clone());
+    let scheduler = runtime.start_scheduler(sessions.clone(), turns.clone(), shutdown.clone());
     // Removal of blobs nothing references any more, first a minute from now.
     let blob_sweep = runtime.start_blob_sweep(shutdown.clone());
     // Environment workspaces: idle ones stopped, abandoned ones deleted, and each plugin
@@ -217,10 +220,24 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     for warning in config.legacy_warnings(&channels.awaiting_import) {
         warn!("{warning}");
     }
+    // The instances of provider plugins wait for the plugin host, which exists now. Their plugins
+    // are launched here, and a plugin that hangs in its handshake is stopped with the others.
+    runtime
+        .providers
+        .host()
+        .bind_plugins(plugins.clone(), runtime.store.clone());
+    tokio::select! {
+        () = runtime.providers.start_deferred() => {}
+        () = shutdown.cancelled() => {
+            plugins.stop_all().await;
+            return Ok(());
+        }
+    }
     // A change to a remote plugin's credentials in the web UI reconnects its instances.
     let restarts = Arc::new(PluginRestarts::new(
         plugins.clone(),
         channels.manager.clone(),
+        runtime.providers.clone(),
     ));
     runtime
         .plugins
@@ -388,6 +405,10 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         } => {}
         () = shutdown.cancelled() => {}
     }
+    // The plugins have had their first attempt, so a model of a plugin's provider is registered
+    // (or says why it isn't): the turns held at the start, a message queued before the restart and
+    // a job that is due, run now.
+    turns.open();
 
     info!(
         version = env!("CARGO_PKG_VERSION"),

@@ -40,6 +40,7 @@ use crate::plugin_host::{
     ChannelLimits, DescribeInfo, DescribedHook, Descriptions, Launcher, PluginHost, PluginState,
     Stamp, remove_instance_files,
 };
+use crate::providers::ProviderHost;
 use crate::registry::Registry;
 use crate::routes::Routes;
 use crate::secrets::SecretProvider;
@@ -716,19 +717,28 @@ impl InstanceHost for ChannelHost {
     }
 }
 
-/// What a change to a plugin's connection credentials restarts: the instances of a channel plugin
-/// through the instance manager, which starts each again with its settings (and so also tries the
-/// ones that failed to start), and the other plugins through the plugin host. For
+/// What a change to a plugin's connection credentials restarts: the instances of a channel or
+/// provider plugin through their instance managers, which start each again with its settings (and
+/// so also try the ones that failed to start), and the other plugins through the plugin host. For
 /// [`Plugins::reconnect_through`](crate::plugins::Plugins::reconnect_through).
 pub struct PluginRestarts {
     plugins: Arc<PluginHost>,
     channels: Arc<InstanceManager<ChannelHost>>,
+    providers: Arc<InstanceManager<ProviderHost>>,
 }
 
 impl PluginRestarts {
-    /// Restarts through `plugins` and `channels`.
-    pub fn new(plugins: Arc<PluginHost>, channels: Arc<InstanceManager<ChannelHost>>) -> Self {
-        Self { plugins, channels }
+    /// Restarts through `plugins`, `channels` and `providers`.
+    pub fn new(
+        plugins: Arc<PluginHost>,
+        channels: Arc<InstanceManager<ChannelHost>>,
+        providers: Arc<InstanceManager<ProviderHost>>,
+    ) -> Self {
+        Self {
+            plugins,
+            channels,
+            providers,
+        }
     }
 }
 
@@ -749,6 +759,15 @@ impl PluginControl for PluginRestarts {
                 tokio::spawn(async move {
                     if let Err(error) = channels.restart_plugin(&plugin).await {
                         warn!(%plugin, %error, "cannot restart the instances of the channel plugin");
+                    }
+                });
+                true
+            }
+            Kind::Provider => {
+                let (providers, plugin) = (self.providers.clone(), plugin.to_owned());
+                tokio::spawn(async move {
+                    if let Err(error) = providers.restart_plugin(&plugin).await {
+                        warn!(%plugin, %error, "cannot restart the instances of the provider plugin");
                     }
                 });
                 true

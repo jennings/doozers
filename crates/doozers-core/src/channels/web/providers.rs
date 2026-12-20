@@ -987,6 +987,7 @@ async fn new_page(
     }
     let manager = &pages.manager;
     if let Some(plugin) = query.get("plugin") {
+        manager.refresh(plugin).await;
         return match manager.fields(plugin) {
             Ok(fields) => render_form(
                 &user,
@@ -1007,8 +1008,9 @@ async fn new_page(
             Err(reason) => error_page(StatusCode::BAD_REQUEST, "No such plugin", &reason),
         };
     }
-    let plugins = manager
-        .plugins()
+    let names = manager.plugins();
+    futures::future::join_all(names.iter().map(|name| manager.refresh(name))).await;
+    let plugins = names
         .into_iter()
         .map(|name| PluginChoice {
             unavailable: manager.fields(&name).err(),
@@ -1024,12 +1026,13 @@ async fn new_page(
 
 /// What a posted form makes of the settings of a provider of `plugin`, or the form shown again
 /// with the problems.
-fn read_form(
+async fn read_form(
     pages: &ProviderPages,
     plugin: &str,
     posted: &HashMap<String, String>,
     stored: &BTreeSet<String>,
 ) -> Result<(Settings, Option<Access>), Box<FormState>> {
+    pages.manager.refresh(plugin).await;
     let fields = match pages.manager.fields(plugin) {
         Ok(fields) => fields,
         Err(reason) => {
@@ -1152,7 +1155,7 @@ async fn create(
         .map_or("", |plugin| plugin.trim())
         .to_owned();
     let name = posted.get("name").map_or("", |name| name.trim()).to_owned();
-    let (settings, access) = match read_form(&pages, &plugin, &posted, &BTreeSet::new()) {
+    let (settings, access) = match read_form(&pages, &plugin, &posted, &BTreeSet::new()).await {
         Ok(read) => read,
         Err(state) => return render_form(&user, pages.section, false, *state),
     };
@@ -1182,10 +1185,18 @@ async fn edit_page(
     if let Err(denied) = pages.gate(&user) {
         return *denied;
     }
-    let view = match pages.providers(&user).get(&name).await {
+    let mut view = match pages.providers(&user).get(&name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider not changed"),
     };
+    if view.fields.is_empty() {
+        // The plugin may only have been out of reach when Doozers asked last: ask again.
+        pages.manager.refresh(&view.plugin).await;
+        view = match pages.providers(&user).get(&name).await {
+            Ok(view) => view,
+            Err(err) => return failed(&err, "Provider not changed"),
+        };
+    }
     if let InstanceStatus::Disabled(reason) = &view.status
         && view.fields.is_empty()
     {
@@ -1264,7 +1275,8 @@ async fn update(
             }
         },
     };
-    let (settings, access) = match read_form(&pages, &view.plugin, &posted, &view.secrets_set) {
+    let (settings, access) = match read_form(&pages, &view.plugin, &posted, &view.secrets_set).await
+    {
         Ok(read) => read,
         Err(mut state) => {
             state.name.clone_from(&view.name);

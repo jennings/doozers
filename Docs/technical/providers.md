@@ -20,9 +20,10 @@ A provider instance is a row of the database ([Instances in the database](instan
 table of `doozers.toml`. `providers::build(&ProviderSettings, &MediaSource)` builds the built-in
 provider a component names from the settings (one arm per component), and returns the keys the
 component ignored. `ProviderHost` is the instance manager's host for providers: it checks and starts
-an instance by building it and registering it in the registry, and a `[provider.<name>]` table of
-`doozers.toml` only defines the plugin `<name>`, that is, which component its instances run.
-`providers::import_tables` turns the tables' `config` into instances once.
+an instance by building it and registering it in the registry, or, for a
+[provider plugin](#provider-plugins), by supervising it in the plugin host. A `[provider.<name>]`
+table of `doozers.toml` only defines the plugin `<name>`, that is, which component its instances
+run. `providers::import_tables` turns the tables' `config` into instances once.
 
 ## Shared plumbing
 
@@ -43,8 +44,8 @@ an instance by building it and registering it in the registry, and a `[provider.
   ..."), and the client filters what every host name resolves to on each connection.
 - `status_error(status, retry_after, message)` classifies a failed response: 408, 429, and 5xx
   (including Anthropic's 529 "overloaded") become `Error::Unavailable` with the server's retry hint,
-  which the core treats as retryable and a reason to fall back to the next model (PLAN section
-  6.10); 404 becomes `Error::NotFound`; other 4xx become `Error::InvalidRequest`.
+  which the core treats as retryable (PLAN section 6.10); 404 becomes `Error::NotFound`; other 4xx
+  become `Error::InvalidRequest`.
 - `retry_after(headers)` reads `Retry-After` in its delay-seconds form, the form model APIs use.
 - `transport_error` maps connect, TLS, timeout, and reset failures to `Error::Unavailable`, with the
   error's source chain in the message. `body_stream` applies it to a streamed body, and `error_body`
@@ -173,7 +174,7 @@ treated as new models (adaptive thinking, no `disabled`, no sampling parameters)
 `temperature`, `top_p`, and `top_k` for every model, and Claude 4.7 and later reject a non-default
 `temperature` on every API version. So with the default `anthropic_version` (`2023-06-01`) it goes
 only to Claude 4.6 and 4.5 models; elsewhere the request samples at the default rather than failing
-with an error that model fallback wouldn't retry.
+with an error nothing would retry.
 
 ### Prompt caching
 
@@ -278,8 +279,8 @@ the response is an event stream, failures arrive as an `Err` item that ends the 
 | a malformed or out-of-order event        | `Other`                                          |
 
 Error messages are `anthropic <status> <error type>: <message>` from the API's error body (or the
-first 64 KiB of a body that isn't the API's JSON). The core retries `Unavailable` on the next model
-(PLAN section 6.10).
+first 64 KiB of a body that isn't the API's JSON). `Unavailable` is the retryable error (PLAN
+section 6.10).
 
 ### Models
 
@@ -532,6 +533,68 @@ headers, exact event sequences, that the stored blocks of a response are sent ba
 calls, relocated tool-result images, reasoning), the HTTP and mid-stream error mapping with
 `Retry-After`, key redaction, and the three model lists. Nothing calls a real API.
 
+## Provider plugins
+
+A `[provider.<name>]` table whose component isn't built in defines a provider plugin: a launched
+`doozers-provider-<component>`, or a remote one with `address` ([Configuration](config.md#plugins)).
+Its instances are rows of the database like any provider's, kept by the same manager, and
+`ProviderHost` runs each one in the [plugin host](plugin-host.md#provider-plugins) instead of
+building a client. The plugin serves `ProviderService` ([PLAN section 8.4](../PLAN.md)), and the
+core adapts it to `Provider` (`RemoteProvider`).
+
+`ProviderHost::table(plugin)` tells the two apart: it finds the plugin's table, and a table whose
+runtime isn't built in is a plugin. For one, the host differs from the built-in path in these
+places:
+
+- **Settings.** `refresh(plugin)` asks the plugin what its settings are
+  (`PluginHost::describe_provider_plugin`, once per binary or address, kept in `Descriptions`), and
+  `fields` returns them, checked with `check_fields`. A plugin that declares none can't have
+  instances, and says so. The core adds nothing of its own: `deadline` and `concurrency` are the
+  table's, and `extra_keys` is empty. `check` accepts the settings, because the plugin checks its
+  own when it is configured, and a refusal there disables the instance with the plugin's reason.
+- **Start.** `start` reads the instance's row for its key, builds the `ProviderSettings`, and calls
+  `PluginHost::start_provider(id, key, label, table, settings, limits)`, which returns once the
+  instance is supervised. The label is `<plugin>/<instance>`, and `<plugin>/<user>/<instance>` for a
+  user's instance, which the plugin sees as `Configure.instance` and the logs show. Until the plugin
+  is up and registers its provider, the registry says `its plugin is starting` for the instance's
+  models.
+- **Status.** `status(id)` is the plugin host's: `Starting`, `Running`, `BackingOff`, `Failed`. A
+  disabled instance is `Disabled` with its reason, and its plugin is stopped.
+- **Stop.** `stop` stops the plugin and unregisters the provider. `stop_removed` also tells a remote
+  plugin to forget the instance's state, and `removed(id)` deletes the data directory, pid file,
+  sandbox spec, and `Describe` cache entry the plugin host kept under the id.
+- **Later.** The plugin host is made after the runtime, so the host is bound to it afterwards
+  (`bind_plugins`, a `OnceLock`), and until then the instances of plugins are left to
+  `InstanceManager::start_deferred` ([Instances](instances.md#starting-later)). `serve` binds the
+  host and calls it once the channels have started.
+
+User instances and access lists work as for any provider, since they live in the registry and the
+manager: a user's instance is registered under its owner and resolves for `my:` models of their
+agents only, and a global plugin instance has an access that the registry applies where a model is
+resolved ([Who may use a global provider](#who-may-use-a-global-provider)). A plugin that is
+restarted or withdrawn keeps the access, because withdrawing it for lack of a running plugin only
+records a reason, and the manager sets the access again before each start.
+
+A plugin makes its own connections, so the [address policy](address-policy.md) doesn't limit what an
+instance of one reaches, whoever owns it. A user's instance of a launched plugin is still limited by
+the plugin's sandbox grants.
+
+An error from the plugin keeps its meaning: `UNAVAILABLE` and the codes that mean the plugin died
+are retryable, and a plugin's own failure (a refused key) isn't, and never shows the instance's
+secrets ([RemoteProvider](plugin-host.md#remoteprovider)). The agent loop has no fallback, so either
+one ends the turn with the provider's message.
+
+### Tests
+
+The paths of `providers/host.rs` are covered end to end by `tests/instances.rs` of
+`plugins/doozers-provider-echo`: a real `AgentLoop` turn through the instance manager, with a
+launched and a remote echo plugin, on a global instance and a user's own, for streaming, a tool
+round trip, and an attachment; a failure with a secret in it; an access list that holds through an
+edit, a restart, and a plugin restart; and instances stored before a start, which wait for the
+plugin host and come up when the host is bound. The manager's own hook is tested with a fake host
+(`instances/fake.rs`), and `crates/doozers/tests/e2e/providers.rs` runs it through `doozers serve`
+([End-to-end tests](e2e-tests.md)).
+
 ## User providers
 
 A provider instance can have an owner (`instances.owner`). The registry keeps a user's providers in
@@ -540,6 +603,12 @@ providers. A model reference starting with `my:` (`ModelRef::user`) resolves in 
 agent's owner only: `resolve_model` takes the owner of the agent, and a global agent has no owner,
 so it is refused. `agents/references.rs` reports that as a scope problem, and a missing, disabled,
 or owner-disabled provider as a model problem.
+
+A user's provider doesn't start while its owner is disabled or gone, and stops when the owner is
+disabled, so a plugin of theirs doesn't launch or connect: `ProviderHost::owner_unavailable` gives
+the reason, and the instance manager follows the users ([Instances](instances.md#user-channels)). A
+user's remote plugin instance that was stopped for that reason and is removed later is still told to
+forget its state (`forgets_stopped`, `PluginHost::forget_provider`).
 
 A user's provider is built with `CoreConfig::addresses_for(owner)`. Its constructor refuses a
 `base_url` the policy rejects (`check_url`), and the client filters what a host name resolves to on

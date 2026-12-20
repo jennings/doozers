@@ -26,7 +26,8 @@ use crate::http;
 use crate::plugins::{AuthMethod, ConnectionUpdate, ConnectionView, OAuthUpdate, PluginsError};
 
 /// The kinds of plugin that have credentials, as the routes spell them.
-const KINDS: [(&str, Kind); 2] = [
+const KINDS: [(&str, Kind); 3] = [
+    ("provider", Kind::Provider),
     ("channel", Kind::Channel),
     ("environment", Kind::Environment),
 ];

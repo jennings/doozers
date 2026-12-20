@@ -91,7 +91,9 @@ Providers are how the system calls an LLM.
 - Local models run out of process, for example through Ollama, never inside the core.
 - Doozers has its own message model, patterned on Anthropic's content blocks. Each provider
   translates to and from its wire format.
-- Provider plugins are deferred. The `Provider` trait stays, so they can be added later.
+- A provider can also be a plugin, for a model API the two built-in clients don't cover. A
+  `[provider.<name>]` table whose component isn't built in runs it, and the web UI adds providers of
+  it. The `Provider` trait is the same one.
 
 ## Feature: agents
 
@@ -221,7 +223,7 @@ plugins.
 - A ClawHub-style registry for plugins and skills. It's wanted eventually, and the design assumes it
   will exist later: it would install into `<root>/plugins/`.
 - Channels beyond web, WhatsApp, email, and IRC (they come later as plugins).
-- Provider plugins.
+- Provider plugins that ship with Doozers: the first-party plugins are channels and environments.
 - More than one user, and group chats.
 - Model fallback.
 - Config reload, and managing users and instances in the web UI. (Creating agents and managing

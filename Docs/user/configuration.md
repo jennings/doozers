@@ -327,9 +327,8 @@ plugin serves every provider of its plugin, [one connection each](remote-plugins
 | `address`     | remote plugins    |                        | `https://host:port` (or `http://`) of a running plugin |
 | `insecure`    | remote plugins    | `false`                | Allow plain `http://` to a host other than this machine |
 
-A completion that takes longer than `deadline` fails as unavailable, and the agent tries its next
-model. A request beyond `concurrency` waits for one to end. Both apply to each provider of the
-plugin separately.
+A completion that takes longer than `deadline` fails, and the turn ends with the reason. A request
+beyond `concurrency` waits for one to end. Both apply to each provider of the plugin separately.
 
 ```toml
 [provider.anthropic]
