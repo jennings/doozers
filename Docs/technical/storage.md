@@ -568,22 +568,23 @@ instance name, and identities use the namespace the channel reports, not the ins
 
 `instance_rows(kind)` returns, per name of a live instance, how many rows of that kind refer to it:
 sessions, inbox, and outbox rows, and workspaces for a channel, usage rows for a provider,
-workspaces and known SSH hosts for an environment, and nothing for a toolset. Workspace rows count
-in every state, so a `deleted` row the sweep hasn't pruned yet still holds its environment. It's
-what the rename commands read to see which names have data. It leaves routes out on purpose: routes
-are settings, not data, and a route to a removed instance is kept (the routes page flags it), so
-counting it would keep that name from being given to another instance. `instance_routes` returns,
-per channel instance, how many routes name it; `doozers channel rename` reads it to see that a name
-is used. The rows of a tombstone count in neither.
+workspaces and known SSH hosts for an environment, and nothing for a toolset, which the database
+doesn't key by name. Workspace rows count in every state, so a `deleted` row the sweep hasn't pruned
+yet still holds its environment. It's what the rename commands read to see which names have data. It
+leaves routes out on purpose: routes are settings, not data, and a route to a removed instance is
+kept (the routes page flags it), so counting it would keep that name from being given to another
+instance. `instance_routes` returns, per channel instance, how many routes name it;
+`doozers channel rename` reads it to see that a name is used. The rows of a tombstone count in
+neither.
 
 `rename_instance(kind, old, new, hook)` is one update of the instance's `instances` row, in one
 `IMMEDIATE` transaction that runs `hook` after the update and before the commit. No other row
 changes, because none of them holds the name. It returns how many rows refer to the instance
 (counted before the update), which is what the commands print. Rows of another kind with the same
-name aren't touched. For a toolset, which has no row, it only runs the hook. A rename stamps the
-instance's `updated_at`, so a form opened before is stale. A failing hook rolls the update back and
-comes back as `Error::Hook`; the caller does its filesystem work in the hook, so that work and the
-rename succeed or fail together. The caller still has to undo that work if the commit itself fails.
+name aren't touched. A rename stamps the instance's `updated_at`, so a form opened before is stale.
+A failing hook rolls the update back and comes back as `Error::Hook`; the caller does its filesystem
+work in the hook, so that work and the rename succeed or fail together. The caller still has to undo
+that work if the commit itself fails.
 
 It refuses with `Conflict` if rows of that kind already refer to an instance named `new`, so two
 instances' data are never merged (a runtime job whose conversation is on `new` counts, as
@@ -948,24 +949,19 @@ left with no extra step, and a restore brings them back.
 | `toolset_update(name, spec, expected_updated_at, now)` | Replaces the spec and sets `updated_at`; `Error::NoSuchToolset` if absent, `Error::StaleToolset` on a stale expectation. |
 | `toolset_remove(name)`                         | Deletes a toolset; `false` if there is none.                  |
 | `toolset_import(name, plugin, settings, now)`  | Makes the stored toolset `name` an instance of `plugin` with `settings`, and deletes its row, in one transaction. The instance keeps the id the name had, and adopts the row that only names a live instance of that name, so its history stays with it. `Error::NoSuchToolset` if `name` has no row, `Error::InstanceExists` if a managed toolset instance has the name. |
-| `toolset_rename(old, new, now)`                | Renames a row, keeping `created_at`; `Error::NoSuchToolset` if `old` is absent, `Error::ToolsetExists` if `new` is another toolset's name. A change of case alone is allowed. |
-| `toolset_restore(name, row)`                   | Writes a row it read before over the toolset called `name`: its name, spec, and both times, exactly. `Error::NoSuchToolset` if `name` is absent, `Error::ToolsetExists` if `row.name` is another toolset's name. |
 
-All of them return the stored row (`StoredToolset`: name, spec, `created_at`, `updated_at`) except
-`toolsets`, `toolset_remove`, and `toolset_restore`, which a caller uses to take back a change it
-made (a failed rename), leaving the row as it was, `updated_at` included. `toolset_insert`,
-`toolset_update`, and `toolset_rename` take a `now` as their last argument, like the other methods
-that depend on the current time. Insert stamps both times with it. Update and rename stamp
-`updated_at` with it too, but never earlier than a millisecond past the stored value, so two changes
-in one millisecond, or after the clock stepped back, are told apart.
+`toolset_insert` and `toolset_update` return the stored row (`StoredToolset`: name, spec,
+`created_at`, `updated_at`), `toolsets` returns every row, `toolset_remove` whether it removed one,
+and `toolset_import` returns the new instance. `toolset_insert` and `toolset_update` take a `now` as
+their last argument, like the other methods that depend on the current time. Insert stamps both
+times with it. Update stamps `updated_at` with it too, but never earlier than a millisecond past the
+stored value, so two changes in one millisecond, or after the clock stepped back, are told apart.
 
 `updated_at` is the stale-update token, as it is for memories. A caller that loaded a toolset passes
 the `updated_at` it saw; if the stored value differs, someone changed the toolset in between, and
 `toolset_update` fails with `Error::StaleToolset` without changing anything. The compare and the
-write are one transaction. `None` skips the check, for a caller that means to overwrite. A rename
-also moves `updated_at`, so a form loaded before a rename is stale too (and its name no longer finds
-the row). The absence check comes first: a missing toolset is `NoSuchToolset` whatever else is
-wrong.
+write are one transaction. `None` skips the check, for a caller that means to overwrite. The absence
+check comes first: a missing toolset is `NoSuchToolset` whatever else is wrong.
 
 ## Plugin connections
 

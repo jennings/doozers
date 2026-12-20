@@ -7,9 +7,9 @@ Run them as the user Doozers runs as. They take the same `--home <DIR>` option a
 variable as `doozers serve`.
 
 Most of them need Doozers to be running. If it isn't, they fail with
-`doozers is not running (nothing listens on <data root>/run/admin.sock)`. The commands that rename
-an instance work differently. `doozers channel rename` and `doozers environment rename` need Doozers
-stopped. `doozers toolset rename` works either way. You rename a provider on the
+`doozers is not running (nothing listens on <data root>/run/admin.sock)`. The commands that rename a
+channel or an environment work differently: `doozers channel rename` and
+`doozers environment rename` need Doozers stopped. You rename a provider on the
 [Model providers](web.md#renaming-a-provider) page of the web UI.
 
 ## `doozers status`
@@ -113,26 +113,26 @@ link doesn't end the earlier ones. Login links need the built-in `web` channel. 
 
 Adds, changes, renames, and removes the remote MCP servers your agents use as
 [toolsets](configuration.md#toolsets), with no restart. The [MCP servers](web.md#mcp-servers) admin
-page shows the same toolsets.
+page shows the same toolsets, and is where you make an instance of a stdio server that
+`doozers.toml` defines.
 
-- `doozers toolset list` shows every toolset, where it's configured (`stored` or `doozers.toml`),
-  when it last changed, and why it isn't running if it failed.
-- `doozers toolset show <name>` prints a stored toolset's spec as TOML.
+- `doozers toolset list` shows every toolset, when it last changed, and why it isn't running if it
+  failed.
+- `doozers toolset show <name>` prints a remote server's spec as TOML.
 - `doozers toolset set <name> --file <spec.toml>` creates the toolset, or replaces the spec of the
   one with that name. Give `-` as the file to read the spec from standard input.
-- `doozers toolset remove <name>` stops a stored toolset and removes it.
+- `doozers toolset remove <name>` stops a toolset and removes it.
 - `doozers toolset rename <old> <new>` renames a toolset and its tool names. Doozers rewrites the
-  agents' `tools` and `ask` globs to match. With Doozers stopped, it renames toolsets configured in
-  `doozers.toml` too.
+  agents' `tools` and `ask` globs to match.
 - `doozers toolset restart <name>` restarts the toolset's server now, as the **Restart** button on
   the admin pages does.
 
 ```text
 $ doozers toolset list
-NAME    SOURCE        UPDATED                  PROBLEM
-files   doozers.toml  -
-github  stored        2026-10-27 14:03:12 PDT
-notes   stored        2026-10-27 14:05:40 PDT  auth.bearer: no secret "toolsets/notes/bearer-token" in the secret store
+NAME    SOURCE  UPDATED
+files   stored  2026-10-27 14:01:30 PDT
+github  stored  2026-10-27 14:03:12 PDT
+notes   stored  2026-10-27 14:05:40 PDT
 ```
 
 A spec is a TOML file with the remote server's keys:
@@ -174,22 +174,24 @@ scopes = ["repo"]
 
 Doozers moves a token, password, or client secret into its encrypted secret store and keeps only a
 reference in the spec. `show` prints that reference, such as
-`{ secret = "toolsets/<name>/bearer-token" }` or `{ secret = "toolsets/<name>/basic-password" }`,
+`{ secret = "instances/<id>/bearer_token" }` or `{ secret = "instances/<id>/basic.password" }`,
 never the value. Delete the spec file once `set` succeeds, or pipe the spec through standard input
 so the secret never lands in a file. To keep the stored secret when you change other keys, leave the
 reference as `show` printed it. If you change `url` to another scheme, host, or port, give the
 secret again.
 
-A server that Doozers runs on this machine, a stdio server, is a
-[`[toolset.<name>]` table](configuration.md#toolsets) in `doozers.toml`. `set` refuses a spec
-without `url`.
+`set` makes a remote server and refuses a spec without `url`. A server that Doozers runs on this
+machine, a stdio server, is a [`[toolset.<name>]` table](configuration.md#toolsets) in
+`doozers.toml`, and you make its instances on the [MCP servers](web.md#mcp-servers) page. `show` and
+`set` refuse an instance of a stdio server, and `list`, `restart`, `rename`, and `remove` work on
+it.
 
-Doozers checks the spec the way it checks `doozers.toml`. If it refuses the spec, `set` prints the
-key with the problem and why, and changes nothing:
+Doozers checks the spec the way it checks the web form. If it refuses the spec, `set` prints the key
+with the problem and why, and changes nothing:
 
 ```text
 $ doozers toolset set docs --file docs.toml
-Error: url: a stored toolset is a remote server: set `url`. Configure a stdio server as `[toolset.<name>]` in doozers.toml
+Error: url: set `url`: the address of the MCP server
 ```
 
 ### Edit a toolset
@@ -210,17 +212,12 @@ changes the toolset after your `show`, `set` refuses with `was changed since it 
 To make a new toolset from the spec of another, delete that line first. Without it, `set` creates
 the toolset, or replaces the spec of one that has the name.
 
-A toolset configured in `doozers.toml` is listed, and `restart` works on it. `show`, `set`, and
-`remove` refuse it. Change it in `doozers.toml`. `rename` refuses it while Doozers runs. With
-Doozers stopped, [it renames the table](#rename-a-toolset).
-
 ### Rename a toolset
 
 A toolset's name is the prefix of its tools (`files__read`), so rename it with `rename` instead of
 removing it and setting it again. Each agent's `tools` and `ask` globs that start with `<old>__`
-change to `<new>__`, and the command lists them.
-
-While Doozers runs, `rename` renames a stored toolset, with no restart:
+change to `<new>__`, and the command lists them. Doozers must be running. You can also rename a
+toolset on its [admin page](web.md#renaming-an-mcp-server).
 
 ```console
 $ doozers toolset rename files documents
@@ -231,51 +228,16 @@ Sessions that are running keep the old tool names; new sessions use the new ones
 ```
 
 A session that is running keeps the old tool names, and its calls to them fail with
-`tool unavailable`. New sessions use the new names. The [admin pages](web.md#admin-pages) rename a
-toolset too.
+`tool unavailable`. New sessions use the new names. A rename moves nothing else, because everything
+the toolset keeps is stored under its id.
 
-A toolset configured in `doozers.toml` can't be renamed while Doozers runs. The command refuses and
-tells you to stop Doozers first.
+`<old>` can be in any case, and `<new>` can be the same name in another case (`Notes` to `notes`).
+The command changes nothing and prints the reason if:
 
-With Doozers stopped, `rename` renames a stored toolset or the `[toolset.<old>]` table in
-`doozers.toml`, which keeps its comments and formatting. It also moves the toolset's data directory
-and prints what it changed:
-
-```console
-$ doozers toolset rename github gh
-Renamed toolset instance "github" to "gh".
-  doozers.toml: [toolset.github] -> [toolset.gh]
-  agents/jeeves/agent.toml: 2 reference(s) updated
-  moved data/toolset/github -> data/toolset/gh
-Start doozers again to use the new name.
-```
-
-For a stored toolset, the command renames it in the database, leaves `doozers.toml` alone, and says
-so on a `database: the stored toolset ... is now ...` line. `<old>` can be in any case, and `<new>`
-can be the same name in another case (`Notes` to `notes`). The command ignores a `[toolset.<name>]`
-table with `url`, as Doozers does, and leaves it in `doozers.toml`.
-
-A provider or channel with the same name keeps its own table and data.
-
-If you rename a `[toolset.<name>]` table without the command, run it before you start Doozers again.
-It accepts the table already being renamed and moves the data, as
-[`doozers channel rename`](#doozers-channel-rename-old-new) does for a channel.
-
-Names use only letters, digits, and `-`. The command changes nothing and prints the reason if:
-
-- `<new>` is the name of another toolset, in `doozers.toml` or stored in Doozers.
-- `<new>` already has data. Renaming never merges two instances.
-- `<new>` is `new` (in any case), for a stored toolset.
-- `doozers.toml` already has an ignored `[toolset.<new>]` table with `url`, and you rename a toolset
-  configured in `doozers.toml`. Remove the ignored table and run the command again.
-- `<old>` isn't a toolset, in `doozers.toml` or stored in Doozers, and has no toolset data.
+- `<new>` is the name of another toolset, or is `new` (in any case).
+- `<old>` isn't a toolset.
 - An agent has a glob that matches the toolset's tools without starting with `<old>__`, such as
   `files*`. The error lists them. Change them (to `files__*`, say) and run the command again.
-- `doozers.toml` or an `agent.toml` can't be read or isn't valid TOML.
-
-If a step fails, the command undoes the earlier ones and says what failed. If undoing a step fails
-too, the error lists what to fix by hand. If the command is interrupted, for example by a power
-loss, run it again to finish.
 
 ## `doozers backup <dir>`
 

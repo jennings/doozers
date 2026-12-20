@@ -1,7 +1,6 @@
-//! End-to-end tests of `doozers channel rename`, `doozers environment rename`, and
-//! `doozers toolset rename` with Doozers stopped, running the real binary on a temporary data root
-//! with a populated database. The toolset command with Doozers running is tested with a real daemon
-//! in `serve.rs`.
+//! End-to-end tests of `doozers channel rename` and `doozers environment rename` with Doozers
+//! stopped, running the real binary on a temporary data root with a populated database. The toolset
+//! command with Doozers running is tested with a real daemon in `serve.rs`.
 
 use std::fs;
 use std::path::Path;
@@ -164,75 +163,33 @@ async fn channel_rename_moves_the_data_and_prints_what_it_did() {
     assert!(!rows.contains_key("libera"));
 }
 
+/// A toolset is renamed through the running daemon, so with Doozers stopped the command says to
+/// start it and changes nothing.
 #[tokio::test]
-async fn toolset_rename_with_doozers_stopped_renames_a_table_of_doozers_toml() {
+async fn toolset_rename_needs_a_running_doozers() {
     let dir = tempfile::tempdir().unwrap();
     let root = populated(dir.path()).await;
 
-    let output = doozers(dir.path(), &["toolset", "rename", "github", "gh"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let out = stdout(&output);
-    assert!(
-        out.contains("Renamed toolset instance \"github\" to \"gh\"."),
-        "{out}"
-    );
-    assert!(out.contains("[toolset.github] -> [toolset.gh]"), "{out}");
+    for (old, new) in [("github", "gh"), ("notes", "memos")] {
+        let output = doozers(dir.path(), &["toolset", "rename", old, new]);
+        assert!(!output.status.success(), "{old}");
+        assert!(
+            stderr(&output).contains("start it with `doozers serve`"),
+            "{old}: {}",
+            stderr(&output)
+        );
+    }
 
-    let config = read(&root, "doozers.toml");
+    assert_eq!(read(&root, "doozers.toml"), DOOZERS_TOML);
+    assert_eq!(read(&root, "agents/jeeves/agent.toml"), AGENT_TOML);
     assert!(
-        config.contains("# A local server.\n[toolset.gh]\ncommand = \"/bin/github\""),
-        "{config}"
-    );
-    let agent = read(&root, "agents/jeeves/agent.toml");
-    assert!(agent.contains("\"gh__*\""), "{agent}");
-    assert!(agent.contains("\"notes__*\""), "{agent}");
-    assert!(
-        root.plugin_data_dir(Kind::Toolset, "gh")
+        root.plugin_data_dir(Kind::Toolset, "github")
             .unwrap()
             .join("cache")
             .is_file()
     );
-    assert!(
-        !root
-            .plugin_data_dir(Kind::Toolset, "github")
-            .unwrap()
-            .exists()
-    );
-}
-
-#[tokio::test]
-async fn toolset_rename_with_doozers_stopped_renames_a_stored_toolset() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = populated(dir.path()).await;
-
-    let output = doozers(dir.path(), &["toolset", "rename", "notes", "memos"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let out = stdout(&output);
-    assert!(
-        out.contains("Renamed toolset instance \"notes\" to \"memos\"."),
-        "{out}"
-    );
-    assert!(
-        out.contains("database: the stored toolset \"notes\" is now \"memos\""),
-        "{out}"
-    );
-    assert!(!out.contains("doozers.toml"), "{out}");
-
-    // doozers.toml has no table for it, so it is left as it was.
-    assert_eq!(read(&root, "doozers.toml"), DOOZERS_TOML);
-    let agent = read(&root, "agents/jeeves/agent.toml");
-    assert!(agent.contains("\"memos__*\""), "{agent}");
-    assert!(agent.contains("ask = [\"memos__delete\"]"), "{agent}");
-    assert!(agent.contains("\"github__*\""), "{agent}");
     let store = Store::open(root.database_file()).await.unwrap();
-    let names: Vec<String> = store
-        .toolsets()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|toolset| toolset.name)
-        .collect();
-    assert_eq!(names, ["memos"]);
+    assert_eq!(store.toolsets().await.unwrap()[0].name, "notes");
 }
 
 /// Each command moves what its kind keys and leaves what another kind of the same name keeps:
@@ -330,15 +287,11 @@ async fn a_failed_rename_exits_nonzero_and_changes_nothing() {
             "no channel named \"nothing\"",
         ),
         (
-            ["toolset", "rename", "nothing", "other"],
-            "no toolset named \"nothing\"",
-        ),
-        (
             ["channel", "rename", "libera", "bad name"],
             "invalid instance name",
         ),
         (
-            ["toolset", "rename", "github", "bad name"],
+            ["environment", "rename", "libera", "bad name"],
             "invalid instance name",
         ),
     ] {
@@ -361,8 +314,8 @@ async fn a_failed_rename_exits_nonzero_and_changes_nothing() {
     );
 }
 
-/// The command says which kind to rename. A name that only another kind has, in `doozers.toml` or
-/// stored in the database, is no instance of that kind, so the command refuses and nothing changes.
+/// The command says which kind to rename. A name that only another kind has in `doozers.toml` is
+/// no instance of that kind, so the command refuses and nothing changes.
 #[tokio::test]
 async fn a_name_only_another_kind_has_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -370,11 +323,11 @@ async fn a_name_only_another_kind_has_is_refused() {
 
     for (args, reason) in [
         (
-            ["toolset", "rename", "libera", "other"],
-            "no toolset named \"libera\": doozers.toml has no `[toolset.libera]` table",
+            ["environment", "rename", "libera", "other"],
+            "no environment named \"libera\": doozers.toml has no `[environment.libera]` table",
         ),
         (
-            ["toolset", "rename", "libera", "other"],
+            ["environment", "rename", "libera", "other"],
             "(doozers.toml has `[channel.libera]`; use `doozers channel rename`)",
         ),
         (
@@ -382,14 +335,14 @@ async fn a_name_only_another_kind_has_is_refused() {
             "no channel named \"anthropic\"",
         ),
         (
-            ["toolset", "rename", "anthropic", "other"],
-            "no toolset named \"anthropic\"",
+            ["environment", "rename", "anthropic", "other"],
+            "no environment named \"anthropic\"",
         ),
         (
             ["channel", "rename", "github", "other"],
             "no channel named \"github\"",
         ),
-        // A stored toolset is a toolset too.
+        // A stored toolset is a toolset, not a channel.
         (
             ["channel", "rename", "notes", "other"],
             "no channel named \"notes\"",
@@ -420,8 +373,9 @@ component = "openai"
 component = "irc"
 unsandboxed = true
 
-[toolset.aperture]
-command = "/bin/aperture"
+[environment.aperture]
+component = "docker"
+unsandboxed = true
 
 [[routes]]
 channel = "aperture"
@@ -429,10 +383,9 @@ agent = "jeeves"
 "#;
 
 const SHARED_AGENT_TOML: &str = "models = [\"aperture/gpt\"]\n\
-                                 tools = [\"aperture__*\"]\n\
-                                 ask = [\"aperture__send\"]\n";
+                                 environments = [\"aperture\"]\n";
 
-/// A provider, a channel, and a toolset all named `aperture`, each with data of its own: a
+/// A provider, a channel, and an environment all named `aperture`, each with data of its own: a
 /// directory, and for the provider a usage row and for the channel a session.
 async fn shared(dir: &Path) -> DataRoot {
     let root = DataRoot::new(dir, Path::new("/tmp")).unwrap();
@@ -498,7 +451,7 @@ async fn each_command_renames_only_its_own_kinds_instance_of_a_shared_name() {
     for table in [
         "[provider.aperture]",
         "[channel.chat]",
-        "[toolset.aperture]",
+        "[environment.aperture]",
     ] {
         assert!(toml.contains(table), "{table}\n{toml}");
     }
@@ -513,23 +466,28 @@ async fn each_command_renames_only_its_own_kinds_instance_of_a_shared_name() {
     assert_eq!(sessions("aperture").await, None);
     assert_eq!(usage("aperture").await, Some(1));
 
-    let out = rename("toolset", "tools");
+    let out = rename("environment", "sandbox");
     assert!(
-        out.contains("[toolset.aperture] -> [toolset.tools]"),
+        out.contains("[environment.aperture] -> [environment.sandbox]"),
         "{out}"
     );
     let toml = read(&root, "doozers.toml");
-    for table in ["[provider.aperture]", "[channel.chat]", "[toolset.tools]"] {
+    for table in [
+        "[provider.aperture]",
+        "[channel.chat]",
+        "[environment.sandbox]",
+    ] {
         assert!(toml.contains(table), "{table}\n{toml}");
     }
-    // Only the tool globs are the toolset's.
+    // Only the environments list is the environment's.
     assert_eq!(
         read(&root, "agents/jeeves/agent.toml"),
-        "models = [\"aperture/gpt\"]\ntools = [\"tools__*\"]\nask = [\"tools__send\"]\n"
+        "models = [\"aperture/gpt\"]\nenvironments = [\"sandbox\"]\n"
     );
-    assert!(state(Kind::Toolset, "tools").is_file());
-    assert!(!state(Kind::Toolset, "aperture").exists());
+    assert!(state(Kind::Environment, "sandbox").is_file());
+    assert!(!state(Kind::Environment, "aperture").exists());
     assert!(state(Kind::Provider, "aperture").is_file());
+    assert!(state(Kind::Toolset, "aperture").is_file());
     assert!(state(Kind::Channel, "chat").is_file());
     assert_eq!(sessions("chat").await, Some(1));
     assert_eq!(usage("aperture").await, Some(1));

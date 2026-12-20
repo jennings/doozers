@@ -108,15 +108,6 @@ pub(crate) mod legacy {
 
     use crate::secrets::{SecretError, SecretPath, SecretProvider};
 
-    /// The leaf of a toolset's static bearer token.
-    pub(crate) const BEARER_TOKEN: &str = "bearer-token";
-
-    /// The leaf of a toolset's basic authentication password.
-    pub(crate) const BASIC_PASSWORD: &str = "basic-password";
-
-    /// The leaf of a toolset's OAuth client secret.
-    pub(crate) const OAUTH_CLIENT_SECRET: &str = "oauth-client-secret";
-
     /// The first segment of every toolset's own secrets.
     const TOOLSETS: &str = "toolsets";
 
@@ -208,69 +199,6 @@ pub(crate) mod legacy {
                 .map(|(_, path)| path),
         );
         Ok(paths)
-    }
-
-    /// The credential slots of a spec's `auth`: where each sits, and the leaf of its path.
-    const SLOTS: &[(&[&str], &str)] = &[
-        (&["bearer"], BEARER_TOKEN),
-        (&["basic", "password"], BASIC_PASSWORD),
-        (&["oauth", "client_secret"], OAUTH_CLIENT_SECRET),
-    ];
-
-    /// The value at `keys` in `auth`, mutably.
-    fn slot_mut<'a>(auth: &'a mut toml::Value, keys: &[&str]) -> Option<&'a mut toml::Value> {
-        keys.iter()
-            .try_fold(auth, |value, key| value.as_table_mut()?.get_mut(*key))
-    }
-
-    /// The path of a `{ secret = "<path>" }` table, if `value` is one.
-    fn referenced(value: &toml::Value) -> Option<&str> {
-        let table = value.as_table()?;
-        (table.len() == 1).then(|| table.get("secret")?.as_str())?
-    }
-
-    /// `spec` with each reference to a secret of the toolset `old` turned into one to the same
-    /// secret of `new`.
-    pub(crate) fn retarget(
-        spec: &crate::config::ToolsetSpec,
-        old: &str,
-        new: &str,
-    ) -> crate::config::ToolsetSpec {
-        let mut spec = spec.clone();
-        if let Some(auth) = spec.auth.as_mut() {
-            for (keys, _) in SLOTS {
-                let Some(value) = slot_mut(auth, keys) else {
-                    continue;
-                };
-                if let Some(path) = referenced(value).and_then(|path| SecretPath::new(path).ok())
-                    && let Some(moved) = moved(&path, old, new)
-                {
-                    *value = toml::Value::Table(toml::Table::from_iter([(
-                        "secret".to_owned(),
-                        toml::Value::String(moved.to_string()),
-                    )]));
-                }
-            }
-        }
-        spec
-    }
-
-    /// Where `path`, a secret of the toolset `old`, goes when the toolset is renamed to `new`.
-    /// `None` if it isn't one of `old`'s, or `new` can't name a secret.
-    pub(crate) fn moved(path: &SecretPath, old: &str, new: &str) -> Option<SecretPath> {
-        let segments: Vec<&str> = path.as_str().split('/').collect();
-        let at = match segments[..] {
-            [TOOLSETS, _, _] => 1,
-            ["users", _, TOOLSETS, _, _] => 3,
-            _ => return None,
-        };
-        if segments[at] != segment(old) {
-            return None;
-        }
-        let new = segment(new);
-        let mut renamed: Vec<&str> = segments.clone();
-        renamed[at] = &new;
-        SecretPath::new(renamed.join("/")).ok()
     }
 }
 

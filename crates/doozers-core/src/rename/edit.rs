@@ -29,18 +29,13 @@ pub(super) fn parse(source: &str) -> Result<DocumentMut, EditError> {
 }
 
 /// The instances `doozers.toml` configures, as `(kind, name)`: every key of `[provider]`,
-/// `[channel]`, and `[toolset]`, except a `[toolset.<name>]` with `url`, which the configuration
-/// loader ignores (remote toolsets are stored in the database).
+/// `[channel]`, and `[toolset]`.
 pub(super) fn configured(doc: &DocumentMut) -> BTreeSet<(Kind, String)> {
     let mut names = BTreeSet::new();
     for kind in Kind::ALL {
         if let Some(table) = doc.get(kind.as_str()).and_then(Item::as_table_like) {
-            for (name, item) in table.iter() {
-                let remote = kind == Kind::Toolset
-                    && item.as_table_like().is_some_and(|t| t.contains_key("url"));
-                if !remote {
-                    names.insert((kind, name.to_owned()));
-                }
+            for (name, _) in table.iter() {
+                names.insert((kind, name.to_owned()));
             }
         }
     }
@@ -62,8 +57,7 @@ pub(super) struct DoozersEdit {
 /// Renames `[<kind>.<old>]` to `[<kind>.<new>]` (with its sub-tables, comments, and position),
 /// and for a channel every `[[routes]]` `channel` that names `old`. If the table is already
 /// `new` (the operator renamed it by hand), changes nothing but `routes`. A `[<kind>.<new>]` that
-/// is there too (a `[toolset.<new>]` with `url`, which loading ignores) is refused rather than
-/// overwritten.
+/// is there too is refused rather than overwritten.
 pub(super) fn rename_in_doozers_toml(
     source: &str,
     kind: Kind,
@@ -83,14 +77,12 @@ pub(super) fn rename_in_doozers_toml(
             )));
         }
         // Without a `component` key a channel runs the component named like the instance, so the
-        // new name would run another one (or none). Keep the old one. A toolset runs no
-        // component.
-        let pin = kind != Kind::Toolset
-            && parent
-                .as_table_like()
-                .and_then(|t| t.get(old))
-                .and_then(Item::as_table_like)
-                .is_some_and(|t| !t.contains_key("component"));
+        // new name would run another one (or none). Keep the old one.
+        let pin = parent
+            .as_table_like()
+            .and_then(|t| t.get(old))
+            .and_then(Item::as_table_like)
+            .is_some_and(|t| !t.contains_key("component"));
         match parent {
             Item::Table(table) => rekey_table(table, old, new),
             Item::Value(Value::InlineTable(table)) => {
@@ -150,11 +142,8 @@ pub(super) fn rename_in_doozers_toml(
 }
 
 /// The component instance `name` of `kind` runs: its `component` key, else its own name. `None`
-/// for a toolset, which runs no component, and if there is no such instance.
+/// if there is no such instance.
 fn component_of(doc: &DocumentMut, kind: Kind, name: &str) -> Option<String> {
-    if kind == Kind::Toolset {
-        return None;
-    }
     let table = doc
         .get(kind.as_str())
         .and_then(Item::as_table_like)
@@ -170,22 +159,22 @@ fn component_of(doc: &DocumentMut, kind: Kind, name: &str) -> Option<String> {
 
 /// Renames the references to the instance `old` in the text of an `agent.toml`: for a provider,
 /// the `<old>/<model id>` models (`models`, `compaction_model`, each job's `model`); for an
-/// environment, the names in `environments`; for a toolset, the tool globs that start with
-/// `<old>__` (`tools`, `ask`), since a toolset's name is its tools' prefix
-/// ([`rewrite_toolset_globs`]). Channels aren't referenced from agents. Returns the new text and
-/// the number of changes, or `None` if there was nothing to change.
+/// environment, the names in `environments`. Channels aren't referenced from agents, and a
+/// toolset's references are the tool globs [`rewrite_toolset_globs`] rewrites. Returns the new
+/// text and the number of changes, or `None` if there was nothing to change.
 pub(super) fn rename_in_agent_toml(
     source: &str,
     kind: Kind,
     old: &str,
     new: &str,
 ) -> Result<Option<(String, usize)>, EditError> {
-    if kind == Kind::Channel {
+    if matches!(kind, Kind::Channel | Kind::Toolset) {
         return Ok(None);
     }
     let mut doc = parse(source)?;
     let mut count = 0;
     match kind {
+        Kind::Channel | Kind::Toolset => {}
         Kind::Provider => {
             let (from, to) = (format!("{old}/"), format!("{new}/"));
             let swap = |s: &str| s.strip_prefix(&from).map(|rest| format!("{to}{rest}"));
@@ -207,18 +196,6 @@ pub(super) fn rename_in_agent_toml(
             if let Some(item) = doc.get_mut("environments") {
                 count += map_strings(item, &swap);
             }
-        }
-        _ => {
-            return match rewrite_toolset_globs(source, old, new)? {
-                ToolsetGlobs::Unchanged => Ok(None),
-                ToolsetGlobs::Ambiguous(globs) => Err(EditError::Unsupported(format!(
-                    "these globs match `{old}__` tools without starting with `{old}__`, so they \
-                     would stop matching after the rename to {new:?}: {}; rewrite them by hand \
-                     (for example to `{old}__*`), then run the command again",
-                    globs.join(", ")
-                ))),
-                ToolsetGlobs::Rewritten { text, changes } => Ok(Some((text, changes.len()))),
-            };
         }
     }
     Ok((count > 0).then(|| (doc.to_string(), count)))
@@ -505,16 +482,6 @@ agent = "jeeves"
     }
 
     #[test]
-    fn other_instances_and_routes_are_untouched() {
-        let edit = rename_in_doozers_toml(DOOZERS, Kind::Toolset, "files", "docs").unwrap();
-        assert_eq!(edit.routes, 0);
-        assert_eq!(
-            edit.text,
-            DOOZERS.replace("[toolset.files]", "[toolset.docs]")
-        );
-    }
-
-    #[test]
     fn an_already_renamed_table_is_left_alone() {
         let hand_edited = DOOZERS.replace("libera", "libera-chat");
         let edit =
@@ -552,7 +519,7 @@ agent = "jeeves"
     }
 
     #[test]
-    fn configured_lists_every_kind_but_ignored_toolset_tables() {
+    fn configured_lists_every_kind() {
         let doc = parse(DOOZERS).unwrap();
         let names = configured(&doc);
         assert_eq!(
@@ -563,18 +530,14 @@ agent = "jeeves"
                 (Kind::Toolset, "files".to_owned()),
             ])
         );
-
-        // Loading ignores a toolset table with `url`, so it configures nothing.
-        let doc = parse(&format!("{DOOZERS}[toolset.github]\nurl = \"https://x\"\n")).unwrap();
-        assert!(!configured(&doc).contains(&(Kind::Toolset, "github".to_owned())));
     }
 
     #[test]
     fn a_table_already_under_the_new_name_is_refused_not_overwritten() {
-        let source = format!("{DOOZERS}[toolset.docs]\nurl = \"https://x\"\n");
-        let err = rename_in_doozers_toml(&source, Kind::Toolset, "files", "docs").unwrap_err();
+        let source = format!("{DOOZERS}[channel.oftc]\n");
+        let err = rename_in_doozers_toml(&source, Kind::Channel, "libera", "oftc").unwrap_err();
         assert!(matches!(err, EditError::Unsupported(_)), "{err}");
-        assert!(err.to_string().contains("[toolset.docs]"), "{err}");
+        assert!(err.to_string().contains("[channel.oftc]"), "{err}");
     }
 
     const AGENT: &str = r##"name = "Jeeves"
@@ -623,20 +586,6 @@ prompt = "Hi"
     }
 
     #[test]
-    fn a_toolset_rename_rewrites_the_globs_with_its_prefix() {
-        let (text, count) = rename_in_agent_toml(AGENT, Kind::Toolset, "github", "gh")
-            .unwrap()
-            .unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(
-            text,
-            AGENT
-                .replace("github__*", "gh__*")
-                .replace("github__create_issue", "gh__create_issue")
-        );
-    }
-
-    #[test]
     fn agents_have_nothing_to_rename_for_channels_or_unrelated_names() {
         assert_eq!(
             rename_in_agent_toml(AGENT, Kind::Channel, "ollama", "x").unwrap(),
@@ -646,12 +595,10 @@ prompt = "Hi"
             rename_in_agent_toml(AGENT, Kind::Provider, "nothing", "x").unwrap(),
             None
         );
+        // A toolset's references are tool globs, which `rewrite_toolset_globs` rewrites.
         assert_eq!(
-            rename_in_agent_toml(AGENT, Kind::Toolset, "shell", "sh")
-                .unwrap()
-                .unwrap()
-                .1,
-            1
+            rename_in_agent_toml(AGENT, Kind::Toolset, "github", "gh").unwrap(),
+            None
         );
     }
 
@@ -698,19 +645,14 @@ prompt = "Hi"
     }
 
     #[test]
-    fn a_component_that_is_written_stays_as_written_and_toolsets_get_none() {
+    fn a_component_that_is_written_stays_as_written() {
         let source = "[channel.libera]\ncomponent = \"irc\"\n";
         let edit = rename_in_doozers_toml(source, Kind::Channel, "libera", "oftc").unwrap();
         assert_eq!(edit.text, "[channel.oftc]\ncomponent = \"irc\"\n");
-
-        // A toolset runs no component, so nothing is added.
-        let source = "[toolset.github]\ncommand = \"/bin/x\"\n";
-        let edit = rename_in_doozers_toml(source, Kind::Toolset, "github", "gh").unwrap();
-        assert_eq!(edit.text, "[toolset.gh]\ncommand = \"/bin/x\"\n");
     }
 
     #[test]
-    fn globs_that_match_by_the_old_name_without_saying_so_are_refused() {
+    fn globs_that_match_by_the_old_name_without_saying_so_are_ambiguous() {
         let agent = |tools: &str, ask: &str| format!("tools = {tools}\nask = {ask}\n");
         for (tools, ask, shown) in [
             ("[\"*\"]", "[\"github*\"]", "ask entry \"github*\""),
@@ -721,32 +663,32 @@ prompt = "Hi"
             ("[\"*hub__delete_*\"]", "[]", "\"*hub__delete_*\""),
             ("[\"git*__merge*\"]", "[]", "\"git*__merge*\""),
         ] {
-            let err = rename_in_agent_toml(&agent(tools, ask), Kind::Toolset, "github", "gh")
-                .unwrap_err();
-            let message = err.to_string();
-            assert!(message.contains(shown), "{message}");
-            assert!(message.contains("rewrite them by hand"), "{message}");
+            let ToolsetGlobs::Ambiguous(globs) =
+                rewrite_toolset_globs(&agent(tools, ask), "github", "gh").unwrap()
+            else {
+                panic!("{tools} {ask} is not ambiguous");
+            };
+            assert!(
+                globs.iter().any(|glob| glob.contains(shown)),
+                "{globs:?} lacks {shown}"
+            );
         }
         // Globs that mean the same under both names are fine, and so are the rewritable ones.
         let ok = agent(
             "[\"*\", \"memory*\", \"*__create_issue\", \"github__*\"]",
             "[\"gh*\"]",
         );
-        let (text, count) = rename_in_agent_toml(&ok, Kind::Toolset, "github", "gh")
-            .unwrap()
-            .unwrap();
-        assert_eq!(count, 1);
+        let ToolsetGlobs::Rewritten { text, changes } =
+            rewrite_toolset_globs(&ok, "github", "gh").unwrap()
+        else {
+            panic!("nothing was rewritten");
+        };
+        assert_eq!(changes.len(), 1);
         assert!(text.contains("\"gh__*\""), "{text}");
         // `git*` matches `gh__x`? No; but it does when the new name starts the same way.
-        assert!(
-            rename_in_agent_toml(
-                &agent("[\"git*\"]", "[]"),
-                Kind::Toolset,
-                "github",
-                "gitlab"
-            )
-            .unwrap()
-            .is_none()
+        assert_eq!(
+            rewrite_toolset_globs(&agent("[\"git*\"]", "[]"), "github", "gitlab").unwrap(),
+            ToolsetGlobs::Unchanged
         );
     }
 

@@ -2,9 +2,10 @@
 //! change (PLAN section 7.2). The plugin's data directory and the config are stored under it; the
 //! database refers to the instance by id, so its rows, and the group memories in the agents'
 //! memory databases, don't need to move. This module renames one ([`rename_instance`], behind
-//! `doozers channel rename`, `doozers environment rename`, and `doozers toolset rename <old> <new>`).
-//! A provider instance is a row the web UI renames while Doozers runs, with the instance manager
-//! (`Docs/technical/instance-rename.md`), so this module refuses one ([`RenameError::Provider`]).
+//! `doozers channel rename` and `doozers environment rename`). A provider or toolset instance is a
+//! row the web UI renames while Doozers runs, with the instance manager
+//! (`Docs/technical/instance-rename.md`), so this module refuses one ([`RenameError::Provider`],
+//! [`RenameError::Toolset`]).
 //!
 //! Docs/technical/instance-rename.md describes what a name keys, the order of the steps, and what
 //! a failure leaves behind.
@@ -18,16 +19,14 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use doozers_store::{BoxError, InstanceRows, RenamedRows, Store, StoredToolset};
+use doozers_store::{BoxError, InstanceRows, RenamedRows, Store};
 use doozers_types::Timestamp;
 
 use crate::admin::InstanceLock;
-use crate::config::{Kind, ToolsetSpec, is_valid_name, resolve_secret_key_file};
-use crate::instances::RESERVED_NAME as RESERVED_TOOLSET_NAME;
+use crate::config::{Kind, is_valid_name, resolve_secret_key_file};
 use crate::paths::DataRoot;
 use crate::secrets::{KeyFile, LocalSecrets, SecretPath, SecretProvider};
 use crate::sessions::SystemClock;
-use crate::toolsets::credentials;
 
 pub use edit::GlobChange;
 pub(crate) use edit::{ToolsetGlobs, rename_model_references, rewrite_toolset_globs};
@@ -45,9 +44,6 @@ pub struct RenameReport {
     /// Whether the plugin's connection credentials (its `plugins` row and its secrets) moved to
     /// the new name. Only a remote channel or environment has them.
     pub plugin_credentials: bool,
-    /// Whether the instance is a toolset stored in the database: its row was renamed (or
-    /// already was, by a run that stopped early), and `doozers.toml` has no table to rename.
-    pub stored_toolset: bool,
     /// How many `[[routes]]` of `doozers.toml` named the old channel instance. Doozers imports
     /// those once and then ignores them; they are rewritten so a file not yet imported (the first
     /// start after an upgrade) imports the new name, and a leftover block stays consistent. The
@@ -72,6 +68,9 @@ pub enum RenameError {
     /// The instance is a provider, which the web UI renames while Doozers runs.
     #[error("provider instances are renamed on the Model providers page of the web UI")]
     Provider,
+    /// The instance is a toolset, which the web UI renames while Doozers runs.
+    #[error("MCP server instances are renamed on the MCP servers page of the web UI")]
+    Toolset,
     /// The names are the same, or differ only in case.
     #[error(
         "{old:?} and {new:?} are the same name: instance names are compared ignoring case, \
@@ -133,28 +132,9 @@ pub enum RenameError {
         /// The configured instance.
         existing: String,
     },
-    /// A toolset stored in the database has the new name, which doozers.toml would gain.
-    #[error(
-        "{new:?} is the name of the toolset {existing:?} stored in the database; toolset names \
-         are unique, ignoring case. Remove that toolset or choose another name"
-    )]
-    StoredToolset {
-        /// The new name.
-        new: String,
-        /// The stored toolset's name.
-        existing: String,
-    },
-    /// The stored toolset's secrets couldn't be read or moved. Nothing was changed.
-    #[error("cannot move the stored toolset's secrets: {0}")]
+    /// A remote plugin's connection credentials couldn't be read or moved. Nothing was changed.
+    #[error("cannot move the plugin's connection credentials: {0}")]
     Secrets(String),
-    /// A stored toolset can't have the new name: the web UI and the admin RPCs refuse it too.
-    #[error("a stored toolset can't be named {new:?}: {reason}")]
-    StoredToolsetName {
-        /// The new name.
-        new: String,
-        /// Why.
-        reason: String,
-    },
     /// The new name is configured as the kind, so it can't take the data of the old one.
     #[error(
         "cannot rename the {kind} {old:?} to {new:?}: doozers.toml configures [{kind}.{new}], so \
@@ -258,15 +238,13 @@ fn unknown_instance_message(kind: Kind, old: &str, elsewhere: &[Kind]) -> String
 ///
 /// `old` is the name in `doozers.toml` (`[<kind>.<old>]`), or, if the operator already renamed the
 /// table by hand, the name the data of that kind still has; `new` must not have any data of that
-/// kind. A toolset stored in the database (made in the web UI) is renamed too, when `kind` is
-/// [`Kind::Toolset`] and `doozers.toml` doesn't configure `old`: its row is renamed instead of a
-/// table, `old` may differ from the stored name in case, and `new` may differ from it in case
-/// only. The database changes in one transaction (the instance's row gets the new name; nothing
+/// kind. The database changes in one transaction (the instance's row gets the new name; nothing
 /// else in it or in the memory databases names the instance), and the file changes happen inside
 /// it before it commits. A failure at any step undoes the earlier ones and changes nothing.
 ///
 /// Only `kind`'s rows, directories and references are looked at or changed. Another kind's
-/// instance of the same name is a different instance and is left alone.
+/// instance of the same name is a different instance and is left alone. Providers and toolsets
+/// aren't renamed here.
 ///
 /// # Errors
 ///
@@ -282,6 +260,9 @@ pub async fn rename_instance(
 ) -> Result<RenameReport, RenameError> {
     if kind == Kind::Provider {
         return Err(RenameError::Provider);
+    }
+    if kind == Kind::Toolset {
+        return Err(RenameError::Toolset);
     }
     for name in [old, new] {
         if !is_valid_name(name) {
@@ -316,9 +297,9 @@ pub async fn rename_instance(
         Kind::ALL
             .into_iter()
             .filter(|other| {
-                // A provider has no command: it is renamed in the web UI.
+                // A provider or a toolset has no command: it is renamed in the web UI.
                 *other != kind
-                    && *other != Kind::Provider
+                    && !matches!(*other, Kind::Provider | Kind::Toolset)
                     && configured.contains(&(*other, name.to_owned()))
             })
             .collect()
@@ -337,7 +318,6 @@ pub async fn rename_instance(
         });
     }
 
-    let stored = store.toolsets().await.map_err(RenameError::Store)?;
     let rows = store
         .instance_rows(kind)
         .await
@@ -355,90 +335,34 @@ pub async fn rename_instance(
         rows.contains_key(name) || kind_dirs.contains_key(name) || routes.contains_key(name)
     };
 
-    // The stored toolsets are instances too. The row is renamed before the agents' files are
-    // rewritten, so a run that stopped in between left the row with `new` and the agents' globs
-    // with `old`; running the command again finishes it. The names are compared exactly, and a
-    // rename that only changes the case can't be told from a finished one, so it isn't resumed.
-    let stored_resumed = kind == Kind::Toolset
-        && !configured_as(old)
-        && !configured_as(new)
-        && !old.eq_ignore_ascii_case(new)
-        && stored.iter().any(|t| t.name == new)
-        && !stored
-            .iter()
-            .any(|t| t.name != new && t.name.eq_ignore_ascii_case(old));
-    // Unless `doozers.toml` configures `old`, a stored toolset of that name (ignoring case) is the
-    // one to rename.
-    let stored_old = if kind == Kind::Toolset && !configured_as(old) && !stored_resumed {
-        stored.iter().find(|t| t.name.eq_ignore_ascii_case(old))
-    } else {
-        None
-    };
-    let stored_toolset = stored_old.is_some() || stored_resumed;
-    let old_configured = configured_as(old);
-    // From here on the name as stored.
-    let old = stored_old.map_or(old, |row| row.name.as_str());
-    // Names that differ only in case are the same name, but a stored toolset can change its case.
-    if old == new || (old.eq_ignore_ascii_case(new) && !stored_toolset) {
+    // Names that differ only in case are the same name.
+    if old.eq_ignore_ascii_case(new) {
         return Err(RenameError::SameName {
             old: old.to_owned(),
             new: new.to_owned(),
         });
     }
-    if stored_old.is_some() && configured_as(new) {
-        return Err(RenameError::NewIsConfigured {
-            kind,
-            old: old.to_owned(),
-            new: new.to_owned(),
-        });
-    }
-    // The rules a stored toolset's name has anywhere else. A resumed rename already passed them.
-    if stored_old.is_some() && new.eq_ignore_ascii_case(RESERVED_TOOLSET_NAME) {
-        return Err(RenameError::StoredToolsetName {
-            new: new.to_owned(),
-            reason: format!(
-                "it is the address of the web form for a new toolset ({RESERVED_TOOLSET_NAME:?} \
-                 in any case)"
-            ),
-        });
-    }
-    // A name a stored toolset has can't be given to a table of `doozers.toml` (which would take the
-    // name from it at the next start), or to another stored toolset.
-    if kind == Kind::Toolset
-        && !configured_as(new)
-        && !stored_resumed
-        && let Some(existing) = stored.iter().find(|t| {
-            t.name.eq_ignore_ascii_case(new) && stored_old.is_none_or(|row| row.name != t.name)
-        })
-    {
-        return Err(RenameError::StoredToolset {
-            new: new.to_owned(),
-            existing: existing.name.clone(),
-        });
-    }
 
-    if !stored_toolset {
-        if old_configured {
-            if configured_as(new) {
-                return Err(RenameError::BothConfigured {
-                    kind,
-                    old: old.to_owned(),
-                    new: new.to_owned(),
-                });
-            }
-        } else if !has_data(old) {
-            return Err(RenameError::UnknownInstance {
-                kind,
-                old: old.to_owned(),
-                elsewhere: elsewhere(old),
-            });
-        } else if !configured_as(new) {
-            return Err(RenameError::NotConfigured {
+    if configured_as(old) {
+        if configured_as(new) {
+            return Err(RenameError::BothConfigured {
                 kind,
                 old: old.to_owned(),
                 new: new.to_owned(),
             });
         }
+    } else if !has_data(old) {
+        return Err(RenameError::UnknownInstance {
+            kind,
+            old: old.to_owned(),
+            elsewhere: elsewhere(old),
+        });
+    } else if !configured_as(new) {
+        return Err(RenameError::NotConfigured {
+            kind,
+            old: old.to_owned(),
+            new: new.to_owned(),
+        });
     }
 
     // `new` must have no data. The one exception is a rename that stopped part-way and is run
@@ -461,39 +385,13 @@ pub async fn rename_instance(
         });
     }
 
-    let plan = Plan::build(
-        root,
-        old,
-        new,
-        kind,
-        (!stored_toolset).then_some(config_text.as_str()),
-        &kind_dirs,
-    )?;
-    // A stored toolset that already has `new` is only a rename to finish if something is left
-    // under `old`: data, or agents that still name it. Otherwise `old` is no instance.
-    if stored_resumed && !has_data(old) && plan.files.is_empty() && plan.moves.is_empty() {
-        return Err(RenameError::UnknownInstance {
-            kind,
-            old: old.to_owned(),
-            elsewhere: elsewhere(old),
-        });
-    }
-    // A stored toolset's secrets and the references to them move with its name.
-    let secrets = match stored_old {
-        Some(row) => StoredSecrets::plan(root, &config_text, store, row, new).await?,
-        None => None,
-    };
-    // The row goes first, as `doozers.toml` is rewritten before the agents' files and directories.
-    if let Some(row) = stored_old {
-        rename_stored_toolset(store, row, new, secrets.as_ref()).await?;
-    }
+    let plan = Plan::build(root, old, new, kind, &config_text, &kind_dirs)?;
     // A memory database from before the groups' instances were ids names them, and is migrated
     // against the instance table as it is now: do it before the name changes.
     crate::memory_dbs::migrate_all(root, store, None)
         .await
         .map_err(RenameError::Store)?;
-    // A remote plugin's connection credentials move with its name, after the stored toolset's row
-    // (a plugin is never both).
+    // A remote plugin's connection credentials move with its name.
     let credentials = PluginCredentials::plan(root, &config_text, store, kind, old, new).await?;
     if let Some(credentials) = &credentials {
         credentials.apply(store).await?;
@@ -520,7 +418,6 @@ pub async fn rename_instance(
             rows,
             plugin_credentials: credentials.is_some(),
             config_table: plan.config_table,
-            stored_toolset,
             legacy_routes: plan.routes,
             agent_files: plan.agent_files.clone(),
             moved: plan
@@ -551,30 +448,6 @@ pub async fn rename_instance(
             Err(store_failure(error, touched, journal.undo()))
         }
     };
-    if let (Some(row), Err(error)) = (stored_old, &mut result) {
-        let mut notes: Vec<String> = store
-            .toolset_restore(new, row)
-            .await
-            .err()
-            .map(|e| format!("put the stored toolset {:?} back: {e}", row.name))
-            .into_iter()
-            .collect();
-        if let Some(secrets) = &secrets {
-            notes.extend(secrets.delete_copies().await);
-        }
-        if !notes.is_empty() {
-            match error {
-                RenameError::Failed { undo_errors, .. } => undo_errors.extend(notes),
-                other => {
-                    *other = RenameError::Failed {
-                        step: "renaming the database rows".to_owned(),
-                        error: other.to_string(),
-                        undo_errors: notes,
-                    };
-                }
-            }
-        }
-    }
     if let (Some(credentials), Err(error)) = (&credentials, &mut result) {
         let notes = credentials.undo(store).await;
         if !notes.is_empty() {
@@ -590,13 +463,10 @@ pub async fn rename_instance(
             }
         }
     }
-    if result.is_ok() {
-        if let Some(secrets) = &secrets {
-            secrets.delete_originals().await;
-        }
-        if let Some(credentials) = &credentials {
-            credentials.delete_originals().await;
-        }
+    if result.is_ok()
+        && let Some(credentials) = &credentials
+    {
+        credentials.delete_originals().await;
     }
     result
 }
@@ -626,7 +496,7 @@ async fn open_secrets(
 /// `plugins` row and the secrets at `plugins/<kind>/<name>/...` are keyed by the plugin's name, so
 /// they move with it. The secrets are copied to the new name's paths, the row is renamed, and the
 /// old secrets are deleted once the whole rename is done; a failure puts the row back and deletes
-/// the copies, as for a stored toolset's secrets.
+/// the copies.
 struct PluginCredentials {
     kind: Kind,
     old: String,
@@ -757,161 +627,6 @@ impl PluginCredentials {
     }
 }
 
-/// What renaming a stored toolset does to its secrets: where each one it owns moves, and the spec
-/// with its references moved too.
-struct StoredSecrets {
-    secrets: LocalSecrets,
-    moves: Vec<(SecretPath, SecretPath)>,
-    /// The spec to store under the new name, if its references changed.
-    spec: Option<String>,
-}
-
-impl StoredSecrets {
-    /// The moves for renaming `row` to `new`, or `None` if the toolset owns no secret and its
-    /// spec refers to none. Opens the secret store only if there are secrets to move, with the
-    /// key file `doozers.toml` (`config_text`) names.
-    async fn plan(
-        root: &DataRoot,
-        config_text: &str,
-        store: &Store,
-        row: &StoredToolset,
-        new: &str,
-    ) -> Result<Option<Self>, RenameError> {
-        let old = row.name.as_str();
-        let mut moves = Vec::new();
-        for record in store
-            .secret_records(None)
-            .await
-            .map_err(RenameError::Store)?
-        {
-            let Ok(path) = SecretPath::new(record.path.as_str()) else {
-                continue;
-            };
-            // `moved` to the same name finds the paths the toolset owns.
-            if credentials::legacy::moved(&path, old, old).is_none() {
-                continue;
-            }
-            let Some(to) = credentials::legacy::moved(&path, old, new) else {
-                return Err(RenameError::StoredToolsetName {
-                    new: new.to_owned(),
-                    reason: format!(
-                        "the toolset's secrets can't be moved to it ({path}); a name starting \
-                         with `-` can't name a secret"
-                    ),
-                });
-            };
-            if to != path {
-                moves.push((path, to));
-            }
-        }
-        let spec = ToolsetSpec::from_json(&row.spec)
-            .ok()
-            .map(|spec| (credentials::legacy::retarget(&spec, old, new), spec))
-            .filter(|(moved, spec)| moved != spec)
-            .map(|(moved, _)| serde_json::to_string(&moved))
-            .transpose()
-            .map_err(|error| RenameError::Secrets(error.to_string()))?;
-        if moves.is_empty() && spec.is_none() {
-            return Ok(None);
-        }
-        let secrets = open_secrets(root, config_text, store).await?;
-        Ok(Some(Self {
-            secrets,
-            moves,
-            spec,
-        }))
-    }
-
-    /// Copies each secret to its new path. On a failure, deletes the copies made.
-    async fn copy(&self) -> Result<(), RenameError> {
-        for (from, to) in &self.moves {
-            let copied = async {
-                if let Some(value) = self.secrets.get(from).await? {
-                    self.secrets.put(to, &value, None).await?;
-                }
-                Ok::<_, crate::secrets::SecretError>(())
-            };
-            if let Err(error) = copied.await {
-                let undo_errors = self.delete_copies().await;
-                return Err(if undo_errors.is_empty() {
-                    RenameError::Secrets(error.to_string())
-                } else {
-                    RenameError::Failed {
-                        step: "moving the stored toolset's secrets".to_owned(),
-                        error: error.to_string(),
-                        undo_errors,
-                    }
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Deletes the copies at the new paths. Returns what couldn't be deleted.
-    async fn delete_copies(&self) -> Vec<String> {
-        let mut errors = Vec::new();
-        for (_, to) in &self.moves {
-            if let Err(error) = self.secrets.delete(to).await {
-                errors.push(format!("delete the copied secret {to}: {error}"));
-            }
-        }
-        errors
-    }
-
-    /// Deletes the secrets at the old paths, once the rename is done. A failure leaves a copy
-    /// behind, which is logged.
-    async fn delete_originals(&self) {
-        for (from, _) in &self.moves {
-            if let Err(error) = self.secrets.delete(from).await {
-                tracing::warn!(secret = %from, %error, "cannot delete a renamed toolset's old secret");
-            }
-        }
-    }
-}
-
-/// Renames the stored toolset `row` to `new`, with its secrets copied to the new name's paths and
-/// its spec referring to them, and puts everything back if that fails part-way. The old secrets
-/// are deleted once the whole rename is done.
-async fn rename_stored_toolset(
-    store: &Store,
-    row: &StoredToolset,
-    new: &str,
-    secrets: Option<&StoredSecrets>,
-) -> Result<(), RenameError> {
-    if let Some(secrets) = secrets {
-        secrets.copy().await?;
-    }
-    let mut current = row.name.as_str();
-    let renamed = async {
-        store
-            .toolset_rename(&row.name, new, Timestamp::now())
-            .await?;
-        current = new;
-        if let Some(spec) = secrets.and_then(|secrets| secrets.spec.as_deref()) {
-            store
-                .toolset_update(new, spec, None, Timestamp::now())
-                .await?;
-        }
-        Ok::<_, doozers_store::Error>(())
-    };
-    match renamed.await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let mut undo_errors: Vec<String> = store
-                .toolset_restore(current, row)
-                .await
-                .err()
-                .map(|e| format!("put the stored toolset {:?} back: {e}", row.name))
-                .into_iter()
-                .collect();
-            if let Some(secrets) = secrets {
-                undo_errors.extend(secrets.delete_copies().await);
-            }
-            Err(store_failure(error, false, undo_errors))
-        }
-    }
-}
-
 /// The error for a database failure that isn't a refusal: [`RenameError::Store`] if no step had
 /// been taken, else a failed step (the commit), with what couldn't be undone.
 fn store_failure(
@@ -993,7 +708,7 @@ impl Plan {
         old: &str,
         new: &str,
         kind: Kind,
-        config_text: Option<&str>,
+        config_text: &str,
         dirs: &BTreeMap<String, Vec<dirs::DataDir>>,
     ) -> Result<Self, RenameError> {
         let config_path = root.config_file();
@@ -1026,34 +741,30 @@ impl Plan {
 
         let agent_files = files.iter().map(|f| (f.path.clone(), f.changes)).collect();
 
-        // The configuration last. A stored toolset has no table in it (`config_text` is `None`):
-        // its row is renamed in the database.
-        let (mut config_table, mut routes) = (false, 0);
-        if let Some(config_text) = config_text {
-            let doozers = edit::rename_in_doozers_toml(config_text, kind, old, new)
-                .map_err(|e| edit_error(&config_path, e))?;
-            let reparsed = edit::parse(&doozers.text).map_err(|e| edit_error(&config_path, e))?;
-            let after = edit::configured(&reparsed);
-            if !after.contains(&(kind, new.to_owned())) || after.contains(&(kind, old.to_owned())) {
-                return Err(RenameError::Edit {
-                    path: config_path,
-                    reason: format!(
-                        "could not rename [{kind}.{old}] to [{kind}.{new}] without changing \
-                         anything else: it is written in a form this command doesn't edit; \
-                         rename it by hand, then run the command again to move the data"
-                    ),
-                });
-            }
-            if doozers.text != config_text {
-                files.push(StagedFile {
-                    path: config_path,
-                    original: config_text.to_owned(),
-                    text: doozers.text,
-                    changes: doozers.routes,
-                });
-            }
-            (config_table, routes) = (doozers.table_renamed, doozers.routes);
+        // The configuration last.
+        let doozers = edit::rename_in_doozers_toml(config_text, kind, old, new)
+            .map_err(|e| edit_error(&config_path, e))?;
+        let reparsed = edit::parse(&doozers.text).map_err(|e| edit_error(&config_path, e))?;
+        let after = edit::configured(&reparsed);
+        if !after.contains(&(kind, new.to_owned())) || after.contains(&(kind, old.to_owned())) {
+            return Err(RenameError::Edit {
+                path: config_path,
+                reason: format!(
+                    "could not rename [{kind}.{old}] to [{kind}.{new}] without changing \
+                     anything else: it is written in a form this command doesn't edit; \
+                     rename it by hand, then run the command again to move the data"
+                ),
+            });
         }
+        if doozers.text != config_text {
+            files.push(StagedFile {
+                path: config_path,
+                original: config_text.to_owned(),
+                text: doozers.text,
+                changes: doozers.routes,
+            });
+        }
+        let (config_table, routes) = (doozers.table_renamed, doozers.routes);
 
         let mut moves = Vec::new();
         for dir in dirs.get(old).into_iter().flatten() {
@@ -1079,13 +790,6 @@ impl Plan {
             describe.join(format!("{old}.json")),
             describe.join(format!("{new}.json")),
         )];
-        if kind == Kind::Toolset {
-            let tools = cache.join("toolsets");
-            soft.push((
-                tools.join(format!("{old}.json")),
-                tools.join(format!("{new}.json")),
-            ));
-        }
         if let (Ok(from), Ok(to)) = (root.pid_file(kind, old), root.pid_file(kind, new)) {
             soft.push((from, to));
         }
