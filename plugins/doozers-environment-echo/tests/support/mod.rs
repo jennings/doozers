@@ -128,7 +128,7 @@ impl Home {
             wiring,
             runtime.plugins.clone(),
         ));
-        tokio::time::timeout(WAIT, host.start(&self.config()))
+        tokio::time::timeout(WAIT, host.start_environments(&self.config()))
             .await
             .unwrap();
         Core {

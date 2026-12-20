@@ -10,6 +10,7 @@ use doozers_core::admin::{
 };
 use doozers_core::agent_loop::AgentLoop;
 use doozers_core::approvals::{ApprovalBoard, ChannelPresenter};
+use doozers_core::channels::PluginRestarts;
 use doozers_core::config::Config;
 use doozers_core::http;
 use doozers_core::instances::{InstanceManager, InstanceManagerOptions};
@@ -182,10 +183,30 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         wiring,
         runtime.plugins.clone(),
     ));
-    // A change to a remote plugin's credentials in the web UI reconnects it.
+    // The channels of `doozers.toml` become instances of the database on the first start. Every
+    // stored instance is started (or disabled with its reason) in the plugin host, which supervises
+    // it. The manager is also what changes them while Doozers runs.
+    // A plugin that hangs in its handshake delays this, so a shutdown stops waiting for it and
+    // stops the plugins that were started.
+    let channels = tokio::select! {
+        channels = runtime.start_channels(plugins.clone()) => channels?,
+        () = shutdown.cancelled() => {
+            plugins.stop_all().await;
+            return Ok(());
+        }
+    };
+    // A table whose `config` isn't read, or is no longer, is warned about at every start.
+    for ignored in &channels.ignored_config {
+        warn!("{ignored}");
+    }
+    // A change to a remote plugin's credentials in the web UI reconnects its instances.
+    let restarts = Arc::new(PluginRestarts::new(
+        plugins.clone(),
+        channels.manager.clone(),
+    ));
     runtime
         .plugins
-        .reconnect_through(Arc::downgrade(&plugins) as std::sync::Weak<dyn PluginControl>);
+        .reconnect_through(Arc::downgrade(&restarts) as std::sync::Weak<dyn PluginControl>);
     // The built-in web channel, if one is configured, says where invite and recovery links point.
     #[cfg(feature = "channel-web")]
     let invite_links = runtime
@@ -317,14 +338,18 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     let mut http_server =
         tokio::spawn(async move { tokio::try_join!(main_server, proxy_server).map(|_| ()) });
     let admin_server = tokio::spawn(admin_listener.serve(admin, shutdown.clone()));
-    // Every configured plugin channel and environment, supervised: a channel is registered and
-    // attached to the sessions as it comes up, an environment is registered once it has answered
-    // `Info`, and both are relaunched with backoff when they fail. Startup waits for each first
-    // attempt and for the first start of each toolset of `doozers.toml` (a failed toolset retries
-    // in the background; stored toolsets start in the background); a shutdown during startup stops
-    // waiting, and `stop_all` abandons the launches still running (killing their plugins).
+    // Every configured plugin environment, supervised beside the channel instances started above:
+    // a channel is registered and attached to the sessions as it comes up, an environment is
+    // registered once it has answered `Info`, and both are relaunched with backoff when they fail.
+    // Startup waits for each first attempt and for the first start of each toolset of
+    // `doozers.toml` (a failed toolset retries in the background; stored toolsets start in the
+    // background); a shutdown during startup stops waiting, and `stop_all` abandons the launches
+    // still running (killing their plugins).
     tokio::select! {
-        _ = async { tokio::join!(plugins.start(&config), toolsets.started()) } => {}
+        _ = async {
+            tokio::join!(plugins.start_environments(&config), toolsets.started());
+            plugins.started().await;
+        } => {}
         () = shutdown.cancelled() => {}
     }
 

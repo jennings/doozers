@@ -61,6 +61,20 @@ fn require(conn: &Connection, id: InstanceId) -> Result<Instance> {
     find_id(conn, id)?.ok_or(Error::NoSuchInstance)
 }
 
+/// Whether the instance `id` is awaiting the import of its settings.
+fn is_awaiting(conn: &Connection, id: InstanceId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT count(*) FROM instances_awaiting_import WHERE instance_id = ?1")?
+        .query_row([id], |row| row.get::<_, i64>(0))?
+        == 1)
+}
+
+fn clear_awaiting(conn: &Connection, id: InstanceId) -> Result<()> {
+    conn.prepare_cached("DELETE FROM instances_awaiting_import WHERE instance_id = ?1")?
+        .execute([id])?;
+    Ok(())
+}
+
 /// Makes the live instance `name` of `kind` an instance of `plugin` with `settings`, if it isn't
 /// managed yet: adopts the row that only names it, or adds one. Returns `None` if a managed
 /// instance has the name. The name is stored as given.
@@ -169,6 +183,8 @@ impl Store {
                 "UPDATE instances SET settings = ?2, updated_at = ?3 WHERE id = ?1",
             )?
             .execute(params![id, settings, stamp])?;
+            // What an admin saved is the instance's settings: nothing is left to import.
+            clear_awaiting(conn, id)?;
             require(conn, id)
         })
         .await
@@ -238,6 +254,44 @@ impl Store {
         .await
     }
 
+    /// Whether the live instance `id` is awaiting the import of its settings
+    /// ([`instances_import_awaiting`](Self::instances_import_awaiting)).
+    pub async fn instance_awaiting_import(&self, id: InstanceId) -> Result<bool> {
+        self.read(move |conn| is_awaiting(conn, id)).await
+    }
+
+    /// Stores `settings` as the settings of the live instance `id`, stamps it `now` (or just past
+    /// the stored `updated_at`, whichever is later), and ends its wait for the import, in one
+    /// transaction. Returns the instance, or `None` if it isn't awaiting the import (it was
+    /// edited, or imported, since the caller looked): nothing changes then.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] if `settings` isn't an object, [`Error::NoSuchInstance`] if
+    /// there is no live instance with the id. Nothing changes.
+    pub async fn instance_import_complete(
+        &self,
+        id: InstanceId,
+        settings: &Value,
+        now: Timestamp,
+    ) -> Result<Option<Instance>> {
+        let settings = settings_text(settings)?;
+        self.write(move |conn| {
+            let current = require(conn, id)?;
+            if !is_awaiting(conn, id)? {
+                return Ok(None);
+            }
+            let stamp = next_stamp(now, current.updated_at)?;
+            conn.prepare_cached(
+                "UPDATE instances SET settings = ?2, updated_at = ?3 WHERE id = ?1",
+            )?
+            .execute(params![id, settings, stamp])?;
+            clear_awaiting(conn, id)?;
+            require(conn, id).map(Some)
+        })
+        .await
+    }
+
     /// Whether the tables of `doozers.toml` were imported as instances of `kind`.
     pub async fn instances_imported(&self, kind: Kind) -> Result<bool> {
         self.read(move |conn| {
@@ -265,9 +319,28 @@ impl Store {
         instances: Vec<NewInstance>,
         now: Timestamp,
     ) -> Result<Option<usize>> {
+        self.instances_import_awaiting(kind, instances, Vec::new(), now)
+            .await
+    }
+
+    /// [`instances_import`](Self::instances_import) with instances whose settings can't be
+    /// imported yet: each of `awaiting` becomes an instance of its plugin too, with the settings
+    /// it is given (none, for a table whose plugin couldn't be asked), and is marked as awaiting
+    /// the import of its settings, which
+    /// [`instance_import_complete`](Self::instance_import_complete) ends. The marks are in the
+    /// same transaction as the marker and the rows.
+    pub async fn instances_import_awaiting(
+        &self,
+        kind: Kind,
+        instances: Vec<NewInstance>,
+        awaiting: Vec<NewInstance>,
+        now: Timestamp,
+    ) -> Result<Option<usize>> {
         let rows = instances
             .into_iter()
-            .map(|row| Ok((row.name, row.plugin, settings_text(&row.settings)?)))
+            .map(|row| (row, false))
+            .chain(awaiting.into_iter().map(|row| (row, true)))
+            .map(|(row, waits)| Ok((row.name, row.plugin, settings_text(&row.settings)?, waits)))
             .collect::<Result<Vec<_>>>()?;
         self.write(move |conn| {
             let now = to_millis(now);
@@ -280,8 +353,18 @@ impl Store {
                 return Ok(None);
             }
             let mut stored = 0;
-            for (name, plugin, settings) in &rows {
-                stored += usize::from(adopt(conn, kind, name, plugin, settings, now)?.is_some());
+            for (name, plugin, settings, waits) in &rows {
+                let Some(id) = adopt(conn, kind, name, plugin, settings, now)? else {
+                    continue;
+                };
+                stored += 1;
+                if *waits {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO instances_awaiting_import (instance_id) \
+                         VALUES (?1)",
+                    )?
+                    .execute([id])?;
+                }
             }
             Ok(Some(stored))
         })
@@ -773,5 +856,110 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
         assert_eq!(store.toolsets().await.unwrap().len(), 1);
+    }
+
+    fn new_row(name: &str, plugin: &str, settings: Value) -> NewInstance {
+        NewInstance {
+            name: name.into(),
+            plugin: plugin.into(),
+            settings,
+        }
+    }
+
+    #[tokio::test]
+
+    async fn an_instance_awaiting_its_import_gets_its_settings_once() {
+        let (_dir, store) = store().await;
+        let ready = new_row("irc", "irc", json!({"server": "x"}));
+        let waits = new_row("slack", "slack", json!({}));
+        let stored = store
+            .instances_import_awaiting(Kind::Channel, vec![ready], vec![waits], at(1))
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(2));
+        let irc = store.instance(Kind::Channel, "irc").await.unwrap().unwrap();
+        let slack = store
+            .instance(Kind::Channel, "slack")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!store.instance_awaiting_import(irc.id).await.unwrap());
+        assert!(store.instance_awaiting_import(slack.id).await.unwrap());
+        assert_eq!(slack.plugin, "slack");
+        assert_eq!(slack.settings, json!({}));
+
+        let done = store
+            .instance_import_complete(slack.id, &json!({"team": "t"}), at(5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.settings, json!({"team": "t"}));
+        assert_eq!(done.updated_at, at(5));
+        assert!(!store.instance_awaiting_import(slack.id).await.unwrap());
+        // A second completion changes nothing, and neither does one for an instance that never
+        // waited.
+        assert_eq!(
+            store
+                .instance_import_complete(slack.id, &json!({"team": "other"}), at(6))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .instance_by_id(slack.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .settings,
+            json!({"team": "t"})
+        );
+        assert_eq!(
+            store
+                .instance_import_complete(irc.id, &json!({}), at(6))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_ends_the_wait_for_the_import() {
+        let (_dir, store) = store().await;
+        store
+            .instances_import_awaiting(
+                Kind::Channel,
+                Vec::new(),
+                vec![new_row("slack", "slack", json!({}))],
+                at(1),
+            )
+            .await
+            .unwrap();
+        let slack = store
+            .instance(Kind::Channel, "slack")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .instance_update(slack.id, &json!({"team": "mine"}), None, at(2))
+            .await
+            .unwrap();
+        assert!(!store.instance_awaiting_import(slack.id).await.unwrap());
+        assert_eq!(
+            store
+                .instance_import_complete(slack.id, &json!({"team": "table"}), at(3))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .instance_by_id(slack.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .settings,
+            json!({"team": "mine"})
+        );
     }
 }

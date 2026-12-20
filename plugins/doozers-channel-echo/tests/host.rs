@@ -158,7 +158,10 @@ async fn the_plugin_declares_its_settings_in_describe() {
         .iter()
         .map(|field| field.key.as_str())
         .collect();
-    assert_eq!(keys, ["namespace", "echo", "echo_sender", "unavailable"]);
+    assert_eq!(
+        keys,
+        ["namespace", "echo", "echo_sender", "unavailable", "token"]
+    );
     let status = plugin.stop(STOP_GRACE).await.unwrap();
     assert!(status.success(), "{status}");
 }

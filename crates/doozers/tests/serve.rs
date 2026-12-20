@@ -1378,13 +1378,22 @@ fn a_provider_a_channel_and_a_toolset_with_one_name_run_with_state_of_their_own(
         thread::sleep(Duration::from_millis(20));
     }
 
-    // Each kind has its own directory. Nothing is under the bare name.
-    assert!(home.join("data/channel/aperture").is_dir());
-    // The toolset's is under its instance id.
+    // Each kind has its own directory. Nothing is under the bare name. A channel instance's
+    // directory and pid file are named by its id, the only thing in its kind's directory, and so
+    // is a toolset's.
+    let ids: Vec<String> = fs::read_dir(home.join("data/channel"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let id = &ids[0];
+    assert!(id.parse::<u64>().is_ok(), "{id}");
+    assert!(home.join("data/channel").join(id).is_dir());
     assert!(!home.join("data/toolset/aperture").exists());
     assert!(!home.join("data/aperture").exists());
     assert!(!home.join("data/plugins").exists());
-    let pid = fs::read_to_string(home.join("run/pids/channel/aperture.pid")).unwrap();
+    let pid_file = home.join(format!("run/pids/channel/{id}.pid"));
+    let pid = fs::read_to_string(&pid_file).unwrap();
     assert!(pid.lines().next().unwrap().parse::<u32>().is_ok(), "{pid}");
     assert!(!home.join("run/pids/aperture.pid").exists());
     assert!(!home.join("run/pids/toolset/aperture.pid").exists());
@@ -1402,7 +1411,7 @@ fn a_provider_a_channel_and_a_toolset_with_one_name_run_with_state_of_their_own(
 
     let (status, log) = daemon.stop("TERM");
     assert!(status.success(), "{status}\n{log}");
-    assert!(!home.join("run/pids/channel/aperture.pid").exists());
+    assert!(!pid_file.exists());
 }
 
 #[test]

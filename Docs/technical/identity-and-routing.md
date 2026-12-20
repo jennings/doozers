@@ -344,6 +344,11 @@ reports it). A route with no keys besides `agent` matches everything. The router
 (`routes.rs`), a shared, atomically replaced snapshot of the ordered routes, and reads it once per
 message, so a change applies to the next message and nothing restarts.
 
+A stored route refers to its channel instance by id, so renaming a channel rewrites no route. The
+snapshot names each route's channel by its current name, so `ChannelHost` calls `Routes::reload`
+whenever an instance starts or is disabled, which includes every rename, and the router matches the
+new name from the next message on.
+
 ### Stored routes
 
 The routes are the `routes` table (`Docs/technical/storage.md`), not config. `routes::Routes` (one

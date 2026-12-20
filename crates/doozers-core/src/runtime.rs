@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backup;
 use crate::blobs::{BlobMedia, BlobSweep, SweepSchedule};
+use crate::channels::{self, ChannelHost};
 use crate::config::{Config, InstanceName};
 use crate::core_tools;
 use crate::instances::{InstanceError, InstanceManager, InstanceManagerOptions};
@@ -16,6 +17,7 @@ use crate::links::Links;
 use crate::memory_dbs::MemoryDbs;
 use crate::outbox::Outbox;
 use crate::paths::DataRoot;
+use crate::plugin_host::PluginHost;
 use crate::plugins::{Plugins, PluginsError};
 use crate::providers::{IgnoredConfig, ImportError, MediaSource, ProviderHost};
 use crate::registry::{Registry, RegistryError};
@@ -92,9 +94,27 @@ pub enum StartError {
     /// The outbox couldn't drop the approval prompts left from the previous process.
     #[error("cannot start the outbox: {0}")]
     Outbox(#[source] doozers_store::Error),
+    /// The channels of `doozers.toml` couldn't be imported as instances.
+    #[error(transparent)]
+    ChannelImport(#[from] channels::ImportError),
+    /// The stored channel instances couldn't be read.
+    #[error("cannot read the stored channels: {0}")]
+    Channels(#[source] InstanceError),
     /// The workspaces left by the previous process couldn't be settled.
     #[error("cannot recover the workspaces: {0}")]
     Workspaces(#[source] workspaces::WorkspaceError),
+}
+
+/// The channel instances of a running core: what [`Runtime::start_channels`] started.
+#[derive(Debug, Clone)]
+pub struct Channels {
+    /// The stored channel instances, and what changes them while Doozers runs.
+    pub manager: Arc<InstanceManager<ChannelHost>>,
+    /// What runs them.
+    pub host: Arc<ChannelHost>,
+    /// The `[channel.<name>] config` tables of `doozers.toml` that this start ignored, because the
+    /// channels were imported on an earlier start. `serve` logs a warning for each.
+    pub ignored_config: Vec<channels::IgnoredConfig>,
 }
 
 /// How to get out of a journal mode SQLite refused, naming the config option.
@@ -195,7 +215,15 @@ impl Runtime {
                 })?;
         // Rows that belong to an instance refer to its id, so every configured instance needs a row
         // before anything is written for it.
-        let configured = configured_instances(&config);
+        let channels_imported =
+            store
+                .instances_imported(Kind::Channel)
+                .await
+                .map_err(|source| StartError::Store {
+                    path: root.database_file(),
+                    source,
+                })?;
+        let configured = configured_instances(&config, channels_imported);
         store
             .ensure_instances(configured)
             .await
@@ -417,14 +445,80 @@ impl Runtime {
             shutdown,
         )
     }
+
+    /// Imports the `[channel.<name>]` tables of `doozers.toml` as channel instances if that never
+    /// happened ([`channels::import_tables`]), and starts the instance manager over every stored
+    /// channel instance: each is validated as a change would be and started in `plugins`, which
+    /// supervises it, or disabled with the reason. A stored instance never fails startup. Call it
+    /// after [`start_sessions`](Self::start_sessions), since a channel is attached to the session
+    /// manager as it comes up, and wait for the first launches with
+    /// [`PluginHost::started`](crate::plugin_host::PluginHost::started).
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::ChannelImport`] if the import fails (nothing is recorded), and
+    /// [`StartError::Channels`] if the stored instances can't be read.
+    pub async fn start_channels(&self, plugins: Arc<PluginHost>) -> Result<Channels, StartError> {
+        let config = self.registry.config();
+        let imported = channels::import_tables(channels::ImportOptions {
+            store: &self.store,
+            config: &config,
+            root: &self.root,
+        })
+        .await?;
+        let host = Arc::new(ChannelHost::new(
+            self.registry.clone(),
+            plugins,
+            self.store.clone(),
+            self.secrets.clone(),
+            self.routes.clone(),
+        ));
+        // The instances exist from here on, whether or not they start.
+        let rows = self
+            .store
+            .managed_instances(Kind::Channel)
+            .await
+            .map_err(|source| StartError::Channels(InstanceError::Store(source)))?;
+        let listed: Vec<(InstanceName, String)> = rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    InstanceName::new(row.name.clone()).ok()?,
+                    row.plugin.clone(),
+                ))
+            })
+            .collect();
+        host.list_instances(&listed);
+        let manager = InstanceManager::start(InstanceManagerOptions {
+            store: self.store.clone(),
+            root: self.root.clone(),
+            secrets: self.secrets.clone(),
+            config: self.registry.live_config().clone(),
+            host: host.clone(),
+            agent_lock: self.agent_lock.clone(),
+        })
+        .await
+        .map_err(StartError::Channels)?;
+        Ok(Channels {
+            manager,
+            host,
+            ignored_config: imported.ignored,
+        })
+    }
 }
 
-/// Every channel and environment `config` defines: the instances that rows in the database can
-/// belong to. Toolsets own no rows, and a provider is a row of its own, stored and imported
-/// separately.
-fn configured_instances(config: &Config) -> Vec<(Kind, String)> {
+/// Every environment `config` defines, and every channel while the channels of `doozers.toml`
+/// haven't been imported (`channels_imported` says): the instances that rows in the database can
+/// belong to. Once the channels are instances of the database, a `[channel.<name>]` table only
+/// defines a plugin, and adds no row. Toolsets own no rows, and a provider is a row of its own,
+/// stored and imported separately.
+fn configured_instances(config: &Config, channels_imported: bool) -> Vec<(Kind, String)> {
     let named = |kind: Kind, name: &InstanceName| (kind, name.as_str().to_owned());
-    let channels = config.channels.keys().map(|n| named(Kind::Channel, n));
+    let channels = config
+        .channels
+        .keys()
+        .filter(|_| !channels_imported)
+        .map(|n| named(Kind::Channel, n));
     let environments = config
         .environments
         .keys()
@@ -519,7 +613,7 @@ mod tests {
         )
         .unwrap();
         let config = Config::load(&root).unwrap();
-        let expected = configured_instances(&config);
+        let expected = configured_instances(&config, false);
         // A provider is a row of its own, which the import makes.
         assert!(!expected.contains(&(Kind::Provider, "ollama".to_owned())));
         assert!(expected.contains(&(Kind::Channel, "web".to_owned())));

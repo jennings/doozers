@@ -237,8 +237,8 @@ These built-in plugins are always available under their own names, with no table
 - Toolset `mcp`, a remote MCP server.
 
 The [Plugins page](web.md#plugins) of the web UI lists every plugin with the component or address it
-runs and whether it's connected. You create provider and toolset instances in the web UI. A
-channel's table still holds the settings of its one instance, as described below.
+runs and whether it's connected. You create provider, channel, and toolset instances in the web UI.
+An environment's table still holds the settings of its one instance, as described below.
 
 ### Instances
 
@@ -320,15 +320,31 @@ config = { base_url = "http://127.0.0.1:11434/v1" }
 #### Channels
 
 The built-in channel is `web`. Its `config` keys, `public_url` and `proxy`, are in
-[Web Chat](web.md#logging-in).
+[Web Chat](web.md#logging-in). The web channel is the one instance of `web`: Doozers creates it from
+the `[channel.web]` table on the first start, and you can't add another, remove it, or rename it.
 
 Any other component is a plugin. Doozers launches it, or with `address`, connects to it where
 someone else runs it.
 
+The table defines the plugin. The channels themselves are kept in the database and run and stopped
+while Doozers runs. On the first start, Doozers creates a channel with the table's name from each
+table, so routes and identities keep working. The channel runs on the table's `config` until its
+plugin has answered Doozers, which is how Doozers learns which settings are secrets. Then Doozers
+keeps the settings in the database and the secrets in the secret store.
+
+A plugin that isn't installed, or that Doozers can't reach, doesn't stop the import. Its channel
+shows on the Channels page of the web UI as retrying, with the error, and `doozers status` reports
+the same. Doozers keeps retrying, and imports the settings as soon as the plugin answers. Install or
+fix the plugin and press Restart to retry at once.
+
+After the import, Doozers ignores `config` and logs a warning at every start.
+**Remove `config` from the table once the channel is imported.** A channel that can't start is
+disabled with the reason, and Doozers starts without it. A remote plugin serves one channel.
+
 | Key           | Applies to        | Default    | Meaning                                                  |
 | ------------- | ----------------- | ---------- | -------------------------------------------------------- |
 | `component`   | all               | name       | The component                                            |
-| `config`      | all               | `{}`       | Settings for the component                               |
+| `config`      | all               | `{}`       | Settings of the channel to import on the first start, ignored afterwards |
 | `max_blob`    | plugins           | `"50 MiB"` | The largest attachment Doozers accepts from the plugin   |
 | `deadline`    | plugins           | `"5m"`     | The longest one call to send a message may take          |
 | `concurrency` | plugins           | `16`       | How many calls to send a message run at once             |
