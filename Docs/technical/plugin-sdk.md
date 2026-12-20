@@ -8,9 +8,9 @@ the `Remote*` adapters) lives in `doozers-core`. The wire setup it builds on is 
 
 ## Command line
 
-A plugin's `main` calls `ChannelPlugin::run(configure)` or `EnvironmentPlugin::run(configure)`,
-which parse the binary's command line (`cli.rs`, shared through `run.rs`) with a hand-written
-parser, so the SDK needs no `clap`:
+A plugin's `main` calls `ChannelPlugin::run(configure)`, `ProviderPlugin::run(configure)`, or
+`EnvironmentPlugin::run(configure)`, which parse the binary's command line (`cli.rs`, shared through
+`run.rs`) with a hand-written parser, so the SDK needs no `clap`:
 
 - `socket` is how the core launches the plugin (`doozers_proto::handshake::SOCKET_COMMAND`, the
   plugin's only argument). It runs `serve` below, so [Startup](#startup) applies. Nobody runs it by
@@ -238,9 +238,9 @@ unacked events are already on disk. (`serve_remote` stops on `SIGINT` or `SIGTER
 the same drain.)
 
 Health (`grpc.health.v1`): the overall service `""` and `doozers.plugin.v1.PluginService` are
-`SERVING` from the start; the kind's service (`doozers.channel.v1.ChannelService` or
-`doozers.environment.v1.EnvironmentService`) is `NOT_SERVING` until `Configure` succeeds. At
-shutdown `""` becomes `NOT_SERVING`.
+`SERVING` from the start; the kind's service (`doozers.channel.v1.ChannelService`,
+`doozers.provider.v1.ProviderService`, or `doozers.environment.v1.EnvironmentService`) is
+`NOT_SERVING` until `Configure` succeeds. At shutdown `""` becomes `NOT_SERVING`.
 
 ## Channels
 
@@ -372,6 +372,43 @@ known-hosts lookups, and `ScanHostKey`; the SDK has no separate switch for them.
   is how the core finds them again after a restart. Blobs aren't used, but `Configure::blobs()`
   exists for every kind.
 
+## Providers
+
+`ProviderPlugin` has the same entry points as `ChannelPlugin` (`new`, `requested_grants`,
+`instance_fields`, `serve`, `serve_remote`, `run`) and serves `doozers.provider.v1.ProviderService`
+by adapting the `doozers_types::Provider` its `configure` closure returns. The closure gets the same
+`Configure` as a channel's. `Describe` reports `PLUGIN_KIND_PROVIDER` and the plugin's
+`ProviderCapabilities`, which the builder methods `media_types` and `reasoning` set. They are what
+the plugin as a whole can do. What each model accepts is in the `ModelInfo` of `list_models`, which
+is what the core goes by.
+
+- `Configure` works as for channels (a lock, one provider per connection, a failed one can be tried
+  again) and answers with an empty identity namespace. There is nothing to check against `Describe`:
+  a provider has no `info`.
+- `ListModels` calls `Provider::list_models`, and a failure is its status.
+- `Complete` converts the request (`convert::provider`, which refuses what the protocol forbids: an
+  empty model, a block with no variant, a tool input that isn't JSON), checks that every media
+  handle in it exists (`INVALID_ARGUMENT` otherwise), and calls `Provider::complete`. A failure
+  before the stream is the call's status. The response stream converts each event as the plugin
+  yields it, and ends with the status of the first error item (an `Unavailable` from the provider is
+  `UNAVAILABLE`, the rest as in [Conversions and errors](#conversions-and-errors)). Nothing the
+  plugin yields after an error is sent. The stream also ends with `UNAVAILABLE` when the connection
+  or the plugin stops, which the core counts as retryable.
+- The plugin owns the stream it returns. When the core cancels the call, tonic drops the response
+  stream, which drops the plugin's, and that is its cue to abandon the request to the model API.
+- **Media are the core's blobs.** The core uploads each distinct blob a request refers to with
+  `PutBlob` before `Complete`, and the request carries the handles. The plugin reads them with
+  `Configure::blobs()` (`Blobs::read` or `Blobs::open`) while it builds its request or streams the
+  response. The call holds a reference to each distinct blob (`OutboundBlobs`) until its response
+  stream is dropped, however it ended, and then releases it, so a blob is deleted when the last call
+  that uses it ends. A handle that no `PutBlob` made, or one a finished call released, is
+  `INVALID_ARGUMENT`.
+- A provider keeps no state of its own that the SDK manages: no spool, no inbound blobs.
+  `Configure::data_dir()` is the instance's directory, which the plugin may use for a cache.
+- Errors map as in [Conversions and errors](#conversions-and-errors), except that a provider's own
+  `Error::Other` is `INTERNAL` (`provider_status`) and not `UNKNOWN`. The core takes `UNKNOWN` from
+  a plugin that died mid-call to be retryable, and a refused API key isn't.
+
 ## Remote plugins
 
 A plugin someone runs themselves, which the core connects to over TCP (PLAN section 7.6, the core
@@ -473,6 +510,11 @@ side in [Plugin Host](plugin-host.md#remote-plugins)), is
   `Configure` that carries any ([Transport settings of `serve`](#transport-settings-of-serve)).
   `Shutdown` is a no-op for it: the core is disconnecting, and an open `Exec` ends with the
   connection.
+- `ProviderPlugin::serve_remote` is built like the channel's: one provider per connection, state
+  found by the instance key (the blobs and `ctx.data_dir()`, with no spool), the newest connection
+  winning a key, `forget` deleting the state, and the same sweep. A `Complete` that is open when its
+  connection ends is cut with `UNAVAILABLE`, and the blobs it held are released with the
+  connection's state kept.
 
 `crates/doozers-plugin-sdk/tests/remote_instances.rs` serves a channel on loopback and opens several
 connections to it as a core does: two instances with different settings, each with its own events,

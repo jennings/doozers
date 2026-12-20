@@ -186,11 +186,12 @@ before it calls `Complete`, puts the handles the plugin returned in the blocks' 
 plugin keeps them until the call ends, as a channel plugin does for a `Send`. `MessageMeta.job`
 isn't on the wire. A provider has no use for it, and a message read from the wire has none.
 
-Errors are gRPC statuses, converted the way the channel kind's are: `UNAVAILABLE` is
-`Error::Unavailable`, a failure that may pass on its own, whether the call fails to start or the
-stream ends in it. The core treats `CANCELLED`, `DEADLINE_EXCEEDED`, and `UNKNOWN` the same,
-because that is what a plugin that dies or restarts mid-call gives it. `INVALID_ARGUMENT` is
-`Error::InvalidRequest` and `NOT_FOUND` is `Error::NotFound`.
+Errors are gRPC statuses, converted the way the channel kind's are, except for a plugin's own
+failures. `UNAVAILABLE` is `Error::Unavailable`, a failure that may pass on its own, whether the
+call fails to start or the stream ends in it. The core treats `CANCELLED`, `DEADLINE_EXCEEDED`, and
+`UNKNOWN` the same, because that is what a plugin that dies or restarts mid-call gives it. The SDK
+therefore sends a provider's own `Error::Other` as `INTERNAL`, which arrives as `Error::Other`, and
+isn't retryable. `INVALID_ARGUMENT` is `Error::InvalidRequest` and `NOT_FOUND` is `Error::NotFound`.
 
 The environment types map onto `doozers.environment.v1`. The `Environment` trait takes and returns
 `doozers-types` values, and `doozers_plugin_sdk::convert::environment` has the conversions in both

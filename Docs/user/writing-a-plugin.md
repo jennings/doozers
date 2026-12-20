@@ -1,12 +1,15 @@
 # Writing a plugin
 
-This page shows how to write a channel plugin in Rust with the `doozers-plugin-sdk` crate.
+This page shows how to write a channel or provider plugin in Rust with the `doozers-plugin-sdk`
+crate.
 
 Channels other than the built-in web chat are plugins. A channel plugin is a binary named
 `doozers-channel-<name>`, found in `<DOOZERS_HOME>/plugins/` or on `PATH`. Doozers starts one
-process for each configured instance.
+process for each configured instance. A model provider that Doozers doesn't have built in is a
+plugin too, named `doozers-provider-<name>`. [Writing a provider](#writing-a-provider) shows how it
+differs.
 
-Model providers are built in for now. Toolsets are ordinary MCP servers and need no SDK.
+Toolsets are ordinary MCP servers and need no SDK.
 
 ## What Doozers does for you
 
@@ -223,6 +226,109 @@ They're only valid until `send` returns.
 
 If a recipient can't be reached right now, such as an IRC account that isn't online, return
 `Error::Unavailable`. Doozers retries later.
+
+## Writing a provider
+
+A provider plugin gives agents a model API that Doozers doesn't have built in. It's a binary named
+`doozers-provider-<name>` that hands a `Provider` from `doozers-types` to `ProviderPlugin::run`. The
+Cargo setup, the settings, the TLS, lifecycle, and logging advice, and
+[running it remotely](#running-a-plugin-remotely) are as for a channel. The sandbox gives a provider
+network access by default.
+
+```rust
+use std::process::ExitCode;
+
+use futures::stream::{self, BoxStream, StreamExt as _};
+use doozers_plugin_sdk::doozers_types::{
+    Block, BlockKind, CompletionEvent, CompletionRequest, InstanceField, ModelInfo, Provider,
+    Result, StopReason, Usage,
+};
+use doozers_plugin_sdk::{Configure, ProviderPlugin, async_trait};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    api_key: String,
+}
+
+struct Example {
+    api_key: String,
+}
+
+#[async_trait]
+impl Provider for Example {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        // ask the service which models this API key can use
+        Ok(vec![ModelInfo {
+            id: "example-1".into(),
+            display_name: Some("Example 1".into()),
+            context_window: Some(32_000),
+            max_output_tokens: None,
+            media_types: vec!["image/png".into()],
+            reasoning: false,
+        }])
+    }
+
+    async fn complete(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<BoxStream<'static, Result<CompletionEvent>>> {
+        // send req to the service and translate its streamed answer
+        let text = "Hello!".to_owned();
+        Ok(stream::iter([
+            CompletionEvent::BlockStart { index: 0, kind: BlockKind::Text, tool: None },
+            CompletionEvent::TextDelta { index: 0, text: text.clone() },
+            CompletionEvent::BlockStop { index: 0, block: Block::text(text) },
+            CompletionEvent::Usage(Usage::default()),
+            CompletionEvent::Stop(StopReason::EndTurn),
+        ])
+        .map(Ok)
+        .boxed())
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    ProviderPlugin::new("example", env!("CARGO_PKG_VERSION"))
+        .media_types(["image/png"])
+        .instance_fields([InstanceField::string("api_key").label("API key").required().secret()])
+        .run(|ctx: Configure| async move {
+            let config: Config = ctx.parse_config()?;
+            Ok(Example { api_key: config.api_key })
+        })
+        .await
+}
+```
+
+Install the binary where Doozers finds it and define the plugin in `doozers.toml`. A provider plugin
+has no `config` table: you add its instances on the **Model providers** page of the web UI, where
+the form is built from your `instance_fields`.
+
+```toml
+[provider.example]
+```
+
+What a provider does:
+
+- `list_models` returns the models the instance serves. Say what each accepts in `media_types` and
+  whether it can `reasoning`, and give a `context_window` if you know it. Doozers works against it
+  when it compacts a long conversation.
+- `complete` returns a stream of events in the order the `Provider` trait describes. Each block is a
+  `BlockStart`, deltas for its index, and a `BlockStop` with the whole block. The whole block is
+  what Doozers stores, so include any provider data that must go back unchanged in an `Opaque`
+  block. A usage event carries running totals, and the last one wins. The stream ends with `Stop`.
+- Return `Error::Unavailable` for a failure that may pass on its own, such as a rate limit,
+  overload, a timeout, or a service that's down. Any other error is final. Either one ends the turn
+  with its message, so don't put a secret in it.
+- Dropping the stream cancels the completion. Stop the request to the service when yours is dropped,
+  which usually happens by itself.
+- Doozers uploads the media a request refers to before it calls `complete`. Read the bytes with
+  `ctx.blobs().read(&media)`, which you keep a clone of in your provider, while you build your
+  request or stream the answer. They're deleted when the response stream is dropped.
+
+A provider gets the instance's settings in `Configure`. Mark the API key `secret`, so Doozers keeps
+it out of logs and never shows it again. A remote provider plugin gets one connection for each
+instance, so its operator should know that it holds every connected instance's keys in memory.
 
 ## TLS
 
