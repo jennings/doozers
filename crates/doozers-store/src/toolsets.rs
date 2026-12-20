@@ -51,7 +51,7 @@ fn find(conn: &Connection, name: &str) -> Result<Option<StoredToolset>> {
 
 /// The time to stamp a change with: `now`, but always after `previous`, so the stamp changes even
 /// when two writes land in the same millisecond or the clock stepped back.
-fn next_stamp(now: Timestamp, previous: Timestamp) -> Result<i64> {
+pub(crate) fn next_stamp(now: Timestamp, previous: Timestamp) -> Result<i64> {
     let millis = to_millis(now).max(to_millis(previous).saturating_add(1));
     from_millis(millis)?;
     Ok(millis)

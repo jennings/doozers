@@ -145,25 +145,26 @@ against the instances as they are then.
 - Agent, user, and conversation ids are stored as their string forms. A plugin instance is stored as
   the id of its row in `instances`, a foreign key in a column named `..._instance_id`.
 
-## Schema (version 30)
+## Schema (version 31)
 
 The files in `crates/doozers-store/src/migrations/` are the authority. `0001_initial.sql` has every
 table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 `archived_conversations`, `ssh_keys`, `ssh_known_hosts`, `users`, `user_identities`,
 `users_imported`, `user_invites`, `user_passwords`, `user_passkeys`, `passkey_fake_key`,
-`oidc_providers`, `user_oidc_connections`, `user_link_codes`, `conversation_titles`, `plugins`, and
-`plugins_imported`, which `0002_blobs.sql`, `0003_routes.sql`, `0004_toolsets.sql`,
-`0005_workspaces.sql`, `0007_secrets.sql`, `0009_archived_conversations.sql`, `0012_ssh_keys.sql`,
-`0014_ssh_known_hosts.sql`, `0015_users.sql`, `0018_user_invites.sql`, `0019_user_passwords.sql`,
-`0020_user_passkeys.sql`, `0021_oidc.sql`, `0022_user_link_codes.sql`,
+`oidc_providers`, `user_oidc_connections`, `user_link_codes`, `conversation_titles`, `plugins`,
+`plugins_imported`, and `instances_imported`, which `0002_blobs.sql`, `0003_routes.sql`,
+`0004_toolsets.sql`, `0005_workspaces.sql`, `0007_secrets.sql`, `0009_archived_conversations.sql`,
+`0012_ssh_keys.sql`, `0014_ssh_known_hosts.sql`, `0015_users.sql`, `0018_user_invites.sql`,
+`0019_user_passwords.sql`, `0020_user_passkeys.sql`, `0021_oidc.sql`, `0022_user_link_codes.sql`,
 `0026_conversation_titles.sql`, and `0030_plugins.sql` add (`0013_workspace_key_user.sql` adds
 `workspaces.key_user`, `0016_workspace_user.sql` adds `workspaces.user_id`, `0018_user_invites.sql`
 adds `web_sessions.method`, `0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`,
 and `reverified_at`, `0024_user_last_sign_in.sql` adds `users.last_sign_in_at`,
 `0025_user_date_time_formats.sql` adds `users.date_format` and `users.time_format`,
 `0027_user_language_locale.sql` adds `users.language` and `users.locale`, `0028_instances.sql` adds
-`instances`, and `0029_instance_ids.sql` replaces every instance name with a reference to it). This
-is their outline.
+`instances`, `0029_instance_ids.sql` replaces every instance name with a reference to it, and
+`0031_instance_settings.sql` adds `instances.plugin`, `owner`, `settings`, `state`, `created_at`,
+and `updated_at`, and `instances_imported`). This is their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
@@ -200,7 +201,8 @@ is their outline.
 | `oidc_providers` | The OpenID Connect identity providers admins configure: `id` (a slug, primary key), `display_name`, `issuer`, `client_id`, `client_secret` (the name of the secret in the secret store, or null), `scopes` (space-separated, `openid` among them), `enabled`, `created_at`, `updated_at`. See [OpenID Connect providers](#openid-connect-providers). |
 | `user_oidc_connections` | Which provider account signs in as which user: (`provider_id`, `issuer`, `subject`) as the primary key, `user_id`, `connected_at`. `UNIQUE (provider_id, user_id)`. Both foreign keys cascade. |
 | `user_link_codes` | The codes users send from a channel identity to link it: (`user_id` (cascades), `namespace`) as the primary key, `salt`, `code_hash` (SHA-256 of the salt and the code), `created_at`, `expires_at`, `attempts`. See [User link codes](#user-link-codes). |
-| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone). A unique index on (`kind`, `name`, ignoring case) covers the rows that aren't deleted. See [Instances](#instances). |
+| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone), `plugin` (the plugin it is of, empty for a row that only names an instance), `owner` (the user who created it, null for a global instance), `settings` (JSON text: the settings that aren't secrets), `state` (a blob no kind of instance uses yet), `created_at`, `updated_at` (the stale-update token). A unique index on (`kind`, `name`, ignoring case) covers the rows that aren't deleted. See [Instances](#instances). |
+| `instances_imported` | One row per kind, once the `[<kind>.<name>]` tables of `doozers.toml` were imported as instances: `kind`, `at`. |
 
 `pairings` is deferred with multi-user support (PLAN 1.1, D49) and doesn't exist yet.
 
@@ -503,13 +505,43 @@ always means the live instance of that name, so a new instance starts with no hi
   no configuration mentions (a route to a removed channel) still gets a row.
 - `instance(kind, name)` finds a live instance, and `instances()` lists every row, tombstones
   included.
-- `remove_instance(kind, name, at)` leaves a tombstone.
+- `remove_instance(kind, name, at)` leaves a tombstone, which keeps its `plugin` and loses its
+  `settings`.
 
 Migration 0028 creates the table and gives every exact spelling of every name the existing rows use
 a row. Spellings that differ only in case can't all be live, so the all-lowercase one (else the
 first in name order) stays live and the others are tombstones, which keep their rows. An empty name
 gets a row too: the store refuses one, but a migration must not stop Doozers from starting.
 Migration 0029 turns each name into a reference to the row, and rebuilds the tables to do it.
+Migration 0031 adds the columns of a managed instance; every existing row starts with no plugin.
+
+### Managed instances
+
+A row with a `plugin` is a managed instance: one the web UI creates, edits, and removes while
+Doozers runs (providers now, channels and toolsets in their own steps). A row with none only names
+an instance, for the data that refers to it. `settings` is the JSON object of the settings that
+aren't secrets, keyed the way the plugin's fields name them (a dotted key such as `imap.host` is a
+nested object). The store keeps it as given and checks nothing: parsing and validating it is the
+core's business (`doozers_core::instances`). Secrets never reach the store, they are in the secret
+store at `instances/<id>/<field>`. `owner` is null for every row for now.
+
+| Method                                          | Contract                                       |
+| ----------------------------------------------- | ---------------------------------------------- |
+| `managed_instances(kind)`                       | The live instances of the kind that have a plugin, ordered by lower-cased name. |
+| `instance_by_id(id)`                            | The live instance with the id.                 |
+| `instance_create(kind, name, plugin, settings, now)` | Adds a global instance, or adopts the row that only names a live instance of that name, so the history of the name stays with it. `InstanceExists` if a managed instance has the name ignoring case. |
+| `instance_update(id, settings, expected_updated_at, now)` | Replaces the settings and stamps `updated_at` with `now`, or just past the stored value if that is later. `StaleInstance` if `expected_updated_at` is set and differs. The compare and the write are one transaction. |
+| `instance_restore(row)`                         | Writes a row's name, settings, and both times back, for a caller that has to undo a change. |
+| `instance_unmanage(before)`                     | Makes an instance a row that only names one again, as `before` had it, for a caller that has to undo an `instance_create` that adopted such a row. |
+| `instances_imported(kind)`                      | Whether the import below has run.              |
+| `instances_import(kind, instances, now)`        | Runs the import once.                          |
+
+`instances_import` is the one-time import of the `[<kind>.<name>]` tables, with the same shape as
+the [routes](#routes) and [plugin connections](#plugin-connections) imports. If `instances_imported`
+has no row for the kind it inserts one, and makes each instance given an instance of its plugin,
+unless a managed instance already has its name. The marker and the rows are one transaction. It
+returns how many instances it stored, or `None` when the import had run before, whatever it was
+given.
 
 ### What refers to an instance
 
@@ -548,10 +580,10 @@ is used. The rows of a tombstone count in neither.
 `IMMEDIATE` transaction that runs `hook` after the update and before the commit. No other row
 changes, because none of them holds the name. It returns how many rows refer to the instance
 (counted before the update), which is what the commands print. Rows of another kind with the same
-name aren't touched. For a toolset, which has no row, it only runs the hook. A failing hook rolls
-the update back and comes back as `Error::Hook`; the caller does its filesystem work in the hook, so
-that work and the rename succeed or fail together. The caller still has to undo that work if the
-commit itself fails.
+name aren't touched. For a toolset, which has no row, it only runs the hook. A rename stamps the
+instance's `updated_at`, so a form opened before is stale. A failing hook rolls the update back and
+comes back as `Error::Hook`; the caller does its filesystem work in the hook, so that work and the
+rename succeed or fail together. The caller still has to undo that work if the commit itself fails.
 
 It refuses with `Conflict` if rows of that kind already refer to an instance named `new`, so two
 instances' data are never merged (a runtime job whose conversation is on `new` counts, as

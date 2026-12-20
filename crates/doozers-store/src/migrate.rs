@@ -142,6 +142,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "0030_plugins",
         sql: include_str!("migrations/0030_plugins.sql"),
     },
+    Migration {
+        name: "0031_instance_settings",
+        sql: include_str!("migrations/0031_instance_settings.sql"),
+    },
 ];
 
 /// The schema version this binary writes.

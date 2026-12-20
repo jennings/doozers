@@ -31,11 +31,13 @@
 
 use std::collections::BTreeMap;
 
-use doozers_types::{Kind, Timestamp};
+use doozers_types::{Kind, Timestamp, UserId};
 use rusqlite::{Connection, Row, params};
 
 use crate::time::to_millis;
-use crate::{BoxError, Error, Result, Store, get_opt_time, query_all, query_opt, row_id};
+use crate::{
+    BoxError, Error, Result, Store, get_opt_time, get_time, parse_id, query_all, query_opt, row_id,
+};
 
 /// Rows that refer to an instance, for [`Store::instance_rows`]. Only the columns of the kind
 /// asked for are filled in; the others are zero. Messages are not counted: every assistant message
@@ -195,6 +197,20 @@ pub struct Instance {
     pub kind: Kind,
     /// The name people see.
     pub name: String,
+    /// The name of the plugin the instance is of. Empty for a row that only names an instance: the
+    /// history of one that is configured elsewhere, or that no longer exists. A row with a plugin
+    /// is a managed instance ([`Store::managed_instances`]).
+    pub plugin: String,
+    /// The user who created the instance, or `None` for a global one.
+    pub owner: Option<UserId>,
+    /// The settings that aren't secrets, a JSON object. Empty for a row without a plugin and for a
+    /// tombstone.
+    pub settings: serde_json::Value,
+    /// When the instance was added, or `0` for a row that only names an instance.
+    pub created_at: Timestamp,
+    /// When the instance was last changed (settings or name), or `0` if it never was: the token
+    /// that tells an edit the instance is no longer what the form showed.
+    pub updated_at: Timestamp,
     /// When the instance was removed. A removed instance is a tombstone: it keeps its row so the
     /// rows that refer to it still resolve, and its name is free again.
     pub deleted_at: Option<Timestamp>,
@@ -207,7 +223,8 @@ fn parse_kind(value: &str) -> Result<Kind> {
         .ok_or_else(|| Error::corrupt(format!("instance kind {value:?}")))
 }
 
-pub(crate) const SELECT_INSTANCE: &str = "SELECT id, kind, name, deleted_at FROM instances";
+pub(crate) const SELECT_INSTANCE: &str = "SELECT id, kind, name, deleted_at, plugin, owner, \
+     settings, created_at, updated_at FROM instances";
 
 pub(crate) fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
     Ok(Instance {
@@ -215,11 +232,19 @@ pub(crate) fn instance_from_row(row: &Row<'_>) -> Result<Instance> {
         kind: parse_kind(&row.get::<_, String>(1)?)?,
         name: row.get(2)?,
         deleted_at: get_opt_time(row, 3)?,
+        plugin: row.get(4)?,
+        owner: row
+            .get::<_, Option<String>>(5)?
+            .map(|id| parse_id(id, UserId::new))
+            .transpose()?,
+        settings: serde_json::from_str(&row.get::<_, String>(6)?)?,
+        created_at: get_time(row, 7)?,
+        updated_at: get_time(row, 8)?,
     })
 }
 
 /// The live instance of `kind` called `name` (ignoring case), if there is one.
-fn find_live(conn: &Connection, kind: Kind, name: &str) -> Result<Option<Instance>> {
+pub(crate) fn find_live(conn: &Connection, kind: Kind, name: &str) -> Result<Option<Instance>> {
     let mut stmt = conn.prepare_cached(&format!(
         "{SELECT_INSTANCE} WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL"
     ))?;
@@ -240,7 +265,7 @@ pub(crate) fn live_id(conn: &Connection, kind: Kind, name: &str) -> Result<Optio
 }
 
 /// The live instance of `kind` called `name`, created if there is none.
-fn ensure_live(conn: &Connection, kind: Kind, name: &str) -> Result<Instance> {
+pub(crate) fn ensure_live(conn: &Connection, kind: Kind, name: &str) -> Result<Instance> {
     if let Some(found) = find_live(conn, kind, name)? {
         return Ok(found);
     }
@@ -369,7 +394,7 @@ impl Store {
         self.write(move |conn| {
             let removed = conn
                 .prepare_cached(
-                    "UPDATE instances SET deleted_at = ?3
+                    "UPDATE instances SET deleted_at = ?3, settings = '{}', state = NULL
                      WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL",
                 )?
                 .execute(params![kind.as_str(), name, to_millis(at)])?;
@@ -494,6 +519,14 @@ impl Store {
                 Some(old_id) => {
                     let moved = rows_using(conn, kind, old_id)?;
                     if let Some(taken) = taken {
+                        // A managed instance has settings of its own, which a rename never
+                        // replaces.
+                        let managed: bool = conn
+                            .prepare_cached("SELECT plugin <> '' FROM instances WHERE id = ?1")?
+                            .query_row([taken], |row| row.get(0))?;
+                        if managed {
+                            return Err(Error::InstanceExists);
+                        }
                         // An instance with no data of its own, such as a configured one that never
                         // ran, gives up the name. What named it names the renamed instance.
                         conn.prepare_cached(
@@ -504,8 +537,12 @@ impl Store {
                         conn.prepare_cached("UPDATE instances SET deleted_at = ?2 WHERE id = ?1")?
                             .execute(params![taken, to_millis(now)])?;
                     }
-                    conn.prepare_cached("UPDATE instances SET name = ?2 WHERE id = ?1")?
-                        .execute(params![old_id, new])?;
+                    // `updated_at` moves on, so a form of the instance opened before is stale.
+                    conn.prepare_cached(
+                        "UPDATE instances SET name = ?2, updated_at = max(?3, updated_at + 1)
+                         WHERE id = ?1",
+                    )?
+                    .execute(params![old_id, new, to_millis(now)])?;
                     moved
                 }
                 None => RenamedRows::default(),
