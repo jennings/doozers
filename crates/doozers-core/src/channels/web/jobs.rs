@@ -283,7 +283,7 @@ async fn jobs_page(State(app): State<WebApp>, user: WebUser) -> Response {
     http::render(&JobsPage {
         shell: Shell::new(&user, Nav::Jobs),
         jobs: rows,
-        can_create: !agent_choices(&config).is_empty(),
+        can_create: !agent_choices(&config, &user.user).is_empty(),
         csrf: user.csrf.clone(),
     })
 }
@@ -426,7 +426,7 @@ fn render_form(
             "New job".to_owned(),
             "/jobs".to_owned(),
             "Schedule",
-            agent_choices(&config),
+            agent_choices(&config, &user.user),
             None,
         ),
         Target::Edit(job) => (
@@ -542,7 +542,7 @@ async fn create(
         render_form(&app, &user, &Target::New, &form, Some((status, error)))
     };
     let config = app.inner.agents.get();
-    let agent = match agent_choices(&config)
+    let agent = match agent_choices(&config, &user.user)
         .iter()
         .find(|choice| choice.id == form.agent)
         .and_then(|choice| AgentId::new(&choice.id).ok())

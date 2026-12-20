@@ -240,11 +240,13 @@ async fn render_form(
     if form.agent.is_empty() {
         agents.push((String::new(), "Choose an agent".to_owned()));
     }
+    // A route serves every user, so it may name only a global agent.
     agents.extend(
         config
             .agents
-            .keys()
-            .map(|id| (id.to_string(), agent_label(&config, id))),
+            .values()
+            .filter(|agent| agent.is_global())
+            .map(|agent| (agent.id.to_string(), agent_label(&config, &agent.id))),
     );
     let befores = if editing.is_some() {
         Vec::new()

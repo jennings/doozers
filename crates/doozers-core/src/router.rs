@@ -107,6 +107,10 @@ pub enum DropReason {
     NoRoute,
     /// A web chat started with an agent that isn't configured (any more).
     UnknownAgent(AgentId),
+    /// The agent is a user agent of another user. Global routes may name only global agents, so
+    /// this is a web chat started with someone else's agent, or a stored route that names a user
+    /// agent.
+    NotYourAgent(AgentId),
 }
 
 impl fmt::Display for DropReason {
@@ -120,6 +124,9 @@ impl fmt::Display for DropReason {
             DropReason::NoRoute => f.write_str("no route matches the conversation"),
             DropReason::UnknownAgent(agent) => {
                 write!(f, "the chat's agent `{agent}` isn't configured")
+            }
+            DropReason::NotYourAgent(agent) => {
+                write!(f, "the agent `{agent}` belongs to another user")
             }
         }
     }
@@ -263,6 +270,14 @@ impl Router {
                 .route(source.instance, &message.conversation)
                 .ok_or(DropReason::NoRoute)?,
         };
+        // A global agent is for every user; a user agent only for its owner.
+        if self
+            .agents
+            .policy(&agent)
+            .is_some_and(|policy| !policy.usable_by(&user.id))
+        {
+            return Err(DropReason::NotYourAgent(agent));
+        }
         Ok(Checked::Routed(Routed {
             session: SessionKey {
                 agent,
@@ -311,13 +326,15 @@ fn log_drop(
             %reason,
             "dropped inbound message"
         ),
-        DropReason::NoRoute | DropReason::UnknownAgent(_) => tracing::info!(
-            instance,
-            %event,
-            conversation = message.conversation.id.as_str(),
-            %reason,
-            "dropped inbound message"
-        ),
+        DropReason::NoRoute | DropReason::UnknownAgent(_) | DropReason::NotYourAgent(_) => {
+            tracing::info!(
+                instance,
+                %event,
+                conversation = message.conversation.id.as_str(),
+                %reason,
+                "dropped inbound message"
+            );
+        }
     }
 }
 
@@ -756,6 +773,77 @@ mod tests {
         assert_eq!(
             classify(&router, web, &stranger, &NoPendingApprovals),
             Inbound::Drop(DropReason::UnknownSender)
+        );
+    }
+
+    #[test]
+    fn a_user_agent_is_used_by_its_owner_alone_in_a_web_chat_and_through_a_route() {
+        let user_agent = |owner: &str| AgentPolicy {
+            owner: Some(UserId::new(owner).unwrap()),
+            ..AgentPolicy::default()
+        };
+        let agents = HashMap::from([
+            (AgentId::new("ann-helper").unwrap(), user_agent("ann")),
+            (AgentId::new("jeeves").unwrap(), AgentPolicy::default()),
+        ]);
+        let router = with_routes(
+            UserList::new(vec![
+                User::member("ann", &["web:ann", "whatsapp:+15557654321"]),
+                User::member("bob", &["web:bob"]),
+            ]),
+            // A stored route can name a user agent only if someone wrote it by hand.
+            &[route(Some("whatsapp"), None, None, "ann-helper")],
+            Arc::new(agents),
+        );
+        let web: Source = ("chat", chat_ids::COMPONENT, "web");
+        let hex = "0123456789abcdef0123456789abcdef";
+        let chat = |sender: &str, agent: &str| {
+            let mut m = message(sender, "hi");
+            m.conversation.id = ConversationId::new(format!("{agent}.{hex}")).unwrap();
+            classify(&router, web, &m, &NoPendingApprovals)
+        };
+        let helper = AgentId::new("ann-helper").unwrap();
+        let conversation = format!("ann-helper.{hex}");
+        // The owner chats with it. Another user is refused, but chats with a global agent.
+        assert_eq!(
+            chat("ann", "ann-helper"),
+            Inbound::Message(Routed {
+                user: UserId::new("ann").unwrap(),
+                ..routed("ann-helper", "chat", &conversation)
+            })
+        );
+        assert_eq!(
+            chat("bob", "ann-helper"),
+            Inbound::Drop(DropReason::NotYourAgent(helper.clone()))
+        );
+        assert!(matches!(chat("bob", "jeeves"), Inbound::Message(_)));
+
+        // A route to a user agent serves nobody but its owner.
+        let whatsapp = |phone: &str| {
+            classify(
+                &router,
+                WHATSAPP,
+                &message(phone, "hi"),
+                &NoPendingApprovals,
+            )
+        };
+        assert!(matches!(whatsapp("+15557654321"), Inbound::Message(_)));
+        let router = with_routes(
+            UserList::new(vec![
+                User::member("ann", &["web:ann"]),
+                User::member("bob", &["whatsapp:+15551234567"]),
+            ]),
+            &[route(Some("whatsapp"), None, None, "ann-helper")],
+            Arc::new(HashMap::from([(helper.clone(), user_agent("ann"))])),
+        );
+        assert_eq!(
+            classify(
+                &router,
+                WHATSAPP,
+                &message(OWNER_PHONE, "hi"),
+                &NoPendingApprovals,
+            ),
+            Inbound::Drop(DropReason::NotYourAgent(helper))
         );
     }
 

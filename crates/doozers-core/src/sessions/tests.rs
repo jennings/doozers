@@ -343,7 +343,8 @@ impl Setup {
     /// Starts the session manager and attaches the channel.
     async fn start(self) -> Harness {
         let (turns_tx, turns) = mpsc::unbounded_channel();
-        let agents: Arc<dyn AgentPolicies> = Arc::new(HashMap::from([(agent(), self.policy)]));
+        let agents: Arc<dyn AgentPolicies> =
+            Arc::new(HashMap::from([(agent(), self.policy.clone())]));
         let router = Router::new(
             self.users.clone(),
             RouteList::new(vec![Route {
@@ -463,6 +464,7 @@ fn queue() -> AgentPolicy {
     AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: None,
+        owner: None,
     }
 }
 
@@ -470,6 +472,7 @@ fn steer() -> AgentPolicy {
     AgentPolicy {
         busy_mode: BusyMode::Steer,
         idle_reset: None,
+        owner: None,
     }
 }
 
@@ -914,6 +917,7 @@ async fn idle_reset_ends_a_quiet_session_at_the_boundary() {
     let (mut h, events) = Harness::new(AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
+        owner: None,
     })
     .await;
     let user_message = |at| Message {
@@ -1104,6 +1108,7 @@ async fn open_direct_opens_the_dm_like_an_inbound_message() {
     let (mut h, events) = Harness::new(AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
+        owner: None,
     })
     .await;
     let opened = h
@@ -1521,6 +1526,7 @@ async fn a_conversation_id_passes_to_the_next_user_once_the_session_holding_it_e
     let mut setup = Setup::new(AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
+        owner: None,
     })
     .await;
     setup.users = two_users();

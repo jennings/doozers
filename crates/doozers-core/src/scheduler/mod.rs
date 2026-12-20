@@ -583,6 +583,14 @@ async fn job_task(context: Arc<Context>, job: JobDef, stop: CancellationToken) {
                 return;
             }
             debug!(job = %label, "the job's creator isn't active; skipped");
+        } else if job
+            .creator
+            .as_ref()
+            .is_some_and(|creator| !agent.usable_by(creator))
+        {
+            // A job may target only agents its user can use: the agent belongs to someone else
+            // now (an admin changed its owner), so the job misses this time.
+            warn!(job = %label, agent = %job.agent, "the job's creator can't use its agent; skipped");
         } else if in_active_hours(job.active_hours.as_ref(), &tz, now) {
             if !run::run(&context, &job, agent, &stop).await {
                 return;
