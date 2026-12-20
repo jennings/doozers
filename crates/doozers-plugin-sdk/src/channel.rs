@@ -38,7 +38,7 @@ use crate::convert::{
 };
 use crate::remote::RemoteServer;
 use crate::run;
-use crate::server::{self, Context};
+use crate::server::{self, Context, Remote};
 use crate::spool::Spool;
 
 /// A channel plugin: what it reports in `Describe`, and how it builds its [`Channel`].
@@ -172,9 +172,8 @@ impl ChannelPlugin {
     /// `grpc.health.v1.Health`, and `ChannelService` on fd 3, and calls `configure` when the core
     /// sends the instance config. Errors from `configure` go back to the core:
     /// [`Error::InvalidRequest`](doozers_types::Error::InvalidRequest) for a bad config, naming the
-    /// key. After a successful `Configure`, `configure` isn't called again: a repeated
-    /// `Configure` with the same instance name and config gets the same answer, and one with a
-    /// different config fails with `FAILED_PRECONDITION`.
+    /// key. A connection configures one channel: after a successful `Configure`, `configure`
+    /// isn't called again, and another `Configure` fails with `FAILED_PRECONDITION`.
     ///
     /// It returns when the core asks the plugin to shut down or goes away (stdin closes), after
     /// giving open calls a few seconds to finish. Run by hand, it explains that it's a Doozers
@@ -204,20 +203,25 @@ impl ChannelPlugin {
     /// shutdown signal (`SIGINT` or `SIGTERM` by default), then gives open calls a few seconds to
     /// finish and returns.
     ///
-    /// The services and `configure` work as with [`serve`](Self::serve), with the state in the
-    /// server's data directory, except for the lifecycle: one core at a time connects, and it may
-    /// disconnect and connect again (a restart, a network failure). Each connection calls
-    /// `Describe` and `Configure` again; the channel built by the first `Configure` stays, and
-    /// events not acked by the last connection are sent again on the next. `Shutdown` only ends
-    /// the core's open `Events` stream: the core is disconnecting, and the plugin keeps serving.
-    /// To change the instance's config, restart the plugin.
+    /// The services and `configure` work as with [`serve`](Self::serve), except that a remote
+    /// plugin serves many cores' connections at once and builds a channel for each one. The core
+    /// opens one connection per instance and sends it that instance's `Configure`, so each
+    /// connection's channel has the settings of one instance. Its events, blobs, and data
+    /// directory are its own, and closing the connection ends its channel. Nothing carries over to
+    /// the next connection, which configures its own channel again: the data directory is empty,
+    /// and the events the core hadn't acked are gone. `Shutdown` only ends the core's open `Events`
+    /// stream: the core is disconnecting, and the plugin keeps serving other connections.
+    ///
+    /// All the connections live in one process. Anything the plugin keeps in statics, or shares
+    /// between the channels it builds, is visible to every instance, and the plugin holds every
+    /// connected instance's settings (secrets included) in memory.
     ///
     /// Unlike [`serve`](Self::serve), it doesn't need to run first in `main`, and several can
     /// run in one process (each with its own data directory).
     ///
     /// # Errors
     ///
-    /// The data directory or the SDK's state in it can't be opened, or the gRPC server failed.
+    /// The data directory can't be opened, or the gRPC server failed.
     pub async fn serve_remote<F, Fut, C>(self, server: RemoteServer, configure: F) -> io::Result<()>
     where
         F: Fn(Configure) -> Fut + Send + Sync + 'static,
@@ -227,10 +231,12 @@ impl ChannelPlugin {
         let configure = configure_fn(configure);
         server::run_remote(
             server,
-            Box::new(move |context| {
+            Remote::PerConnection(Arc::new(move |context| {
                 let spool = Spool::open(Arc::clone(&context.dirs), context.blobs.clone())?;
-                Ok(self.services(configure, spool, context))
-            }),
+                Ok(self
+                    .clone()
+                    .services(Arc::clone(&configure), spool, context))
+            })),
         )
         .await
     }
@@ -297,7 +303,7 @@ impl ChannelPlugin {
 
     fn services(
         self,
-        configure: Box<ConfigureFn>,
+        configure: Arc<ConfigureFn>,
         spool: Spool,
         context: &Context,
     ) -> (Arc<dyn Kind>, Routes) {
@@ -324,30 +330,22 @@ impl ChannelPlugin {
 type ConfigureFn = dyn Fn(Configure) -> BoxFuture<'static, Result<Arc<dyn Channel>>> + Send + Sync;
 
 /// Boxes an author's `configure`.
-fn configure_fn<F, Fut, C>(configure: F) -> Box<ConfigureFn>
+fn configure_fn<F, Fut, C>(configure: F) -> Arc<ConfigureFn>
 where
     F: Fn(Configure) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<C>> + Send + 'static,
     C: Channel + 'static,
 {
-    Box::new(move |context| {
+    Arc::new(move |context| {
         let built = configure(context);
         Box::pin(async move { Ok(Arc::new(built.await?) as Arc<dyn Channel>) })
     })
 }
 
-/// The result of the successful `Configure`.
-struct Configured {
-    instance: String,
-    config: serde_json::Value,
-    namespace: String,
-    channel: Arc<dyn Channel>,
-}
-
-/// State shared by the `Describe`/`Configure` half and `ChannelService`.
+/// State shared by the `Describe`/`Configure` half and `ChannelService`: one connection's.
 struct Shared {
     meta: ChannelPlugin,
-    configure: Box<ConfigureFn>,
+    configure: Arc<ConfigureFn>,
     data_dir: PathBuf,
     blobs: Blobs,
     spool: Arc<Spool>,
@@ -355,7 +353,8 @@ struct Shared {
     shutdown: CancellationToken,
     /// Serializes `Configure` calls.
     configure_lock: tokio::sync::Mutex<()>,
-    configured: OnceLock<Configured>,
+    /// The channel the connection's `Configure` built.
+    configured: OnceLock<Arc<dyn Channel>>,
     /// Moves events from the channel into the spool; started by the first `Events` call.
     pump: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     /// Cancels the current `Events` stream when a newer one opens.
@@ -366,7 +365,7 @@ impl Shared {
     fn channel(&self) -> Result<Arc<dyn Channel>, Status> {
         self.configured
             .get()
-            .map(|configured| Arc::clone(&configured.channel))
+            .map(Arc::clone)
             .ok_or_else(|| Status::failed_precondition("the plugin isn't configured yet"))
     }
 
@@ -536,21 +535,16 @@ impl Kind for ChannelKind {
     ) -> Result<String, Status> {
         let shared = &self.0;
         let _serialized = shared.configure_lock.lock().await;
-        if let Some(configured) = shared.configured.get() {
-            // A remote plugin's core reconnecting configures it again.
-            return if configured.instance == instance && configured.config == config {
-                Ok(configured.namespace.clone())
-            } else {
-                Err(Status::failed_precondition(
-                    "the plugin is already configured with another instance name or config; \
-                     restart it to change them",
-                ))
-            };
+        if shared.configured.get().is_some() {
+            return Err(Status::failed_precondition(
+                "this connection is already configured; open another connection to configure \
+                 another instance",
+            ));
         }
         tracing::info!(%instance, "configuring");
         let context = Configure::new(
-            instance.clone(),
-            config.clone(),
+            instance,
+            config,
             shared.data_dir.clone(),
             shared.blobs.clone(),
         );
@@ -574,12 +568,7 @@ impl Kind for ChannelKind {
             )));
         }
         let namespace = info.identity_namespace.clone();
-        let _ = shared.configured.set(Configured {
-            instance,
-            config,
-            namespace: namespace.clone(),
-            channel,
-        });
+        let _ = shared.configured.set(channel);
         shared
             .health
             .set_service_status(channel_service_server::SERVICE_NAME, ServingStatus::Serving)

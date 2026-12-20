@@ -128,9 +128,9 @@ async fn fixture_with(
         shutdown: CancellationToken::new(),
     };
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let configure: Box<ConfigureFn> = {
+    let configure: Arc<ConfigureFn> = {
         let (seen, events_dir) = (Arc::clone(&seen), dirs.events.clone());
-        Box::new(move |ctx: Configure| {
+        Arc::new(move |ctx: Configure| {
             let (seen, events_dir) = (Arc::clone(&seen), events_dir.clone());
             Box::pin(async move {
                 #[derive(serde::Deserialize)]
@@ -435,24 +435,30 @@ async fn configure_builds_the_channel_once_and_reports_serving() {
         tonic_health::pb::health_check_response::ServingStatus::Serving
     );
 
-    // The same Configure again (a remote plugin's core reconnecting) gets the same answer;
-    // anything else is refused.
-    assert_eq!(f.configure("{}").await.unwrap(), "fake:home");
-    let status = f.configure(r#"{"namespace": "fake:x"}"#).await.unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    let status = f
-        .plugin
-        .configure(ConfigureRequest {
-            instance: "office".into(),
-            config_json: "{}".into(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
+    // A connection configures one channel: another Configure is refused, the same or not.
+    for (instance, config_json) in [
+        ("home", "{}"),
+        ("home", r#"{"namespace": "fake:x"}"#),
+        ("office", "{}"),
+    ] {
+        let status = f
+            .plugin
+            .configure(ConfigureRequest {
+                instance: instance.into(),
+                config_json: config_json.into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "{instance} {config_json}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn a_remote_plugins_core_reconnecting_gets_the_unacked_events_again() {
+async fn a_remote_core_disconnecting_ends_its_events_stream() {
     let data = Arc::new(tempfile::tempdir().unwrap());
     let mut f = fixture_with(data, true, OnShutdown::Detach).await;
     f.configure("{}").await.unwrap();
@@ -460,19 +466,12 @@ async fn a_remote_plugins_core_reconnecting_gets_the_unacked_events_again() {
     f.emit(message("e1"));
     assert_eq!(next_event(&mut events).await, message("e1"));
 
-    // The core disconnects: its stream ends, and the plugin keeps running.
+    // The core disconnects: its stream ends, and the plugin keeps running. A core that connects
+    // again gets a new connection, with a component of its own (`tests/remote_instances.rs`).
     f.plugin.shutdown(ShutdownRequest {}).await.unwrap();
     let ended = tokio::time::timeout(WAIT, events.message()).await.unwrap();
     assert!(matches!(ended, Ok(None)), "{ended:?}");
     assert!(!f.shutdown.is_cancelled());
-
-    // It connects again: the same Configure, then the unacked event and new ones.
-    assert_eq!(f.configure("{}").await.unwrap(), "fake:home");
-    let (_acks, mut events) = f.open_events().await.unwrap();
-    assert_eq!(next_event(&mut events).await, message("e1"));
-    f.emit(message("e2"));
-    assert_eq!(next_event(&mut events).await, message("e2"));
-    assert_eq!(f.seen.lock().unwrap().senders.len(), 1, "one channel");
 }
 
 #[tokio::test]

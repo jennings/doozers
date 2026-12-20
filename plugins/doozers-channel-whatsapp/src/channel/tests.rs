@@ -765,3 +765,46 @@ async fn a_stop_while_connecting_ends_the_session() {
     // The session ended on the stop, not on the wait running out.
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+/// A session that ends when its token is cancelled, counting it in `closed`.
+fn session(closed: &Arc<std::sync::atomic::AtomicUsize>) -> SessionHandle {
+    let stop = CancellationToken::new();
+    let (token, closed) = (stop.clone(), Arc::clone(closed));
+    let task = tokio::spawn(async move {
+        token.cancelled().await;
+        closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    SessionHandle {
+        stop,
+        task: Some(task),
+    }
+}
+
+#[tokio::test]
+async fn the_slot_stops_every_session_it_was_given() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (slot, closed) = (SessionSlot::default(), Arc::new(AtomicUsize::new(0)));
+    for _ in 0..3 {
+        slot.set(session(&closed));
+    }
+    slot.shutdown(WAIT).await;
+    assert_eq!(closed.load(Ordering::SeqCst), 3);
+    // Nothing is left to stop twice.
+    slot.shutdown(WAIT).await;
+    assert_eq!(closed.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn the_slot_lets_go_of_sessions_that_ended() {
+    use std::sync::atomic::AtomicUsize;
+    let (slot, closed) = (SessionSlot::default(), Arc::new(AtomicUsize::new(0)));
+    let ended = session(&closed);
+    ended.stop.cancel();
+    while !ended.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    slot.set(ended);
+    slot.set(session(&closed));
+    slot.set(session(&closed));
+    assert_eq!(slot.0.lock().unwrap().len(), 2);
+}

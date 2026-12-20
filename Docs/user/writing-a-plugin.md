@@ -250,8 +250,8 @@ the network as a [remote plugin](configuration.md#remote-plugins).
 
 A plugin built with `run` already does this: `doozers-channel-example serve` takes its listen
 address, data directory, TLS files, and token from flags or a file, as
-[Running a plugin on another machine](remote-plugins.md) describes. The plugin's own settings still
-come from the instance's `config` in `doozers.toml`.
+[Running a plugin on another machine](remote-plugins.md) describes. The plugin's own settings come
+from each instance, in `Configure`.
 
 For your own command line, call `serve_remote` instead of `run`. The rest of `src/main.rs` stays as
 above, and `tokio` needs its `net` feature:
@@ -284,8 +284,8 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-The directory you pass is the plugin's data directory (`ctx.data_dir()`). It's created if it doesn't
-exist.
+The directory you pass is where the plugin keeps its state. It's created if it doesn't exist. Each
+connection gets a subdirectory of its own as `ctx.data_dir()`, deleted when the connection closes.
 
 Choose how the plugin checks Doozers' calls:
 
@@ -301,9 +301,16 @@ public Mozilla roots and the host name in `address`, so use a certificate from a
 Let's Encrypt. Without TLS, Doozers only connects to an address on its own machine, unless the
 instance sets `insecure = true`.
 
-Doozers connects at its startup and again after a lost connection. It calls `configure` only the
-first time, and the channel you built stays. Restart the plugin to change its config. Events not yet
-acknowledged wait in the data directory for the next connection.
+Doozers opens a connection for each instance of your plugin, at its startup and again after a lost
+connection, and calls `configure` with that instance's settings on each. Each connection has its own
+channel, so two instances with different settings run side by side in one process. Closing a
+connection ends its channel, and nothing carries over to the next connection: its data directory is
+empty and its unacknowledged events are gone. Keep state that must survive in the service your
+plugin talks to, or run the plugin launched.
+
+**The plugin holds the settings of every connected instance in its memory, secrets included.** Keep
+one instance's settings and data away from another's, and don't share them in statics or between the
+channels you build. Operators should launch plugins whose users don't trust each other.
 
 The plugin runs until it gets `SIGINT` or `SIGTERM`, or the future given to `shutdown_on` completes.
 Doozers never stops it.

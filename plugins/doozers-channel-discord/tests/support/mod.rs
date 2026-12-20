@@ -74,7 +74,8 @@ impl Served {
         Self {
             addr,
             channel,
-            data: dir.path().to_owned(),
+            // The plugin's state is per connection: this is the first, the one `channel` is.
+            data: dir.path().join("connections/1"),
             client,
             stop: Some(stop),
             _dir: dir,

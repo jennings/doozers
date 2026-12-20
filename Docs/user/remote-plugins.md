@@ -46,8 +46,8 @@ token_file = "/etc/doozers/discord.token"
 - `token_file`: the file with the token.
 
 **Use TLS for any plugin that Doozers reaches over a network.** The plugin's own settings, including
-secrets such as a Discord bot token, stay in `doozers.toml` and travel from Doozers to the plugin on
-every connection. Doozers only connects without TLS to an address on its own machine.
+secrets such as a Discord bot token, travel from Doozers to the plugin on every connection. Doozers
+only connects without TLS to an address on its own machine.
 
 Every key is also a flag: `--listen`, `--data`, `--tls-cert`, `--tls-key`, and `--token-file`. A
 flag wins over the file. To pass the token in the environment instead of a file, set
@@ -111,9 +111,13 @@ certificate.
 
 ## Change the plugin's settings
 
-The plugin builds its channel from the `config` Doozers sends on its first connection, and refuses a
-different one until it restarts. After you change the instance's `config` in `doozers.toml`, restart
-the plugin. Doozers then reconnects by itself.
+Change the channel's settings on its page. Doozers closes the channel's connection and opens a new
+one with the new settings. The plugin doesn't restart.
+
+The plugin keeps nothing between connections. It builds the channel again from the settings Doozers
+sends, its data directory starts empty, and events Doozers hadn't acknowledged when the connection
+closed are lost. A plugin that has to keep something, such as a WhatsApp login, needs Doozers to
+launch it.
 
 ## Run an environment plugin remotely
 

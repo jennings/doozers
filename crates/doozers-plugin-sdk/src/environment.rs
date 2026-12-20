@@ -43,7 +43,7 @@ use crate::convert::environment::{
 use crate::convert::status_from_error;
 use crate::remote::RemoteServer;
 use crate::run;
-use crate::server::{self, Context};
+use crate::server::{self, Context, Remote};
 
 /// An environment plugin: what it reports in `Describe`, and how it builds its [`Environment`].
 ///
@@ -242,7 +242,9 @@ impl EnvironmentPlugin {
         let configure = configure_fn(configure);
         server::run_remote(
             server,
-            Box::new(move |context| Ok(self.services(configure, Some(config), context))),
+            Remote::Shared(Box::new(move |context| {
+                Ok(self.services(configure, Some(config), context))
+            })),
         )
         .await
     }
