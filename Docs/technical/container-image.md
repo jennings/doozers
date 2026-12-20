@@ -23,9 +23,9 @@ only when the pin changes. Protobuf code generation uses the vendored `protoc` (
 
 It then copies the context and runs `cargo build --release --locked` for the binaries the image
 ships: `doozers`, `doozers-channel-irc`, `doozers-channel-email`, `doozers-channel-whatsapp`,
-`doozers-channel-discord`, and `doozers-environment-docker`. `doozers-channel-echo` is a test-only
-plugin and stays out. The list is the `bins` variable in that `RUN` step; a new first-party plugin
-is added there.
+`doozers-channel-discord`, and `doozers-environment-docker`. `doozers-channel-echo` and
+`doozers-provider-echo` are test-only plugins and stay out. The list is the `bins` variable in that
+`RUN` step; a new first-party plugin is added there.
 
 The same step builds `doozers-workspace-helper`, the static Linux helper that the Docker environment
 plugin copies into the containers it creates ([Docker environment](environment-docker.md)). The

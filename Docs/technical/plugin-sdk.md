@@ -635,3 +635,33 @@ build directory. A discovery test can symlink that path into `<root>/plugins/`.
 From another package there's no reliable path: test executables live in the build directory
 (`CARGO_BUILD_BUILD_DIR`), binaries in the target directory, and `cargo test -p doozers-core`
 doesn't build the echo binary at all.
+
+## The echo provider plugin
+
+`plugins/doozers-provider-echo` (`publish = false`) is a provider plugin for the same kind of test,
+built on `ProviderPlugin::run`. Its models reply with what they were asked, or with what a test
+scripted. Tests drive it through files in its data directory:
+
+| Path               | Meaning                                                                    |
+| ------------------ | -------------------------------------------------------------------------- |
+| `script/*.json`    | The completions to give, one file each, in file-name order (rename in)     |
+| `requests.jsonl`   | One line per completion: `model`, `system`, `tools`, and `messages`        |
+| `completions.jsonl` | One line per completion that ended: `done`, or `dropped` if the core hung up |
+
+A completion takes the first script and deletes it. A script is `{"blocks": [<Block>], "stop": ...}`
+(each block streams in two deltas, and `stop` is `tool_use` if there is a tool use block),
+`{"fail": {"kind": "unavailable" | "other" | "invalid", "message": "...", "after_text": "..."}}` (a
+call that fails with `UNAVAILABLE`, `INTERNAL`, or `INVALID_ARGUMENT`, or with `after_text` a stream
+that fails after that text), or `{"hang": true}` (a stream that starts and then waits for the core
+to hang up). Without a script, the reply is `echo: <text of the last user message>` and a line
+`[<media type>, <n> bytes: <text>]` for each of its attachments, which the plugin read through
+`Blobs`. `requests.jsonl` has each attachment's bytes as text too.
+
+Config, all optional, unknown keys refused: `models` (default `["echo-1"]`), `media_types` (default
+`["image/png", "text/plain"]`), and `token`, a secret that nothing uses, so tests can see where a
+secret goes. A model the instance doesn't list is `INVALID_ARGUMENT`. `doozers-provider-echo serve`
+runs it as a remote plugin, with the token in `DOOZERS_PROVIDER_ECHO_TOKEN` or `--no-auth`.
+
+Its tests (`plugins/doozers-provider-echo/tests/`) run it through the real plugin host, for the
+reason given [above](#using-it-from-other-tests). They are listed in
+[Plugin host](plugin-host.md#tests).

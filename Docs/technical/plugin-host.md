@@ -336,13 +336,14 @@ launched, so that each instance has a process, a data directory, and a sandbox.
 
 ### Connection credentials
 
-The credentials of a remote channel or environment plugin are set on its page in the web UI and kept
-by `doozers_core::plugins::Plugins`, which `Runtime` builds (`Runtime::plugins`) and the host is
-given (`PluginHost::new(launcher, wiring, plugins)`). The settings (the auth method, and for OAuth
-the token URL, client id, and scopes) are a `plugins` row ([Storage](storage.md#plugin-connections))
-and the values are in the [secret store](secret-store.md#plugin-credentials). `RemoteLaunch::launch`
-asks `Plugins::connection(kind, name)` before each connection, so it always connects with what is
-stored now:
+The credentials of a remote channel, environment, or provider plugin are set on its page in the web
+UI and kept by `doozers_core::plugins::Plugins`, which `Runtime` builds (`Runtime::plugins`) and the
+host is given (`PluginHost::new(launcher, wiring, plugins)`). The settings (the auth method, and for
+OAuth the token URL, client id, and scopes) are a `plugins` row
+([Storage](storage.md#plugin-connections)) and the values are in the
+[secret store](secret-store.md#plugin-credentials). `RemoteLaunch::launch` asks
+`Plugins::connection(kind, name)` before each connection, so it always connects with what is stored
+now:
 
 - A method with its secrets: `Some(Auth::Bearer(token))`, `Some(Auth::OAuth(credentials))`, or
   `None` for "no authentication".
@@ -741,7 +742,7 @@ withdrawals.
   the import being ignored and listed (even one that can't be resolved), a failing import changing
   nothing, a change storing the secret and asking the host to reconnect, a blank secret keeping the
   stored one, a method that doesn't use a secret deleting it, values that aren't valid changing
-  nothing, and plugins that aren't remote channels or environments refusing credentials.
+  nothing, and plugins that aren't remote refusing credentials.
 - `plugin_host/remote_channel/tests.rs`: `RemoteChannel` against a fake plugin served in-process
   over a socket pair, for what the SDK can't produce: unknown and invalid events acked and skipped,
   attachments hashed whatever the handle claims and each event's handles released right after its
@@ -755,6 +756,18 @@ withdrawals.
   plugin's own failures and `INVALID_ARGUMENT` not retryable, a stream failing part way, an event
   that breaks the protocol, one deadline over the whole completion (the call and the stream), and
   completions beyond the limit waiting for a stream to be dropped.
+- `plugins/doozers-provider-echo/tests/plugin.rs`: a launched echo provider plugin supervised by the
+  host and used through the provider it registers: the settings it declares, asked without an
+  instance (and nothing left behind), the model list, a streamed echo (two deltas, the complete
+  block, usage, `Stop`), a tool use whose input streams and whose result comes back in the next
+  request, a media blob uploaded and read by the plugin and deleted by the SDK when the call ends,
+  `UNAVAILABLE` retryable, a refused key not retried, and neither showing the instance's secret, a
+  failure after the stream began, a dropped completion cancelled in the plugin, settings the plugin
+  refuses failing the launch with the reason, a killed plugin withdrawn with a reason and served
+  again after its relaunch, and restart and removal. `tests/remote.rs`: the same plugin as a remote
+  plugin, its state under the instance's key and deleted when the instance is removed for good, and
+  two instances (a global one and a user's of one name) on one plugin server, each with its own
+  connection, key, and settings.
 - `plugin_host/settings_tests.rs`: the check of an instance's config against the declared fields,
   against a fake plugin served in-process over a socket pair: settings that fit reach `Configure`
   with secrets resolved; a missing required field, a value of the wrong type, and an unknown key are
