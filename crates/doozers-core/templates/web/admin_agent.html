@@ -3,14 +3,16 @@
 {% block title %}{{ id }} - Agents - Doozers{% endblock %}
 
 {% block content %}
-<a class="back" href="/admin/agents">Agents</a>
+<a class="back" href="{{ base }}">Agents</a>
 <div class="page-head">
 <h1>{{ label }}</h1>
 <div class="actions">
+{%- if can_use %}
 <form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent" value="{{ id }}"><button type="submit" class="button-primary">Chat</button></form>
-<a class="button" href="/admin/agents/{{ id }}/memory">Memory</a>
-<a class="button" href="/admin/agents/{{ id }}/edit">Edit</a>
-<a class="button button-danger" href="/admin/agents/{{ id }}/remove">Remove</a>
+<a class="button" href="{{ base }}/{{ id }}/memory">Memory</a>
+{%- endif %}
+<a class="button" href="{{ base }}/{{ id }}/edit">Edit</a>
+<a class="button button-danger" href="{{ base }}/{{ id }}/remove">Remove</a>
 </div>
 </div>
 {%- if !problems.is_empty() %}

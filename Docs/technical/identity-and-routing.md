@@ -48,6 +48,8 @@ match router.classify(&source, &event_id, &message, &pending_approvals) {
 7. `UnknownAgent`: a web chat started with a chosen agent names one that isn't configured (see
    [Routing](#routing)).
 8. `NoRoute`: no route matches.
+9. `NotYourAgent`: the agent, chosen or routed, is a user agent of another user
+   ([User agents](#user-agents)).
 
 A message that passes is `Routed { session: SessionKey { agent, channel, conversation }, user }`,
 where `user` is the id of the user the sender resolved to: the turn's requester. If it has no
@@ -108,13 +110,13 @@ know is no admin. What it admits:
 | Shared-memory writes shown in the prompt (`memory::prompt_viewer`) | the same, for the session's user                |
 | Shared-memory writes, group memories, and the *shared* box on the memory page | `WebUser::role`                      |
 
-What is not a role check: the web chat's agent picker lists every agent for every user,
-`GET /blobs/<sha256>` follows who owns a message that refers to the blob (an admin has no wider
-access), and every other per-user page and operation belongs to the user who owns the object,
-whatever their role ([Whose data is whose](web-channel.md#whose-data-is-whose)). A config job runs
-as the user `owner` and, with no requester, writes shared memories; the web jobs page shows config
-jobs to that user, since they are that user's data; approvals go to the turn's requester (the
-delivery user for a job), and no role changes that.
+What is not a role check: the web chat's agent picker lists the agents the user can use, the global
+ones and their own, `GET /blobs/<sha256>` follows who owns a message that refers to the blob (an
+admin has no wider access), and every other per-user page and operation belongs to the user who owns
+the object, whatever their role ([Whose data is whose](web-channel.md#whose-data-is-whose)). A
+config job runs as the user `owner` and, with no requester, writes shared memories; the web jobs
+page shows config jobs to that user, since they are that user's data; approvals go to the turn's
+requester (the delivery user for a job), and no role changes that.
 
 The last active admin can't be removed, disabled, or demoted; see
 [the last active admin](#stored-users).
@@ -366,16 +368,17 @@ per core, `Runtime::routes`) owns them:
   `view()` (every route with what is wrong with it now). Routes have stable ids, so a stale page
   can't act on another route (`RouteError::NotFound`).
 - **Validation**, like config: `RouteSpec` is text (blank is any), checked against the running
-  configuration (`LiveConfig`): the channel instance and the agent exist, the kind is `direct` or
-  `group`, the conversation has no control characters and is at most 512 bytes, the agent is
-  required. A route that no earlier route hides is required too: `Unreachable` if earlier routes
-  match everything it does (one route, or for a route with no kind, one covering direct and one
-  covering group conversations), `Duplicate` if one matches exactly the same, `Hides` if the change
-  would leave a later route unusable (naming the other earlier route when the changed one hides it
-  together with another). Hiding is judged against the list before the change, so a route that was
-  already unreachable (one imported from `doozers.toml`, which never checked this) doesn't block
-  unrelated changes; `view()` flags it, as it flags a route whose channel instance or agent is no
-  longer configured, and `Routes::open` logs both at startup. Refusing is a deliberate choice over a
+  configuration (`LiveConfig`): the channel instance and the agent exist and the agent is global (a
+  route is global, so it may name only a global agent), the kind is `direct` or `group`, the
+  conversation has no control characters and is at most 512 bytes, the agent is required. A route
+  that no earlier route hides is required too: `Unreachable` if earlier routes match everything it
+  does (one route, or for a route with no kind, one covering direct and one covering group
+  conversations), `Duplicate` if one matches exactly the same, `Hides` if the change would leave a
+  later route unusable (naming the other earlier route when the changed one hides it together with
+  another). Hiding is judged against the list before the change, so a route that was already
+  unreachable (one imported from `doozers.toml`, which never checked this) doesn't block unrelated
+  changes; `view()` flags it, as it flags a route whose channel instance or agent is no longer
+  configured, and `Routes::open` logs both at startup. Refusing is a deliberate choice over a
   warning: a route that can't match is almost always a mistake, and reordering keeps every step
   valid.
 - **Import.** `doozers.toml`'s `[[routes]]` stay in `Config::legacy_routes`, as written and
@@ -401,7 +404,31 @@ is dropped as `UnknownAgent`, never sent to a routed agent instead. The rule is 
 component: on any other channel such an id is an ordinary conversation id. Because `agents` is the
 running configuration, an agent created in the web UI is reachable at once, with no route for it.
 Only a user whose identity matches gets past the sender check, and the web pages offer only the
-agents the user may use (every user may use all of them for now).
+agents the user may use ([User agents](#user-agents)).
+
+### User agents
+
+An agent with an `owner` in `agent.toml` is a user agent (`AgentConfig::owner`); one without is
+global. `AgentConfig::usable_by(user)` is the one rule for who may use it: a global agent, every
+user, and a user agent only its owner. Nothing else grants it, and an admin is a user like any other
+here, so an admin can't chat with another user's agent.
+
+Three places apply the rule, each against the running configuration, so an owner change applies to
+the next message, turn, or page:
+
+- **The router** carries the owner in `AgentPolicy`, which `AgentPolicies` gives it for the agent a
+  message is going to, and drops a message from any other user as `NotYourAgent`, with an `info`
+  line. That covers a web chat started with someone else's agent, and a route that names a user
+  agent, which validation refuses but a stored list may have after an owner change by hand.
+- **The agent loop** fails a turn whose requester can't use the agent (`TurnError::NotYourAgent`).
+  The router keeps this from happening; it is for a session that was open when the owner changed. A
+  turn with no requester, a config job, isn't checked: a user agent has no config jobs (`[[jobs]]`
+  fail to load).
+- **The web pages** offer a user only the agents they can use (`agent_choices`): the chat picker,
+  starting and opening a chat, and the scheduled-jobs form. The agent pages show an agent to its
+  owner alone, plus every agent to admins as a list to manage
+  ([Web channel](web-channel.md#agent-pages)). The scheduler skips a runtime job whose creator can't
+  use its agent.
 
 ## Core commands
 
