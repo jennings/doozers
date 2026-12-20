@@ -89,9 +89,8 @@ impl AgentManager {
     /// A provider whose listing fails or takes longer than 5 seconds offers nothing (logged at
     /// `debug`, with secrets scrubbed); its models can still be typed.
     pub async fn known_models(&self) -> Vec<String> {
-        let config = self.registry.config();
-        let listings = self.registry.providers().into_iter().map(|(name, provider)| {
-            let config = config.clone();
+        let registry = &self.registry;
+        let listings = registry.providers().into_iter().map(|(name, provider)| {
             async move {
                 match tokio::time::timeout(LIST_MODELS_TIMEOUT, provider.list_models()).await {
                     Ok(Ok(models)) => models
@@ -100,7 +99,7 @@ impl AgentManager {
                         .collect(),
                     Ok(Err(error)) => {
                         let error = error.to_string();
-                        let error = match config.providers.get(&name) {
+                        let error = match registry.provider_settings(name.as_str()) {
                             Some(instance) => instance.config.scrub(&error),
                             None => error,
                         };

@@ -25,7 +25,7 @@ use super::history::SUMMARY_INTRO;
 use super::output::Discard;
 use super::prompt::SessionPrompt;
 use super::run::{Received, TurnError, or_cancel, receive, shorten};
-use crate::config::{AgentConfig, BusyMode, Config};
+use crate::config::{AgentConfig, BusyMode};
 use crate::providers;
 use crate::registry::ResolvedModel;
 use crate::sessions::{INTERRUPTED_RESULT, Steering, Turn};
@@ -226,8 +226,8 @@ impl AgentLoop {
             reply: None,
             job: None,
         };
-        let info = self.models.get(&model, &config).await;
-        let window = context_window(info.as_deref(), &model, &config);
+        let info = self.models.get(&model).await;
+        let window = context_window(info.as_deref(), &model);
         let threshold = window * COMPACT_AT_PERCENT / 100;
         for _ in 0..MAX_RECOMPACT_PASSES {
             let history = self.store.load_history(id).await?;
@@ -266,13 +266,12 @@ async fn summarize(
             return Ok(Pass::Failed);
         }
     };
-    let config = agent_loop.registry.config();
-    let Some(info) = or_cancel(&turn.cancel, agent_loop.models.get(&model, &config)).await else {
+    let Some(info) = or_cancel(&turn.cancel, agent_loop.models.get(&model)).await else {
         return Ok(Pass::Cancelled);
     };
     let previous = history.summary.as_ref().map(|s| s.content.as_str());
     let rendered = render(&history.messages[..cut]);
-    let budget = (context_window(info.as_deref(), &model, &config) * COMPACT_AT_PERCENT / 100)
+    let budget = (context_window(info.as_deref(), &model) * COMPACT_AT_PERCENT / 100)
         .saturating_sub(
             bytes_tokens(SUMMARY_SYSTEM.len() + previous.map_or(0, str::len))
                 + u64::from(SUMMARY_MAX_TOKENS),
@@ -316,15 +315,11 @@ async fn summarize(
 /// The context window of `model`, in tokens: as `info` (its provider's model list) reports it,
 /// else as its provider instance's configuration sets it
 /// ([`providers::configured_context_window`]), else [`DEFAULT_CONTEXT_WINDOW`].
-pub(super) fn context_window(
-    info: Option<&ModelInfo>,
-    model: &ResolvedModel,
-    config: &Config,
-) -> u64 {
+pub(super) fn context_window(info: Option<&ModelInfo>, model: &ResolvedModel) -> u64 {
     window(info.and_then(|info| info.context_window), || {
-        config
-            .providers
-            .get(&model.instance)
+        model
+            .settings
+            .as_deref()
             .and_then(|instance| providers::configured_context_window(instance, &model.model))
     })
 }

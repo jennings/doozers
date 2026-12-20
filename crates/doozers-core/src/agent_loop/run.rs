@@ -196,12 +196,11 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         None => agent_loop.registry.agent_model(agent)?,
     };
     // The model's context window (compaction) and media types, looked up once per turn.
-    let Some(model_info) = or_cancel(&turn.cancel, agent_loop.models.get(&model, &config)).await
-    else {
+    let Some(model_info) = or_cancel(&turn.cancel, agent_loop.models.get(&model)).await else {
         return Ok(TurnOutcome::Cancelled);
     };
     let mut compaction = Compaction::new(
-        compaction::context_window(model_info.as_deref(), &model, &config),
+        compaction::context_window(model_info.as_deref(), &model),
         &prompt,
     );
     let context = CallContexts {
@@ -388,7 +387,7 @@ pub(super) async fn receive(
     let Some(started) = or_cancel(&turn.cancel, model.provider.complete(request)).await else {
         return Ok(Received::Cancelled);
     };
-    let mut stream = started.map_err(|error| provider_error(agent_loop, model, &error))?;
+    let mut stream = started.map_err(|error| provider_error(model, &error))?;
     let mut response = Response::default();
     let end: Result<bool, String> = loop {
         let item = tokio::select! {
@@ -414,23 +413,14 @@ pub(super) async fn receive(
         Ok(false) => Ok(Received::Cancelled),
         Err(error) => {
             output.message_aborted().await;
-            Err(provider_error(agent_loop, model, &error))
+            Err(provider_error(model, &error))
         }
     }
 }
 
 /// A provider failure, with the provider instance's secrets scrubbed from the text.
-fn provider_error(
-    agent_loop: &AgentLoop,
-    model: &ResolvedModel,
-    error: &dyn std::fmt::Display,
-) -> TurnError {
-    let text = error.to_string();
-    let scrubbed = match agent_loop.registry.config().providers.get(&model.instance) {
-        Some(instance) => instance.config.scrub(&text),
-        None => text,
-    };
-    TurnError::Provider(scrubbed)
+fn provider_error(model: &ResolvedModel, error: &dyn std::fmt::Display) -> TurnError {
+    TurnError::Provider(model.scrub(&error.to_string()))
 }
 
 /// Records one `usage` row (PLAN section 11.7). A failure is logged; the turn goes on.
