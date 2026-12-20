@@ -13,7 +13,8 @@ use super::settings::{
     assemble, secret_path, secret_text, secret_value, secrets_root, split, without_keys,
 };
 use super::{
-    Candidate, InstanceError, InstanceHost, InstanceStatus, InstanceView, RESERVED_NAME, Settings,
+    ADMIN_DISABLED, Candidate, InstanceError, InstanceHost, InstanceStatus, InstanceView,
+    RESERVED_NAME, Settings,
 };
 use crate::config::{InstanceName, LiveConfig};
 use crate::paths::DataRoot;
@@ -269,6 +270,12 @@ impl<H: InstanceHost> InstanceManager<H> {
         if current.id != row.id || current.updated_at != row.updated_at {
             return Err(InstanceError::Stale);
         }
+        // An admin's disable holds: the edit is stored, and the instance stays disabled.
+        let refused = if self.store.instance_admin_disabled(row.id).await? {
+            Some(ADMIN_DISABLED.to_owned())
+        } else {
+            refused
+        };
         if let Err(error) = self.write_secrets(&row, &fields, &changes).await {
             self.put_back(&row, &fields, &stored, &changes).await;
             return Err(error);
@@ -522,6 +529,16 @@ impl<H: InstanceHost> InstanceManager<H> {
                 return Err(reason);
             }
             lock(&self.owner_stopped).remove(&row.id);
+        }
+        // After the owner checks, which keep their own record of the instance.
+        if row.owner.is_some()
+            && self
+                .store
+                .instance_admin_disabled(row.id)
+                .await
+                .map_err(|error| format!("cannot read the instance: {error}"))?
+        {
+            return Err(ADMIN_DISABLED.to_owned());
         }
         let name = InstanceName::new(row.name.clone())?;
         // An instance whose settings aren't imported yet runs on the ones the host has outside the
@@ -784,6 +801,7 @@ impl<H: InstanceHost> InstanceManager<H> {
             updated_at: row.updated_at,
             status,
             awaiting_import: self.store.instance_awaiting_import(row.id).await?,
+            admin_disabled: self.store.instance_admin_disabled(row.id).await?,
         })
     }
 }

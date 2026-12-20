@@ -113,6 +113,36 @@ refuses to remove (one of a locked plugin) is logged and skipped, so it can't ke
 being removed. An instance that is already gone, and a second call, change nothing, so a removal
 that failed halfway finds its work again.
 
+## Admin oversight
+
+An admin lists, disables, enables, and deletes the instances users own, and never sees their
+secrets. The operations are the owner's own, taken on the owner's behalf:
+
+- **Listing.** `InstanceManager::list_user_instances` gives every owned instance of the kind by
+  owner and name, as an `InstanceView`. A view holds no secret value, only which secret fields have
+  one stored. The admin pages show the owner, the plugin, and the state, and none of the settings,
+  and a channel's status (its pairing challenge, QR code, and address) isn't read for them.
+- **Disabling.** `OwnedInstances::set_admin_disabled(name, disabled)` sets
+  `instances.admin_disabled` (`Store::instance_admin_disabled_set`) and loads the instance again,
+  under the manager's lock. `try_load` refuses an instance whose flag is set with the reason
+  `ADMIN_DISABLED` ("An admin disabled it"), after the owner checks, so the host is told it is
+  disabled like any other: a user's provider says so in the registry, so a `my:` model fails with
+  the reason, a toolset's tools leave the index, and a channel is stopped and keeps its routes. The
+  owner's page shows the state `disabled` with that reason.
+- **The owner can't undo it.** Every way an instance starts goes through `try_load` or `run`: the
+  start of Doozers, a restart (also of every instance of a plugin), and `sync_owners`. An edit from
+  the owner stores its settings and then runs with `ADMIN_DISABLED` as the refusal, so the instance
+  stays disabled with the new values. Only `set_admin_disabled(name, false)` clears the flag and
+  starts it. The flag is in the database, so it holds across a restart. The flag guards one row, not
+  the owner: the owner can still remove a disabled instance and add another under the same name,
+  which starts normally. Only disabling the user stops that, because they can't sign in.
+- **Deleting** is `OwnedInstances::remove`, so everything the owner's own removal does happens: the
+  host stops the instance, a remote plugin is told to forget it (`stop_removed`, or `forget_stopped`
+  when it wasn't running), a channel's routes and the identities linked through it are deleted, and
+  the secrets and data go. The removal clears the flag with the settings.
+- **A global instance is never found.** The operations look a name up among the owner's instances,
+  and the store refuses the flag on a global one.
+
 ## Disabled instances
 
 `InstanceManager::start` goes through the stored instances as a change would and starts the ones
