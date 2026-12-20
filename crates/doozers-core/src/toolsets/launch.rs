@@ -154,7 +154,7 @@ impl ToolsetLauncher {
     }
 
     /// Connects to the remote server `remote` of `instance`, which signs each user in with
-    /// `oauth`.
+    /// `oauth`, under the limits `addresses` puts on its connections and OAuth requests.
     ///
     /// # Errors
     ///
@@ -163,11 +163,13 @@ impl ToolsetLauncher {
         &self,
         instance: &InstanceName,
         remote: &Remote,
+        addresses: &AddressPolicy,
         oauth: &UserOAuth,
     ) -> Result<UserOAuthToolset> {
         UserOAuthToolset::connect(
             instance,
             remote,
+            addresses,
             oauth,
             self.oauth.clone(),
             self.blobs.clone(),

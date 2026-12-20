@@ -326,18 +326,27 @@ plugin's `oauth` stays client credentials (`Auth::OAuth`). `toolsets::oauth` doe
 `rmcp`'s `auth` feature.
 
 - **HTTP.** Every OAuth request (discovery, registration, token) goes through `OAuthHttp`, built for
-  the MCP server's URL: `net::tls_client_builder` (bundled roots), a 30 s timeout, and 1 MiB bodies.
-  Redirects are followed (up to 5) only where `rmcp` asks, which it does for dynamic client
-  registration and never for a token request.
-- **Addresses.** The URLs these requests go to come from the MCP server, so `oauth::address` keeps
-  them off the network Doozers runs in, with the rule `rmcp`'s own client has. Public addresses are
-  allowed. A loopback or private address is allowed only when the MCP server's URL names one (an IP
-  literal of that class, or `localhost`); what its host name resolves to never widens this.
-  Link-local (cloud instance metadata), unspecified, broadcast, multicast, and reserved addresses
-  are never allowed. The rule applies to IP-literal URLs, to every address a host name resolves to
-  (a filtering DNS resolver), and to each redirect. Proxy hosts from the environment aren't
-  filtered. An MCP server on a private network that is reached by a host name therefore can't send
-  Doozers to a private authorization server; give its URL as the IP address.
+  the MCP server's URL and an `AddressPolicy`: `net::tls_client_builder_for` (bundled roots), a 30 s
+  timeout, and 1 MiB bodies. Redirects are followed (up to 5) only where `rmcp` asks, which it does
+  for dynamic client registration and never for a token request.
+- **Addresses.** The URLs these requests go to come from the MCP server, so `OAuthHttp` keeps them
+  off the network Doozers runs in. It holds one of two rules. `OAuthHttp::send` checks the URL of
+  every request against it, and its client filters every address a host name resolves to and checks
+  each redirect.
+  - **A toolset an admin created** (an unrestricted policy, the only kind there is today) gets the
+    rule `rmcp`'s own client has, in `oauth::address`. Public addresses are allowed. A loopback or
+    private address is allowed only when the MCP server's URL names one (an IP literal of that
+    class, or `localhost`); what its host name resolves to never widens this. Link-local (cloud
+    instance metadata), unspecified, broadcast, multicast, and reserved addresses are never allowed.
+    Proxy hosts from the environment aren't filtered. An MCP server on a private network that is
+    reached by a host name therefore can't send Doozers to a private authorization server; give its
+    URL as the IP address.
+  - **A toolset a user created** (`AddressPolicy::user`) gets the
+    [address policy](address-policy.md) that its connections have: public addresses and
+    `[core] user_networks`, over HTTPS, with the name of the request's host resolved first so the
+    refusal names the address. The MCP server's own address doesn't widen it. `begin_sign_in` and
+    `UserOAuthToolset::connect` take the policy, and the toolset's `HttpServer::addresses` carries
+    it to each user's connection.
 - **Tokens.** `UserTokens` is `rmcp`'s `CredentialStore` over the secret store. The secret at
   `users/<user>/toolsets/<name>/oauth-token` is JSON: `rmcp`'s `StoredCredentials`, plus the issuer
   and token endpoint of the authorization server at sign-in. It's written with the user as
