@@ -276,10 +276,49 @@ pub(crate) fn find_owned(
     )
 }
 
-/// The id of the live global instance of `kind` called `name` (ignoring case), if there is one:
-/// what a query for the rows of that instance filters by. `None` matches no row, since no row
-/// refers to an instance that doesn't exist.
+/// Splits the qualified name of a user's instance, `<owner>:<name>`, into the owner and the name.
+/// `None` for a global instance's name, which never contains `:`. The owner may itself contain
+/// `:`, so the split is at the last one.
+pub(crate) fn split_qualified(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once(':')
+        .filter(|(owner, name)| !owner.is_empty() && !name.is_empty())
+}
+
+/// The SQL for the name an instance's rows are written under and read back as, for the table alias
+/// `$alias`: the name of a global instance, and `<owner>:<name>` for a user's. An instance's
+/// rows are found and listed by this name, so a user's `discord` and the global `discord` are two
+/// channels.
+macro_rules! qualified_name_sql {
+    ($alias:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $alias,
+            ".owner IS NULL THEN ",
+            $alias,
+            ".name ELSE ",
+            $alias,
+            ".owner || ':' || ",
+            $alias,
+            ".name END)"
+        )
+    };
+}
+pub(crate) use qualified_name_sql;
+
+/// The id of the live instance of `kind` that rows call `name` (ignoring case), if there is one:
+/// what a query for the rows of that instance filters by. A global instance is called by its
+/// name, and a user's by `<owner>:<name>` ([`split_qualified`]). `None` matches no row, since no
+/// row refers to an instance that doesn't exist.
 pub(crate) fn live_id(conn: &Connection, kind: Kind, name: &str) -> Result<Option<InstanceId>> {
+    if let Some((owner, name)) = split_qualified(name) {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM instances
+             WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner = ?3 AND deleted_at IS NULL",
+        )?;
+        return query_opt(&mut stmt, params![kind.as_str(), name, owner], |row| {
+            Ok(row.get(0)?)
+        });
+    }
     let mut stmt = conn.prepare_cached(
         "SELECT id FROM instances
          WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner IS NULL AND deleted_at IS NULL",
@@ -303,9 +342,13 @@ pub(crate) fn ensure_live(conn: &Connection, kind: Kind, name: &str) -> Result<I
         .ok_or_else(|| Error::corrupt("an instance vanished after it was inserted"))
 }
 
-/// The id of the live instance of `kind` called `name`, created if there is none: what a row
-/// written for that instance refers to.
+/// The id of the live instance of `kind` that rows call `name`, created if there is none: what a
+/// row written for that instance refers to. A user's instance (`<owner>:<name>`) is never created
+/// this way, because its owner makes it: one that isn't there is [`Error::NoSuchInstance`].
 pub(crate) fn ensure_id(conn: &Connection, kind: Kind, name: &str) -> Result<InstanceId> {
+    if split_qualified(name).is_some() {
+        return live_id(conn, kind, name)?.ok_or(Error::NoSuchInstance);
+    }
     ensure_live(conn, kind, name).map(|instance| instance.id)
 }
 

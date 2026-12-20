@@ -95,9 +95,12 @@ pub struct InboxEntry {
     pub received_at: Timestamp,
 }
 
-pub(crate) const SELECT: &str =
-    "SELECT id, (SELECT i.name FROM instances i WHERE i.id = instance_id),
-        event_id, session_id, user_id, payload, state, received_at FROM inbox";
+pub(crate) const SELECT: &str = concat!(
+    "SELECT id, (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = instance_id),
+        event_id, session_id, user_id, payload, state, received_at FROM inbox"
+);
 
 pub(crate) fn from_row(row: &Row<'_>) -> Result<InboxEntry> {
     Ok(InboxEntry {

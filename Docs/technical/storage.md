@@ -338,11 +338,14 @@ update of `content`, and on delete, so no code path can forget to update the ind
 and conversation), or nobody (`none`: a config job, which has no requester). It is kept for shared
 memories too, as their author. A group's instance is an id because the instance can be renamed;
 another file can't hold a foreign key, but ids are never reused, so the id names the same instance
-for good. The methods take and return the instance's name: `MemoryStore` looks the id up in the
-`instances` table of the `doozers.db` it was opened with, and a name with no live instance matches
-no memory. A new instance that takes the name of a removed one starts with no memories. An id with
-no row, which a restored copy of a database can have, shows as `(unknown instance <id>)`, so the
-agent's other memories stay readable.
+for good. The methods take and return the instance's name, the way other rows call it:
+`<owner>:<name>` for a user's instance and a plain name for a global one. `MemoryStore` looks the id
+up in the `instances` table of the `doozers.db` it was opened with, and a name with no live instance
+matches no memory. A plain name finds a global instance only, so a user's `discord` never takes the
+place of the global `discord`, and writing a memory for a user's instance that isn't there fails
+with `NoSuchInstance`. A new instance that takes the name of a removed one starts with no memories.
+An id with no row, which a restored copy of a database can have, shows as `(unknown instance <id>)`,
+so the agent's other memories stay readable.
 
 **Visibility.** Every method takes a `MemoryViewer`: the session's owner scope (`MemoryOwner::User`,
 `Group`, or `None`) and `can_write_shared`, true for admins' turns, for config jobs, and for the
@@ -539,6 +542,14 @@ keeps it as given and checks nothing: parsing and validating it is the core's bu
 `instances/<id>/<field>`, or `users/<user>/instances/<id>/<field>` for an instance a user owns.
 `owner` is null for a global instance and the user's id for one that user created.
 
+Rows that refer to a channel instance by name (sessions, the inbox, the outbox, routes, runtime
+jobs, workspaces, search scopes) call a global instance by its name and a user's by
+`<owner>:<name>`, which no global name can be, because names never contain `:`. A user's `libera`
+and the global `libera` are two channels with their own sessions and routes. The store finds an
+instance's id from the name it is called by and reads the name back the same way. Writing a row for
+a user's instance that isn't there fails with `NoSuchInstance` and never creates one: its owner
+does.
+
 | Method                                          | Contract                                       |
 | ----------------------------------------------- | ---------------------------------------------- |
 | `managed_instances(kind)`                       | The live instances of the kind that have a plugin, ordered by lower-cased name. |
@@ -666,6 +677,7 @@ agent exist, and that no rule hides a later one, is checked by the core before i
 | `route_insert(at, route)`               | Inserts at an index (past the end appends); returns the id.      |
 | `route_update(id, route)`               | Replaces a rule, keeping its place; `false` if there is no such route. |
 | `route_remove(id)`                      | Deletes a route; `false` if there is none.                       |
+| `routes_remove_instance(id)`            | Deletes every route that names the channel instance, live or a tombstone, and returns how many. |
 | `route_move(id, to)`                    | Moves a route to an index; `false` if there is none.             |
 | `routes_imported`                       | Whether the import below has run.                                |
 | `routes_import(routes, now)`            | The one-time import, below.                                      |

@@ -282,11 +282,13 @@ pub struct NewWorkspace {
     pub now: Timestamp,
 }
 
-const COLUMNS: &str = "id, (SELECT i.name FROM instances i WHERE i.id = environment_instance_id), \
-                       agent, (SELECT i.name FROM instances i WHERE i.id = channel_instance_id), \
-                       conversation, job_session, options, description, working_directory, \
-                       persistence, state, created_at, \
-                       last_used_at, deleted_at, delete_reason, key_user, user_id";
+const COLUMNS: &str = concat!(
+    "id, (SELECT i.name FROM instances i WHERE i.id = environment_instance_id), agent, (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = channel_instance_id), conversation, job_session, options, \
+     description, working_directory, persistence, state, created_at, last_used_at, deleted_at, \
+     delete_reason, key_user, user_id"
+);
 
 /// The workspaces a user owns (`?1`): a direct conversation's, or a job run's with their keys.
 const USER_OWNS: &str = "(user_id = ?1 OR (job_session IS NOT NULL AND key_user = ?1))";

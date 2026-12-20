@@ -216,14 +216,16 @@ impl Store {
             }
             let data = count(conn, user)?;
             let conversations = {
-                let mut stmt = conn.prepare_cached(
+                let mut stmt = conn.prepare_cached(concat!(
                     "SELECT DISTINCT s.channel_instance_id,
-                            (SELECT i.name FROM instances i WHERE i.id = s.channel_instance_id)
+                            (SELECT ",
+                    crate::instances::qualified_name_sql!("i"),
+                    " FROM instances i WHERE i.id = s.channel_instance_id)
                                 AS channel,
                             s.conversation
                      FROM sessions s WHERE s.user_id = ?1 AND s.kind = 'direct'
-                     ORDER BY channel, s.conversation",
-                )?;
+                     ORDER BY channel, s.conversation"
+                ))?;
                 query_all(&mut stmt, [user], |row| {
                     Ok((
                         row.get::<_, InstanceId>(0)?,

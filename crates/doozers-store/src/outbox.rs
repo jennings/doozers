@@ -111,9 +111,13 @@ pub struct OutboxEntry {
 /// The columns [`from_row`] reads, in order.
 macro_rules! columns {
     () => {
-        "id, coalesce((SELECT i.name FROM instances i WHERE i.id = instance_id), ''), target,
+        concat!(
+            "id, coalesce((SELECT ",
+            crate::instances::qualified_name_sql!("i"),
+            " FROM instances i WHERE i.id = instance_id), ''), target,
         recipient, kind, user_id, payload, attempts, last_error, created_at, next_attempt_at,
         expires_at"
+        )
     };
 }
 

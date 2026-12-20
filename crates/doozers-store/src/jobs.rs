@@ -54,8 +54,12 @@ impl JobKey {
     }
 }
 
-const SELECT: &str = "SELECT id, agent, creator, spec, created_at,
-        (SELECT i.name FROM instances i WHERE i.id = channel_instance_id) FROM jobs";
+const SELECT: &str = concat!(
+    "SELECT id, agent, creator, spec, created_at,
+        (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = channel_instance_id) FROM jobs"
+);
 
 fn from_row(row: &Row<'_>) -> Result<RuntimeJob> {
     let mut spec: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;

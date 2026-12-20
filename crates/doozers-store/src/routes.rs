@@ -67,9 +67,13 @@ fn from_row(row: &Row<'_>) -> Result<StoredRoute> {
     })
 }
 
-const SELECT: &str = "SELECT id, position,
-        (SELECT i.name FROM instances i WHERE i.id = channel_instance_id), kind, conversation, agent
-    FROM routes ORDER BY position, id";
+const SELECT: &str = concat!(
+    "SELECT id, position,
+        (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = channel_instance_id), kind, conversation, agent
+    FROM routes ORDER BY position, id"
+);
 
 fn list(conn: &Connection) -> Result<Vec<StoredRoute>> {
     let mut stmt = conn.prepare_cached(SELECT)?;
@@ -168,6 +172,23 @@ impl Store {
                 .execute([id])?
                 == 1;
             if removed {
+                renumber(conn, &ids(conn)?)?;
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Deletes every route that names the channel instance `id`, whether it is live or a
+    /// tombstone, and returns how many there were. What removing a user's channel does with its
+    /// routes: a route is part of the instance, and a tombstone's name must not be left to
+    /// match the global instance that takes it.
+    pub async fn routes_remove_instance(&self, id: InstanceId) -> Result<usize> {
+        self.write(move |conn| {
+            let removed = conn
+                .prepare_cached("DELETE FROM routes WHERE channel_instance_id = ?1")?
+                .execute([id])?;
+            if removed > 0 {
                 renumber(conn, &ids(conn)?)?;
             }
             Ok(removed)
@@ -461,5 +482,85 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, Error::Database(_)), "{sql}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_users_channel_is_called_by_owner_and_name() {
+        use crate::{SessionKey, SessionKind};
+        use doozers_types::{ConversationId, UserId};
+        use serde_json::json;
+
+        let (_dir, store) = store().await;
+        let alice = UserId::new("alice").unwrap();
+        store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        let mine = store
+            .instance_create_owned(Kind::Channel, &alice, "libera", "irc", &json!({}), at(1))
+            .await
+            .unwrap();
+        store
+            .route_insert(usize::MAX, rule(Some("alice:libera"), None, "mine"))
+            .await
+            .unwrap();
+        store
+            .route_insert(usize::MAX, rule(Some("libera"), None, "global"))
+            .await
+            .unwrap();
+        let channels: Vec<_> = store
+            .routes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.route.channel)
+            .collect();
+        assert_eq!(
+            channels,
+            [Some("alice:libera".to_owned()), Some("libera".to_owned())]
+        );
+        // A user's channel that isn't there isn't made by naming it.
+        assert!(matches!(
+            store
+                .route_insert(usize::MAX, rule(Some("bob:libera"), None, "x"))
+                .await,
+            Err(Error::NoSuchInstance)
+        ));
+
+        // The same agent and conversation on the two channels are two sessions.
+        let key = |channel: &str| SessionKey {
+            agent: AgentId::new("jeeves").unwrap(),
+            channel: channel.to_owned(),
+            conversation: ConversationId::new("c1").unwrap(),
+        };
+        let (a, _) = store
+            .open_session(
+                key("alice:libera"),
+                SessionKind::Direct,
+                Some(alice.clone()),
+                at(2),
+            )
+            .await
+            .unwrap();
+        let (b, _) = store
+            .open_session(key("libera"), SessionKind::Direct, None, at(2))
+            .await
+            .unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.channel.as_deref(), Some("alice:libera"));
+        assert_eq!(b.channel.as_deref(), Some("libera"));
+        let latest = store
+            .latest_direct_session(
+                AgentId::new("jeeves").unwrap(),
+                alice.clone(),
+                vec!["alice:libera".to_owned()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest.map(|session| session.id), Some(a.id));
+
+        // Removing the instance's routes leaves the global one.
+        assert_eq!(store.routes_remove_instance(mine.id).await.unwrap(), 1);
+        assert_eq!(agents(&store).await, ["global"]);
     }
 }
