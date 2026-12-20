@@ -1,0 +1,37 @@
+{%- for field in view.fields %}
+<div class="field">
+{%- if field.kind == "select" %}
+<label for="{{ field.id }}">{{ field.label }}</label>
+<select id="{{ field.id }}" name="{{ field.name }}">
+{%- for choice in field.choices %}
+<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+{%- endfor %}
+</select>
+{%- else if field.kind == "textarea" %}
+<label for="{{ field.id }}">{{ field.label }}</label>
+<textarea id="{{ field.id }}" name="{{ field.name }}" rows="{{ field.rows }}" class="mono"{% if field.required %} required{% endif %}>
+{{ field.value }}</textarea>
+{%- else if field.kind == "secret_textarea" %}
+<label for="{{ field.id }}">{{ field.label }}</label>
+<textarea id="{{ field.id }}" name="{{ field.name }}" rows="{{ field.rows }}" class="mono" autocomplete="off"{% if field.stored %} placeholder="stored; leave blank to keep it"{% endif %}{% if field.required %} required{% endif %}></textarea>
+{%- else if field.kind == "secret" %}
+<label for="{{ field.id }}">{{ field.label }}</label>
+<input type="password" id="{{ field.id }}" name="{{ field.name }}" autocomplete="off"{% if field.stored %} placeholder="stored; leave blank to keep it"{% endif %}{% if field.required %} required{% endif %}>
+{%- else %}
+<label for="{{ field.id }}">{{ field.label }}</label>
+<input id="{{ field.id }}" name="{{ field.name }}" value="{{ field.value }}" class="mono"{% if !field.placeholder.is_empty() %} placeholder="{{ field.placeholder }}"{% endif %}{% if field.required %} required{% endif %}>
+{%- endif %}
+{%- if let Some(error) = field.error %}
+<p class="warn-text">{{ error }}</p>
+{%- endif %}
+{%- if !field.help.is_empty() || !field.hint.is_empty() %}
+<p class="help">{{ field.help }}{% if !field.help.is_empty() && !field.hint.is_empty() %} {% endif %}{{ field.hint }}</p>
+{%- endif %}
+{%- if field.stored %}
+<p class="help">A value is stored. Doozers never shows it again; type a new one to replace it.</p>
+{%- endif %}
+{%- if field.clearable %}
+<label class="check"><input type="checkbox" name="{{ field.clear_name }}"{% if field.clear %} checked{% endif %}> Remove the stored value</label>
+{%- endif %}
+</div>
+{%- endfor %}

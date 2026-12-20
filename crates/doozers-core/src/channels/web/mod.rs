@@ -20,6 +20,7 @@ mod connections;
 mod format_choices;
 mod hub;
 mod identities;
+mod instance_form;
 mod invite;
 mod jobs;
 mod limits;
