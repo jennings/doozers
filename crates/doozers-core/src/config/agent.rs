@@ -233,17 +233,17 @@ struct RawJob {
     dm_excerpt: Option<u32>,
 }
 
-/// Loads `agent.toml` from `dir` for agent `id`. `providers` are the configured provider instances
-/// every model must name, and `environments` the configured environment instances. Also returns
-/// the keys Doozers doesn't recognize, which are ignored.
+/// Loads `agent.toml` from `dir` for agent `id`. `environments` are the configured environment
+/// instances. Also returns the keys Doozers doesn't recognize, which are ignored. A model's
+/// provider isn't checked: providers are stored in the database and change while Doozers runs, so
+/// an agent whose model names no provider loads, and its turns fail with the reason.
 pub(crate) fn load(
     id: &str,
     dir: &Path,
-    providers: &BTreeSet<&str>,
     environments: &BTreeSet<&str>,
 ) -> Result<(AgentConfig, Vec<UnknownKey>), ConfigError> {
     let source = super::read_file(&dir.join("agent.toml"))?;
-    parse(id, dir, &source, providers, environments)
+    parse(id, dir, &source, environments)
 }
 
 /// Validates `source` as the `agent.toml` in `dir` of agent `id`, as [`load`] does once it has
@@ -253,7 +253,6 @@ pub(crate) fn parse(
     id: &str,
     dir: &Path,
     source: &str,
-    providers: &BTreeSet<&str>,
     environments: &BTreeSet<&str>,
 ) -> Result<(AgentConfig, Vec<UnknownKey>), ConfigError> {
     let file = dir.join("agent.toml");
@@ -262,30 +261,11 @@ pub(crate) fn parse(
         |path: KeyPath, reason: String| ConfigError::at(&file, path, reason).located(&file, source);
     let root = KeyPath::root();
 
-    let check_model = |path: KeyPath, model: &ModelRef| {
-        if providers.contains(model.provider.as_str()) {
-            Ok(())
-        } else {
-            Err(err(
-                path,
-                format!(
-                    "no provider instance {:?} (`[provider.{0}]` in doozers.toml) for model {model}",
-                    model.provider.as_str()
-                ),
-            ))
-        }
-    };
     if raw.models.is_empty() {
         return Err(err(
             root.key("models"),
             "must list at least one model".into(),
         ));
-    }
-    for (i, model) in raw.models.iter().enumerate() {
-        check_model(root.key("models").index(i), model)?;
-    }
-    if let Some(model) = &raw.compaction_model {
-        check_model(root.key("compaction_model"), model)?;
     }
     let mut agent_environments = Vec::with_capacity(raw.environments.len());
     for (i, name) in raw.environments.iter().enumerate() {
@@ -354,9 +334,6 @@ pub(crate) fn parse(
             .as_deref()
             .map(|text| ActiveHours::parse(text).map_err(|r| err("active_hours", r)))
             .transpose()?;
-        if let Some(model) = &job.model {
-            check_model(path.key("model"), model)?;
-        }
         let prompt = match (job.prompt, job.prompt_file) {
             (Some(_), Some(_)) => {
                 return Err(err(

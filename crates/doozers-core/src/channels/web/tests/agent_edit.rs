@@ -480,7 +480,6 @@ async fn an_invalid_edit_is_shown_again_with_the_input_and_leaves_the_files_alon
     let soul = env.read_jeeves("SOUL.md");
     let too_long = "x".repeat(crate::agents::MAX_SOUL_BYTES + 1);
     let cases = [
-        ("nope%2Fm", "&soul=hello", "models[0]: no provider instance"),
         ("", "&soul=hello", "at least one model"),
         (
             "fake%2Fm",
@@ -518,11 +517,6 @@ async fn an_invalid_edit_is_shown_again_with_the_input_and_leaves_the_files_alon
             "idle_reset: must be longer than 0s",
         ),
         ("fake%2Fm", "&busy_mode=sometimes&soul=hello", "busy_mode"),
-        (
-            "fake%2Fm",
-            "&compaction_model=nope%2Fm&soul=hello",
-            "compaction_model: no provider instance",
-        ),
     ];
     for (models, rest, message) in cases {
         let (status, html, _) = env

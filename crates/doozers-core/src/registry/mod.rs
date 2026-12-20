@@ -57,8 +57,11 @@ pub enum RegistryError {
         /// The name given.
         name: InstanceName,
     },
-    /// A model names a provider instance that has no registered provider.
-    #[error("no provider is registered for instance `{0}`")]
+    /// A model names a provider instance that doesn't exist.
+    #[error(
+        "there is no provider `{0}`: add it on the Model providers page, or change the model that \
+         names it"
+    )]
     UnknownProvider(InstanceName),
     /// The agent lists no models.
     #[error("agent `{0}` has no models")]
@@ -490,7 +493,9 @@ impl Registry {
         provider: Arc<dyn Provider>,
     ) -> Result<Option<Arc<dyn Provider>>, RegistryError> {
         self.check_configured(Kind::Provider, name)?;
-        Ok(self.set_provider(name, provider, None))
+        // The settings the table gives it, as when `from_config` builds it.
+        let settings = self.config().providers.get(name).cloned().map(Arc::new);
+        Ok(self.set_provider(name, provider, settings))
     }
 
     /// Registers `provider` under `name` with the settings it was built from, replacing (and
@@ -666,6 +671,14 @@ impl Registry {
     /// The provider registered for instance `name`.
     pub fn provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
         self.provider_entry(name).map(|entry| entry.provider)
+    }
+
+    /// Why a model on provider instance `name` can't be served, if it can't: no provider is
+    /// registered for it. `None` if one is.
+    pub fn provider_problem(&self, name: &InstanceName) -> Option<String> {
+        self.provider(name.as_str())
+            .is_none()
+            .then(|| RegistryError::UnknownProvider(name.clone()).to_string())
     }
 
     fn provider_entry(&self, name: &str) -> Option<ProviderEntry> {

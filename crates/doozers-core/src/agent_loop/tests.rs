@@ -1223,6 +1223,25 @@ async fn a_display_name_with_instructions_in_it_stays_a_quoted_value() {
 }
 
 #[tokio::test]
+async fn a_turn_whose_model_names_no_provider_fails_with_that_reason() {
+    let mut h = Harness::with_agent("models = [\"gone/test-model\"]\n").await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    let TurnOutcome::Failed(reason) = outcome else {
+        panic!("not a failure: {outcome:?}");
+    };
+    assert!(reason.contains("there is no provider `gone`"), "{reason}");
+    let sent = h.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].starts_with("Sorry, something went wrong: there is no provider `gone`"),
+        "{}",
+        sent[0]
+    );
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
 async fn a_turn_for_an_unknown_agent_fails_with_a_notice() {
     let mut h = Harness::new().await;
     let (mut turn, _) = h.turn(&["Hi"]);

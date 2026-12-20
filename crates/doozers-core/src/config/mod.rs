@@ -287,10 +287,9 @@ impl Config {
             None,
         )?;
 
-        let provider_names: BTreeSet<&str> = providers.keys().map(InstanceName::as_str).collect();
         let environment_names: BTreeSet<&str> =
             environments.keys().map(InstanceName::as_str).collect();
-        let (agents, agent_unknown) = load_agents(root, &provider_names, &environment_names)?;
+        let (agents, agent_unknown) = load_agents(root, &environment_names)?;
 
         let legacy_plugin_auth = ctx.legacy_auth.into_inner();
         // In file order, as they are logged: `doozers.toml`, then each agent's file.
@@ -326,9 +325,10 @@ impl Config {
 
     /// Validates `source` as the `agent.toml` of an agent `id` that would live in
     /// `agents/<id>/` under `root`, exactly as [`load`](Self::load) validates each agent at
-    /// startup: the id as a directory name, every key, the models against this configuration's
-    /// provider instances, the environments against its environment instances, and job prompt
-    /// files in the agent's directory. Keys Doozers doesn't recognize are ignored, as at startup.
+    /// startup: the id as a directory name, every key, the environments against its environment
+    /// instances, and job prompt files in the agent's directory. A model's provider isn't
+    /// checked: providers change while Doozers runs, and an agent whose model names none loads.
+    /// Keys Doozers doesn't recognize are ignored, as at startup.
     /// Reads nothing else and writes nothing; the web UI checks an agent it creates with this
     /// before writing it.
     ///
@@ -348,16 +348,8 @@ impl Config {
                 names::invalid_name_reason("agent", id),
             ));
         }
-        let providers = self.providers.keys().map(InstanceName::as_str).collect();
         let environments = self.environments.keys().map(InstanceName::as_str).collect();
-        agent::parse(
-            id,
-            &root.agents_dir().join(id),
-            source,
-            &providers,
-            &environments,
-        )
-        .map(|(agent, _)| agent)
+        agent::parse(id, &root.agents_dir().join(id), source, &environments).map(|(agent, _)| agent)
     }
 }
 
@@ -366,7 +358,6 @@ impl Config {
 /// by agent id, then in file order.
 fn load_agents(
     root: &DataRoot,
-    providers: &BTreeSet<&str>,
     environments: &BTreeSet<&str>,
 ) -> Result<(BTreeMap<AgentId, AgentConfig>, Vec<UnknownKey>), ConfigError> {
     let dir = root.agents_dir();
@@ -401,7 +392,7 @@ fn load_agents(
                 "an agent directory needs an agent.toml",
             ));
         }
-        let (agent, keys) = agent::load(&name, &path, providers, environments)?;
+        let (agent, keys) = agent::load(&name, &path, environments)?;
         unknown.insert(agent.id.clone(), keys);
         agents.insert(agent.id.clone(), agent);
     }

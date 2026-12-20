@@ -55,16 +55,18 @@ The steps:
    Ignored toolset tables take no part. A toolset goes through `Ctx::toolset`, the same function
    [`validate_toolset`](#validating-one-toolset) uses.
 5. Load every agent: each directory in `agents/` not starting with `.` must have a valid name and an
-   `agent.toml`. Models are checked against the configured provider instances, and `environments`
-   against the configured environment instances.
+   `agent.toml`. `environments` are checked against the configured environment instances. Models
+   aren't checked against providers, which are stored in the database and change while Doozers runs:
+   an agent whose model names no provider loads, its page flags the model, and its turns fail with
+   the reason ([Registry](registry.md)).
 6. Keep `[[routes]]` as written (`Config::legacy_routes`, unvalidated). Routes are stored in the
    database and managed in the web UI; the one-time import of these rules, which validates them, is
    [Identity and Routing](identity-and-routing.md#routing).
 
 `Config::validate_agent(root, id, source)` runs step 5 for one agent that isn't on disk yet: the id
-as a directory name, then the same parser and checks as a loaded `agent.toml` (models against this
-configuration's provider instances, job prompt files in the agent's directory). It writes nothing;
-the web UI validates an agent it creates with it before writing the files
+as a directory name, then the same parser and checks as a loaded `agent.toml` (job prompt files in
+the agent's directory). It writes nothing; the web UI validates an agent it creates with it before
+writing the files
 ([Web channel](web-channel.md)).
 
 `Config` holds typed, validated values only: `InstanceName`, `AgentId`, `ModelRef`,

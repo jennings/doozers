@@ -21,6 +21,6 @@ pub use files::{
     AgentFile, AgentFiles, Content, FileKind, MAX_DEPTH, MAX_FILE_BYTES, MAX_FILES,
     MAX_TOTAL_BYTES, list_files,
 };
-pub use manager::{AgentManager, AgentManagerOptions};
+pub use manager::{AgentManager, AgentManagerOptions, ModelProblem};
 pub use remove::{AgentActivity, DaemonActivity, RemovalPreview, RemoveError, Removed, RouteRef};
 pub use tool_picker::{ToolChoice, ToolPicker, ToolState};

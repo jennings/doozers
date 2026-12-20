@@ -740,6 +740,11 @@ compaction_model = "ollama/qwen3:8b"   # optional; defaults to models
 # Jobs can pick their own model (section 6.11).
 ```
 
+A provider instance is stored in the database and an admin changes it while Doozers runs (section
+11.2), so a model can name a provider that doesn't exist or isn't running. The agent still loads:
+its page flags the model, and a turn on it fails with the reason ("there is no provider `x`: add it
+on the Model providers page", or "the provider `x` is disabled: …").
+
 Fallback rules are reopened (_Deferred, D63_). Current design:
 
 - Each request uses the first model. On a retryable error (rate limit, overloaded, 5xx, timeout) it

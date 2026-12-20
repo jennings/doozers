@@ -1184,14 +1184,16 @@ fn validate_agent_checks_a_source_as_loading_does() {
     let bad_id = error("../x", "models = [\"anthropic/m\"]");
     assert_eq!(bad_id.file, home.path("agents"));
     assert!(bad_id.reason.contains("agent"), "{bad_id}");
-    let unknown = error("bunter", "models = [\"nope/m\"]");
-    assert_eq!(unknown.file, home.path("agents/bunter/agent.toml"));
-    assert_eq!(unknown.key.to_string(), "models[0]");
-    assert!(unknown.reason.contains("no provider instance"), "{unknown}");
-    // Positioned in the source, like a file loaded at startup.
-    assert!(unknown.position.is_some(), "{unknown}");
+    // A model's provider isn't checked: providers change while Doozers runs.
+    let unchecked = config
+        .validate_agent(&home.root, "bunter", "models = [\"nope/m\"]")
+        .unwrap();
+    assert_eq!(unchecked.models[0].provider.as_str(), "nope");
     let glob = error("bunter", "models = [\"anthropic/m\"]\ntools = [\"a b\"]");
+    assert_eq!(glob.file, home.path("agents/bunter/agent.toml"));
     assert_eq!(glob.key.to_string(), "tools[0]");
+    // Positioned in the source, like a file loaded at startup.
+    assert!(glob.position.is_some(), "{glob}");
     // A key Doozers doesn't recognize is ignored, as at startup.
     let ignored = config
         .validate_agent(
@@ -1554,6 +1556,24 @@ fn an_agent_time_zone_is_an_unknown_key_now_that_users_set_their_own() {
 }
 
 #[test]
+fn an_agent_whose_models_name_no_provider_loads() {
+    let home = with_provider();
+    home.agent(
+        "jeeves",
+        "models = [\"gone/m\", \"anthropic/m\"]\ncompaction_model = \"other/m\"\n\
+         [[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"\nmodel = \"nope/m\"\n",
+    );
+    let config = home.load_ok();
+    let agent = &config.agents[&AgentId::new("jeeves").unwrap()];
+    assert_eq!(agent.models[0].to_string(), "gone/m");
+    assert_eq!(
+        agent.compaction_model.as_ref().unwrap().to_string(),
+        "other/m"
+    );
+    assert_eq!(agent.jobs[0].model.as_ref().unwrap().to_string(), "nope/m");
+}
+
+#[test]
 fn agent_rules() {
     let model = "models = [\"anthropic/m\"]";
     let job = "[[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"";
@@ -1564,16 +1584,6 @@ fn agent_rules() {
             "models = [\"claude\"]".into(),
             "models[0]",
             "<provider instance>/<model id>",
-        ),
-        (
-            "models = [\"anthropic/m\", \"openai/m\"]".into(),
-            "models[1]",
-            "no provider instance \"openai\"",
-        ),
-        (
-            format!("{model}\ncompaction_model = \"x/y\""),
-            "compaction_model",
-            "no provider instance",
         ),
         (
             format!("{model}\nmax_iterations = 0"),
@@ -1693,11 +1703,6 @@ fn agent_rules() {
             format!("{model}\n{job}\nask_to = \"owner\""),
             "jobs[0].ask_to",
             "unknown variant `owner`",
-        ),
-        (
-            format!("{model}\n{job}\nmodel = \"nope/m\""),
-            "jobs[0].model",
-            "no provider instance",
         ),
     ];
     for (toml, key, reason) in cases {
