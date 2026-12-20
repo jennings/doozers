@@ -42,7 +42,8 @@ match router.classify(&source, &event_id, &message, &pending_approvals) {
    not the sender has a user, and the checks below don't apply to it, except that a disabled user's
    is dropped (`DisabledUser`). Steps 1 to 3 have already run, so it passes only in a direct
    conversation from a sender the channel verified. See [Linking an identity](#linking-an-identity).
-5. `UnknownSender`: neither `sender` nor any `sender_aliases` entry is the identity of a user.
+5. `UnknownSender`: neither `sender` nor any `sender_aliases` entry is the identity of a user, or,
+   on a user's channel, an identity linked through that channel.
 6. `DisabledUser`: the user the sender resolves to is `disabled`. Their messages, commands included,
    are dropped until an admin enables them again.
 7. `NotChannelOwner`: the channel instance is a user's ([A user's channel](#a-users-channel)) and
@@ -242,10 +243,11 @@ code, and the user sends `/link <code>` from the identity (§3.2). `links::Links
    than a day are pruned.
 2. The user sends `/link <code>` from the account to add. [`classify`](#the-decision) returns
    `Inbound::Link(LinkRequest)`: the channel's namespace, the sender's native id, the conversation,
-   the code as typed, and whether the sender is a user's identity already (`linked`). It is the only
-   message that passes without a user, and only after the namespace, conversation, and
-   authentication checks, so a group message, a sender the channel didn't verify, and an invalid
-   namespace are dropped as they are for any message.
+   the code as typed, whether the sender is a user's identity already (`linked`, on a user's channel
+   meaning the owner's), and the channel if it is a user's own (`channel`). It is the only message
+   that passes without a user, and only after the namespace, conversation, and authentication
+   checks, so a group message, a sender the channel didn't verify, and an invalid namespace are
+   dropped as they are for any message.
 3. The [session pump](sessions.md#the-inbound-pipeline) calls `Linker::link` (implemented by
    `Links`), acks the event, and sends the answer in the conversation. The message is never stored:
    an inbox row would keep a code that works until it is used, and it would make a session for
@@ -255,7 +257,31 @@ code, and the user sends `/link <code>` from the identity (§3.2). `links::Links
 4. `Links::link` calls `Users::redeem_link_code`, which takes the users lock, runs
    `user_link_code_redeem` (one store transaction that adds the identity, verified as `link`, and
    deletes the code), and replaces the router's snapshot, so the next message from the identity is
-   the user's. The first identity of a user becomes their default identity.
+   the user's. The first identity of a user becomes their default identity. A request that carries a
+   channel is scoped to it, as [below](#links-through-a-users-channel) says.
+
+### Links through a user's channel
+
+The owner of a user's channel decides who it says a sender is: they pick the IRC server and network,
+or the mailbox and the `authserv_id`, so a message they plant can carry any sender. An identity
+linked through such a channel therefore can't be one of the owner's identities, which every channel
+trusts. It counts on that channel only.
+
+- `LinkRequest::channel` is the channel, and `user_link_code_redeem` stores the identity in
+  `user_channel_identities` ([Storage](storage.md#user-link-codes)) with the channel's instance id.
+  Only the owner's code works there.
+- `UserDirectory` holds them in a map by channel name. `resolve_on_channel` reads that map first,
+  then the shared identities, so the owner can chat on a network only they use. `resolve`,
+  `has_identity`, the web login, the outbox, and the identities page never see them.
+- A message from someone else's identity on a global channel doesn't reach the owner's agents,
+  whoever linked it where. The router only reads a channel's links for messages through that
+  channel.
+- `ChannelHost` reads the users again whenever a channel starts, since a rename changes the key.
+  Removing a channel deletes its links in the same store transaction, and then the host reads the
+  users again. Forgetting or removing a user deletes theirs.
+- Such a link adds no way to reach the user outside its channel. A job's reply goes to the
+  conversation it was scheduled in, otherwise to the user's default identity, which is always a
+  shared one. Proactive messages go to the default identity.
 
 ### The code and its limits
 
@@ -280,6 +306,12 @@ minutes (about 2^-35), and cancelling the codes takes four identities. The sende
 plan's 5 and is kept in memory (`SenderLimits`, at most 10,000 senders, never evicting a lock, and
 treating a sender it has no room for as locked while every entry is a lock, so a restart forgets
 it). The code's count is in the table, so a restart doesn't.
+
+A sender that wrote through a user's own channel is counted in a second table of the same kind,
+keyed by the channel and the sender (`<owner>:<name>|<namespace>:<sender>`). The owner decides who
+such a channel says the sender is, so five wrong codes sent through it could otherwise lock a real
+account out of `/link` on every channel, fill the shared table, or clear a shared count when the
+link through the channel succeeds. Filling the second table locks only senders on users' channels.
 
 The answer to a wrong code is one text for every failure: no code pending, a wrong code, an expired
 or cancelled one, one for another namespace, a malformed code, and a sender or code that was refused
@@ -370,10 +402,13 @@ their own. `InstanceName::owner()` reads the owner back, which is how the router
 the outbox tell a user's channel from a global one, and the store finds the instance's id from the
 qualified name ([Storage](storage.md#instances)).
 
-- **Identities.** The router drops a message whose sender resolves to a user other than the owner
-  (`NotChannelOwner`), and a sender with no user is `UnknownSender` as everywhere. A user's channel
-  has no pairing and ignores the `unknown_senders` setting. `/link` is checked before the sender is
-  resolved, so it works for a sender with no user, and the code decides whose identity is linked.
+- **Identities.** The router resolves a sender on a user's channel through the identities linked
+  through that channel first ([Links through a user's channel](#links-through-a-users-channel)), and
+  then through everyone's, as on a global channel. It drops a message whose sender resolves to a
+  user other than the owner (`NotChannelOwner`), and a sender with no user is `UnknownSender` as
+  everywhere. A user's channel has no pairing and ignores the `unknown_senders` setting. `/link` is
+  checked before the sender is resolved, so it works for a sender with no user, and the code decides
+  whose identity is linked.
 - **Routes.** `Route::matches` makes a route with no `channel` match global channels only, so a
   global route never serves a user's channel. A user's channel has the routes that name it, which
   its owner makes ([below](#stored-routes)). No route is shared: the owner's agents and global

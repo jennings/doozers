@@ -21,7 +21,10 @@
 //! - A sender gets [`SENDER_ATTEMPTS`] wrong tries per [`SENDER_WINDOW`]. The last one locks the
 //!   sender out for [`LOCKOUT`]: the answer says so once, and while the lock holds `/link` from
 //!   that sender is dropped without an answer, so a sender can't make Doozers talk. The count is in
-//!   memory, so a restart forgets it, and bounded ([`MAX_TRACKED`] senders).
+//!   memory, so a restart forgets it, and bounded ([`MAX_TRACKED`] senders). A sender that wrote
+//!   through a user's own channel is counted apart, by channel and sender, in a table of its own:
+//!   the owner of the channel says who the sender is, so the count must not lock, fill, or clear
+//!   the one every other channel uses.
 //! - A code survives [`CODE_ATTEMPTS`] wrong tries by anyone while it is pending, then stops
 //!   working. A wrong code can't be told apart from a guess at any pending code of its channel,
 //!   so each counts against all of them, but not against the codes of other channels. That count is
@@ -306,6 +309,8 @@ pub struct Links {
     channels: Arc<dyn ChannelNamespaces>,
     clock: Arc<dyn Clock>,
     senders: Mutex<SenderLimits>,
+    /// The same for senders that wrote through a user's own channel, keyed by channel too.
+    channel_senders: Mutex<SenderLimits>,
 }
 
 impl std::fmt::Debug for Links {
@@ -350,6 +355,7 @@ impl Links {
             channels,
             clock,
             senders: Mutex::default(),
+            channel_senders: Mutex::default(),
         }
     }
 
@@ -473,9 +479,29 @@ impl Links {
             .await?)
     }
 
+    /// The wrong tries of senders that wrote through a user's own channel are counted apart from
+    /// everyone else's, by channel. The owner chooses who such a channel says a sender is, so
+    /// counting by the shared identity would let them lock out, or clear the count of, a real
+    /// account on every other channel, or fill the shared table.
+    fn limits_for(&self, request: &LinkRequest) -> &Mutex<SenderLimits> {
+        if request.channel.is_some() {
+            &self.channel_senders
+        } else {
+            &self.senders
+        }
+    }
+
+    /// What the wrong tries of `request`'s sender are counted by.
+    fn limit_key(request: &LinkRequest) -> String {
+        match &request.channel {
+            Some(channel) => format!("{channel}|{}:{}", request.namespace, request.sender),
+            None => format!("{}:{}", request.namespace, request.sender),
+        }
+    }
+
     /// Counts a wrong try by `sender` and says what to tell it, or nothing.
     fn failed(&self, request: &LinkRequest, sender: &str, now: Timestamp) -> Option<String> {
-        let failure = lock(&self.senders).failed(sender, now.as_millisecond());
+        let failure = lock(self.limits_for(request)).failed(sender, now.as_millisecond());
         match failure {
             Failure::TriesLeft(left) => Some(wrong_code(left)),
             Failure::LockedNow => {
@@ -530,8 +556,8 @@ impl Linker for Links {
                     .to_owned(),
             ));
         }
-        let sender = format!("{}:{}", request.namespace, request.sender);
-        if lock(&self.senders).locked(&sender, now.as_millisecond()) {
+        let sender = Self::limit_key(request);
+        if lock(self.limits_for(request)).locked(&sender, now.as_millisecond()) {
             info!(
                 namespace = request.namespace,
                 sender = %request.sender,
@@ -550,11 +576,12 @@ impl Linker for Links {
                 &code,
                 now,
                 CODE_ATTEMPTS,
+                request.channel.as_ref(),
             )
             .await;
         match redeemed {
             Ok(Some(user)) => {
-                lock(&self.senders).succeeded(&sender);
+                lock(self.limits_for(request)).succeeded(&sender);
                 info!(
                     user = %user.id,
                     identity = sender,

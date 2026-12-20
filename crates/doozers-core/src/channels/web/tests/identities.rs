@@ -132,6 +132,7 @@ impl Page {
             conversation: ConversationId::new(sender).unwrap(),
             code: Some(code.to_owned()),
             linked: false,
+            channel: None,
         };
         self.links
             .link(&request, Timestamp::now())
@@ -355,6 +356,7 @@ async fn expired_and_cancelled_codes_are_shown_as_such() {
                 "ZZZZ2222",
                 Timestamp::now(),
                 CODE_ATTEMPTS,
+                None,
             )
             .await
             .unwrap();

@@ -259,6 +259,13 @@ impl Store {
     ) -> Result<usize> {
         let user = user.to_string();
         self.write(move |conn| {
+            // What was linked through a channel of theirs goes with it, when the instance
+            // wasn't removed through the manager first.
+            conn.prepare_cached(
+                "DELETE FROM user_channel_identities WHERE channel_instance_id IN
+                    (SELECT id FROM instances WHERE owner = ?1 AND kind = ?2)",
+            )?
+            .execute(params![user, kind.as_str()])?;
             let live = conn
                 .prepare_cached(
                     "UPDATE instances

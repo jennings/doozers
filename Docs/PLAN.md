@@ -153,7 +153,15 @@ Messages from identities with no link never reach an agent. What happens instead
 A channel instance a user owns (section 7.2) accepts only its owner's identities, and it has no
 `unknown_senders` policy and no pairing. A message from anyone else, another user's identity or no
 one's, is dropped and logged, and the sender gets no answer. `/link` still works there, so the owner
-can link an identity to a channel that has none of theirs yet.
+can link an identity to a channel that has none of theirs yet. Only the owner's link code works
+there: a code of another user, sent through someone else's channel, is a wrong code.
+
+An identity linked through a user's own channel counts on that channel only. The owner picks how the
+channel decides who a sender is (an IRC server of their own, a mailbox they can write into), so such
+an identity is not one of the user's identities and is never shared. It is stored with the channel
+instance, it acts as the owner there and nowhere else, the owner's shared identities work there too,
+and it is deleted with the channel or the user. So a member can't claim another person's identity on
+a channel the admin runs, and can still use a network only they use.
 
 Pairing: an admin approves a code with `doozers pair approve <code> --user <user>` or on the web
 admin pages, linking the identity to an existing user. `--new-user <user> [--role <role>]` instead

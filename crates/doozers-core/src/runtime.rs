@@ -488,6 +488,7 @@ impl Runtime {
             self.store.clone(),
             self.secrets.clone(),
             self.routes.clone(),
+            self.users.clone(),
         ));
         // The instances exist from here on, whether or not they start.
         let rows = self

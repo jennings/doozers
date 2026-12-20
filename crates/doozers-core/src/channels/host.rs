@@ -44,6 +44,7 @@ use crate::plugin_host::{
 use crate::registry::Registry;
 use crate::routes::Routes;
 use crate::secrets::SecretProvider;
+use crate::users::Users;
 
 /// The group of the settings the core applies itself.
 pub const CORE: &str = "core";
@@ -132,6 +133,9 @@ pub struct ChannelHost {
     secrets: Arc<dyn SecretProvider>,
     /// The routes, whose list names each route's channel by its current name.
     routes: Arc<Routes>,
+    /// The users, whose identities linked through a user's channel name the channel by its
+    /// current name.
+    users: Arc<Users>,
     /// What each plugin declares, by plugin name in lower case.
     described: Arc<Mutex<BTreeMap<String, Described>>>,
     /// Why each instance that isn't started isn't.
@@ -154,14 +158,15 @@ impl ChannelHost {
     /// A host that supervises channel instances in `plugins` and lists them in the running
     /// configuration of `registry`. `store` is where the instances are, to name the plugin of one
     /// that can't be started, and `secrets` where the secrets of an instance whose settings are
-    /// imported go. `routes` is read again whenever an instance starts, so a renamed instance
-    /// keeps its routes.
+    /// imported go. `routes` and `users` are read again whenever an instance starts, so a renamed
+    /// instance keeps its routes and what was linked through it, and `users` when one is removed.
     pub fn new(
         registry: Arc<Registry>,
         plugins: Arc<PluginHost>,
         store: Store,
         secrets: Arc<dyn SecretProvider>,
         routes: Arc<Routes>,
+        users: Arc<Users>,
     ) -> Self {
         Self {
             registry,
@@ -169,6 +174,7 @@ impl ChannelHost {
             store,
             secrets,
             routes,
+            users,
             described: Arc::default(),
             disabled: Mutex::default(),
             builtin: Mutex::default(),
@@ -179,6 +185,14 @@ impl ChannelHost {
     async fn reload_routes(&self) {
         if let Err(error) = self.routes.reload().await {
             warn!(%error, "cannot read the stored routes again after a channel changed");
+        }
+    }
+
+    /// Makes the router's users name the channel of each identity linked through a user's channel
+    /// as it is called now, and drop what was linked through one that is gone.
+    async fn reload_users(&self) {
+        if let Err(error) = self.users.reload().await {
+            warn!(%error, "cannot read the users again after a channel changed");
         }
     }
 
@@ -604,6 +618,7 @@ impl InstanceHost for ChannelHost {
         let record = self.record(&name, &candidate.plugin);
         self.registry.live_config().set_channel_instance(record);
         self.reload_routes().await;
+        self.reload_users().await;
         lock(&self.disabled).remove(&id);
         if Self::is_builtin(&defined) {
             return if self.registry.channel(name.as_str()).is_some() {
@@ -673,6 +688,7 @@ impl InstanceHost for ChannelHost {
         let record = self.record(&name, &row.plugin);
         self.registry.live_config().set_channel_instance(record);
         self.reload_routes().await;
+        self.reload_users().await;
         lock(&self.disabled).remove(&row.id);
         let limits = Self::limits(&table, &Value::Object(serde_json::Map::new()))?;
         // The table's own `config` is what the plugin is configured with, as before the import:
@@ -710,6 +726,9 @@ impl InstanceHost for ChannelHost {
                     warn!(%error, "cannot delete the routes of a removed channel instance");
                 }
             }
+            // Removing the instance deleted what was linked through it, so the router must stop
+            // resolving senders by it.
+            self.reload_users().await;
         }
     }
 

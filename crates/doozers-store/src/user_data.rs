@@ -9,8 +9,9 @@
 //! - **Deleted:** the user's direct and job sessions with their messages and summaries; their
 //!   `inbox` rows and the sessions' (queued text and dedupe keys); their `outbox` rows and those
 //!   addressed to one of their identities; their runtime jobs (with the last-run times); their web
-//!   sessions, link codes, invites, password, passkeys, and OpenID Connect connections; their SSH
-//!   key rows; the archive and title rows of conversations nothing else is in.
+//!   sessions, link codes, the identities they linked through their own channels, invites,
+//!   password, passkeys, and OpenID Connect connections; their SSH key rows; the archive and title
+//!   rows of conversations nothing else is in.
 //! - **Group sessions** keep their rows. A user message the user sent there becomes a tombstone
 //!   ([`TOMBSTONE`], no sender), and every summary whose range covers one is deleted, so the
 //!   compaction that runs when the session next needs one writes it again from the tombstoned
@@ -252,6 +253,7 @@ impl Store {
 
             // Every way to sign in, and every link, so a half-forgotten user can't be used.
             run("DELETE FROM user_link_codes WHERE user_id = ?1")?;
+            run("DELETE FROM user_channel_identities WHERE user_id = ?1")?;
             run("DELETE FROM user_invites WHERE user_id = ?1")?;
             run("UPDATE user_invites SET created_by = NULL WHERE created_by = ?1")?;
             run("DELETE FROM user_passkeys WHERE user_id = ?1")?;

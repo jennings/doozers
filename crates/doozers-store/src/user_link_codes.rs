@@ -15,11 +15,13 @@
 //! counts the wrong code against every pending code in the sender's namespace. So two messages with the same code
 //! can't both link, and a code is never used up by a link that failed.
 
-use doozers_types::{Timestamp, UserId};
+use doozers_types::{Kind, Timestamp, UserId};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
+use crate::instances::{live_id, split_qualified};
 use crate::time::to_millis;
+use crate::user_channel_identities;
 use crate::users::{add_identity, find};
 use crate::{
     Error, NewIdentity, Result, Store, StoredUser, Verification, get_time, parse_id, query_all,
@@ -144,10 +146,18 @@ impl Store {
     /// namespace can't be what the sender guessed at, so it isn't counted: an identity on one
     /// channel can't use up the codes of another.
     ///
+    /// With `channel`, the qualified name (`<owner>:<name>`) of a user's own channel instance, the
+    /// message came through that channel, which is the owner's alone and decides for itself who a
+    /// sender is. So only the owner's code can be the right one, a wrong code is counted against
+    /// the owner's code alone, and the identity is linked on that channel only, in
+    /// `user_channel_identities`, never in the identities every other channel reads. The code is
+    /// deleted as for any link.
+    ///
     /// # Errors
     ///
-    /// [`Error::IdentityTaken`] if the code was right but a user has the identity already; nothing
-    /// changes and the code stays.
+    /// [`Error::IdentityTaken`] if the code was right but the identity is linked already (to a
+    /// user, or, with `channel`, on that channel); nothing changes and the code stays.
+    /// [`Error::InvalidRequest`] if `channel` is the name of a global instance.
     pub async fn user_link_code_redeem(
         &self,
         namespace: &str,
@@ -155,19 +165,37 @@ impl Store {
         code: &str,
         now: Timestamp,
         max_attempts: u32,
+        channel: Option<&str>,
     ) -> Result<LinkRedeemed> {
         let namespace = namespace.to_owned();
         let native_id = native_id.to_owned();
         let code = code.to_owned();
+        let channel = channel.map(str::to_owned);
         self.write(move |conn| {
             let now_ms = to_millis(now);
+            let scope = match &channel {
+                None => None,
+                Some(name) => {
+                    let (owner, _) = split_qualified(name).ok_or_else(|| {
+                        Error::invalid(format!("{name} is a global channel, not a user's"))
+                    })?;
+                    let owner = owner.to_owned();
+                    // A channel that is gone can't be linked through.
+                    let Some(id) = live_id(conn, Kind::Channel, name)? else {
+                        return Ok(LinkRedeemed::Refused);
+                    };
+                    Some((owner, id))
+                }
+            };
+            let only_for = scope.as_ref().map(|(owner, _)| owner.as_str());
             let pending: Vec<(String, String, Vec<u8>, Vec<u8>)> = {
                 let mut stmt = conn.prepare_cached(
                     "SELECT c.user_id, c.namespace, c.salt, c.code_hash
                      FROM user_link_codes c JOIN users u ON u.id = c.user_id
-                     WHERE c.expires_at > ?1 AND c.attempts < ?2 AND u.state = 'active'",
+                     WHERE c.expires_at > ?1 AND c.attempts < ?2 AND u.state = 'active'
+                       AND (?3 IS NULL OR c.user_id = ?3)",
                 )?;
-                query_all(&mut stmt, params![now_ms, max_attempts], |row| {
+                query_all(&mut stmt, params![now_ms, max_attempts, only_for], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })?
             };
@@ -177,22 +205,30 @@ impl Store {
             let Some((user, ..)) = found else {
                 conn.prepare_cached(
                     "UPDATE user_link_codes SET attempts = attempts + 1
-                     WHERE expires_at > ?1 AND attempts < ?2 AND namespace = ?3",
+                     WHERE expires_at > ?1 AND attempts < ?2 AND namespace = ?3
+                       AND (?4 IS NULL OR user_id = ?4)",
                 )?
-                .execute(params![now_ms, max_attempts, namespace])?;
+                .execute(params![now_ms, max_attempts, namespace, only_for])?;
                 return Ok(LinkRedeemed::Refused);
             };
             let user = parse_id(user, UserId::new)?;
-            add_identity(
-                conn,
-                &user,
-                &NewIdentity {
-                    namespace: namespace.clone(),
-                    native_id,
-                    verification: Verification::Link,
-                },
-                now,
-            )?;
+            match &scope {
+                Some((_, channel)) => {
+                    user_channel_identities::link(
+                        conn, *channel, &user, &namespace, &native_id, now,
+                    )?;
+                }
+                None => add_identity(
+                    conn,
+                    &user,
+                    &NewIdentity {
+                        namespace: namespace.clone(),
+                        native_id,
+                        verification: Verification::Link,
+                    },
+                    now,
+                )?,
+            }
             conn.prepare_cached(
                 "DELETE FROM user_link_codes WHERE user_id = ?1 AND namespace = ?2",
             )?
@@ -256,7 +292,7 @@ mod tests {
         let (_dir, store) = with_users().await;
         make(&store, "bob", "whatsapp", "ABCD2345").await;
         let Ok(LinkRedeemed::Linked(bob)) = store
-            .user_link_code_redeem("whatsapp", "+15551234567", "ABCD2345", at(10), 5)
+            .user_link_code_redeem("whatsapp", "+15551234567", "ABCD2345", at(10), 5, None)
             .await
         else {
             panic!("the right code didn't link");
@@ -275,7 +311,7 @@ mod tests {
         assert!(store.user_link_codes(&id("bob")).await.unwrap().is_empty());
         assert_eq!(
             store
-                .user_link_code_redeem("whatsapp", "+15557654321", "ABCD2345", at(11), 5)
+                .user_link_code_redeem("whatsapp", "+15557654321", "ABCD2345", at(11), 5, None)
                 .await
                 .unwrap(),
             LinkRedeemed::Refused
@@ -313,7 +349,7 @@ mod tests {
             let store = store.clone();
             async move {
                 store
-                    .user_link_code_redeem(namespace, "+15551234567", code, at(secs), 100)
+                    .user_link_code_redeem(namespace, "+15551234567", code, at(secs), 100, None)
                     .await
                     .unwrap()
             }
@@ -352,7 +388,7 @@ mod tests {
         make(&store, "bob", "whatsapp", "DDDD5555").await;
         for n in 0..3 {
             let got = store
-                .user_link_code_redeem("whatsapp", "+1555", "WRONG222", at(n), 3)
+                .user_link_code_redeem("whatsapp", "+1555", "WRONG222", at(n), 3, None)
                 .await
                 .unwrap();
             assert_eq!(got, LinkRedeemed::Refused);
@@ -379,7 +415,7 @@ mod tests {
         assert_eq!(attempts("bob", "discord").await, 0);
         // At the limit a code is dead, even the right one, and the count stops.
         let got = store
-            .user_link_code_redeem("whatsapp", "+1555", "AAAA2222", at(5), 3)
+            .user_link_code_redeem("whatsapp", "+1555", "AAAA2222", at(5), 3, None)
             .await
             .unwrap();
         assert_eq!(got, LinkRedeemed::Refused);
@@ -389,7 +425,7 @@ mod tests {
         assert_eq!(attempts("ann", "whatsapp").await, 0);
         assert!(matches!(
             store
-                .user_link_code_redeem("whatsapp", "+1555", "CCCC4444", at(6), 3)
+                .user_link_code_redeem("whatsapp", "+1555", "CCCC4444", at(6), 3, None)
                 .await
                 .unwrap(),
             LinkRedeemed::Linked(_)
@@ -407,7 +443,7 @@ mod tests {
         assert_eq!(namespaces, ["discord", "whatsapp"]);
         assert_eq!(
             store
-                .user_link_code_redeem("whatsapp", "+1555", "AAAA2222", at(1), 5)
+                .user_link_code_redeem("whatsapp", "+1555", "AAAA2222", at(1), 5, None)
                 .await
                 .unwrap(),
             LinkRedeemed::Refused,
@@ -415,7 +451,7 @@ mod tests {
         );
         assert!(matches!(
             store
-                .user_link_code_redeem("whatsapp", "+1555", "CCCC4444", at(2), 5)
+                .user_link_code_redeem("whatsapp", "+1555", "CCCC4444", at(2), 5, None)
                 .await
                 .unwrap(),
             LinkRedeemed::Linked(_)
@@ -439,7 +475,7 @@ mod tests {
             .unwrap();
         make(&store, "bob", "whatsapp", "ABCD2345").await;
         let err = store
-            .user_link_code_redeem("whatsapp", "+15551234567", "ABCD2345", at(1), 5)
+            .user_link_code_redeem("whatsapp", "+15551234567", "ABCD2345", at(1), 5, None)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::IdentityTaken { .. }), "{err}");
@@ -467,13 +503,220 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .user_link_code_redeem("whatsapp", "+1555", "ABCD2345", at(2), 5)
+                .user_link_code_redeem("whatsapp", "+1555", "ABCD2345", at(2), 5, None)
                 .await
                 .unwrap(),
             LinkRedeemed::Refused
         );
         store.user_delete(&id("bob")).await.unwrap();
         assert!(store.user_link_codes(&id("bob")).await.unwrap().is_empty());
+    }
+
+    async fn channel(store: &Store, owner: &str, name: &str) -> String {
+        store
+            .instance_create_owned(
+                Kind::Channel,
+                &id(owner),
+                name,
+                "irc",
+                &serde_json::json!({}),
+                at(0),
+            )
+            .await
+            .unwrap();
+        format!("{owner}:{name}")
+    }
+
+    #[tokio::test]
+    async fn a_redemption_through_a_channel_ignores_and_spares_the_codes_of_the_others() {
+        let (_dir, store) = with_users().await;
+        make(&store, "ann", "discord", "AAAA2222").await;
+        make(&store, "bob", "discord", "BBBB3333").await;
+        let mine = channel(&store, "ann", "mine").await;
+        let attempts =
+            async |user: &str| store.user_link_codes(&id(user)).await.unwrap()[0].attempts;
+        // Bob's right code is a wrong one through Ann's channel, and counts against hers alone.
+        let got = store
+            .user_link_code_redeem("discord", "stranger", "BBBB3333", at(1), 5, Some(&mine))
+            .await
+            .unwrap();
+        assert_eq!(got, LinkRedeemed::Refused);
+        assert_eq!((attempts("ann").await, attempts("bob").await), (1, 0));
+        // Her own code links through her channel.
+        let got = store
+            .user_link_code_redeem("discord", "owner", "AAAA2222", at(2), 5, Some(&mine))
+            .await
+            .unwrap();
+        assert!(matches!(got, LinkRedeemed::Linked(user) if user.id == id("ann")));
+    }
+
+    #[tokio::test]
+    async fn an_identity_linked_through_a_channel_is_the_channels_and_goes_with_it() {
+        let (_dir, store) = with_users().await;
+        let mine = channel(&store, "ann", "mine").await;
+        let other = channel(&store, "bob", "mine").await;
+        make(&store, "ann", "email", "AAAA2222").await;
+        let got = store
+            .user_link_code_redeem(
+                "email",
+                "boss@Corp.Example",
+                "AAAA2222",
+                at(1),
+                5,
+                Some(&mine),
+            )
+            .await
+            .unwrap();
+        let LinkRedeemed::Linked(user) = got else {
+            panic!("the right code didn't link");
+        };
+        // It is not one of her identities, and it isn't her default.
+        assert!(user.identities.is_empty(), "{:?}", user.identities);
+        assert_eq!(user.default_identity, None);
+        assert!(
+            store
+                .user(&id("ann"))
+                .await
+                .unwrap()
+                .unwrap()
+                .identities
+                .is_empty()
+        );
+        // The channel table has it, in canonical form, and only on her channel.
+        let linked = store.user_channel_identities().await.unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(
+            (linked[0].channel.as_str(), linked[0].identity.as_str()),
+            (mine.as_str(), "email:boss@corp.example")
+        );
+        assert_eq!(linked[0].user, id("ann"));
+        // The code is used up, and the same identity is free to link on another channel and
+        // globally.
+        assert!(store.user_link_codes(&id("ann")).await.unwrap().is_empty());
+        make(&store, "bob", "email", "BBBB3333").await;
+        let got = store
+            .user_link_code_redeem(
+                "email",
+                "boss@corp.example",
+                "BBBB3333",
+                at(2),
+                5,
+                Some(&other),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(got, LinkRedeemed::Linked(_)));
+        make(&store, "bob", "email", "CCCC4444").await;
+        let got = store
+            .user_link_code_redeem("email", "boss@corp.example", "CCCC4444", at(3), 5, None)
+            .await
+            .unwrap();
+        assert!(matches!(got, LinkRedeemed::Linked(_)));
+        assert_eq!(store.user_channel_identities().await.unwrap().len(), 2);
+        // Linking it again on her channel is refused, and the code stays.
+        make(&store, "ann", "email", "DDDD5555").await;
+        let err = store
+            .user_link_code_redeem(
+                "email",
+                "boss@corp.example",
+                "DDDD5555",
+                at(4),
+                5,
+                Some(&mine),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::IdentityTaken { .. }), "{err}");
+        assert_eq!(store.user_link_codes(&id("ann")).await.unwrap().len(), 1);
+        // Removing the channel deletes what was linked through it, and only that.
+        let removed = store
+            .remove_owned_instance(Kind::Channel, &id("ann"), "mine", at(5))
+            .await
+            .unwrap();
+        assert!(removed);
+        let linked = store.user_channel_identities().await.unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].channel, other);
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_is_gone_or_global_cant_be_linked_through() {
+        let (_dir, store) = with_users().await;
+        make(&store, "ann", "discord", "AAAA2222").await;
+        let got = store
+            .user_link_code_redeem("discord", "x", "AAAA2222", at(1), 5, Some("ann:nope"))
+            .await
+            .unwrap();
+        assert_eq!(got, LinkRedeemed::Refused);
+        let err = store
+            .user_link_code_redeem("discord", "x", "AAAA2222", at(1), 5, Some("discord"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+        assert_eq!(store.user_link_codes(&id("ann")).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forgetting_or_removing_a_user_deletes_what_they_linked_through_their_channels() {
+        let (_dir, store) = with_users().await;
+        let mine = channel(&store, "bob", "mine").await;
+        make(&store, "bob", "discord", "BBBB3333").await;
+        store
+            .user_link_code_redeem("discord", "x", "BBBB3333", at(1), 5, Some(&mine))
+            .await
+            .unwrap();
+        assert_eq!(store.user_channel_identities().await.unwrap().len(), 1);
+        store.user_data_forget(&id("bob")).await.unwrap();
+        assert!(store.user_channel_identities().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_link_through_a_channel_can_be_revoked_and_only_on_that_channel() {
+        let (_dir, store) = with_users().await;
+        let (ann, bob) = (
+            channel(&store, "ann", "mine").await,
+            channel(&store, "bob", "mine").await,
+        );
+        for (user, channel, code) in [("ann", &ann, "AAAA2222"), ("bob", &bob, "BBBB3333")] {
+            for sender in ["x", "y"] {
+                make(&store, user, "discord", code).await;
+                store
+                    .user_link_code_redeem("discord", sender, code, at(1), 5, Some(channel))
+                    .await
+                    .unwrap();
+            }
+        }
+        let ann_id = store
+            .instance_owned(Kind::Channel, &id("ann"), "mine")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let listed = store.user_channel_identities_of(ann_id).await.unwrap();
+        let names: Vec<_> = listed.iter().map(|l| l.identity.as_str()).collect();
+        assert_eq!(names, ["discord:x", "discord:y"]);
+        // Revoking one leaves the other, and the same identity on Bob's channel.
+        assert!(
+            store
+                .user_channel_identity_remove(ann_id, "discord:x")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .user_channel_identity_remove(ann_id, "discord:x")
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.user_channel_identities().await.unwrap().len(), 3);
+        assert_eq!(
+            store
+                .user_channel_identities_of(ann_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
