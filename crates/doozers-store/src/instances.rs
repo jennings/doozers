@@ -444,10 +444,12 @@ impl Store {
 
     /// Removes the live global instance of `kind` called `name` at `at`: its row stays as a
     /// tombstone, so the rows that refer to it keep their key, and the name can be given to a new
-    /// instance. Returns `false` if there is no such instance.
+    /// instance. Its access list ([`Store::instance_access`]) is forgotten. Returns `false` if
+    /// there is no such instance.
     pub async fn remove_instance(&self, kind: Kind, name: &str, at: Timestamp) -> Result<bool> {
         let name = name.to_owned();
         self.write(move |conn| {
+            let id = live_id(conn, kind, &name)?;
             let removed = conn
                 .prepare_cached(
                     "UPDATE instances SET deleted_at = ?3, settings = '{}', state = NULL
@@ -455,6 +457,9 @@ impl Store {
                        AND deleted_at IS NULL",
                 )?
                 .execute(params![kind.as_str(), name, to_millis(at)])?;
+            if let Some(id) = id.filter(|_| removed == 1) {
+                crate::instance_access::clear_access(conn, id)?;
+            }
             Ok(removed == 1)
         })
         .await

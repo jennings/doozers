@@ -44,7 +44,7 @@ pub struct NewInstance {
 }
 
 /// `settings` as the text stored.
-fn settings_text(settings: &Value) -> Result<String> {
+pub(crate) fn settings_text(settings: &Value) -> Result<String> {
     if settings.is_object() {
         Ok(settings.to_string())
     } else {
@@ -60,7 +60,7 @@ fn find_id(conn: &Connection, id: InstanceId) -> Result<Option<Instance>> {
     query_opt(&mut stmt, [id], crate::instances::instance_from_row)
 }
 
-fn require(conn: &Connection, id: InstanceId) -> Result<Instance> {
+pub(crate) fn require(conn: &Connection, id: InstanceId) -> Result<Instance> {
     find_id(conn, id)?.ok_or(Error::NoSuchInstance)
 }
 
@@ -81,7 +81,7 @@ fn clear_awaiting(conn: &Connection, id: InstanceId) -> Result<()> {
 /// Makes the live instance `name` of `kind` an instance of `plugin` with `settings`, if it isn't
 /// managed yet: adopts the row that only names it, or adds one. Returns `None` if a managed
 /// instance has the name. The name is stored as given.
-fn adopt(
+pub(crate) fn adopt(
     conn: &Connection,
     kind: Kind,
     name: &str,
@@ -377,6 +377,9 @@ impl Store {
                 to_millis(before.created_at),
                 to_millis(before.updated_at),
             ])?;
+            // A row that names an instance has no access: the next instance of the name starts
+            // open.
+            crate::instance_access::clear_access(conn, before.id)?;
             Ok(())
         })
         .await

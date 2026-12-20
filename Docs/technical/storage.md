@@ -203,9 +203,10 @@ their outline.
 | `oidc_providers` | The OpenID Connect identity providers admins configure: `id` (a slug, primary key), `display_name`, `issuer`, `client_id`, `client_secret` (the name of the secret in the secret store, or null), `scopes` (space-separated, `openid` among them), `enabled`, `created_at`, `updated_at`. See [OpenID Connect providers](#openid-connect-providers). |
 | `user_oidc_connections` | Which provider account signs in as which user: (`provider_id`, `issuer`, `subject`) as the primary key, `user_id`, `connected_at`. `UNIQUE (provider_id, user_id)`. Both foreign keys cascade. |
 | `user_link_codes` | The codes users send from a channel identity to link it: (`user_id` (cascades), `namespace`) as the primary key, `salt`, `code_hash` (SHA-256 of the salt and the code), `created_at`, `expires_at`, `attempts`. See [User link codes](#user-link-codes). |
-| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone), `plugin` (the plugin it is of, empty for a row that only names an instance), `owner` (the user who created it, null for a global instance), `settings` (JSON text: the settings that aren't secrets), `state` (a blob no kind of instance uses yet), `created_at`, `updated_at` (the stale-update token), `instance_key` (16 random bytes, never changed). A unique index on (`kind`, `name`, ignoring case) covers the rows that aren't deleted. See [Instances](#instances). |
+| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone), `plugin` (the plugin it is of, empty for a row that only names an instance), `owner` (the user who created it, null for a global instance), `settings` (JSON text: the settings that aren't secrets), `state` (a blob no kind of instance uses yet), `created_at`, `updated_at` (the stale-update token), `instance_key` (16 random bytes, never changed), `access_listed` (whether the users listed in `instance_access` are the only ones whose own agents may use a global instance, `0` for every user). A unique index on (`kind`, `owner`, `name`, ignoring case) covers the rows that aren't deleted, with the global instances as one owner. See [Instances](#instances). |
 | `instances_imported` | One row per kind, once the `[<kind>.<name>]` tables of `doozers.toml` were imported as instances: `kind`, `at`. |
 | `instances_awaiting_import` | The instances imported before their settings could be: `instance_id`. A row ends when the settings are stored or an admin saves the instance. |
+| `instance_access` | The users a listed global instance is open to: (`instance_id`, `user_id`) as the primary key. `user_id` has no foreign key: forgetting a user deletes their rows ([`instance_access_forget_user`](#forgetting-a-user)), and removing an instance deletes its rows. |
 
 `pairings` is deferred with multi-user support (PLAN 1.1, D49) and doesn't exist yet.
 
@@ -535,7 +536,8 @@ data that refers to it. `settings` is the JSON object of the settings that aren'
 way the plugin's fields name them (a dotted key such as `imap.host` is a nested object). The store
 keeps it as given and checks nothing: parsing and validating it is the core's business
 (`doozers_core::instances`). Secrets never reach the store, they are in the secret store at
-`instances/<id>/<field>`. `owner` is null for every row for now.
+`instances/<id>/<field>`, or `users/<user>/instances/<id>/<field>` for an instance a user owns.
+`owner` is null for a global instance and the user's id for one that user created.
 
 | Method                                          | Contract                                       |
 | ----------------------------------------------- | ---------------------------------------------- |
@@ -545,6 +547,14 @@ keeps it as given and checks nothing: parsing and validating it is the core's bu
 | `instance_update(id, settings, expected_updated_at, now)` | Replaces the settings and stamps `updated_at` with `now`, or just past the stored value if that is later. `StaleInstance` if `expected_updated_at` is set and differs. The compare and the write are one transaction. |
 | `instance_restore(row)`                         | Writes a row's name, settings, and both times back, for a caller that has to undo a change. |
 | `instance_unmanage(before)`                     | Makes an instance a row that only names one again, as `before` had it, for a caller that has to undo an `instance_create` that adopted such a row. |
+| `instance_create_owned(kind, owner, name, plugin, settings, now)` | Adds an instance a user owns. Names are unique per owner and kind, ignoring case, and never checked against the global instances' or another owner's: `InstanceExists`. |
+| `instance_rename_owned(id, new, now)`           | Renames an instance a user owns. Rows that refer to it do so by its id. |
+| `remove_instance(kind, name, at)`, `remove_owned_instance(kind, owner, name, at)` | Turn the live instance into a tombstone. A global instance's access list is forgotten. |
+| `instances_forget_user(user, kind, at)`         | Tombstones every live instance of the kind the user owns and gives every row of theirs of that kind no owner, with the name `my:<name>`, which no live instance can have. Their instances of another kind keep their owner, for that kind's own step. Idempotent. What removing a user does last for their instances of a kind. |
+| `instance_access(id)`, `instance_accesses(kind)` | The `Access` of a live global instance (`Everyone`, or `Users(set)`), or of every listed instance of a kind. `NoSuchInstance` for an instance that isn't live and global. |
+| `instance_access_set(id, access)`               | Replaces who may use the instance in their own agents, in one transaction. |
+| `instance_create_with_access(kind, name, plugin, settings, access, now)` | `instance_create` that writes the access in the same transaction as the row, so a new instance is never seen with another. |
+| `instance_access_of(user)`, `instance_access_forget_user(user)` | The live instances whose list names the user, and the same with the user taken out of every list. A list this empties stays listed, so no user's agents use the instance. Idempotent. |
 | `instance_awaiting_import(id)`                  | Whether the instance was imported before its settings could be, and still waits for them. |
 | `instance_import_complete(id, settings, now)`   | Stores the settings of an instance that waits for them, stamps it, and ends the wait, in one transaction. `None`, changing nothing, if it doesn't wait (an edit or an earlier completion ended it). |
 | `instances_imported(kind)`                      | Whether the import below has run.              |
