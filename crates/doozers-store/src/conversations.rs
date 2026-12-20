@@ -1299,6 +1299,7 @@ mod tests {
             .record_usage(crate::UsageRecord {
                 at: at(9),
                 provider: "fake".into(),
+                provider_instance: None,
                 model: "m".into(),
                 agent: AgentId::new("jeeves").unwrap(),
                 user: Some(owner()),

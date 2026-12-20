@@ -703,6 +703,7 @@ async fn a_failed_add_gives_back_the_history_of_the_name_it_adopted() {
         .record_usage(UsageRecord {
             at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
             provider: "Claude".into(),
+            provider_instance: None,
             model: "m".into(),
             agent: AgentId::new("jeeves").unwrap(),
             user: None,
@@ -882,6 +883,7 @@ fn usage(provider: &str) -> doozers_store::UsageRecord {
     doozers_store::UsageRecord {
         at: Timestamp::from_second(1_800_000_000).unwrap(),
         provider: provider.into(),
+        provider_instance: None,
         model: "m".into(),
         agent: doozers_types::AgentId::new("jeeves").unwrap(),
         user: None,

@@ -512,6 +512,7 @@ impl Harness {
                 .record_usage(UsageRecord {
                     at: now,
                     provider: "fake".into(),
+                    provider_instance: None,
                     model: "test-model".into(),
                     agent: agent("jeeves"),
                     user: Some(user.clone()),

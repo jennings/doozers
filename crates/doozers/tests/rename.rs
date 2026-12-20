@@ -68,6 +68,7 @@ async fn record_usage(store: &Store, provider: &str) {
         .record_usage(UsageRecord {
             at: jiff::Timestamp::from_second(1_800_000_003).unwrap(),
             provider: provider.into(),
+            provider_instance: None,
             model: "claude".into(),
             agent: AgentId::new("jeeves").unwrap(),
             user: None,

@@ -140,7 +140,12 @@ impl Prepared {
             Vec::new()
         };
         let mut meta = message.meta.clone();
-        let provider = meta.provider.take();
+        // A user's provider instance (`my:<name>`) has no row a message could refer to by name:
+        // its label stays in `meta`, and the column stays empty.
+        let provider = match meta.provider.as_deref() {
+            Some(label) if label.starts_with("my:") => None,
+            _ => meta.provider.take(),
+        };
         Ok(Self {
             role: role_str(message.role)?,
             content: serde_json::to_string(&message.content)?,
@@ -166,7 +171,10 @@ pub(crate) fn from_row(row: &Row<'_>) -> Result<StoredMessage> {
     let entry = match content {
         Some(content) => {
             let mut meta: MessageMeta = serde_json::from_str(&row.get::<_, String>(4)?)?;
-            meta.provider = row.get(6)?;
+            // The column has the name of a global provider; a user's is in `meta` itself.
+            if let Some(provider) = row.get::<_, Option<String>>(6)? {
+                meta.provider = Some(provider);
+            }
             Entry::Message(Message {
                 role: parse_role(&row.get::<_, String>(2)?)?,
                 content: serde_json::from_str(&content)?,
@@ -619,6 +627,19 @@ pub(crate) mod tests {
 
         let session = store.session(s).await.unwrap().unwrap();
         assert_eq!(session.last_message_at, Some(at(3)));
+    }
+
+    #[tokio::test]
+    async fn a_users_provider_label_is_kept_in_the_message_and_makes_no_instance() {
+        let (_dir, store) = store().await;
+        let s = session(&store, "c1").await;
+        let mut reply = assistant(vec![text("hi")], 1);
+        reply.meta.provider = Some("my:ollama".into());
+        store.append_messages(s, vec![reply.clone()]).await.unwrap();
+        let history = store.load_history(s).await.unwrap();
+        assert_eq!(message(&history.messages[0]), &reply);
+        let instances = store.instances().await.unwrap();
+        assert!(instances.iter().all(|row| row.kind != Kind::Provider));
     }
 
     #[tokio::test]

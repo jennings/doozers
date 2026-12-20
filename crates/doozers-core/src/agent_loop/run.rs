@@ -454,6 +454,7 @@ async fn record_usage(agent_loop: &AgentLoop, turn: &Turn, model: &ResolvedModel
     let record = UsageRecord {
         at: agent_loop.clock.now(),
         provider: model.instance.to_string(),
+        provider_instance: None,
         model: model.model.clone(),
         agent: turn.session.agent.clone(),
         user: turn.requester.clone(),
