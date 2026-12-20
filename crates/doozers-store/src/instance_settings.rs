@@ -287,6 +287,47 @@ impl Store {
         })
         .await
     }
+
+    /// Makes the stored toolset `name` (the `toolsets` table before toolsets were instances) the
+    /// global instance `name` of the toolset kind, of `plugin` with `settings`, stamped `now`, and
+    /// deletes the stored one, in one transaction: a toolset is never both, and never neither. A
+    /// row that only names an instance called `name` is adopted, so the instance keeps its id.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchToolset`] if no stored toolset has the name;
+    /// [`Error::InstanceExists`] if a managed instance of the kind has it, ignoring ASCII case;
+    /// [`Error::InvalidRequest`] if `settings` isn't an object or `plugin` is empty. Nothing
+    /// changes in any case.
+    pub async fn toolset_import(
+        &self,
+        name: &str,
+        plugin: &str,
+        settings: &Value,
+        now: Timestamp,
+    ) -> Result<Instance> {
+        let (name, plugin, settings) =
+            (name.to_owned(), plugin.to_owned(), settings_text(settings)?);
+        self.write(move |conn| {
+            let deleted = conn
+                .prepare_cached("DELETE FROM toolsets WHERE name = ?1")?
+                .execute([&name])?;
+            if deleted == 0 {
+                return Err(Error::NoSuchToolset);
+            }
+            let id = adopt(
+                conn,
+                Kind::Toolset,
+                &name,
+                &plugin,
+                &settings,
+                to_millis(now),
+            )?
+            .ok_or(Error::InstanceExists)?;
+            require(conn, id)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -677,5 +718,60 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
         assert!(!store.instances_imported(Kind::Provider).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stored_toolset_becomes_an_instance_in_one_transaction() {
+        let (_dir, store) = store().await;
+        store
+            .toolset_insert("Files", r#"{"url":"https://x"}"#, at(0))
+            .await
+            .unwrap();
+        store
+            .toolset_insert("taken", r#"{"url":"https://y"}"#, at(0))
+            .await
+            .unwrap();
+        // History that names the instance is adopted, so the id stays.
+        let named = store.ensure_instance(Kind::Toolset, "Files").await.unwrap();
+
+        let imported = store
+            .toolset_import("files", "mcp", &json!({"url": "https://x"}), at(5))
+            .await
+            .unwrap();
+        assert_eq!(imported.id, named.id);
+        assert_eq!(imported.plugin, "mcp");
+        assert_eq!(imported.settings, json!({"url": "https://x"}));
+        assert_eq!(imported.owner, None);
+        let left: Vec<_> = store
+            .toolsets()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(left, ["taken"]);
+
+        // A name a managed instance has, or no stored toolset has, changes nothing.
+        store
+            .instance_create(Kind::Toolset, "Taken", "files", &json!({}), at(6))
+            .await
+            .unwrap();
+        let err = store
+            .toolset_import("taken", "mcp", &json!({}), at(7))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InstanceExists), "{err:?}");
+        assert_eq!(store.toolsets().await.unwrap().len(), 1);
+        let err = store
+            .toolset_import("ghost", "mcp", &json!({}), at(7))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NoSuchToolset), "{err:?}");
+        let err = store
+            .toolset_import("taken", "mcp", &json!(1), at(7))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        assert_eq!(store.toolsets().await.unwrap().len(), 1);
     }
 }
