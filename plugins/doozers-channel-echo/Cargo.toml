@@ -25,6 +25,8 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 # locked.
 doozers-core = { workspace = true, features = ["provider-anthropic", "channel-web"] }
 doozers-proto.workspace = true
+# Users, whose disabling stops their channels.
+doozers-store.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 # Test certificates for the remote plugin over TLS.

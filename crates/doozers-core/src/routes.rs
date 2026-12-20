@@ -26,6 +26,16 @@
 //! the startup log), so a list imported from `doozers.toml`, which never checked this, can still be
 //! edited into shape.
 //!
+//! # A user's channel
+//!
+//! A user's channel instance (`<owner>:<name>`, [`InstanceName::owned`]) has routes of its own,
+//! which its owner makes on the channel's page ([`Routes::of`]). A route that names no channel
+//! serves the global channels only, so the admin's routes never match a user's channel and an
+//! admin's route can't name one, and the two kinds of route are ordered and checked apart: the
+//! admin's list (`Routes::view` and the other methods of [`Routes`]) holds the routes of the
+//! global channels, and a user's has the routes of one channel. A user's route may name a global
+//! agent or one of the owner's.
+//!
 //! # Import
 //!
 //! `doozers.toml`'s `[[routes]]` are imported once, by [`Routes::open`], when the import has never
@@ -65,13 +75,24 @@ pub struct Route {
 
 impl Route {
     /// Whether the rule matches a conversation on `instance`. Conversation ids compare exactly.
+    /// A rule that names no channel serves the global channels only: a user's channel is served
+    /// by the routes that name it, which its owner makes.
     pub fn matches(&self, instance: &InstanceName, conversation: &ConversationRef) -> bool {
-        self.channel.as_ref().is_none_or(|c| c == instance)
+        let channel = match &self.channel {
+            Some(channel) => channel == instance,
+            None => !instance.is_owned(),
+        };
+        channel
             && self.kind.is_none_or(|k| k == conversation.kind)
             && self
                 .conversation
                 .as_deref()
                 .is_none_or(|c| c == conversation.id.as_str())
+    }
+
+    /// Whether the route names a user's channel: it is one of the owner's routes.
+    fn is_owned(&self) -> bool {
+        self.channel.as_ref().is_some_and(InstanceName::is_owned)
     }
 }
 
@@ -141,9 +162,10 @@ impl Route {
     }
 
     /// Whether every conversation `other` matches is matched by `self` too: each key `self` sets
-    /// is set to the same value by `other`.
+    /// is set to the same value by `other`, and a route that names no channel doesn't cover the
+    /// routes of a user's channel, which it never matches.
     fn covers(&self, other: &Route) -> bool {
-        (self.channel.is_none() || self.channel == other.channel)
+        (self.channel == other.channel || (self.channel.is_none() && !other.is_owned()))
             && (self.kind.is_none() || self.kind == other.kind)
             && (self.conversation.is_none() || self.conversation == other.conversation)
     }
@@ -415,12 +437,42 @@ fn invalid(field: RouteField, reason: impl Into<String>) -> RouteError {
     }
 }
 
+/// Which routes a change works on and a view shows: the admin's, over the global channels, or the
+/// routes of one user's channel, which its owner makes. The two never match the same message and
+/// never hide each other, so each is checked and ordered on its own.
+#[derive(Debug, Clone, Copy)]
+enum Scope<'a> {
+    /// The routes that serve the global channels: those that name no channel or a global one.
+    Global,
+    /// The routes that name this user's channel.
+    Channel(&'a InstanceName),
+}
+
+impl Scope<'_> {
+    fn holds(&self, route: &Route) -> bool {
+        match self {
+            Self::Global => !route.is_owned(),
+            Self::Channel(instance) => route.channel.as_ref() == Some(*instance),
+        }
+    }
+}
+
 /// Checks `spec` like a hand-written route: every value, and that the channel instance and the
-/// agent exist in `config`.
-fn validate(spec: &RouteSpec, config: &Config) -> Result<Route, RouteError> {
-    let channel = match spec.channel.trim() {
-        "" => None,
-        name => {
+/// agent exist in `config`. In the scope of a user's channel the route is for that channel
+/// whatever the spec says, and it may name a global agent or one of the owner's.
+fn validate(spec: &RouteSpec, config: &Config, scope: Scope<'_>) -> Result<Route, RouteError> {
+    let channel = match (scope, spec.channel.trim()) {
+        (Scope::Channel(instance), _) => {
+            if !config.channel_instances.contains_key(instance) {
+                return Err(invalid(
+                    RouteField::Channel,
+                    format!("no channel instance `{}`", instance.own_name()),
+                ));
+            }
+            Some(instance.clone())
+        }
+        (Scope::Global, "") => None,
+        (Scope::Global, name) => {
             let name =
                 InstanceName::new(name).map_err(|reason| invalid(RouteField::Channel, reason))?;
             if !config.channel_instances.contains_key(&name) {
@@ -477,13 +529,28 @@ fn validate(spec: &RouteSpec, config: &Config) -> Result<Route, RouteError> {
                 format!("no agent `{agent}` (agents/{agent}/agent.toml)"),
             ));
         }
-        // A route serves every user who writes in the conversation, so it may name only an agent
-        // every user may use.
+        // A global route serves every user who writes in the conversation, so it may name only an
+        // agent every user may use. A user's channel serves its owner alone, who may also use an
+        // agent of their own.
         Some(configured) if !configured.is_global() => {
-            return Err(invalid(
-                RouteField::Agent,
-                format!("`{agent}` is a user agent: a route may name only a global agent"),
-            ));
+            let owners = match scope {
+                Scope::Channel(instance) => instance.owner(),
+                Scope::Global => None,
+            };
+            if owners.is_none() || configured.owner != owners {
+                return Err(invalid(
+                    RouteField::Agent,
+                    match scope {
+                        Scope::Global => format!(
+                            "`{agent}` is a user agent: a route may name only a global agent"
+                        ),
+                        Scope::Channel(_) => format!(
+                            "`{agent}` belongs to another user: choose a global agent or one of \
+                             yours"
+                        ),
+                    },
+                ));
+            }
         }
         Some(_) => {}
     }
@@ -510,7 +577,7 @@ fn from_stored(stored: &StoredRoute) -> Result<Route, String> {
         channel: route
             .channel
             .as_deref()
-            .map(InstanceName::new)
+            .map(InstanceName::from_key)
             .transpose()
             .map_err(|e| format!("route {}: {e}", stored.id))?,
         kind: route.kind,
@@ -565,7 +632,7 @@ fn import_rules(legacy: &[toml::Value], config: &Config) -> Result<Vec<Route>, R
                 conversation: raw.conversation.unwrap_or_default(),
                 agent: raw.agent,
             };
-            validate(&spec, config).map_err(|e| match e {
+            validate(&spec, config, Scope::Global).map_err(|e| match e {
                 RouteError::Invalid { field, reason } => {
                     let key = match field {
                         RouteField::Channel => "channel",
@@ -607,15 +674,26 @@ fn describe(entries: &[Entry], config: &Config) -> Vec<RouteView> {
             if let Some(channel) = &route.channel
                 && !config.channel_instances.contains_key(channel)
             {
-                problems.push(format!("There is no channel instance {channel}."));
+                problems.push(format!(
+                    "There is no channel instance {}.",
+                    channel.own_name()
+                ));
             }
+            let owner = route.channel.as_ref().and_then(InstanceName::owner);
             match config.agents.get(&route.agent) {
                 None => problems.push(format!("There is no agent {}.", route.agent)),
-                Some(agent) if !agent.is_global() => problems.push(format!(
+                Some(agent) if !agent.is_global() && owner.is_none() => problems.push(format!(
                     "{} is a user agent: a route may name only a global agent, and messages \
                      from anyone but its owner are dropped.",
                     route.agent
                 )),
+                Some(agent) if !agent.is_global() && agent.owner != owner => {
+                    problems.push(format!(
+                        "{} belongs to another user: a user's channel may route to a global \
+                         agent or one of its owner's.",
+                        route.agent
+                    ));
+                }
                 Some(_) => {}
             }
             RouteView {
@@ -754,15 +832,30 @@ impl Routes {
             .set(entries.iter().map(|(_, r)| r.clone()).collect());
     }
 
-    /// Every route in order, with what is wrong with each now.
+    /// Every route of the global channels in order, with what is wrong with each now. A user's
+    /// channel has its own routes, which its owner sees ([`Routes::of`]).
     ///
     /// # Errors
     ///
     /// A database error, or a stored route that isn't valid.
     pub async fn view(&self) -> Result<Vec<RouteView>, RouteError> {
+        self.view_in(Scope::Global).await
+    }
+
+    async fn view_in(&self, scope: Scope<'_>) -> Result<Vec<RouteView>, RouteError> {
         let _changing = self.changing.lock().await;
         let entries = self.load().await?;
-        Ok(describe(&entries, &self.config.get()))
+        Ok(describe(&scoped(&entries, scope), &self.config.get()))
+    }
+
+    /// The routes of the user's channel `instance`: the same operations as the manager's own,
+    /// over the routes that name that channel. They are ordered and checked among themselves, and
+    /// never touch the routes of another channel.
+    pub fn of<'a>(&'a self, instance: &'a InstanceName) -> InstanceRoutes<'a> {
+        InstanceRoutes {
+            routes: self,
+            instance,
+        }
     }
 
     /// Adds the route `spec` before the route `before` (at the end if `None`). The new list is the
@@ -777,21 +870,33 @@ impl Routes {
         spec: &RouteSpec,
         before: Option<RouteId>,
     ) -> Result<RouteId, RouteError> {
+        self.add_in(Scope::Global, spec, before).await
+    }
+
+    async fn add_in(
+        &self,
+        scope: Scope<'_>,
+        spec: &RouteSpec,
+        before: Option<RouteId>,
+    ) -> Result<RouteId, RouteError> {
         let _changing = self.changing.lock().await;
-        let route = validate(spec, &self.config.get())?;
+        let route = validate(spec, &self.config.get(), scope)?;
         let old = self.load().await?;
-        let at = match before {
-            Some(id) => old
-                .iter()
-                .position(|(r, _)| *r == Some(id))
-                .ok_or(RouteError::NotFound)?,
-            None => old.len(),
+        let old_scoped = scoped(&old, scope);
+        // Where it goes in the whole list, and where among the routes it is checked against.
+        let (at, at_scoped) = match before {
+            Some(id) => (
+                position(&old, id).ok_or(RouteError::NotFound)?,
+                position(&old_scoped, id).ok_or(RouteError::NotFound)?,
+            ),
+            None => (old.len(), old_scoped.len()),
         };
-        let mut new = old.clone();
-        new.insert(at, (None, route.clone()));
-        check_reachable(&old, &new, None)?;
+        let mut new_scoped = old_scoped.clone();
+        new_scoped.insert(at_scoped, (None, route.clone()));
+        check_reachable(&old_scoped, &new_scoped, None)?;
         let id = self.store.route_insert(at, to_new(&route)).await?;
-        new[at].0 = Some(id);
+        let mut new = old;
+        new.insert(at, (Some(id), route));
         self.publish(&new);
         Ok(id)
     }
@@ -802,28 +907,43 @@ impl Routes {
     ///
     /// As [`add`](Self::add); [`RouteError::NotFound`] if there is no route `id`.
     pub async fn update(&self, id: RouteId, spec: &RouteSpec) -> Result<(), RouteError> {
+        self.update_in(Scope::Global, id, spec).await
+    }
+
+    async fn update_in(
+        &self,
+        scope: Scope<'_>,
+        id: RouteId,
+        spec: &RouteSpec,
+    ) -> Result<(), RouteError> {
         let _changing = self.changing.lock().await;
-        let route = validate(spec, &self.config.get())?;
+        let route = validate(spec, &self.config.get(), scope)?;
         let old = self.load().await?;
-        let at = old
-            .iter()
-            .position(|(r, _)| *r == Some(id))
-            .ok_or(RouteError::NotFound)?;
-        let mut new = old.clone();
-        new[at].1 = route.clone();
-        check_reachable(&old, &new, Some(id))?;
+        let old_scoped = scoped(&old, scope);
+        let at = position(&old, id).ok_or(RouteError::NotFound)?;
+        let at_scoped = position(&old_scoped, id).ok_or(RouteError::NotFound)?;
+        let mut new_scoped = old_scoped.clone();
+        new_scoped[at_scoped].1 = route.clone();
+        check_reachable(&old_scoped, &new_scoped, Some(id))?;
         if !self.store.route_update(id, to_new(&route)).await? {
             return Err(RouteError::NotFound);
         }
+        let mut new = old;
+        new[at].1 = route;
         self.publish(&new);
         Ok(())
     }
 
     /// Holds route changes off while the caller takes `agent` out of the running configuration:
-    /// returns the guard if no route names `agent`, else those routes, in order. A route can't be
-    /// added or changed to name an agent while the guard is held, and the check of an agent's
-    /// existence in [`add`](Self::add) and [`update`](Self::update) runs under the same lock, so
-    /// no route can end up naming an agent that is gone. Drop the guard once the agent is out.
+    /// returns the guard if no route of the global channels names `agent`, else those routes, in
+    /// order (their positions are in the admin's list). A route can't be added or changed to name
+    /// an agent while the guard is held, and the check of an agent's existence in
+    /// [`add`](Self::add) and [`update`](Self::update) runs under the same lock, so no route can
+    /// end up naming an agent that is gone. Drop the guard once the agent is out.
+    ///
+    /// The routes of users' channels that name the agent don't hold it: they belong to their
+    /// owners, and an admin has no page for them. They stay, and each shows as broken on its
+    /// owner's routes page ([`channel_routes_naming`](Self::channel_routes_naming) lists them).
     ///
     /// # Errors
     ///
@@ -832,7 +952,7 @@ impl Routes {
     pub async fn hold_unrouted(&self, agent: &AgentId) -> Result<RoutesHold<'_>, HoldError> {
         let changing = self.changing.lock().await;
         let entries = self.load().await.map_err(HoldError::Routes)?;
-        let naming: Vec<RouteView> = describe(&entries, &self.config.get())
+        let naming: Vec<RouteView> = describe(&scoped(&entries, Scope::Global), &self.config.get())
             .into_iter()
             .filter(|view| view.route.agent == *agent)
             .collect();
@@ -845,14 +965,52 @@ impl Routes {
         }
     }
 
+    /// The routes of users' channels that name `agent`, each with the channel it is on
+    /// (`<owner>:<name>`) and its position among that channel's routes, in the order of the
+    /// channels' names.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or a stored route that isn't valid.
+    pub async fn channel_routes_naming(
+        &self,
+        agent: &AgentId,
+    ) -> Result<Vec<(InstanceName, RouteView)>, RouteError> {
+        let _changing = self.changing.lock().await;
+        let entries = self.load().await?;
+        let config = self.config.get();
+        let channels: std::collections::BTreeSet<&InstanceName> = entries
+            .iter()
+            .filter(|(_, route)| route.is_owned() && route.agent == *agent)
+            .filter_map(|(_, route)| route.channel.as_ref())
+            .collect();
+        Ok(channels
+            .into_iter()
+            .flat_map(|channel| {
+                describe(&scoped(&entries, Scope::Channel(channel)), &config)
+                    .into_iter()
+                    .filter(|view| view.route.agent == *agent)
+                    .map(|view| (channel.clone(), view))
+                    .collect::<Vec<_>>()
+            })
+            .collect())
+    }
+
     /// Removes route `id`.
     ///
     /// # Errors
     ///
     /// [`RouteError::NotFound`] if there is no route `id`, or a database error.
     pub async fn remove(&self, id: RouteId) -> Result<(), RouteError> {
+        self.remove_in(Scope::Global, id).await
+    }
+
+    async fn remove_in(&self, scope: Scope<'_>, id: RouteId) -> Result<(), RouteError> {
         let _changing = self.changing.lock().await;
         let mut entries = self.load().await?;
+        if !scoped(&entries, scope).iter().any(|(r, _)| *r == Some(id)) {
+            return Err(RouteError::NotFound);
+        }
         if !self.store.route_remove(id).await? {
             return Err(RouteError::NotFound);
         }
@@ -867,29 +1025,124 @@ impl Routes {
     ///
     /// As [`add`](Self::add): a move that would hide a route is refused.
     pub async fn move_route(&self, id: RouteId, up: bool) -> Result<(), RouteError> {
+        self.move_in(Scope::Global, id, up).await
+    }
+
+    async fn move_in(&self, scope: Scope<'_>, id: RouteId, up: bool) -> Result<(), RouteError> {
         let _changing = self.changing.lock().await;
         let old = self.load().await?;
-        let from = old
-            .iter()
-            .position(|(r, _)| *r == Some(id))
-            .ok_or(RouteError::NotFound)?;
+        let old_scoped = scoped(&old, scope);
+        let from = position(&old_scoped, id).ok_or(RouteError::NotFound)?;
         let to = if up {
             from.saturating_sub(1)
         } else {
-            (from + 1).min(old.len() - 1)
+            (from + 1).min(old_scoped.len() - 1)
         };
         if to == from {
             return Ok(());
         }
-        let mut new = old.clone();
-        let entry = new.remove(from);
-        new.insert(to, entry);
-        check_reachable(&old, &new, Some(id))?;
-        if !self.store.route_move(id, to).await? {
+        let mut new_scoped = old_scoped.clone();
+        let entry = new_scoped.remove(from);
+        new_scoped.insert(to, entry);
+        check_reachable(&old_scoped, &new_scoped, Some(id))?;
+        // Among all the routes, it takes the place of the neighbour it passes.
+        let neighbour = old_scoped[to].0;
+        let (from_all, to_all) = (
+            position(&old, id).ok_or(RouteError::NotFound)?,
+            neighbour
+                .and_then(|neighbour| position(&old, neighbour))
+                .ok_or(RouteError::NotFound)?,
+        );
+        if !self.store.route_move(id, to_all).await? {
             return Err(RouteError::NotFound);
         }
+        let mut new = old;
+        let entry = new.remove(from_all);
+        new.insert(to_all, entry);
         self.publish(&new);
         Ok(())
+    }
+}
+
+/// The entries of `all` that `scope` holds, in order.
+fn scoped(all: &[Entry], scope: Scope<'_>) -> Vec<Entry> {
+    all.iter()
+        .filter(|(_, route)| scope.holds(route))
+        .cloned()
+        .collect()
+}
+
+/// The index of route `id` in `entries`.
+fn position(entries: &[Entry], id: RouteId) -> Option<usize> {
+    entries.iter().position(|(r, _)| *r == Some(id))
+}
+
+/// The routes of one user's channel, from [`Routes::of`]: the operations of [`Routes`] over the
+/// routes that name that channel and no others. A route id of another channel, or of the global
+/// routes, is [`RouteError::NotFound`].
+pub struct InstanceRoutes<'a> {
+    routes: &'a Routes,
+    instance: &'a InstanceName,
+}
+
+impl InstanceRoutes<'_> {
+    /// The channel's routes in order, with what is wrong with each now. The position of each is
+    /// among these routes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Routes::view`].
+    pub async fn view(&self) -> Result<Vec<RouteView>, RouteError> {
+        self.routes.view_in(Scope::Channel(self.instance)).await
+    }
+
+    /// Adds a route for the channel, before the channel's route `before` (at the end if `None`).
+    /// The spec's channel is ignored. The agent may be a global one or one of the owner's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Routes::add`].
+    pub async fn add(
+        &self,
+        spec: &RouteSpec,
+        before: Option<RouteId>,
+    ) -> Result<RouteId, RouteError> {
+        self.routes
+            .add_in(Scope::Channel(self.instance), spec, before)
+            .await
+    }
+
+    /// Replaces the rule of the channel's route `id`, keeping its place.
+    ///
+    /// # Errors
+    ///
+    /// As [`Routes::update`].
+    pub async fn update(&self, id: RouteId, spec: &RouteSpec) -> Result<(), RouteError> {
+        self.routes
+            .update_in(Scope::Channel(self.instance), id, spec)
+            .await
+    }
+
+    /// Removes the channel's route `id`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Routes::remove`].
+    pub async fn remove(&self, id: RouteId) -> Result<(), RouteError> {
+        self.routes
+            .remove_in(Scope::Channel(self.instance), id)
+            .await
+    }
+
+    /// Moves the channel's route `id` one place earlier (`up`) or later.
+    ///
+    /// # Errors
+    ///
+    /// As [`Routes::move_route`].
+    pub async fn move_route(&self, id: RouteId, up: bool) -> Result<(), RouteError> {
+        self.routes
+            .move_in(Scope::Channel(self.instance), id, up)
+            .await
     }
 }
 
@@ -989,7 +1242,7 @@ mod tests {
             );
             router
                 .route(
-                    &InstanceName::new(channel).unwrap(),
+                    &InstanceName::from_key(channel).unwrap(),
                     &ConversationRef {
                         id: ConversationId::new(conversation).unwrap(),
                         kind: ConversationKind::Direct,
@@ -1716,5 +1969,218 @@ mod tests {
             assert!(store.routes().await.unwrap().is_empty());
             assert!(!store.routes_imported().await.unwrap(), "{rule}");
         }
+    }
+
+    /// A harness whose configuration also has the user agents `alices` and `bobs`, and the
+    /// user's channel `alice:libera`.
+    async fn with_user_channel() -> (Harness, InstanceName) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("doozers.db")).await.unwrap();
+        for (agent, owner) in [("alices", "alice"), ("bobs", "bob")] {
+            let agent_dir = dir.path().join("agents").join(agent);
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(
+                agent_dir.join("agent.toml"),
+                format!("models = [\"fake/m\"]\nowner = \"{owner}\"\n"),
+            )
+            .unwrap();
+        }
+        let config = LiveConfig::new(Arc::new(config(dir.path(), "")));
+        let alice = doozers_types::UserId::new("alice").unwrap();
+        store
+            .instance_create_owned(
+                doozers_types::Kind::Channel,
+                &alice,
+                LIBERA,
+                "irc",
+                &serde_json::json!({}),
+                jiff::Timestamp::now(),
+            )
+            .await
+            .unwrap();
+        let name = InstanceName::owned(&alice, &InstanceName::new(LIBERA).unwrap());
+        config.set_channel_instance(crate::config::ChannelInstanceRecord::new(
+            name.clone(),
+            InstanceName::new(LIBERA).unwrap(),
+            "irc",
+        ));
+        let routes = Routes::open(store.clone(), config).await.unwrap();
+        (Harness { dir, store, routes }, name)
+    }
+
+    #[tokio::test]
+    async fn a_global_route_never_matches_a_users_channel() {
+        let (h, mine) = with_user_channel().await;
+        h.add(LIBERA, "", "bunter").await;
+        h.add("", "", "jeeves").await;
+        // The global catch-all and the global route for `libera` serve the global channels only.
+        assert_eq!(h.pick(LIBERA, "#giles").as_deref(), Some("bunter"));
+        assert_eq!(h.pick(WEB, "#giles").as_deref(), Some("jeeves"));
+        assert_eq!(h.pick(mine.as_str(), "#giles"), None);
+
+        // The owner's route serves the owner's channel, and only it.
+        let own = h.routes.of(&mine);
+        own.add(&spec("", "", "", "alices"), None).await.unwrap();
+        assert_eq!(h.pick(mine.as_str(), "#giles").as_deref(), Some("alices"));
+        assert_eq!(h.pick(LIBERA, "#giles").as_deref(), Some("bunter"));
+        assert_eq!(h.pick(WEB, "#giles").as_deref(), Some("jeeves"));
+
+        // Each list shows its own routes, numbered among themselves.
+        let theirs = own.view().await.unwrap();
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(
+            (theirs[0].position, theirs[0].route.agent.as_str()),
+            (1, "alices")
+        );
+        assert!(theirs[0].problems.is_empty(), "{:?}", theirs[0].problems);
+        let admin = h.routes.view().await.unwrap();
+        assert_eq!(
+            admin
+                .iter()
+                .map(|v| (v.position, v.route.agent.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "bunter"), (2, "jeeves")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_cant_name_or_change_a_users_routes() {
+        let (h, mine) = with_user_channel().await;
+        let own = h.routes.of(&mine);
+        let theirs = own.add(&spec("", "", "#a", "alices"), None).await.unwrap();
+        let global = h.add("", "", "jeeves").await;
+
+        let named = h
+            .routes
+            .add(&spec(mine.as_str(), "", "", "jeeves"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                named,
+                RouteError::Invalid {
+                    field: RouteField::Channel,
+                    ..
+                }
+            ),
+            "{named}"
+        );
+        // The routes of the other list are not found, whoever asks.
+        for result in [
+            h.routes.remove(theirs).await,
+            h.routes.move_route(theirs, true).await,
+            h.routes.update(theirs, &spec("", "", "", "jeeves")).await,
+            own.remove(global).await,
+            own.move_route(global, false).await,
+            own.update(global, &spec("", "", "", "jeeves")).await,
+        ] {
+            assert!(matches!(result, Err(RouteError::NotFound)), "{result:?}");
+        }
+        assert_eq!(h.agents().await, ["alices", "jeeves"]);
+    }
+
+    #[tokio::test]
+    async fn a_users_route_names_a_global_agent_or_one_of_the_owners() {
+        let (h, mine) = with_user_channel().await;
+        let own = h.routes.of(&mine);
+        own.add(&spec("", "", "#a", "jeeves"), None).await.unwrap();
+        own.add(&spec("", "", "#b", "alices"), None).await.unwrap();
+        let refused = own
+            .add(&spec("", "", "#c", "bobs"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                RouteError::Invalid {
+                    field: RouteField::Agent,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        // The admin's routes still can't name a user agent.
+        assert!(
+            h.routes
+                .add(&spec("", "", "", "alices"), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_users_routes_are_ordered_and_checked_among_themselves() {
+        let (h, mine) = with_user_channel().await;
+        let own = h.routes.of(&mine);
+        // A global catch-all is no earlier route for the user's channel.
+        h.add("", "", "jeeves").await;
+        let first = own.add(&spec("", "", "", "alices"), None).await.unwrap();
+        let second = own
+            .add(&spec("", "", "#a", "jeeves"), Some(first))
+            .await
+            .unwrap();
+        let agents = |views: Vec<RouteView>| {
+            views
+                .into_iter()
+                .map(|v| v.route.agent.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(agents(own.view().await.unwrap()), ["jeeves", "alices"]);
+        assert_eq!(h.pick(mine.as_str(), "#a").as_deref(), Some("jeeves"));
+
+        // Moving it below the catch-all would hide it.
+        let hidden = own.move_route(second, false).await.unwrap_err();
+        assert!(matches!(hidden, RouteError::Unreachable { .. }), "{hidden}");
+        // And a route that repeats a rule of the channel is refused.
+        let repeated = own
+            .add(&spec("", "", "#a", "alices"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(repeated, RouteError::Duplicate { .. }),
+            "{repeated}"
+        );
+        // The stored order of the whole list is the global route, then the user's two.
+        assert_eq!(h.agents().await, ["jeeves", "jeeves", "alices"]);
+        own.remove(second).await.unwrap();
+        own.remove(first).await.unwrap();
+        assert_eq!(h.agents().await, ["jeeves"]);
+        assert_eq!(h.pick(mine.as_str(), "#a"), None);
+    }
+
+    #[tokio::test]
+    async fn only_the_admins_routes_keep_an_agent_from_being_removed() {
+        let (h, mine) = with_user_channel().await;
+        let bunter = AgentId::new("bunter").unwrap();
+        h.add(LIBERA, "#first", "jeeves").await;
+        h.routes
+            .of(&mine)
+            .add(&spec("", "", "#a", "bunter"), None)
+            .await
+            .unwrap();
+
+        // A route on a user's channel doesn't hold the agent, and is listed apart.
+        drop(h.routes.hold_unrouted(&bunter).await.unwrap());
+        let named = h.routes.channel_routes_naming(&bunter).await.unwrap();
+        assert_eq!(
+            named
+                .iter()
+                .map(|(channel, view)| (channel.clone(), view.position))
+                .collect::<Vec<_>>(),
+            [(mine.clone(), 1)]
+        );
+
+        // A route of the admin's does, numbered in the admin's list.
+        let global = h.add(LIBERA, "#second", "bunter").await;
+        let Err(HoldError::Routed(blocking)) = h.routes.hold_unrouted(&bunter).await else {
+            panic!("the admin's route holds bunter");
+        };
+        assert_eq!(
+            blocking
+                .iter()
+                .map(|v| (v.id, v.position))
+                .collect::<Vec<_>>(),
+            [(global, 2)]
+        );
     }
 }

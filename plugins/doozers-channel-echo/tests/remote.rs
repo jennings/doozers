@@ -19,8 +19,11 @@ use doozers_core::config::Kind;
 use doozers_core::instances::{InstanceView, Settings};
 use doozers_core::plugin_host::PluginState;
 use doozers_core::plugins::{AuthMethod, ConnectionUpdate};
-use doozers_plugin_sdk::doozers_types::{ConversationId, NativeId, OutboundMessage, SendTarget};
+use doozers_plugin_sdk::doozers_types::{
+    ConversationId, NativeId, OutboundMessage, SendTarget, Timestamp, UserId,
+};
 use doozers_plugin_sdk::tls::rustls::RootCertStore;
+use doozers_store::{NewUser, Role, UserState};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
@@ -793,6 +796,74 @@ async fn one_remote_plugin_serves_an_instance_on_each_connection() {
     say(&home, "three", "m9").await;
     assert!(home.lines("two", "sent.jsonl").len() > first);
     let _ = one;
+    core.stop().await;
+    plugin.kill().await;
+}
+
+#[tokio::test]
+async fn removing_a_user_whose_remote_channel_is_stopped_still_tells_the_plugin_to_forget() {
+    let home = Home::serving("");
+    home.start_core().await.stop().await;
+    let server = home.remote_data_dir("server");
+    let plugin = Remote::start("127.0.0.1:0", &server, None, None).await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"",
+        plugin.addr
+    ));
+    let core = home.start_core().await;
+    core.channels.manager.refresh("echo").await;
+
+    // A member's channel runs, and the plugin keeps state for it.
+    let alice = UserId::new("alice1").unwrap();
+    let new = NewUser {
+        id: alice.clone(),
+        username: "alice".to_owned(),
+        display_name: "Alice".to_owned(),
+        role: Role::Member,
+        timezone: None,
+        default_identity: None,
+    };
+    core.runtime
+        .users
+        .create(new, vec![], Timestamp::now())
+        .await
+        .unwrap();
+    let mine = core
+        .channels
+        .manager
+        .owned_by(&alice)
+        .add("echo", "mine", settings(serde_json::json!({})))
+        .await
+        .unwrap();
+    let row = core
+        .runtime
+        .store
+        .instance_owned(Kind::Channel, &alice, "mine")
+        .await
+        .unwrap()
+        .unwrap();
+    home.track_remote("alice1:mine", &server, &row.key);
+    instance_running(&core, &mine).await;
+    let state = home.data_dir("alice1:mine");
+    assert!(state.is_dir());
+
+    // Disabling the member stops the channel, and the plugin keeps what it has.
+    core.runtime
+        .users
+        .set_state(&alice, UserState::Disabled, Timestamp::now())
+        .await
+        .unwrap();
+    wait_until(|| core.host.channel_status(mine.id).is_none().then_some(())).await;
+    assert!(state.is_dir());
+
+    // Removing the channel connects once more to tell the plugin to forget it.
+    core.channels
+        .manager
+        .owned_by(&alice)
+        .remove("mine")
+        .await
+        .unwrap();
+    wait_until(|| (!state.exists()).then_some(())).await;
     core.stop().await;
     plugin.kill().await;
 }

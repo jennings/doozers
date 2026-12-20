@@ -656,8 +656,10 @@ impl AgentManager {
 
     /// Checks what an owner change to `agent`'s new owner depends on, as the references it has
     /// are checked again ([`references::allowed`]): the user exists, and, if it becomes a user
-    /// agent, no route names it (a route may name only a global agent) and no other user has a
-    /// scheduled job on it (a job may target only agents its user can use).
+    /// agent, no route of the global channels names it (those may name only a global agent) and no
+    /// other user has a scheduled job on it (a job may target only agents its user can use). A
+    /// route on another user's channel that names it doesn't stop the change: it belongs to that
+    /// user, and shows as broken on their routes page.
     async fn check_owner_change(
         &self,
         agent: &AgentConfig,

@@ -1708,6 +1708,7 @@ dependencies = [
  "doozers-core",
  "doozers-plugin-sdk",
  "doozers-proto",
+ "doozers-store",
  "futures",
  "hyper-util",
  "libc",

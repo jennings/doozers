@@ -24,5 +24,7 @@ pub use files::{
 };
 pub use manager::{AgentManager, AgentManagerOptions};
 pub use references::{ReferenceProblem, scope_problems};
-pub use remove::{AgentActivity, DaemonActivity, RemovalPreview, RemoveError, Removed, RouteRef};
+pub use remove::{
+    AgentActivity, ChannelRouteRef, DaemonActivity, RemovalPreview, RemoveError, Removed, RouteRef,
+};
 pub use tool_picker::{ToolChoice, ToolPicker, ToolState};

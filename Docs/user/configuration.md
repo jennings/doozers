@@ -215,6 +215,12 @@ default = "whatsapp:+15551234567"
 timezone = "America/Los_Angeles"
 ```
 
+Doozers sends a proactive message through a channel that owns the identity's namespace, such as
+`discord:` for a Discord identity. If several channels do, it prefers one that can start
+conversations, then one you set up over one a user added, and then the first by name. A channel
+counts under whatever name it has: a Discord channel named `alerts` can send to `discord:`
+identities, and is chosen before one named `discord`.
+
 ### Plugins
 
 A plugin provides one kind of component: a provider, a channel, an environment, or a toolset. A

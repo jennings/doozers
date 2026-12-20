@@ -498,10 +498,12 @@ impl Runtime {
         let listed: Vec<(InstanceName, String)> = rows
             .iter()
             .filter_map(|row| {
-                Some((
-                    InstanceName::new(row.name.clone()).ok()?,
-                    row.plugin.clone(),
-                ))
+                let name = InstanceName::new(row.name.clone()).ok()?;
+                let name = match &row.owner {
+                    Some(owner) => InstanceName::owned(owner, &name),
+                    None => name,
+                };
+                Some((name, row.plugin.clone()))
             })
             .collect();
         host.list_instances(&listed);
@@ -515,6 +517,19 @@ impl Runtime {
         })
         .await
         .map_err(StartError::Channels)?;
+        // A user's channels follow their owner: a disabled user's stop, and start again when the
+        // user is enabled.
+        let (weak, mut changes) = (Arc::downgrade(&manager), self.registry.users().subscribe());
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                if let Err(error) = manager.sync_owners().await {
+                    tracing::warn!(%error, "cannot start or stop users' channels after the users changed");
+                }
+            }
+        });
         Ok(Channels {
             manager,
             host,

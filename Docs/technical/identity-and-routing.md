@@ -45,12 +45,15 @@ match router.classify(&source, &event_id, &message, &pending_approvals) {
 5. `UnknownSender`: neither `sender` nor any `sender_aliases` entry is the identity of a user.
 6. `DisabledUser`: the user the sender resolves to is `disabled`. Their messages, commands included,
    are dropped until an admin enables them again.
-7. `UnknownAgent`: a web chat started with a chosen agent names one that isn't configured (see
+7. `NotChannelOwner`: the channel instance is a user's ([A user's channel](#a-users-channel)) and
+   the sender resolves to another user. This is the drop for a channel that serves one person, so
+   the message gets no answer, and unlike `UnknownSender` it is logged with the owner.
+8. `UnknownAgent`: a web chat started with a chosen agent names one that isn't configured (see
    [Routing](#routing)).
-8. `NoRoute`: no route matches.
-9. `NotYourAgent`: the agent, chosen or routed, is a user agent of another user
-   ([User agents](#user-agents)).
-10. `DisabledAgent`: the agent, chosen or routed, is `disabled`. The web chat refuses a post to it
+9. `NoRoute`: no route matches.
+10. `NotYourAgent`: the agent, chosen or routed, is a user agent of another user
+    ([User agents](#user-agents)).
+11. `DisabledAgent`: the agent, chosen or routed, is `disabled`. The web chat refuses a post to it
     first, so this drop is for the other channels and for messages queued before an admin disabled
     the agent.
 
@@ -357,6 +360,32 @@ snapshot names each route's channel by its current name, so `ChannelHost` calls 
 whenever an instance starts or is disabled, which includes every rename, and the router matches the
 new name from the next message on.
 
+### A user's channel
+
+A channel instance that a user owns is called `<owner>:<name>` wherever the running core and the
+rows that name an instance use a name: the session key, the inbox and outbox, the routes, the log,
+and the plugin's `Configure` label (`InstanceName::owned`). A name never contains `:`, so no global
+channel has that name, and a user's `libera` and the global `libera` have sessions and routes of
+their own. `InstanceName::owner()` reads the owner back, which is how the router, the routes, and
+the outbox tell a user's channel from a global one, and the store finds the instance's id from the
+qualified name ([Storage](storage.md#instances)).
+
+- **Identities.** The router drops a message whose sender resolves to a user other than the owner
+  (`NotChannelOwner`), and a sender with no user is `UnknownSender` as everywhere. A user's channel
+  has no pairing and ignores the `unknown_senders` setting. `/link` is checked before the sender is
+  resolved, so it works for a sender with no user, and the code decides whose identity is linked.
+- **Routes.** `Route::matches` makes a route with no `channel` match global channels only, so a
+  global route never serves a user's channel. A user's channel has the routes that name it, which
+  its owner makes ([below](#stored-routes)). No route is shared: the owner's agents and global
+  agents are all a user's channel can reach, because only the owner's messages get past the check
+  above and a route may only name an agent the owner can use.
+- **Outgoing.** The outbox sends to an identity through the global channels and the channels of the
+  user the message is for, never through another user's. A reply into a conversation goes through
+  the channel the conversation is on.
+- **Disabled and removed users.** A disabled owner's channels don't connect
+  ([Instances](instances.md#channel-instances)), and removing the user removes the channels with
+  their routes ([Storage](storage.md#forgetting-a-user)).
+
 ### Stored routes
 
 The routes are the `routes` table (`Docs/technical/storage.md`), not config. `routes::Routes` (one
@@ -368,11 +397,20 @@ per core, `Runtime::routes`) owns them:
   async lock spans read, validate (including that the agent exists, checked under the lock), write,
   and replace, so concurrent changes serialize and the snapshot always equals what is stored. Only
   this process writes the table. `hold_unrouted(agent)` takes the same lock for the caller if no
-  route names the agent, which is how removing an agent in the web UI keeps a route from being made
-  for it in between ([Web Channel](web-channel.md#removing)).
+  route of the global channels names the agent, which is how removing an agent in the web UI keeps a
+  route from being made for it in between ([Web Channel](web-channel.md#removing)). A route on a
+  user's channel never holds an agent: it belongs to its owner, an admin has no page for it, and
+  removing the agent leaves it flagged ("There is no agent ...") on the owner's routes page, as a
+  stored route to an agent that is gone always is. `channel_routes_naming(agent)` lists them for the
+  confirmation page.
 - **Operations.** `add(spec, before)`, `update(id, spec)`, `remove(id)`, `move_route(id, up)`, and
-  `view()` (every route with what is wrong with it now). Routes have stable ids, so a stale page
-  can't act on another route (`RouteError::NotFound`).
+  `view()` (every route of the global channels with what is wrong with it now). Routes have stable
+  ids, so a stale page can't act on another route (`RouteError::NotFound`). `Routes::of(instance)`
+  has the same operations over the routes of one user's channel: each works on the routes that name
+  that channel and no others, so the admin's operations and a user's never see each other's routes,
+  a route id of the other list is `NotFound`, and positions, reachability, and the order a move
+  takes are among the routes of the list. In the whole stored list the two kinds are interleaved by
+  when they were added.
 - **Validation**, like config: `RouteSpec` is text (blank is any), checked against the running
   configuration (`LiveConfig`): the channel instance and the agent exist and the agent is global (a
   route is global, so it may name only a global agent), the kind is `direct` or `group`, the

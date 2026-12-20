@@ -1118,7 +1118,8 @@ impl PluginHost {
     /// With `forget`, the instance is being removed for good, and a remote plugin that is
     /// connected is told so in its `Shutdown`, so that it deletes the state it keeps for the
     /// instance. That is best effort: an instance that isn't connected when it is removed, or a
-    /// plugin that can't be reached, leaves the state for the plugin's own sweep.
+    /// plugin that can't be reached, leaves the state for the plugin's own sweep. An instance that
+    /// isn't supervised is told by [`forget_channel`](Self::forget_channel).
     pub async fn remove_channel(&self, id: InstanceId, forget: bool) {
         let key = id.to_string();
         let Some(status) = self.channels.status_of(&key) else {
@@ -1127,6 +1128,45 @@ impl PluginHost {
         self.wiring.detach(status.instance.as_str()).await;
         self.channels.remove(&key, forget).await;
         self.wiring.unregister(&status.instance);
+    }
+
+    /// Tells the remote plugin of the channel instance `id`, which isn't supervised, to delete
+    /// the state it keeps for the instance: connects once, configures the instance as a start
+    /// does, sends `Shutdown` with `forget`, and disconnects. For an instance that was stopped
+    /// before it was removed ([`remove_channel`](Self::remove_channel) finds nothing to tell).
+    /// Does nothing for a launched plugin, whose data directory the core deletes. Best effort: a
+    /// plugin that can't be reached leaves the state for its own sweep.
+    pub async fn forget_channel(
+        &self,
+        id: InstanceId,
+        instance_key: InstanceKey,
+        plugin: &InstanceName,
+        instance: &ChannelInstance,
+    ) {
+        let Some(forgotten) =
+            PluginInstance::channel_keyed(instance, id.to_string(), plugin.clone())
+                .filter(|forgotten| matches!(forgotten.runtime, InstanceRuntime::Remote(_)))
+        else {
+            return;
+        };
+        let forgotten = forgotten.with_instance_key(instance_key);
+        let auth = match self
+            .plugins
+            .connection(forgotten.kind(), forgotten.plugin.as_str())
+            .await
+        {
+            Ok(auth) => auth,
+            Err(error) => {
+                warn!(instance = %instance.name, %error, "cannot tell the plugin to forget a removed channel instance");
+                return;
+            }
+        };
+        match self.launcher.connect_remote_plugin(&forgotten, auth).await {
+            Ok(remote) => remote.stop(REMOTE_SHUTDOWN_TIMEOUT, true).await,
+            Err(error) => {
+                warn!(instance = %instance.name, %error, "cannot tell the plugin to forget a removed channel instance");
+            }
+        }
     }
 
     /// Relaunches the channel instance `id` now, with the settings it has, skipping its backoff.

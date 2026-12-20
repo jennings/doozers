@@ -103,6 +103,9 @@ pub enum DropReason {
     UnknownSender,
     /// The sender is a disabled user.
     DisabledUser(UserId),
+    /// The channel instance is a user's, and the sender is another user. A user's channel accepts
+    /// only its owner's identities, so the message is dropped with no pairing and no answer.
+    NotChannelOwner(UserId),
     /// No route matches the conversation.
     NoRoute,
     /// A web chat started with an agent that isn't configured (any more).
@@ -124,6 +127,10 @@ impl fmt::Display for DropReason {
             DropReason::Unauthenticated => f.write_str("sender not authenticated"),
             DropReason::UnknownSender => f.write_str("sender is not the identity of any user"),
             DropReason::DisabledUser(user) => write!(f, "user `{user}` is disabled"),
+            DropReason::NotChannelOwner(owner) => write!(
+                f,
+                "the channel belongs to user `{owner}` and accepts only their identities"
+            ),
             DropReason::NoRoute => f.write_str("no route matches the conversation"),
             DropReason::UnknownAgent(agent) => {
                 write!(f, "the chat's agent `{agent}` isn't configured")
@@ -191,7 +198,9 @@ impl Router {
     /// channel's identity namespace, the conversation kind, sender authentication, then, for a
     /// message with no attachments that is `/link` from a channel other than the web chat, the
     /// answer [`Inbound::Link`] whether or not the sender has a user (a disabled user's is
-    /// dropped), and the users' identities, that the user isn't disabled, then the agent: a web chat started with a chosen agent
+    /// dropped), and the users' identities, that the user isn't disabled, and, on a user's channel
+    /// ([`InstanceName::owner`]), that the user is its owner, then the agent: a web chat started
+    /// with a chosen agent
     /// ([`chat_ids::chat_agent`]) goes to that agent if it exists, ahead of every route; any
     /// other conversation goes to its [route](Self::route). A routed message is then a core
     /// command if it has no attachments and parses as one ([`commands::parse`]), with `pending`
@@ -266,6 +275,13 @@ impl Router {
         if !user.is_active() {
             return Err(DropReason::DisabledUser(user.id.clone()));
         }
+        // A user's channel is its owner's alone: an identity of another user is dropped like an
+        // unknown one. (`/link`, above, still works, so the owner can link an identity.)
+        if let Some(owner) = source.instance.owner()
+            && owner != user.id
+        {
+            return Err(DropReason::NotChannelOwner(owner));
+        }
         let chosen = (source.component == chat_ids::COMPONENT)
             .then(|| chat_ids::chat_agent(message.conversation.id.as_str()))
             .flatten();
@@ -326,7 +342,9 @@ fn log_drop(
         DropReason::GroupConversation => {
             tracing::debug!(instance, %event, %reason, "dropped inbound message");
         }
-        DropReason::UnknownSender | DropReason::DisabledUser(_) => tracing::info!(
+        DropReason::UnknownSender
+        | DropReason::DisabledUser(_)
+        | DropReason::NotChannelOwner(_) => tracing::info!(
             instance,
             %event,
             sender = format_args!("{namespace}:{sender}"),
@@ -1192,5 +1210,107 @@ mod tests {
             "invalid channel: identity namespace \"irc:libera.chat\" must be \"whatsapp\" or \
              start with \"whatsapp:\""
         );
+    }
+
+    /// A router with alice's and bob's identities on Discord, a route on alice's Discord channel to
+    /// her agent `alices`, and a global catch-all to `jeeves`.
+    fn users_channel_router() -> (Router, InstanceName) {
+        let mine = InstanceName::owned(&UserId::new("alice").unwrap(), &instance("discord"));
+        let router = with_routes(
+            UserList::new(vec![
+                User::member("alice", &["discord:1"]),
+                User::member("bob", &["discord:2"]),
+            ]),
+            &[
+                Route {
+                    channel: Some(mine.clone()),
+                    kind: None,
+                    conversation: None,
+                    agent: AgentId::new("alices").unwrap(),
+                },
+                route(None, None, None, "jeeves"),
+            ],
+            no_agents(),
+        );
+        (router, mine)
+    }
+
+    fn classify_on(router: &Router, channel: &InstanceName, text: &str, sender: &str) -> Inbound {
+        let source = ChannelSource {
+            instance: channel,
+            component: "discord",
+            identity_namespace: "discord",
+        };
+        router.classify(
+            &source,
+            &EventId::new("e1").unwrap(),
+            &message(sender, text),
+            &NoPendingApprovals,
+        )
+    }
+
+    #[test]
+    fn a_message_from_the_owner_reaches_the_owners_agent_on_their_channel() {
+        let (router, mine) = users_channel_router();
+        assert_eq!(
+            classify_on(&router, &mine, "hi", "1"),
+            Inbound::Message(Routed {
+                session: SessionKey {
+                    agent: AgentId::new("alices").unwrap(),
+                    channel: "alice:discord".to_owned(),
+                    conversation: ConversationId::new("1").unwrap(),
+                },
+                user: UserId::new("alice").unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_users_channel_drops_every_other_sender() {
+        let (router, mine) = users_channel_router();
+        // Another user's identity.
+        assert_eq!(
+            classify_on(&router, &mine, "hi", "2"),
+            Inbound::Drop(DropReason::NotChannelOwner(UserId::new("alice").unwrap()))
+        );
+        // Nobody's identity, with no pairing.
+        assert_eq!(
+            classify_on(&router, &mine, "hi", "3"),
+            Inbound::Drop(DropReason::UnknownSender)
+        );
+        // The same sender is routed on a global channel of the same name.
+        let global = instance("discord");
+        assert!(matches!(
+            classify_on(&router, &global, "hi", "2"),
+            Inbound::Message(_)
+        ));
+    }
+
+    #[test]
+    fn a_global_route_never_matches_a_users_channel() {
+        let (_, mine) = users_channel_router();
+        // Alice's own route is gone: the global catch-all doesn't take its place.
+        let router = with_routes(
+            UserList::new(vec![User::member("alice", &["discord:1"])]),
+            &[route(None, None, None, "jeeves")],
+            no_agents(),
+        );
+        assert_eq!(
+            classify_on(&router, &mine, "hi", "1"),
+            Inbound::Drop(DropReason::NoRoute)
+        );
+        let Inbound::Message(to) = classify_on(&router, &instance("discord"), "hi", "1") else {
+            panic!("the global channel is routed");
+        };
+        assert_eq!(to.session.agent.as_str(), "jeeves");
+    }
+
+    #[test]
+    fn link_works_on_a_users_channel_for_a_sender_with_no_user() {
+        let (router, mine) = users_channel_router();
+        assert!(matches!(
+            classify_on(&router, &mine, "/link ABCD2345", "3"),
+            Inbound::Link(request) if !request.linked
+        ));
     }
 }

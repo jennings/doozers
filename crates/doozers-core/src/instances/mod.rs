@@ -64,7 +64,10 @@
 //! only a host that [allows them](InstanceHost::allows_user_instances) accepts. A name is unique
 //! among the instances of its owner, so a user's `ollama` and the global `ollama` are two
 //! instances, and every host call says whose instance it is about. A user's secrets are kept in
-//! the user's own space of the secret store ([`settings`]), which removing the user empties.
+//! the user's own space of the secret store ([`settings`]), which removing the user empties. A host
+//! can stop a user's instances while their owner can't be served
+//! ([`InstanceHost::owner_unavailable`], a channel's owner being disabled): the manager shows them
+//! disabled, and [`InstanceManager::sync_owners`] stops and starts them as the users change.
 //!
 //! # Renaming
 //!
@@ -276,6 +279,20 @@ pub trait InstanceHost: Send + Sync + 'static {
         self.stop(id, owner, name).await;
     }
 
+    /// Whether the host keeps state for an instance somewhere it can't delete itself, so that
+    /// removing an instance that isn't running needs [`forget_stopped`](Self::forget_stopped).
+    fn forgets_stopped(&self) -> bool {
+        false
+    }
+
+    /// Tells the place that keeps state for the removed instance `row` to forget it, when the
+    /// instance wasn't running to be told by [`stop_removed`](Self::stop_removed): its owner was
+    /// disabled, or it had failed. `row` is the instance as it was stored, and `candidate` is what
+    /// it was built from, both taken before the removal cleared its settings. Called after
+    /// `stop_removed`, only if [`forgets_stopped`](Self::forgets_stopped). Best effort: a failure
+    /// is the host's to log.
+    async fn forget_stopped(&self, _row: &Instance, _candidate: &Candidate) {}
+
     /// Cleans up after the instance `id`, which was removed and stopped: what the host kept for it
     /// outside the secrets at `instances/<id>` (a data directory, a cache, users' own secrets).
     /// Called once, after [`stop`](Self::stop), under the manager's lock. A failure is the host's
@@ -304,6 +321,14 @@ pub trait InstanceHost: Send + Sync + 'static {
     /// own agents can use says so; the others refuse an add for an owner.
     fn allows_user_instances(&self) -> bool {
         false
+    }
+
+    /// Why the instances `owner` owns can't run now, if they can't: a kind whose instances act
+    /// for their owner (a channel, which only the owner's messages reach) stops them while the
+    /// owner is disabled. The manager doesn't start such an instance, shows it disabled with this
+    /// reason, and starts it again when [`InstanceManager::sync_owners`] finds the reason gone.
+    fn owner_unavailable(&self, _owner: &UserId) -> Option<String> {
+        None
     }
 
     /// Whether the global instances of this kind have an [`Access`]: who may use one in their own
