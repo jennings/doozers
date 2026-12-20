@@ -149,9 +149,13 @@ async fn owner_queries_become_turns_and_replies_go_back() {
         wiring,
         runtime.plugins.clone(),
     ));
-    tokio::time::timeout(WAIT, host.start(&config))
-        .await
-        .unwrap();
+    let _channels = runtime.start_channels(host.clone()).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        host.start_environments(&config).await;
+        host.started().await;
+    })
+    .await
+    .unwrap();
     assert!(runtime.registry.channel("testnet").is_some());
 
     let mut peer = server.accept().await;

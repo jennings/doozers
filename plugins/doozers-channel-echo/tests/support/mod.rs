@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,12 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use doozers_core::admin::PluginControl;
+use doozers_core::channels::PluginRestarts;
 use doozers_core::commands::NoPendingApprovals;
 use doozers_core::config::{Builtins, ChannelInstance, Config, Kind, LoadOptions};
 use doozers_core::paths::DataRoot;
 use doozers_core::plugin_host::{ChannelWiring, Launcher, PluginHost};
 use doozers_core::plugins::{AuthMethod, ConnectionUpdate};
-use doozers_core::runtime::Runtime;
+use doozers_core::runtime::{Channels, Runtime};
 use doozers_core::sessions::{Sessions, Turn, TurnOutcome, TurnRunner};
 use doozers_plugin_sdk::async_trait;
 use doozers_plugin_sdk::doozers_types::InboundMessage;
@@ -33,6 +35,10 @@ pub struct Home {
     /// The data root.
     pub root: DataRoot,
     env: Vec<(String, String)>,
+    /// The data directory of each instance whose isn't `data/channel/<name>/`, by name: a launched
+    /// instance of a core started on this home is keyed by its id, and a remote plugin keeps its
+    /// state outside the core's data root.
+    data_dirs: Mutex<BTreeMap<String, PathBuf>>,
 }
 
 impl Home {
@@ -81,6 +87,7 @@ impl Home {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            data_dirs: Mutex::default(),
         }
     }
 
@@ -140,9 +147,61 @@ impl Home {
         Launcher::new(self.root.clone(), trampoline, Ok(())).env(|_| None)
     }
 
-    /// The data directory of instance `instance`.
+    /// The data directory of instance `instance`: keyed by its id if a core started on this home
+    /// launches it, outside the core's data root for a remote plugin
+    /// ([`Home::remote_data_dir`]), and keyed by its name if the test launches it directly.
     pub fn data_dir(&self, instance: &str) -> PathBuf {
-        self.root.plugin_data_dir(Kind::Channel, instance).unwrap()
+        match lock_dirs(&self.data_dirs).get(instance) {
+            Some(dir) => dir.clone(),
+            None => self.root.plugin_data_dir(Kind::Channel, instance).unwrap(),
+        }
+    }
+
+    /// Keys the data directory of the instance `instance`, which a core started on this home added
+    /// with the row id `id`, by its id.
+    pub fn track(&self, instance: &str, id: impl std::fmt::Display) {
+        let dir = self.root.plugin_data_dir(Kind::Channel, &id.to_string());
+        lock_dirs(&self.data_dirs).insert(instance.to_owned(), dir.unwrap());
+    }
+
+    /// The pid file of instance `instance`, keyed like its data directory.
+    pub fn pid_file(&self, instance: &str) -> PathBuf {
+        let key = self
+            .data_dir(instance)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        self.root.pid_file(Kind::Channel, &key).unwrap()
+    }
+
+    /// The `Describe` cache file of instance `instance`, keyed like its data directory.
+    pub fn describe_cache_file(&self, instance: &str) -> PathBuf {
+        let key = self
+            .data_dir(instance)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        self.root
+            .cache_dir()
+            .join("describe/channel")
+            .join(format!("{key}.json"))
+    }
+
+    /// The data directory of the remote plugin `instance`, which the plugin keeps wherever its
+    /// operator put it. [`Home::data_dir`] returns it from now on.
+    pub fn remote_data_dir(&self, instance: &str) -> PathBuf {
+        let dir = self
+            .root
+            .root()
+            .parent()
+            .unwrap()
+            .join("remote")
+            .join(instance);
+        fs::create_dir_all(&dir).unwrap();
+        lock_dirs(&self.data_dirs).insert(instance.to_owned(), dir.clone());
+        dir
     }
 
     /// Makes the echo plugin of `instance` emit `injection` (an `inject/*.json` document), as
@@ -219,10 +278,6 @@ impl Home {
             blobs: runtime.blobs.clone(),
         };
         let host = Arc::new(PluginHost::new(launcher, wiring, runtime.plugins.clone()));
-        // As in `doozers serve`: a change to a remote plugin's credentials reconnects it.
-        runtime
-            .plugins
-            .reconnect_through(Arc::downgrade(&host) as std::sync::Weak<dyn PluginControl>);
         if grant_none {
             for plugin in self.config().plugins().iter().filter(|p| p.is_remote()) {
                 let name = plugin.name.as_str();
@@ -247,14 +302,45 @@ impl Home {
                 }
             }
         }
-        tokio::time::timeout(WAIT, host.start(&self.config()))
+        // As in `doozers serve`: the channels of `doozers.toml` become instances, and a change to a
+        // remote plugin's credentials reconnects them.
+        let channels = runtime.start_channels(host.clone()).await.unwrap();
+        let restarts = Arc::new(PluginRestarts::new(host.clone(), channels.manager.clone()));
+        runtime
+            .plugins
+            .reconnect_through(Arc::downgrade(&restarts) as std::sync::Weak<dyn PluginControl>);
+        let config = self.config();
+        for row in runtime
+            .store
+            .managed_instances(Kind::Channel)
             .await
-            .unwrap();
+            .unwrap()
+        {
+            if config.channels.get(row.name.as_str()).is_some_and(|table| {
+                matches!(
+                    table.runtime,
+                    doozers_core::config::ChannelRuntime::Plugin(_)
+                )
+            }) {
+                let dir = self
+                    .root
+                    .plugin_data_dir(Kind::Channel, &row.id.to_string());
+                lock_dirs(&self.data_dirs).insert(row.name, dir.unwrap());
+            }
+        }
+        tokio::time::timeout(WAIT, async {
+            host.start_environments(&config).await;
+            host.started().await;
+        })
+        .await
+        .unwrap();
         Core {
             runtime,
             sessions,
             turns,
             host,
+            channels,
+            _restarts: restarts,
             shutdown,
         }
     }
@@ -270,6 +356,9 @@ pub struct Core {
     pub turns: Arc<Turns>,
     /// The plugin host (shared, as with the admin service).
     pub host: Arc<PluginHost>,
+    /// The channel instances and what changes them.
+    pub channels: Channels,
+    _restarts: Arc<PluginRestarts>,
     shutdown: CancellationToken,
 }
 
@@ -363,4 +452,10 @@ pub fn owner_message(id: &str, text: &str, attachments: &[&str]) -> serde_json::
             }))
             .collect::<Vec<_>>(),
     })
+}
+
+fn lock_dirs(
+    dirs: &Mutex<BTreeMap<String, PathBuf>>,
+) -> std::sync::MutexGuard<'_, BTreeMap<String, PathBuf>> {
+    dirs.lock().unwrap()
 }

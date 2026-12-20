@@ -4,8 +4,9 @@ An instance is one configured copy of a plugin: the provider `ollama` that runs 
 against a local server, for example. Instances are rows of `instances` that admins add, edit, and
 remove in the web UI while Doozers runs (PLAN sections 7.2 and 11.2). `doozers_core::instances`
 holds the one object that changes them, `InstanceManager<H>`, generic over the kind of instance by
-its `InstanceHost`. Providers (`providers::ProviderHost`) and toolsets
-(`toolsets::instances::ToolsetInstanceHost`) are kinds of it, and channels reuse it.
+its `InstanceHost`. Providers (`providers::ProviderHost`), toolsets
+(`toolsets::instances::ToolsetInstanceHost`), and channels (`channels::ChannelHost`,
+[below](#channel-instances)) are kinds of it.
 
 ## The row
 
@@ -162,3 +163,102 @@ Each stdio `[toolset.<name>]` table is imported the same way, as the instance `<
 `<name>`, and the remote MCP servers stored in the `toolsets` table become instances of the built-in
 `mcp` plugin on every start until none is left. What an import moves, and the stored servers that
 stay because an instance has their name, is in [Toolsets](toolsets.md#import).
+
+## Channel instances
+
+`channels::ChannelHost` is the `InstanceHost` of channels. An instance runs by being supervised in
+the [plugin host](plugin-host.md#supervision-by-key) under its id, and `start(id, candidate)`
+returns once the instance is queued: the launch is the supervisor's, `status(id)` reports it
+(`Starting`, `Running`, `BackingOff { until, error }`, `Failed`), and a change to an instance that
+is still launching waits for the old plugin's stop, so two copies never share a data directory.
+
+- **The plugin is a table.** A plugin is the `[channel.<name>]` table of `doozers.toml`, which says
+  where it runs (`component`, `address`), its sandbox, and the limits it puts on its instances.
+  `web` is built in. `plugins()` lists the tables, and `locked("web")` makes the web channel
+  un-removable and un-renamable. It is the one instance of `web`, created by the import from the
+  `[channel.web]` table, and `check` refuses a second.
+- **Fields come from `Describe`.** `refresh(plugin)` asks a launched plugin once per binary (and a
+  remote plugin once per address) what its settings are, through
+  `PluginHost::describe_channel_plugin`, and keeps the answer. The plugin host starts the plugin
+  with `Describe` only, no `Configure`, and stops it again; for a remote plugin it connects and
+  closes. A failed ask is remembered for 5 seconds, so the instances of one broken plugin that start
+  together don't each wait for it, and `retry(plugin)` forgets it. A plugin that can't be asked now
+  keeps the instances that run with the settings it declared before (`last_plugin` in the
+  [Describe cache](plugin-host.md#the-describe-cache)). A plugin that declares no settings
+  (`instance_fields` in `Describe`) can't have instances.
+- **Core settings are a group.** `core_fields` adds the group `core`, which the plugin never sees:
+  `core.unknown_senders`, `core.max_blob`, `core.deadline`, and `core.concurrency`. The group is
+  named so that it can't clash with a plugin's own `max_blob` (discord and whatsapp declare one).
+  The last three can't exceed the table's `max_blob`, `deadline`, and `concurrency`.
+  `core.unknown_senders` has one choice, `disabled`: a message from a sender who is nobody's
+  identity is dropped and logged. Nothing reads the value yet, because pairing and open senders
+  aren't built.
+- **Remote plugins serve one instance.** The SDK's remote server takes one core's connection with
+  one `Configure`. `check` refuses a second instance of a remote plugin until
+  [#227](https://github.com/jennings/doozers/issues/227) lets a plugin take a connection for each
+  instance.
+- **Removing** stops the supervisor and plugin, unregisters the channel, and then `removed(id)`
+  deletes what the plugin host kept under the id: the data directory, pid file, sandbox spec, and
+  `Describe` cache entry. The secrets are deleted by the manager.
+- **Disabled** instances are stopped, stay listed in the running configuration
+  (`LiveConfig::set_channel_instance`), and so stay valid in routes, with the reason in
+  `status(id)`. A plugin that is gone from `doozers.toml` disables its instances.
+- **Renaming** rewrites nothing: sessions, routes, and the rest refer to the id, and agents refer to
+  a channel nowhere (`rewrite_references` finds nothing). The running configuration and the session
+  manager's name for the instance change with the restart the rename does.
+
+A restart or a change of the plugin's connection credentials goes through the manager
+(`restart_plugin`), so an instance that was disabled for want of an answer from its plugin is tried
+again, and one that waits for its import is relaunched at once. `PluginRestarts` is what
+`Plugins::reconnect_through` holds: it does that for channels and leaves environments to the plugin
+host.
+
+### Importing the channel tables
+
+On the first start each `[channel.<name>]` table becomes the global instance `<name>` of the plugin
+`<name>` (`channels::import_tables`, called by `Runtime::start_channels`). Names stay the same, so
+routes, sessions, usage, and the identities of its users don't change.
+
+Only the plugin can say which of a table's `config` settings are secrets (the `secret` fields of its
+`Describe`), so the import doesn't split the table itself, and never writes `config` to the database
+as it is: no secret lands in a row as plain text. Each table other than `[channel.web]` becomes an
+instance *awaiting its import*:
+
+- The row has the table's name and plugin, no settings, and no secrets. The store marks it
+  (`instances_awaiting_import`, set in the same transaction as the rows and the `instances_imported`
+  marker), and the table's `config` stays what it is in `doozers.toml`.
+- Instead of validating it, the manager starts it through `InstanceHost::start_awaiting`.
+  `ChannelHost` starts it in the plugin host with the table as it is, `config` included, as Doozers
+  did before channels were instances. The instance is supervised like any other, whether or not its
+  plugin can be asked: a plugin that isn't installed, can't be sandboxed, a remote plugin with no
+  credentials yet, or one that crashes at launch shows up as backing off or failed in the Channels
+  pages and `doozers status`, with the error, and is retried with the instance's backoff. A restart
+  on the page, or a change of the plugin's credentials, relaunches it at once.
+- The plugin host awaits a hook with the plugin's `Describe` each time the instance comes up, before
+  the launch counts as done (`PluginHost::start_channel`'s `described`). The hook records the answer
+  for the plugin (`record_channel_plugin`, so asking again starts nothing), and completes the import
+  (`channels::complete_import`): the plugin's fields split `config` as for
+  [providers](#importing-doozerstoml), the values of its secret fields go to the secret store at
+  `instances/<id>/…`, a reference outside the secret fields isn't imported, and a key the plugin
+  doesn't declare isn't imported (each is logged). The rest is stored as the instance's settings and
+  the marker is deleted, in one transaction (`instance_import_complete`). The instance keeps
+  running, as its settings are what it was launched with. A start after that validates it from the
+  database like any instance.
+- A plugin that answers but can't have its settings imported (it declares none, or they clash with
+  the core's) leaves the instance awaiting and running on its table, with a warning at every launch.
+  An edit of the instance's settings, which needs the plugin's fields anyway, ends the wait too:
+  what an admin saved is the instance's settings.
+- A table with no `config` goes through the same steps, and its import stores no settings.
+- The web channel's `config` (`public_url`, `proxy`) stays in `doozers.toml` and is read at startup.
+  Only its instance, which has no settings and doesn't wait, is in the database.
+- The files of each instance move from its name to its id, before the rows are stored:
+  `data/channel/<name>/`, `run/pids/channel/<name>.pid`, and the `Describe` cache entry. The sandbox
+  spec is deleted, because every launch writes it. Each moves aside under `.moving-<id>` first, so a
+  name that is another instance's id (an instance called `3`) can't collide, and a start that
+  stopped halfway finishes the moves the next time. Something already at an id's path stays, and the
+  old files wait under the staging name, with a warning.
+
+Once an instance has its settings, `config` of its table is ignored, and `Channels::ignored_config`
+lists the tables that still have one, for a warning at every start. An instance that is still
+awaiting its import isn't listed: its `config` is still read. Remove it from `doozers.toml` once the
+import is done.

@@ -5,20 +5,23 @@ Code: `crates/doozers-core/src/plugin_host/` (`doozers_core::plugin_host`). Desi
 same steps is the [Plugin SDK](plugin-sdk.md); the wire setup is
 [Plugin transport](plugin-transport.md); the trampoline is the [Plugin sandbox](sandbox.md).
 
-The plugin host launches gRPC channel plugins (provider plugins aren't supported in v1). It takes a
-configured `[channel.<instance>]` without `address` from its binary to a configured plugin, wraps
-the result in a `RemoteChannel`, registers that with the registry and the session manager, and
-supervises it: health checks, relaunches with backoff, and the stop sequence. A
-`[channel.<instance>]` with `address` is a remote plugin that someone else runs: the host connects
-to it instead ([Remote plugins](#remote-plugins)), and supervises the connection the same way.
+The plugin host launches gRPC channel plugins (provider plugins aren't supported in v1). A channel
+plugin is a `[channel.<plugin>]` table of `doozers.toml`, and its instances are in the database
+([Instances](instances.md#channel-instances)). The host takes an instance of a table without
+`address` from the plugin's binary to a configured plugin, wraps the result in a `RemoteChannel`,
+registers that with the registry and the session manager, and supervises it: health checks,
+relaunches with backoff, and the stop sequence. A table with `address` is a remote plugin that
+someone else runs: the host connects to it instead ([Remote plugins](#remote-plugins)), and
+supervises the connection the same way. Each instance has its own process (or connection) and its
+own supervisor.
 
 Launching, connecting, the `Describe` check, supervision, and the `Describe` cache work on a
-`PluginInstance` (`plugin_host::instance`): the kind, name, component, `config`, and either a
-launched binary with its sandbox or a remote address. A `KindSpec` holds what differs between the
-kinds of gRPC plugin: the kind `Describe` must report, the capabilities it checks, whether
-`Configure` returns an identity namespace, and the service whose health supervision checks. A kind's
-configuration converts to a `PluginInstance` and supplies the `Attach` that registers a plugin that
-came up.
+`PluginInstance` (`plugin_host::instance`): the kind, name, key, plugin, component, `config`, and
+either a launched binary with its sandbox or a remote address. A `KindSpec` holds what differs
+between the kinds of gRPC plugin: the kind `Describe` must report, the capabilities it checks,
+whether `Configure` returns an identity namespace, and the service whose health supervision checks.
+A kind's configuration converts to a `PluginInstance` and supplies the `Attach` that registers a
+plugin that came up.
 
 ## Launch
 
@@ -32,8 +35,8 @@ process group before the error returns.
    loader used, so the binary checked is the binary run. The path is then resolved (`canonicalize`):
    the file granted in the spec, recorded in the pid file, and run is one file.
 3. Orphan cleanup (below).
-4. The data directory `data/channel/<instance>/` and its `tmp/` are created with mode 0700. A data
-   directory that is a symbolic link is refused, as the trampoline does.
+4. The data directory `data/channel/<key>/` (the instance's id) and its `tmp/` are created with mode
+   0700. A data directory that is a symbolic link is refused, as the trampoline does.
 5. The sandbox spec (below), validated.
 6. A per-launch token: 32 bytes from the OS (`getrandom`), as 64 hex digits.
 7. The spawn (below). The token is written to stdin as one line, and stdin stays open.
@@ -114,7 +117,7 @@ arrived.
 ## Spawning
 
 The program is the trampoline,
-`<doozers exe> sandbox-exec run/sandbox/channel/<instance>.json -- <binary> socket`. The trampoline
+`<doozers exe> sandbox-exec run/sandbox/channel/<key>.json -- <binary> socket`. The trampoline
 inherits the core's environment and builds the plugin's scrubbed one itself. With
 `unsandboxed = true` the host skips the trampoline, logs `running the plugin unsandboxed` at warn
 level on every launch, and runs `<binary> socket` itself with exactly the environment the trampoline
@@ -137,12 +140,12 @@ The pid survives both `exec`s, so the spawned process is the plugin.
 
 ## The sandbox spec
 
-Written with `Spec::to_json` to `run/sandbox/channel/<instance>.json`, mode 0600 (via a temporary
-file and a rename), outside every plugin's grants. From PLAN section 12.4:
+Written with `Spec::to_json` to `run/sandbox/channel/<key>.json`, mode 0600 (via a temporary file
+and a rename), outside every plugin's grants. From PLAN section 12.4:
 
 | Field | Value |
 | ----- | ----- |
-| `data_dir` | `data/channel/<instance>/` |
+| `data_dir` | `data/channel/<key>/` |
 | `read` | the resolved plugin binary, then the `sandbox.read` grants |
 | `write`, `unix`, `min_abi` | the grants as configured |
 | `network` | the grant; the config loader already applied the channel default (on) |
@@ -185,8 +188,8 @@ plugin's descendants needs more (a cgroup on Linux), as [Plugin sandbox](sandbox
 
 ## Pid files and orphans
 
-`run/pids/channel/<instance>.pid`, mode 0600, written right after the spawn: the pid and the
-resolved binary path, one per line. A clean stop or a failed launch removes it.
+`run/pids/channel/<key>.pid`, mode 0600, written right after the spawn: the pid and the resolved
+binary path, one per line. A clean stop or a failed launch removes it.
 
 If the core dies without stopping its plugins, each plugin sees stdin close and exits. For a plugin
 that doesn't, the next launch of the instance first reads the pid file and kills the recorded
@@ -342,8 +345,8 @@ fails, and supervision reconnects, which requests a new token first.
 
 ### Supervision of remote plugins
 
-`PluginHost::start` supervises remote instances like launched ones, through a `RemoteLaunch` whose
-`launch` is `connect_remote` followed by `ChannelWiring::attach_remote`, so each connection
+`PluginHost::start_channel` supervises remote instances like launched ones, through a `RemoteLaunch`
+whose `launch` is `connect_remote` followed by `ChannelWiring::attach_remote`, so each connection
 registers its new `RemoteChannel` and attaches it to the session manager. The differences:
 
 - No binary: no hash, no `Describe` cache, `PluginStatus::binary` stays `None` (the admin service
@@ -436,6 +439,12 @@ and each relaunch, registers its new `RemoteChannel` and attaches it to the sess
 replacing the old one and its event pump. Remote plugins differ as described under
 [Supervision of remote plugins](#supervision-of-remote-plugins).
 
+Every log line the supervisor, a launch, the plugin's own stderr, and a `RemoteChannel` call write
+for an instance is under that span, so it reads `channel{name=<name>}`, and the name is the
+instance's current name. The session manager's lines about an instance carry the field
+`instance=<name>`. `every_log_line_of_an_instance_is_tagged_with_its_channel` captures the
+supervisor's output through a subscriber and checks it.
+
 While the plugin runs, the task waits for the first of:
 
 - Shutdown (`stop_all`): `LaunchedPlugin::stop(STOP_GRACE)`: `Shutdown` with a deadline, then
@@ -476,6 +485,14 @@ replaced doesn't touch the others.
   that the new one launches, since the two share a data directory and a pid file. The call returns
   once the new supervisor has started: the launch is the supervisor's, and shows in
   `channel_status(id)`.
+- `start_channel` also takes an optional hook, `described`, which `ChannelAttach` awaits with the
+  plugin's `Describe` each time the instance comes up and is registered, before the supervisor's
+  first launch attempt counts as done (so `started()` waits for it). It is how an instance that
+  awaits the import of its settings (see
+  [Importing the channel tables](instances.md#importing-the-channel-tables)) runs on the table of
+  `doozers.toml`, as supervised as any instance, whether or not its plugin can be asked, and gets
+  its settings imported once its plugin has answered. An import that can't be done is logged by the
+  hook and doesn't fail the launch.
 - `remove_channel(id)` detaches the instance, stops its supervisor and plugin, waits until they have
   gone, and unregisters the channel. The data directory stays, for `InstanceHost::removed`.
 - `restart_channel(id)` relaunches it now, with the backoff reset.
@@ -520,37 +537,53 @@ scrubbed of the instance's secrets and the token. The channel's own status (`Con
 `PluginHost` implements `admin::PluginControl` for the [Admin service](admin.md): `plugins()`
 returns the statuses as `PluginRuntime`s (the state as is; the version and `requested_grants`, field
 for field as `SandboxGrants`, from `describe`), and `restart(kind, instance)` restarts a supervised
-channel (`false` for any other kind: the host supervises channels only). `serve` shares one
-`Arc<PluginHost>` between the two.
+channel or environment by its name (`false` for any other kind). `restart_plugin(kind, plugin)`
+restarts an environment too, but leaves a channel plugin's instances to the instance manager, which
+validates each one again and so also tries the ones that never started (`PluginRestarts`). `serve`
+shares one `Arc<PluginHost>` between the two.
 
 ### The Describe cache
 
 `DescribeCache` (PLAN section 7.9) keeps what each instance's binary reported in `Describe`, as
-`DescribeInfo`, in `<root>/cache/describe/channel/<instance>.json` (mode 0600, written atomically):
-the binary's SHA-256, the instance's config hash (`ChannelInstance::config_hash`, taken before
-secrets are resolved), and the answer with its version, requested grants, and declared instance
-fields (`None` for a plugin that doesn't declare them, which is also how an entry written before the
-fields existed reads). Each launch rewrites it. Before each launch, and at each binary check,
-supervision looks up the entry for the binary and config at hand and shows it in
+`DescribeInfo`, in `<root>/cache/describe/channel/<key>.json` (mode 0600, written atomically): the
+binary's SHA-256, the instance's config hash (`ChannelInstance::config_hash`, taken from its
+settings without the secrets), and the answer with its version, requested grants, and declared
+instance fields (`None` for a plugin that doesn't declare them, which is also how an entry written
+before the fields existed reads). Each launch rewrites it. Before each launch, and at each binary
+check, supervision looks up the entry for the binary and config at hand and shows it in
 `PluginStatus::describe` (with `describe_cached`) until the plugin is up, so `doozers status` can
 show the requested grants of a plugin that is failing or backing off. The lookup can't know the
 version before a launch, so it matches the binary and the config and returns the version recorded
 with them. A damaged file is a miss. The cache keeps one directory per kind, so instances of
 different kinds with one name never share a file.
 
+A plugin has an entry of its own too, `plugin-<name>.json`, which holds what the plugin reported
+when it was last asked what it is without an instance (`DescribeCache::store_plugin`): for the
+program (or, for a remote plugin, the address) that its fingerprint, a SHA-256, names. The settings
+a plugin declares belong to the plugin, so `PluginHost::describe_channel_plugin` answers from it
+without starting anything while the program is unchanged, and `last_plugin` gives the last answer
+for a program that can't be asked now. When it does ask, the plugin is started with `Describe` only,
+no `Configure` (a `PluginInstance` with `probe` set, under the key `probe-<name>`, whose files are
+deleted after), or, for a remote plugin, connected to and disconnected from without a `Shutdown`. A
+plugin that has answered `Describe` in an instance's launch has been asked already, so the
+`described` hook of `start_channel` records the answer with `PluginHost::record_channel_plugin`,
+which stores it as `store_plugin` would, and asking again starts nothing.
+
 ## Startup and shutdown
 
-`PluginHost::new(launcher, ChannelWiring { registry, sessions, blobs }, plugins)` and then
-`start(&config)` start supervising every plugin channel after the sessions start, and return once
-each has had its first launch attempt, before `doozers started` (see
-[The `doozers` binary](daemon.md)). Each launched plugin is wired at once by
-`ChannelWiring::attach(&plugin, max_blob)` (a remote one by `attach_remote`): its `RemoteChannel` is
-registered with `Registry::register_channel` (so replies and `Registry::pending` see it) and
-attached with `Sessions::attach_channel(instance, component, channel)` (so its events flow). A
-shutdown signal during startup stops waiting for the first attempts. At shutdown, after the sessions
-have stopped, `stop_all()` stops every supervisor, which stops its plugin (or abandons its launch in
-progress, killing its process group), and waits for them; nothing is relaunched afterwards. A plugin
-that crashed stays registered (its `RemoteChannel` fails every call) until its relaunch replaces it.
+`PluginHost::new(launcher, ChannelWiring { registry, sessions, blobs }, plugins)`, and then
+`Runtime::start_channels(plugins)` (which imports the channel tables and starts the instance
+manager, which calls `start_channel` for each stored instance) after the sessions start, and
+`start_environments(&config)`. `started()` returns once each has had its first launch attempt,
+before `doozers started` (see [The `doozers` binary](daemon.md)). Each launched plugin is wired at
+once by `ChannelWiring::attach(&plugin, limits)` (a remote one by `attach_remote`): its
+`RemoteChannel` is registered with `Registry::register_channel` (so replies and `Registry::pending`
+see it) and attached with `Sessions::attach_channel(instance, component, channel)` (so its events
+flow). A shutdown signal during startup stops waiting for the first attempts. At shutdown, after the
+sessions have stopped, `stop_all()` stops every supervisor, which stops its plugin (or abandons its
+launch in progress, killing its process group), and waits for them; nothing is relaunched
+afterwards. A plugin that crashed stays registered (its `RemoteChannel` fails every call) until its
+relaunch replaces it.
 
 ## Environment plugins
 
@@ -624,8 +657,16 @@ withdrawals.
   that won't pass waiting until the binary's hash changes, a plugin waiting for its credentials
   launched only by a restart request, restart requests, shutdown of a running plugin and during a
   backoff, and the `Describe` cache shown while the plugin is down (only for the binary it came
-  from). `describe_cache.rs` unit tests: matching on binary and config, rewriting, mode 0600, a
-  damaged file.
+  from), instances under different keys with their own status and backoff, a replaced instance
+  launching only after the old plugin has stopped, a removed one stopped and forgotten, and every
+  log line of an instance carrying `channel{name=<name>}`. `describe_cache.rs` unit tests: matching
+  on binary and config, rewriting, mode 0600, a damaged file, a plugin's own entry.
+- `plugins/doozers-channel-echo/tests/instances.rs`: channel instances in a running core with the
+  echo plugin: added, changed (a new process), renamed, and removed while running, with the files
+  keyed by id and deleted with the instance; one instance backing off while another keeps answering;
+  a change of settings with three messages sent before and three after, none lost and none repeated;
+  the web channel locked; and the import, with the files moved from the name to the id and the
+  secret in the secret store.
 - `crates/doozers-core/tests/plugin_host.rs`: shell scripts as plugins (and as a fake trampoline):
   handshake timeout, malformed line, unoffered protocol, exit 76, an early exit with scrubbed stderr
   under the instance span and exactly the scrubbed environment, a trampoline exiting 125 (and the

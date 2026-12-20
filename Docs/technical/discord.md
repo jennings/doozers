@@ -639,8 +639,8 @@ needed beyond that, because of how plugins start:
   never starts the plugin and never contacts Discord. The CI smoke test configures none.
 - The plugin has no configuration of its own outside `doozers.toml`: a missing or malformed `token`
   fails `Configure` and the instance stays down with the message in the log and in `doozers status`.
-- Its one file, `discord-state.json`, lives in the instance's data directory
-  (`data/channel/<instance>/`, which is on the `/data` volume), next to the SDK's own state
+- Its one file, `discord-state.json`, lives in the instance's data directory (`data/channel/<id>/`,
+  named by the instance's id, which is on the `/data` volume), next to the SDK's own state
   (`doozers-sdk/`).
 
 The image itself was not built when this was written (the development machine has no Docker); CI's

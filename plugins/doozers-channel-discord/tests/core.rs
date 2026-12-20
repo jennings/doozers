@@ -159,9 +159,13 @@ impl Core {
             )
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, host.start(&config))
-            .await
-            .unwrap();
+        let _channels = runtime.start_channels(host.clone()).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            host.start_environments(&config).await;
+            host.started().await;
+        })
+        .await
+        .unwrap();
         wait_until("the channel to register", || {
             runtime.registry.channel("discord")
         })

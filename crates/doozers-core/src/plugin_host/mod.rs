@@ -99,6 +99,11 @@ pub const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an environment plugin's `Info` may take.
 pub const INFO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What [`PluginHost::start_channel`] calls with the `Describe` of a channel instance's plugin
+/// each time it comes up, before the launch counts as done.
+pub type DescribedHook =
+    Arc<dyn Fn(DescribeInfo) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 /// How long [`LaunchedPlugin::stop`] waits after `Shutdown` before `SIGTERM` by default: the SDK
 /// drains for up to 5 seconds.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -1004,26 +1009,6 @@ impl PluginHost {
         }
     }
 
-    /// Starts supervising every plugin channel and environment in `config`, each channel keyed by
-    /// its name: what a core with its channels in `doozers.toml` does. Returns once each has had
-    /// its first launch (or connection) attempt, as [`start_environments`](Self::start_environments).
-    pub async fn start(&self, config: &Config) {
-        for instance in config.channels.values() {
-            let limits = ChannelLimits {
-                max_blob: instance.max_blob,
-                send_deadline: instance.deadline,
-                send_concurrency: instance.concurrency as usize,
-            };
-            let plugin = instance.name.clone();
-            // A built-in channel isn't supervised.
-            self.start_channel_keyed(instance.name.to_string(), &plugin, instance, limits)
-                .await
-                .ok();
-        }
-        self.start_environments(config).await;
-        self.started().await;
-    }
-
     /// Starts supervising every plugin environment in `config`, launched or remote, and returns
     /// once each has had its first launch (or connection) attempt: up and registered
     /// ([`Registry::register_environment`] once the plugin has answered `Info`), or failed
@@ -1068,6 +1053,12 @@ impl PluginHost {
     /// supervisor's, and shows in [`channel_status`](Self::channel_status). A built-in channel
     /// isn't a plugin and is refused.
     ///
+    /// `described`, if there is one, is awaited with what the plugin reports in `Describe` each
+    /// time the instance comes up and is registered, before its first launch counts as done
+    /// ([`started`](Self::started)): it is how an instance that runs on the settings of
+    /// `doozers.toml` gets them imported once its plugin answers. It runs inside the supervisor,
+    /// so it must be quick.
+    ///
     /// # Errors
     ///
     /// The reason `instance` isn't a plugin channel.
@@ -1077,19 +1068,9 @@ impl PluginHost {
         plugin: &InstanceName,
         instance: &ChannelInstance,
         limits: ChannelLimits,
+        described: Option<DescribedHook>,
     ) -> Result<(), String> {
-        self.start_channel_keyed(id.to_string(), plugin, instance, limits)
-            .await
-    }
-
-    /// [`start_channel`](Self::start_channel) for an instance whose files are keyed by `key`.
-    async fn start_channel_keyed(
-        &self,
-        key: String,
-        plugin: &InstanceName,
-        instance: &ChannelInstance,
-        limits: ChannelLimits,
-    ) -> Result<(), String> {
+        let key = id.to_string();
         let launching = PluginInstance::channel_keyed(instance, key.clone(), plugin.clone())
             .ok_or_else(|| format!("the channel `{}` is built into Doozers", instance.name))?;
         if let Some(earlier) = self.channels.status_of(&key) {
@@ -1098,9 +1079,19 @@ impl PluginHost {
         let attach = Arc::new(ChannelAttach {
             wiring: self.wiring.clone(),
             limits,
+            described,
         });
         let first = self.supervise_keyed(&self.channels, key, launching, attach);
-        lock(&self.first_attempts).push(first);
+        // Attempts that are over need no waiting for: a core that runs for months restarts
+        // instances all the time, and nothing but `started` would drain the list.
+        let mut pending = lock(&self.first_attempts);
+        pending.retain_mut(|attempt| {
+            matches!(
+                attempt.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
+        pending.push(first);
         Ok(())
     }
 
@@ -1130,8 +1121,8 @@ impl PluginHost {
     }
 
     /// Waits until each channel instance started since the last call has had its first launch (or
-    /// connection) attempt, whatever its outcome. Cancel-safe: what isn't awaited yet stays
-    /// queued for the next call.
+    /// connection) attempt, whatever its outcome. Not cancel-safe: a call that is dropped has
+    /// taken the attempts it was waiting for, and the next call doesn't wait for them.
     pub async fn started(&self) {
         let pending = std::mem::take(&mut *lock(&self.first_attempts));
         futures::future::join_all(pending).await;
@@ -1155,7 +1146,43 @@ impl PluginHost {
             .ok_or_else(|| format!("the channel `{}` is built into Doozers", table.name))?;
         let plugin = table.name.as_str();
         let cache = self.channels.cache();
-        let fingerprint = match &probe.runtime {
+        let fingerprint = self.plugin_fingerprint(&probe).await?;
+        if let Some(known) = cache.load_plugin(plugin, &fingerprint) {
+            return Ok(known);
+        }
+        let described = match &probe.runtime {
+            InstanceRuntime::Launched(_) => self.probe_launched(&probe).await,
+            InstanceRuntime::Remote(_) => self.probe_remote(&probe).await,
+        }?;
+        if let Err(error) = cache.store_plugin(plugin, &fingerprint, &described) {
+            warn!(%error, "cannot write the Describe cache");
+        }
+        Ok(described)
+    }
+
+    /// Records `described` as what the plugin that the table `table` defines says it is, as
+    /// [`describe_channel_plugin`](Self::describe_channel_plugin) does when it asks: for a plugin
+    /// that has answered `Describe` in an instance's launch, so that asking again starts nothing.
+    /// Does nothing if the program can't be found.
+    pub async fn record_channel_plugin(&self, table: &ChannelInstance, described: &DescribeInfo) {
+        let Some(probe) = PluginInstance::channel_probe(table) else {
+            return;
+        };
+        let Ok(fingerprint) = self.plugin_fingerprint(&probe).await else {
+            return;
+        };
+        if let Err(error) =
+            self.channels
+                .cache()
+                .store_plugin(table.name.as_str(), &fingerprint, described)
+        {
+            warn!(%error, "cannot write the Describe cache");
+        }
+    }
+
+    /// What names the program of `probe` (its SHA-256) or, for a remote plugin, its address.
+    async fn plugin_fingerprint(&self, probe: &PluginInstance) -> Result<[u8; 32], String> {
+        match &probe.runtime {
             InstanceRuntime::Launched(_) => {
                 let launcher = self.launcher.clone();
                 let component = probe.component.clone();
@@ -1172,21 +1199,10 @@ impl PluginHost {
                         plugin_binary(Kind::Channel, &probe.component),
                         self.launcher.root().plugins_dir().display()
                     )
-                })?
+                })
             }
-            InstanceRuntime::Remote(remote) => sha256_bytes(remote.url.as_str().as_bytes()),
-        };
-        if let Some(known) = cache.load_plugin(plugin, &fingerprint) {
-            return Ok(known);
+            InstanceRuntime::Remote(remote) => Ok(sha256_bytes(remote.url.as_str().as_bytes())),
         }
-        let described = match &probe.runtime {
-            InstanceRuntime::Launched(_) => self.probe_launched(&probe).await,
-            InstanceRuntime::Remote(_) => self.probe_remote(&probe).await,
-        }?;
-        if let Err(error) = cache.store_plugin(plugin, &fingerprint, &described) {
-            warn!(%error, "cannot write the Describe cache");
-        }
-        Ok(described)
     }
 
     /// What the plugin last reported, whatever its binary was then: for an instance to keep
@@ -1406,16 +1422,29 @@ impl From<String> for AttachError {
 struct ChannelAttach {
     wiring: ChannelWiring,
     limits: ChannelLimits,
+    described: Option<DescribedHook>,
+}
+
+impl ChannelAttach {
+    async fn described(&self, describe: &DescribeResponse) {
+        if let Some(hook) = &self.described {
+            hook(DescribeInfo::from_describe(describe)).await;
+        }
+    }
 }
 
 #[async_trait]
 impl Attach for ChannelAttach {
     async fn attach(&self, plugin: &LaunchedPlugin) -> Result<(), AttachError> {
-        Ok(self.wiring.attach(plugin, self.limits)?)
+        self.wiring.attach(plugin, self.limits)?;
+        self.described(&plugin.describe).await;
+        Ok(())
     }
 
     async fn attach_remote(&self, plugin: &RemotePlugin) -> Result<(), AttachError> {
-        Ok(self.wiring.attach_remote(plugin, self.limits)?)
+        self.wiring.attach_remote(plugin, self.limits)?;
+        self.described(&plugin.describe).await;
+        Ok(())
     }
 }
 

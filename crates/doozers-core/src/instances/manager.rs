@@ -80,8 +80,19 @@ impl<H: InstanceHost> InstanceManager<H> {
             changing: tokio::sync::Mutex::new(()),
             state: Mutex::new(BTreeMap::new()),
         });
-        for row in manager.store.managed_instances(manager.kind()).await? {
-            manager.load(&row).await;
+        let rows = manager.store.managed_instances(manager.kind()).await?;
+        // Each plugin is asked what its settings are once, all at once: a plugin that doesn't
+        // answer holds up only itself, not the plugins after it. An instance that awaits its
+        // import doesn't need the answer to start.
+        let mut asked = BTreeSet::new();
+        for row in &rows {
+            if !manager.store.instance_awaiting_import(row.id).await? {
+                asked.insert(row.plugin.clone());
+            }
+        }
+        futures::future::join_all(asked.iter().map(|plugin| manager.host.refresh(plugin))).await;
+        for row in &rows {
+            manager.load(row).await;
         }
         Ok(manager)
     }
@@ -349,6 +360,17 @@ impl<H: InstanceHost> InstanceManager<H> {
 
     pub(super) async fn try_load(&self, row: &Instance) -> Result<(), String> {
         let name = InstanceName::new(row.name.clone())?;
+        // An instance whose settings aren't imported yet runs on the ones the host has outside the
+        // database, whether or not its plugin can be asked now: the host imports them once the
+        // plugin answers.
+        let awaiting = self
+            .store
+            .instance_awaiting_import(row.id)
+            .await
+            .map_err(|error| format!("cannot read the instance: {error}"))?;
+        if awaiting {
+            return self.host.start_awaiting(row).await;
+        }
         self.host.refresh(&row.plugin).await;
         let fields = self.host.fields(&row.plugin)?;
         let stored = self
@@ -527,6 +549,7 @@ impl<H: InstanceHost> InstanceManager<H> {
             created_at: row.created_at,
             updated_at: row.updated_at,
             status,
+            awaiting_import: self.store.instance_awaiting_import(row.id).await?,
         })
     }
 }

@@ -91,7 +91,7 @@ fn a_reply_the_channel_cannot_take_waits_in_the_outbox_through_a_restart() {
 
     // The channel is back at the next start; the queued reply is delivered, once, and the job,
     // which already ran, does not run again.
-    home.configure_echo("");
+    home.set_echo_settings("{}");
     let daemon = Daemon::start(&home);
     let sent = home.wait_sent_within(OUTBOX_WAIT, 0, "Your summary, sir.");
     assert_eq!(sent["message"]["target"], json!({"recipient": "owner"}));

@@ -8,7 +8,7 @@ mod support;
 
 use std::fs;
 
-use doozers_core::config::Kind;
+use doozers_core::instances::InstanceStatus;
 use doozers_core::plugin_host::PluginState;
 use doozers_plugin_sdk::doozers_types::{
     ChannelStatus, ConversationId, MediaId, OutboundMessage, SendTarget,
@@ -151,12 +151,20 @@ async fn the_host_registers_what_it_launches_and_stops_everything() {
         .into_iter()
         .map(|status| (status.instance.to_string(), status.state))
         .collect();
+    // The plugin that isn't installed can't be asked what its settings are, but its instance is
+    // supervised all the same: it shows as failed, with the reason.
     assert_eq!(states.len(), 2, "{states:?}");
+    let state_of = |name: &str| &states.iter().find(|(found, _)| found == name).unwrap().1;
     assert!(
-        matches!(states[0].1, PluginState::Running { .. }),
+        matches!(state_of("echo"), PluginState::Running { .. }),
         "{states:?}"
     );
-    assert_eq!(states[1], ("missing".to_owned(), PluginState::Failed));
+    assert_eq!(state_of("missing"), &PluginState::Failed, "{states:?}");
+    let missing = core.channels.manager.get("missing").await.unwrap();
+    let InstanceStatus::Failed(reason) = &missing.status else {
+        panic!("{:?}", missing.status)
+    };
+    assert!(reason.contains("doozers-channel-missing"), "{reason}");
     let pending: Vec<String> = core
         .runtime
         .registry
@@ -165,7 +173,7 @@ async fn the_host_registers_what_it_launches_and_stops_everything() {
         .map(|p| p.name.to_string())
         .collect();
     assert_eq!(pending, ["missing"]);
-    let pid_file = home.root.pid_file(Kind::Channel, "echo").unwrap();
+    let pid_file = home.pid_file("echo");
     let pid: i32 = fs::read_to_string(&pid_file)
         .unwrap()
         .lines()

@@ -833,31 +833,36 @@ with its own config and sandbox grants. RPCs carry no instance id. Instance conf
 section 11.2.
 
 An instance name is how you refer to an instance of a plugin: in its config, commands, routes, tool
-prefixes, and the web UI. It isn't a permanent id, and `doozers <kind> rename` changes it. Every
-instance has a row in the `instances` table, with an id that is never reused, and the database
-refers to the instance by that id: sessions, the inbox, usage, and the rest keep their rows when the
-name changes, and so do the group memories in the agents' memory databases. A removed instance keeps
-its row as a tombstone, so its history keeps its key and its name is free again. The plugin's data
-directory is stored under the name. Providers, channels, environments, and toolsets have separate
-namespaces: one of each can be named `aperture`, and the kinds keep their rows, directories, pid
-files, and sandbox specs apart. A name is unique within its kind, ignoring case, so a
-case-insensitive file system never gives two instances of a kind one directory. A provider or a
-toolset is renamed in the web UI, while Doozers runs: the manager renames its row and rewrites the
-models, or the tool globs, of the agents that name it, with an undo. It moves no directory, since
-its row, its secrets, and the files of a toolset (its data directory and its cache) belong to its
-id. `doozers toolset rename <old> <new>` does the same through the running core. Renaming a channel
-or environment in its config alone would orphan the directories, so
-`doozers <kind> rename <old> <new>` does it (`channel` or `environment`), with the core stopped: it
-renames the instance in the database, renames the directories, and renames the instance's config (in
-the current layout, the `[<kind>.<old>]` table in `doozers.toml`, section 11.2). The command's kind
-says which instance is renamed; it only touches that kind's instance, directories, and table.
-Doozers doesn't check for a rename done in the config alone: the renamed instance starts with no
-data, and the old name's rows and directories stay where they are, unused. The command finishes such
-a hand-rename only before the renamed instance has started: launching it creates
-`data/<kind>/<new>/`, and then `<new>` has data and the command refuses. Renaming a channel or
-environment that has no `component` key keeps its component by writing `component = "<old>"`, since
-the component defaults to the instance name. Renaming an environment also rewrites the name in each
-agent's `environments` list.
+prefixes, and the web UI. It isn't a permanent id, and renaming changes it. Every instance has a row
+in the `instances` table, with an id that is never reused, and the database refers to the instance
+by that id: sessions, the inbox, usage, routes, and the rest keep their rows when the name changes,
+and so do the group memories in the agents' memory databases. A removed instance keeps its row as a
+tombstone, so its history keeps its key and its name is free again. Providers, channels,
+environments, and toolsets have separate namespaces: one of each can be named `aperture`, and the
+kinds keep their rows, directories, pid files, and sandbox specs apart. A name is unique within its
+kind, ignoring case, so a case-insensitive file system never gives two instances of a kind one
+directory.
+
+A provider, a channel, and a toolset are renamed in the web UI, while Doozers runs. The manager
+renames the row and, for a provider, rewrites the models of the agents that name it, and for a
+toolset the tool globs, with an undo. A channel's files are keyed by its id (`data/channel/<id>/`,
+its pid file, its sandbox spec), and a toolset's (its data directory and its cache), so a rename
+moves nothing and a channel rename rewrites no agent: the plugin stops and starts again under the
+new name, and the router's list of routes is read again. A provider has no directory, since its row
+and its secrets belong to its id. `doozers toolset rename <old> <new>` does the same through the
+running core. The web channel is the one instance of the built-in plugin `web`, and it can't be
+added, removed, or renamed.
+
+An environment is renamed with `doozers environment rename <old> <new>`, with the core stopped: it
+renames the instance in the database, renames the directories (`data/environment/<name>/`), and
+renames the instance's config (the `[environment.<old>]` table in `doozers.toml`, section 11.2). The
+command only touches the environment's instance, directories, and table. Doozers doesn't check for a
+rename done in the config alone: the renamed instance starts with no data, and the old name's rows
+and directories stay where they are, unused. The command finishes such a hand-rename only before the
+renamed instance has started: launching it creates `data/environment/<new>/`, and then `<new>` has
+data and the command refuses. Renaming an environment that has no `component` key keeps its
+component by writing `component = "<old>"`, since the component defaults to the instance name.
+Renaming an environment also rewrites the name in each agent's `environments` list.
 
 ### 7.3 Discovery and enablement
 
@@ -941,7 +946,8 @@ clean up:
 | Health      | `grpc.health.v1` check every 30 s.                                                      |
 | Crash       | Restart with exponential backoff from 1 s, capped at 5 min; reset after 10 min healthy. |
 | Idle        | Toolsets may stop after `idle_stop` minutes (off by default) and relaunch on next call. |
-| Added       | An instance added to config starts without restarting `doozers` (reload: _Deferred, D28_). |
+| Added       | A channel added in the web UI starts, and one changed or removed stops or restarts, without restarting `doozers` (the others: _Deferred, D28_). |
+| Restart     | An admin restarts one channel instance, or every instance of a plugin, in the web UI.    |
 | Stop        | `Shutdown` with a deadline, then SIGTERM, then SIGKILL.                                 |
 
 ### 7.6 Remote plugins
@@ -1581,15 +1587,19 @@ Where each kind of data is stored, in SQLite or in Markdown, JSONL, or other tex
 toolset instance made in the web UI are in the secret store, at `instances/<id>/<key>`, and where
 secrets for other settings managed in the web UI live is open.
 
-Transition: the current implementation still reads the channel instances from `doozers.toml`. Each
-moves to storage Doozers manages as its web UI lands; the migration isn't designed, except for
-providers, toolsets, routes, and the owner, which already moved. The first start imports each
-`[provider.<name>]` table's `config` as the instance `<name>` of the plugin `<name>`, with its
+Transition: the current implementation still reads the environment instances from `doozers.toml`.
+Each moves to storage Doozers manages as its web UI lands; the migration isn't designed, except for
+providers, toolsets, channels, routes, and the owner, which already moved. The first start imports
+each `[provider.<name>]` table's `config` as the instance `<name>` of the plugin `<name>`, with its
 secrets in the secret store, and records that it did (`instances_imported`). A reference in the
 `config` outside the plugin's secret settings isn't imported. Every later start ignores `config` and
-logs a warning for each table that still has one. `[[routes]]` is imported once into the database
-and then ignored (section 6.1), and so is `[owner]` (section 1.1): the first start creates the owner
-as an `admin` user with the id `owner`, with its identities, default identity, and time zone, and
+logs a warning for each table that still has one. Each `[channel.<name>]` table is imported the same
+way, except that only its plugin can say which settings are secrets, so the instance is stored with
+no settings and marked as awaiting its import: it runs on the table's `config`, supervised like any
+instance, and its settings and secrets are imported when its plugin has answered `Describe`, whether
+or not it could be asked at the first start. `[[routes]]` is imported once into the database and
+then ignored (section 6.1), and so is `[owner]` (section 1.1): the first start creates the owner as
+an `admin` user with the id `owner`, with its identities, default identity, and time zone, and
 records that it did (`users_imported`), and every later start ignores `[owner]` and logs a warning
 while the file still has it. An `[owner]` that is invalid stops the first start, and nothing is
 imported. A fresh install has no `[owner]` and records the import anyway, so an `[owner]` added
@@ -1789,10 +1799,13 @@ swept.
 
 ### 11.6 Plugin state
 
-Each launched instance gets `data/<kind>/<instance>/`, passed as `DOOZERS_PLUGIN_DATA`. It's the
-plugin's only writable directory; its `TMPDIR` is inside it (section 7.4). It survives restarts and
-upgrades. The core never deletes it automatically. Remote plugins keep their own state. Instances of
-different kinds never share a directory, even with the same name.
+Each launched instance gets a data directory, passed as `DOOZERS_PLUGIN_DATA`: `data/<kind>/<name>/`
+for an environment or toolset, and `data/channel/<id>/` for a channel, which is keyed by the
+instance's id so a rename moves nothing. It's the plugin's only writable directory; its `TMPDIR` is
+inside it (section 7.4). It survives restarts and upgrades. The core never deletes it automatically,
+except that removing a channel instance in the web UI deletes its directory, with its pid file,
+sandbox spec, and cached `Describe`. Remote plugins keep their own state. Instances of different
+kinds never share a directory, even with the same name.
 
 ### 11.7 Usage
 

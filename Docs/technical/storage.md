@@ -145,7 +145,7 @@ against the instances as they are then.
 - Agent, user, and conversation ids are stored as their string forms. A plugin instance is stored as
   the id of its row in `instances`, a foreign key in a column named `..._instance_id`.
 
-## Schema (version 31)
+## Schema (version 32)
 
 The files in `crates/doozers-store/src/migrations/` are the authority. `0001_initial.sql` has every
 table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
@@ -162,9 +162,10 @@ adds `web_sessions.method`, `0023_web_session_account.sql` adds `web_sessions.id
 and `reverified_at`, `0024_user_last_sign_in.sql` adds `users.last_sign_in_at`,
 `0025_user_date_time_formats.sql` adds `users.date_format` and `users.time_format`,
 `0027_user_language_locale.sql` adds `users.language` and `users.locale`, `0028_instances.sql` adds
-`instances`, `0029_instance_ids.sql` replaces every instance name with a reference to it, and
+`instances`, `0029_instance_ids.sql` replaces every instance name with a reference to it,
 `0031_instance_settings.sql` adds `instances.plugin`, `owner`, `settings`, `state`, `created_at`,
-and `updated_at`, and `instances_imported`). This is their outline.
+and `updated_at`, and `instances_imported`, and `0032_instances_awaiting_import.sql` adds
+`instances_awaiting_import`). This is their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
@@ -203,6 +204,7 @@ and `updated_at`, and `instances_imported`). This is their outline.
 | `user_link_codes` | The codes users send from a channel identity to link it: (`user_id` (cascades), `namespace`) as the primary key, `salt`, `code_hash` (SHA-256 of the salt and the code), `created_at`, `expires_at`, `attempts`. See [User link codes](#user-link-codes). |
 | `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone), `plugin` (the plugin it is of, empty for a row that only names an instance), `owner` (the user who created it, null for a global instance), `settings` (JSON text: the settings that aren't secrets), `state` (a blob no kind of instance uses yet), `created_at`, `updated_at` (the stale-update token). A unique index on (`kind`, `name`, ignoring case) covers the rows that aren't deleted. See [Instances](#instances). |
 | `instances_imported` | One row per kind, once the `[<kind>.<name>]` tables of `doozers.toml` were imported as instances: `kind`, `at`. |
+| `instances_awaiting_import` | The instances imported before their settings could be: `instance_id`. A row ends when the settings are stored or an admin saves the instance. |
 
 `pairings` is deferred with multi-user support (PLAN 1.1, D49) and doesn't exist yet.
 
@@ -514,15 +516,16 @@ first in name order) stays live and the others are tombstones, which keep their 
 gets a row too: the store refuses one, but a migration must not stop Doozers from starting.
 Migration 0029 turns each name into a reference to the row, and rebuilds the tables to do it.
 Migration 0031 adds the columns of a managed instance; every existing row starts with no plugin.
+Migration 0032 adds `instances_awaiting_import`.
 
 ### Managed instances
 
 A row with a `plugin` is a managed instance: one the web UI creates, edits, and removes while
-Doozers runs (providers and toolsets now, channels in their own step). A row with none only names an
-instance, for the data that refers to it. `settings` is the JSON object of the settings that aren't
-secrets, keyed the way the plugin's fields name them (a dotted key such as `imap.host` is a nested
-object). The store keeps it as given and checks nothing: parsing and validating it is the core's
-business (`doozers_core::instances`). Secrets never reach the store, they are in the secret store at
+Doozers runs (providers, toolsets, and channels). A row with none only names an instance, for the
+data that refers to it. `settings` is the JSON object of the settings that aren't secrets, keyed the
+way the plugin's fields name them (a dotted key such as `imap.host` is a nested object). The store
+keeps it as given and checks nothing: parsing and validating it is the core's business
+(`doozers_core::instances`). Secrets never reach the store, they are in the secret store at
 `instances/<id>/<field>`. `owner` is null for every row for now.
 
 | Method                                          | Contract                                       |
@@ -533,15 +536,22 @@ business (`doozers_core::instances`). Secrets never reach the store, they are in
 | `instance_update(id, settings, expected_updated_at, now)` | Replaces the settings and stamps `updated_at` with `now`, or just past the stored value if that is later. `StaleInstance` if `expected_updated_at` is set and differs. The compare and the write are one transaction. |
 | `instance_restore(row)`                         | Writes a row's name, settings, and both times back, for a caller that has to undo a change. |
 | `instance_unmanage(before)`                     | Makes an instance a row that only names one again, as `before` had it, for a caller that has to undo an `instance_create` that adopted such a row. |
+| `instance_awaiting_import(id)`                  | Whether the instance was imported before its settings could be, and still waits for them. |
+| `instance_import_complete(id, settings, now)`   | Stores the settings of an instance that waits for them, stamps it, and ends the wait, in one transaction. `None`, changing nothing, if it doesn't wait (an edit or an earlier completion ended it). |
 | `instances_imported(kind)`                      | Whether the import below has run.              |
 | `instances_import(kind, instances, now)`        | Runs the import once.                          |
+| `instances_import_awaiting(kind, instances, awaiting, now)` | The import with instances that wait for their settings: each of `awaiting` is stored and marked in the same transaction. |
 
 `instances_import` is the one-time import of the `[<kind>.<name>]` tables, with the same shape as
 the [routes](#routes) and [plugin connections](#plugin-connections) imports. If `instances_imported`
 has no row for the kind it inserts one, and makes each instance given an instance of its plugin,
 unless a managed instance already has its name. The marker and the rows are one transaction. It
 returns how many instances it stored, or `None` when the import had run before, whatever it was
-given.
+given. `instances_import_awaiting` marks the instances it is given as awaiting in
+`instances_awaiting_import`: a channel's plugin says which of its table's settings are secrets, so
+the channel is stored with no settings until the plugin has answered, and `instance_import_complete`
+stores them. `instance_update` ends the wait too, because what an admin saved is the instance's
+settings.
 
 ### What refers to an instance
 

@@ -706,6 +706,18 @@ impl Routes {
         self.list.clone()
     }
 
+    /// Reads the stored routes again and makes them the list the router uses. The list names each
+    /// route's channel by its name, and a stored route refers to the channel instance by its id,
+    /// so the list has to be read again when an instance is renamed or added.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or a stored route that isn't valid.
+    pub async fn reload(&self) -> Result<(), RouteError> {
+        let _changing = self.changing.lock().await;
+        self.load().await.map(drop)
+    }
+
     /// Reads the stored routes and makes them the list the router uses.
     async fn load(&self) -> Result<Vec<Entry>, RouteError> {
         let stored = self.store.routes().await?;

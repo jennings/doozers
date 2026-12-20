@@ -84,6 +84,10 @@ fn instance_fields() -> Vec<InstanceField> {
         InstanceField::string_list("unavailable")
             .label("Unavailable recipients")
             .help("Recipients whose sends fail with `UNAVAILABLE`."),
+        InstanceField::string("token")
+            .label("Token")
+            .help("Unused: a secret setting, so tests can see where secrets go.")
+            .secret(),
     ]
 }
 
@@ -98,6 +102,10 @@ struct Config {
     echo_sender: String,
     #[serde(default)]
     unavailable: Vec<String>,
+    /// Unused. Declared as a secret so tests can see where the core keeps secrets.
+    #[serde(default)]
+    #[allow(dead_code)]
+    token: Option<String>,
 }
 
 fn default_namespace() -> String {

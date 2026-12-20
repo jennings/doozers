@@ -172,8 +172,38 @@ impl Home {
         .unwrap();
     }
 
+    /// Replaces the stored settings of the echo channel instance with the JSON object `settings`,
+    /// as saving its page would, which is how its settings change after the first start (the
+    /// table's `config` is only imported once). The daemon has to be stopped.
+    pub fn set_echo_settings(&self, settings: &str) {
+        let changed = self
+            .db()
+            .execute(
+                "UPDATE instances SET settings = ?1 \
+                 WHERE kind = 'channel' AND name = ?2 AND deleted_at IS NULL",
+                [settings, CHANNEL],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// The echo plugin's data directory, keyed by its instance's id, which the database has from the
+    /// first start. (Until it exists, by the name, which is where nothing is yet.)
     fn echo_dir(&self) -> PathBuf {
-        self.root().join("data/channel").join(CHANNEL)
+        let id = rusqlite::Connection::open(self.root().join("data/doozers.db"))
+            .ok()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT id FROM instances \
+                     WHERE kind = 'channel' AND name = ?1 AND deleted_at IS NULL",
+                    [CHANNEL],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+            });
+        self.root()
+            .join("data/channel")
+            .join(id.map_or_else(|| CHANNEL.to_owned(), |id| id.to_string()))
     }
 
     /// The echo environment plugin's data directory, where it writes `exec-cancelled` when the
@@ -189,10 +219,10 @@ impl Home {
 
     /// The owner sends `text` in the test conversation, through the echo plugin.
     pub fn say(&self, text: &str) {
-        let inject = self.echo_dir().join("inject");
         // The plugin creates `inject/` when it is configured.
-        wait_until("the echo plugin's inject directory", || {
-            inject.is_dir().then_some(())
+        let inject = wait_until("the echo plugin's inject directory", || {
+            let inject = self.echo_dir().join("inject");
+            inject.is_dir().then_some(inject)
         });
         let id = format!("e{}", self.next_event.fetch_add(1, Ordering::SeqCst));
         let event = json!({

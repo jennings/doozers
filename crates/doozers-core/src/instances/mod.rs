@@ -34,6 +34,15 @@
 //! provider fails with the reason). Restoring the plugin and restarting the instance brings it
 //! back; an admin can also delete it. Startup never fails on a stored instance.
 //!
+//! An instance can also be stored *awaiting its import*: the import of `doozers.toml`'s tables
+//! ([`channels::import_tables`](crate::channels::import_tables)) stores each channel table as an
+//! instance with no settings, and the store marks it, because only its plugin can say which of the
+//! table's settings are secrets. The manager doesn't validate such an instance: it starts it
+//! through [`InstanceHost::start_awaiting`], which runs it on the settings the host has outside
+//! the database and supervises it like any instance, so it isn't disabled when its plugin can't
+//! answer, shows its backoff or failure, and has its settings imported as soon as the plugin
+//! answers.
+//!
 //! # Concurrency
 //!
 //! One async lock per manager, so per kind, spans each change, `host.start` included. That keeps
@@ -65,7 +74,7 @@ mod tests;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use doozers_store::InstanceId;
+use doozers_store::{Instance, InstanceId};
 use doozers_types::{InstanceField, Kind, Timestamp};
 use serde_json::Value;
 
@@ -213,6 +222,20 @@ pub trait InstanceHost: Send + Sync + 'static {
     /// The reason it didn't start, which disables the instance.
     async fn start(&self, id: InstanceId, candidate: &Candidate) -> Result<(), String>;
 
+    /// Starts `row`, which is awaiting the import of its settings, instead of validating it: the
+    /// host runs it on the settings it has outside the database, supervises it like any instance
+    /// even while its plugin can't be asked, and imports the settings when the plugin answers
+    /// (the store's [`instance_import_complete`](doozers_store::Store::instance_import_complete)).
+    /// Like [`start`](Self::start), it returns once the instance is launched.
+    ///
+    /// # Errors
+    ///
+    /// The reason it didn't start, which disables the instance. The default refuses: a host that
+    /// never imports has no instances that wait.
+    async fn start_awaiting(&self, _row: &Instance) -> Result<(), String> {
+        Err("the instance is awaiting an import this host doesn't do".to_owned())
+    }
+
     /// Stops the instance `id` called `name`, if it runs, and forgets why it was disabled.
     async fn stop(&self, id: InstanceId, name: &InstanceName);
 
@@ -296,6 +319,10 @@ pub struct InstanceView {
     pub updated_at: Timestamp,
     /// Whether it runs.
     pub status: InstanceStatus,
+    /// Whether it still runs on the settings the host has outside the database, because its
+    /// import is waiting for its plugin to answer (`InstanceHost::start_awaiting`): `settings`
+    /// is empty until then.
+    pub awaiting_import: bool,
 }
 
 /// What an add or an edit gives: the settings as the form has them, with a new secret in place,
