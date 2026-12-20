@@ -3,11 +3,11 @@
 An instance name is how you refer to an instance of a plugin, and it can change (PLAN section 7.2).
 The database rows and the group memories refer to an instance by its id, so they stay as they are.
 The directories and config stored under the name move with it. `doozers_core::rename` renames one,
-`rename_instance`, which `doozers channel rename <old> <new>` and
-`doozers environment rename <old> <new>` (with Doozers stopped) call, each for its own kind.
-`InstanceManager::rename` renames a provider or a toolset stored in the database while Doozers runs
-([Renaming a stored instance](#renaming-a-stored-instance)). This page covers what a name keys, the
-order of the steps, and what a failure leaves behind.
+`rename_instance`, which `doozers environment rename <old> <new>` (with Doozers stopped) calls.
+`InstanceManager::rename` renames a provider, a channel, or a toolset stored in the database while
+Doozers runs ([Renaming a stored instance](#renaming-a-stored-instance)), and `rename_instance`
+refuses all three. This page covers what a name keys, the order of the steps, and what a failure
+leaves behind.
 
 ## What a name keys
 
@@ -17,8 +17,7 @@ rename must change each of them, or must not need to.
 | Where                                        | What it is                                     | Rename does                    |
 | -------------------------------------------- | ---------------------------------------------- | ------------------------------ |
 | `doozers.toml` `[<kind>.<name>]`             | The instance table and its sub-tables          | Renames the table in place     |
-| `instances.name`                             | The instance's row, the one place the database holds the name | Updates the row in the transaction (channels, environments), or in the instance manager (providers, toolsets) |
-| `doozers.toml` `[[routes]]` `channel`        | A route of the old layout (imported once, then ignored) | Rewrites it (channels) |
+| `instances.name`                             | The instance's row, the one place the database holds the name | Updates the row in the transaction (environments), or in the instance manager (providers, channels, toolsets) |
 | `agent.toml` `models`, `compaction_model`, `[[jobs]]` `model` | `<provider instance>/<model id>` | Rewrites the prefix (providers) |
 | `agent.toml` `tools`, `ask`                  | Globs over `<toolset instance>__<tool>`        | Rewrites a leading `<name>__` (toolsets, by the instance manager) |
 | `agent.toml` `environments`                  | The environment instances an agent may use     | Rewrites each name equal to `<old>` (environments) |
@@ -28,7 +27,6 @@ rename must change each of them, or must not need to.
 | `plugins.name`                               | A remote plugin's connection settings (channels and environments) | Renames the row, before the transaction; put back on failure |
 | `plugins/<kind>/<name>/…` in the secret store | The plugin's bearer token and OAuth client secret | Copies them to the new name, and deletes the originals once the rename is done |
 | `data/<kind>/<name>/`                        | The plugin's only writable directory           | Moves (`rename(2)`)            |
-| `agents/<agent>/groups/<name>/`              | Per-group `MEMORY.md` files of the old memory design | Moves (channels)        |
 | `agents/<agent>/memory.db`, `memories.owner_instance` | The channel instance of a group that owns a memory (also a shared memory's author), by id | Nothing |
 | `cache/describe/<kind>/<name>.json`          | Discovery caches                               | Moves if present; they are disposable |
 | `data/toolset/<id>/`, `run/sandbox/toolset/<id>.json`, `cache/toolsets/<id>.json`, `instances/<id>/…` and `users/<user>/instances/<id>/oauth-token` in the secret store | What a toolset instance keeps, by id | Nothing |
@@ -36,23 +34,12 @@ rename must change each of them, or must not need to.
 
 A rename is scoped to one kind, which the command gives: the database half (`Store::instance_rows`
 and `Store::rename_instance` both take the kind) looks at and updates only the instance of that
-kind, and the `groups/` directories, which hold channels' data, are left alone when the instance
-isn't a channel. The files under `data/`, `cache/describe/`, `run/pids/`, and `run/sandbox/` are
-keyed by kind too. The rename looks only in the directories of the renamed instance's kind, so an
-instance of another kind with the old name keeps its files. A directory that an earlier release left
-in `data/plugins/` isn't looked for. A provider, a channel, an environment, and a toolset may share
+kind. The files under `data/`, `cache/describe/`, `run/pids/`, and `run/sandbox/` are keyed by kind
+too. The rename looks only in the directories of the renamed instance's kind, so an instance of
+another kind with the old name keeps its files. A directory that an earlier release left in
+`data/plugins/` isn't looked for. A provider, a channel, an environment, and a toolset may share
 a name, so every check below looks only at the command's kind: a table of another kind with the same
 name is not `old`, and does not get in the way of `new`.
-
-Routes are a setting, not data. A route refers to its channel instance by id, so the rename keeps
-them with it in their order (`RenamedRows::routes` counts them), and a name that only routes use
-still counts as existing for `old`, so a table renamed by hand can be finished. But `instance_rows`
-leaves routes out, and a route to `new` isn't a conflict: a route to a removed instance is kept (the
-routes page flags it), and it must not keep another instance from taking the name. Such a route
-names the renamed instance afterwards. The `[[routes]]` of `doozers.toml` are rewritten too, because
-Doozers reads them exactly once: a rename before the first start with routes in the database would
-otherwise import the old name, and the rewrite keeps a leftover block consistent after that
-(`RenameReport::legacy_routes`).
 
 Things that look like they carry a name and don't:
 
@@ -74,8 +61,7 @@ Not rewritten, by design:
   names); `*`, `memory*`, and `*__create_issue` mean the same under both names and are fine.
 - The `sandbox` grants of other instances, which can't name another instance's directory anyway.
 
-`Store::instance_rows`, `Store::instance_routes` and `Store::rename_instance` (storage.md,
-"Instances") do the database half.
+`Store::instance_rows` and `Store::rename_instance` (storage.md, "Instances") do the database half.
 
 ## Editing config with comments intact
 
@@ -88,22 +74,22 @@ the module parses the result and checks that the new name is configured with the
 old one is gone; if not, it refuses and changes nothing, so a form it cannot edit is never
 half-edited.
 
-A channel with no `component` key runs the component named like the instance (`[channel.web]` is the
-built-in web channel), so a plain rename would change what runs, and also the identity namespace,
-which must start with the component's name. When the renamed channel table lacks `component`, the
-edit adds `component = "<old>"`, and so does it for an environment. The check after editing compares
-the component the old and the new table resolve to and refuses if they differ.
+An environment with no `component` key runs the component named like the instance, so a plain
+rename would change what runs. When the renamed table lacks `component`, the edit adds
+`component = "<old>"`. The check after editing compares the component the old and the new table
+resolve to and refuses if they differ.
 
 ## The steps
 
 `rename_instance(root, store, lock, kind, old, new)` takes the data root's `InstanceLock` as an
 argument: the caller proves the core is stopped by holding the same `flock` `doozers serve` holds,
 so no admin socket probing is needed and a core that starts mid-rename is refused instead. The kind
-comes from the command (`doozers channel rename`, `doozers environment rename`), not from the name,
-so one driver (`rename::run` in the `doozers` crate) serves both. A provider or toolset instance is
-a row the web UI renames, so `rename_instance` refuses `Kind::Provider` (`RenameError::Provider`)
-and `Kind::Toolset` (`RenameError::Toolset`), and a `[provider.<name>]` or `[toolset.<name>]` table
-of `doozers.toml` that names an instance isn't a reason to point at a command.
+comes from the command (`doozers environment rename`), not from the name, so one driver
+(`rename::run` in the `doozers` crate) serves it. A provider, channel, or toolset instance is a row
+the web UI renames, so `rename_instance` refuses `Kind::Provider` (`RenameError::Provider`),
+`Kind::Channel` (`RenameError::Channel`), and `Kind::Toolset` (`RenameError::Toolset`), and a
+`[provider.<name>]`, `[channel.<name>]`, or `[toolset.<name>]` table of `doozers.toml` that names an
+instance isn't a reason to point at a command.
 
 1. **Validate, read-only.** Both names must be `[a-zA-Z0-9-]+`, and different ignoring case. `new`
    must not differ only in case from another configured instance of the kind. `doozers.toml` and
@@ -122,29 +108,18 @@ of `doozers.toml` that names an instance isn't a reason to point at a command.
      under the name. When `doozers.toml` configures the name as another kind, it adds a hint that
      names that table and that kind's rename command.
    - `new` must have no data of the command's kind: no database rows (the conflict error lists them,
-     including `ssh_known_hosts` rows for an environment), no `data/<kind>/<new>`, and, for a
-     channel, no `groups/<new>` (routes that name `new` don't count; a group directory is a
-     channel's, so it doesn't keep a provider or toolset from taking the name). The memory databases
-     aren't checked: they refer to the instance by id, so a rename never touches them. The exception
+     including `ssh_known_hosts` rows for an environment) and no `data/<kind>/<new>`. The exception
      is an interrupted rename run again (below): `doozers.toml` already names `new`, so `old` is no
      longer configured, and rows still exist under `old`. While `old` is still configured, a
      directory called `new` belongs to something else and is refused.
 2. **Stage.** Every file's new text is computed in memory: the `agent.toml` files that name the
-   instance, then `doozers.toml`; and the list of directory and file moves is computed. The agents'
-   memory databases (`agents/<agent>/memory.db`) take no part: a group's instance is an id there, so
-   the memories follow the instance to its new name, in a removed agent's database in
-   `trash/agents/` too. A memory database from before the owners were ids still names its instances,
-   and is migrated against the instance table as it is when it is first opened. So the command opens
-   every `agents/*/memory.db` and `trash/agents/*/memory.db` first (`memory_dbs::migrate_all`, in
-   the file's own journal mode), and the core does the same when it starts; a rename in between
-   would otherwise leave the groups' memories under the old name. A file that can't be opened ends
-   the command here too. Any parse error or conflict ends the command here with nothing changed.
-   **Connection credentials.** For a channel or environment with a `plugins` row
-   (`PluginCredentials`), the secrets at `plugins/<kind>/<old>/…` are copied to the new name and the
-   row is renamed, after the memory databases are migrated and before the transaction. A `new` that
-   has a row already is refused. If a later step fails, the row is put back and the copies are
-   deleted. Once the rename is done, the originals are deleted (a failure is logged). `RenameReport`
-   says whether they moved.
+   instance, then `doozers.toml`; and the list of directory and file moves is computed. Any parse
+   error or conflict ends the command here with nothing changed. **Connection credentials.** For an
+   environment with a `plugins` row (`PluginCredentials`), the secrets at
+   `plugins/<kind>/<old>/…` are copied to the new name and the row is renamed, before the
+   transaction. A `new` that has a row already is refused. If a later step fails, the row is put
+   back and the copies are deleted. Once the rename is done, the originals are deleted (a failure is
+   logged). `RenameReport` says whether they moved.
 3. **One database transaction** (`Store::rename_instance`): update the instance's row, then run a
    hook, then commit. The hook does the file system work, in this order, recording each completed
    step in a journal:
@@ -216,6 +191,13 @@ agents' files. A toolset that failed to start is renamed too, and started again 
 The agents' references and a job's `model` are the only places a name is written. A turn reads its
 agent when it starts, so only a turn that starts during the rename fails. Every later one uses the
 new name, a conversation in progress included.
+
+A channel instance has no agent references to rewrite (`ChannelHost::rewrite_references` finds
+none), and nothing moves on disk: its sessions, inbox, outbox, routes, and workspaces refer to its
+id, its data directory, pid file, and `Describe` cache entry are named by its id, and identities use
+the namespace its plugin reports. A rename stops the instance under the old name and starts it under
+the new one, in the same directory, so the plugin is relaunched and its channel is registered under
+the new name. The web channel is locked and can't be renamed.
 
 ## Crashes
 

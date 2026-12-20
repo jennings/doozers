@@ -28,8 +28,7 @@ pub(super) fn parse(source: &str) -> Result<DocumentMut, EditError> {
         .map_err(|e: toml_edit::TomlError| EditError::Syntax(e.to_string()))
 }
 
-/// The instances `doozers.toml` configures, as `(kind, name)`: every key of `[provider]`,
-/// `[channel]`, and `[toolset]`.
+/// The instances `doozers.toml` configures, as `(kind, name)`: every key of the `[<kind>]` tables.
 pub(super) fn configured(doc: &DocumentMut) -> BTreeSet<(Kind, String)> {
     let mut names = BTreeSet::new();
     for kind in Kind::ALL {
@@ -50,14 +49,11 @@ pub(super) struct DoozersEdit {
     /// Whether `[<kind>.<old>]` was renamed (it isn't when only `new` is configured, because the
     /// operator already renamed the table by hand).
     pub table_renamed: bool,
-    /// `[[routes]]` entries whose `channel` was `old`.
-    pub routes: usize,
 }
 
-/// Renames `[<kind>.<old>]` to `[<kind>.<new>]` (with its sub-tables, comments, and position),
-/// and for a channel every `[[routes]]` `channel` that names `old`. If the table is already
-/// `new` (the operator renamed it by hand), changes nothing but `routes`. A `[<kind>.<new>]` that
-/// is there too is refused rather than overwritten.
+/// Renames `[<kind>.<old>]` to `[<kind>.<new>]` (with its sub-tables, comments, and position). If
+/// the table is already `new` (the operator renamed it by hand), changes nothing. A
+/// `[<kind>.<new>]` that is there too is refused rather than overwritten.
 pub(super) fn rename_in_doozers_toml(
     source: &str,
     kind: Kind,
@@ -76,8 +72,8 @@ pub(super) fn rename_in_doozers_toml(
                  again"
             )));
         }
-        // Without a `component` key a channel runs the component named like the instance, so the
-        // new name would run another one (or none). Keep the old one.
+        // Without a `component` key an instance runs the component named like it, so the new
+        // name would run another one (or none). Keep the old one.
         let pin = parent
             .as_table_like()
             .and_then(|t| t.get(old))
@@ -124,20 +120,9 @@ pub(super) fn rename_in_doozers_toml(
             )));
         }
     }
-    let mut routes = 0;
-    if kind == Kind::Channel
-        && let Some(item) = doc.get_mut("routes")
-    {
-        for table in table_likes_mut(item) {
-            if let Some(channel) = table.get_mut("channel") {
-                routes += usize::from(map_string(channel, &|s| (s == old).then(|| new.to_owned())));
-            }
-        }
-    }
     Ok(DoozersEdit {
         text: doc.to_string(),
         table_renamed,
-        routes,
     })
 }
 
@@ -159,8 +144,8 @@ fn component_of(doc: &DocumentMut, kind: Kind, name: &str) -> Option<String> {
 
 /// Renames the references to the instance `old` in the text of an `agent.toml`: for a provider,
 /// the `<old>/<model id>` models (`models`, `compaction_model`, each job's `model`); for an
-/// environment, the names in `environments`. Channels aren't referenced from agents, and a
-/// toolset's references are the tool globs [`rewrite_toolset_globs`] rewrites. Returns the new
+/// environment, the names in `environments`. Any other kind isn't named in an `agent.toml` (a
+/// toolset's references are the tool globs [`rewrite_toolset_globs`] rewrites). Returns the new
 /// text and the number of changes, or `None` if there was nothing to change.
 pub(super) fn rename_in_agent_toml(
     source: &str,
@@ -382,7 +367,7 @@ fn rekey_table(table: &mut Table, old: &str, new: &str) {
     }
 }
 
-/// The tables in an array of tables (`[[routes]]`) or an array of inline tables.
+/// The tables in an array of tables (`[[jobs]]`) or an array of inline tables.
 fn table_likes_mut(item: &mut Item) -> Vec<&mut dyn TableLike> {
     match item {
         Item::ArrayOfTables(tables) => tables
@@ -399,10 +384,6 @@ fn table_likes_mut(item: &mut Item) -> Vec<&mut dyn TableLike> {
 }
 
 /// Replaces a string value with `f`'s result, keeping the whitespace and comments around it.
-fn map_string(item: &mut Item, f: &dyn Fn(&str) -> Option<String>) -> bool {
-    item.as_value_mut().is_some_and(|value| replace(value, f))
-}
-
 fn replace(value: &mut Value, f: &dyn Fn(&str) -> Option<String>) -> bool {
     let Some(text) = value.as_str().and_then(f) else {
         return false;
@@ -413,7 +394,7 @@ fn replace(value: &mut Value, f: &dyn Fn(&str) -> Option<String>) -> bool {
     true
 }
 
-/// [`map_string`] on a string or on each string of an array; returns how many changed.
+/// [`replace`] on a string or on each string of an array; returns how many changed.
 fn map_strings(item: &mut Item, f: &dyn Fn(&str) -> Option<String>) -> usize {
     match item.as_value_mut() {
         Some(Value::Array(values)) => values.iter_mut().map(|v| usize::from(replace(v, f))).sum(),
@@ -433,88 +414,73 @@ http_listen = "127.0.0.1:8080"   # local only
 [owner]
 identities = ["irc:libera:account:me"]
 
-# The Libera network.
-[channel.libera]   # trailing comment
-component = "irc"
-config = { server = "irc.libera.chat" }
+# Where the agent works.
+[environment.box]   # trailing comment
+component = "docker"
+config = { image = "alpine" }
 
-[channel.libera.sandbox]
-network = ["tcp:6697"]
+[environment.box.sandbox]
+network = ["tcp:443"]
 
-[channel.web]
+[environment.local]
 
 [toolset.files]
 command = "/bin/true"
-
-[[routes]]
-channel = "libera"   # DMs
-agent = "jeeves"
-
-[[routes]]
-channel = "web"
-agent = "jeeves"
 "##;
 
     #[test]
     fn renames_a_table_in_place_and_keeps_everything_else_byte_for_byte() {
-        let edit = rename_in_doozers_toml(DOOZERS, Kind::Channel, "libera", "libera-chat").unwrap();
+        let edit = rename_in_doozers_toml(DOOZERS, Kind::Environment, "box", "sandbox").unwrap();
         assert!(edit.table_renamed);
-        assert_eq!(edit.routes, 1);
-        // Only the three places that name the instance differ.
+        // Only the two places that name the instance differ.
         let expected = DOOZERS
-            .replace("[channel.libera]", "[channel.libera-chat]")
-            .replace("[channel.libera.sandbox]", "[channel.libera-chat.sandbox]")
-            .replace("channel = \"libera\"", "channel = \"libera-chat\"");
+            .replace("[environment.box]", "[environment.sandbox]")
+            .replace("[environment.box.sandbox]", "[environment.sandbox.sandbox]");
         assert_eq!(edit.text, expected);
     }
 
     #[test]
     fn the_renamed_document_means_what_the_old_one_did() {
-        let edit = rename_in_doozers_toml(DOOZERS, Kind::Channel, "libera", "libera-chat").unwrap();
+        let edit = rename_in_doozers_toml(DOOZERS, Kind::Environment, "box", "sandbox").unwrap();
         let before: toml::Table = toml::from_str(DOOZERS).unwrap();
         let after: toml::Table = toml::from_str(&edit.text).unwrap();
         let mut expected = before.clone();
-        let channels = expected["channel"].as_table_mut().unwrap();
-        let libera = channels.remove("libera").unwrap();
-        channels.insert("libera-chat".into(), libera);
-        expected["routes"].as_array_mut().unwrap()[0]["channel"] = "libera-chat".into();
+        let environments = expected["environment"].as_table_mut().unwrap();
+        let table = environments.remove("box").unwrap();
+        environments.insert("sandbox".into(), table);
         assert_eq!(after, expected);
     }
 
     #[test]
     fn an_already_renamed_table_is_left_alone() {
-        let hand_edited = DOOZERS.replace("libera", "libera-chat");
+        let hand_edited = DOOZERS.replace("box", "sandbox");
         let edit =
-            rename_in_doozers_toml(&hand_edited, Kind::Channel, "libera", "libera-chat").unwrap();
+            rename_in_doozers_toml(&hand_edited, Kind::Environment, "box", "sandbox").unwrap();
         assert!(!edit.table_renamed);
-        assert_eq!(edit.routes, 0);
         assert_eq!(edit.text, hand_edited);
     }
 
     #[test]
     fn dotted_and_inline_spellings_are_renamed() {
-        let dotted = "[channel]\nlibera.component = \"irc\"\nweb = {}\n";
-        let edit = rename_in_doozers_toml(dotted, Kind::Channel, "libera", "oftc").unwrap();
-        assert_eq!(edit.text, "[channel]\noftc.component = \"irc\"\nweb = {}\n");
-
-        let inline = "channel = { libera = { component = \"irc\" }, web = {} }\n";
-        let edit = rename_in_doozers_toml(inline, Kind::Channel, "libera", "oftc").unwrap();
+        let dotted = "[environment]\nbox.component = \"docker\"\nlocal = {}\n";
+        let edit = rename_in_doozers_toml(dotted, Kind::Environment, "box", "dev").unwrap();
         assert_eq!(
             edit.text,
-            "channel = { oftc = { component = \"irc\" }, web = {} }\n"
+            "[environment]\ndev.component = \"docker\"\nlocal = {}\n"
         );
 
-        let routes = "routes = [{ channel = \"libera\", agent = \"a\" }]\n[channel.libera]\n";
-        let edit = rename_in_doozers_toml(routes, Kind::Channel, "libera", "oftc").unwrap();
+        let inline = "environment = { box = { component = \"docker\" }, local = {} }\n";
+        let edit = rename_in_doozers_toml(inline, Kind::Environment, "box", "dev").unwrap();
         assert_eq!(
             edit.text,
-            "routes = [{ channel = \"oftc\", agent = \"a\" }]\n[channel.oftc]\ncomponent = \"libera\"\n"
+            "environment = { dev = { component = \"docker\" }, local = {} }\n"
         );
     }
 
     #[test]
     fn invalid_toml_is_a_syntax_error() {
-        let err = rename_in_doozers_toml("[channel.x", Kind::Channel, "x", "y").unwrap_err();
+        let err =
+            rename_in_doozers_toml("[environment.x", Kind::Environment, "x", "y").unwrap_err();
         assert!(matches!(err, EditError::Syntax(_)), "{err}");
     }
 
@@ -525,8 +491,8 @@ agent = "jeeves"
         assert_eq!(
             names,
             BTreeSet::from([
-                (Kind::Channel, "libera".to_owned()),
-                (Kind::Channel, "web".to_owned()),
+                (Kind::Environment, "box".to_owned()),
+                (Kind::Environment, "local".to_owned()),
                 (Kind::Toolset, "files".to_owned()),
             ])
         );
@@ -534,10 +500,10 @@ agent = "jeeves"
 
     #[test]
     fn a_table_already_under_the_new_name_is_refused_not_overwritten() {
-        let source = format!("{DOOZERS}[channel.oftc]\n");
-        let err = rename_in_doozers_toml(&source, Kind::Channel, "libera", "oftc").unwrap_err();
+        let source = format!("{DOOZERS}[environment.dev]\n");
+        let err = rename_in_doozers_toml(&source, Kind::Environment, "box", "dev").unwrap_err();
         assert!(matches!(err, EditError::Unsupported(_)), "{err}");
-        assert!(err.to_string().contains("[channel.oftc]"), "{err}");
+        assert!(err.to_string().contains("[environment.dev]"), "{err}");
     }
 
     const AGENT: &str = r##"name = "Jeeves"
@@ -586,11 +552,7 @@ prompt = "Hi"
     }
 
     #[test]
-    fn agents_have_nothing_to_rename_for_channels_or_unrelated_names() {
-        assert_eq!(
-            rename_in_agent_toml(AGENT, Kind::Channel, "ollama", "x").unwrap(),
-            None
-        );
+    fn agents_have_nothing_to_rename_for_unrelated_names() {
         assert_eq!(
             rename_in_agent_toml(AGENT, Kind::Provider, "nothing", "x").unwrap(),
             None
@@ -609,46 +571,57 @@ prompt = "Hi"
 
     #[test]
     fn a_table_without_component_keeps_running_its_component_under_the_new_name() {
-        // `[channel.web]` is the built-in web channel because its name says so; `[channel.chat]`
-        // would look for the plugin doozers-channel-chat.
-        let source = "# the web chat\n[channel.web]\n\n[channel.irc]\n[provider.anthropic]\n";
-        for (kind, old, new) in [
-            (Kind::Channel, "web", "chat"),
-            (Kind::Channel, "irc", "libera"),
-        ] {
-            let edit = rename_in_doozers_toml(source, kind, old, new).unwrap();
-            assert_eq!(component(&edit.text, kind, new).as_deref(), Some(old));
+        // `[environment.local]` runs the component `local`, because its name says so;
+        // `[environment.dev]` would look for the plugin doozers-environment-dev.
+        let source =
+            "# the box\n[environment.local]\n\n[environment.cloud]\n[provider.anthropic]\n";
+        for (old, new) in [("local", "dev"), ("cloud", "prod")] {
+            let edit = rename_in_doozers_toml(source, Kind::Environment, old, new).unwrap();
+            assert_eq!(
+                component(&edit.text, Kind::Environment, new).as_deref(),
+                Some(old)
+            );
             assert!(
                 edit.text.contains(&format!("component = \"{old}\"")),
                 "{}",
                 edit.text
             );
         }
-        let edit = rename_in_doozers_toml(source, Kind::Channel, "web", "chat").unwrap();
+        let edit = rename_in_doozers_toml(source, Kind::Environment, "local", "dev").unwrap();
         assert_eq!(
             edit.text,
-            "# the web chat\n[channel.chat]\ncomponent = \"web\"\n\n[channel.irc]\n[provider.anthropic]\n"
+            "# the box\n[environment.dev]\ncomponent = \"local\"\n\n[environment.cloud]\n[provider.anthropic]\n"
         );
         // Inline and dotted spellings get it too.
-        let edit = rename_in_doozers_toml("channel = { web = {} }\n", Kind::Channel, "web", "chat")
-            .unwrap();
+        let edit = rename_in_doozers_toml(
+            "environment = { local = {} }\n",
+            Kind::Environment,
+            "local",
+            "dev",
+        )
+        .unwrap();
         assert_eq!(
-            component(&edit.text, Kind::Channel, "chat").as_deref(),
-            Some("web")
+            component(&edit.text, Kind::Environment, "dev").as_deref(),
+            Some("local")
         );
-        let edit =
-            rename_in_doozers_toml("[channel]\nweb.x = 1\n", Kind::Channel, "web", "chat").unwrap();
+        let edit = rename_in_doozers_toml(
+            "[environment]\nlocal.x = 1\n",
+            Kind::Environment,
+            "local",
+            "dev",
+        )
+        .unwrap();
         assert_eq!(
-            component(&edit.text, Kind::Channel, "chat").as_deref(),
-            Some("web")
+            component(&edit.text, Kind::Environment, "dev").as_deref(),
+            Some("local")
         );
     }
 
     #[test]
     fn a_component_that_is_written_stays_as_written() {
-        let source = "[channel.libera]\ncomponent = \"irc\"\n";
-        let edit = rename_in_doozers_toml(source, Kind::Channel, "libera", "oftc").unwrap();
-        assert_eq!(edit.text, "[channel.oftc]\ncomponent = \"irc\"\n");
+        let source = "[environment.box]\ncomponent = \"docker\"\n";
+        let edit = rename_in_doozers_toml(source, Kind::Environment, "box", "dev").unwrap();
+        assert_eq!(edit.text, "[environment.dev]\ncomponent = \"docker\"\n");
     }
 
     #[test]

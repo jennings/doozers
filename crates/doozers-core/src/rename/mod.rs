@@ -1,11 +1,10 @@
-//! An instance name is how the config, commands, and routes refer to an instance, and it can
-//! change (PLAN section 7.2). The plugin's data directory and the config are stored under it; the
-//! database refers to the instance by id, so its rows, and the group memories in the agents'
-//! memory databases, don't need to move. This module renames one ([`rename_instance`], behind
-//! `doozers channel rename` and `doozers environment rename`). A provider or toolset instance is a
-//! row the web UI renames while Doozers runs, with the instance manager
+//! An instance name is how the config and commands refer to an instance, and it can change (PLAN
+//! section 7.2). The plugin's data directory and the config are stored under it; the database
+//! refers to the instance by id, so its rows don't need to move. This module renames one
+//! ([`rename_instance`], behind `doozers environment rename`). A provider, channel, or toolset
+//! instance is a row the web UI renames while Doozers runs, with the instance manager
 //! (`Docs/technical/instance-rename.md`), so this module refuses one ([`RenameError::Provider`],
-//! [`RenameError::Toolset`]).
+//! [`RenameError::Channel`], [`RenameError::Toolset`]).
 //!
 //! Docs/technical/instance-rename.md describes what a name keys, the order of the steps, and what
 //! a failure leaves behind.
@@ -42,13 +41,8 @@ pub struct RenameReport {
     /// had already renamed it by hand.
     pub config_table: bool,
     /// Whether the plugin's connection credentials (its `plugins` row and its secrets) moved to
-    /// the new name. Only a remote channel or environment has them.
+    /// the new name. Only a remote environment has them.
     pub plugin_credentials: bool,
-    /// How many `[[routes]]` of `doozers.toml` named the old channel instance. Doozers imports
-    /// those once and then ignores them; they are rewritten so a file not yet imported (the first
-    /// start after an upgrade) imports the new name, and a leftover block stays consistent. The
-    /// routes Doozers stores moved with the database rows ([`RenamedRows::routes`]).
-    pub legacy_routes: usize,
     /// The `agent.toml` files rewritten, with the number of references changed in each.
     pub agent_files: Vec<(PathBuf, usize)>,
     /// The directories and files moved, `(from, to)`.
@@ -68,6 +62,9 @@ pub enum RenameError {
     /// The instance is a provider, which the web UI renames while Doozers runs.
     #[error("provider instances are renamed on the Model providers page of the web UI")]
     Provider,
+    /// The instance is a channel, which the web UI renames while Doozers runs.
+    #[error("channel instances are renamed on the Channels page of the web UI")]
+    Channel,
     /// The instance is a toolset, which the web UI renames while Doozers runs.
     #[error("MCP server instances are renamed on the MCP servers page of the web UI")]
     Toolset,
@@ -203,13 +200,7 @@ fn failed_message(step: &str, error: &str, undo_errors: &[String]) -> String {
 }
 
 fn unknown_instance_message(kind: Kind, old: &str, elsewhere: &[Kind]) -> String {
-    // Only a channel has routes, and only a channel's groups are under the agents' directories.
-    let data = if kind == Kind::Channel {
-        "no database rows or routes, no directory under data/channel/ or agents/*/groups/"
-            .to_owned()
-    } else {
-        format!("no database rows, no directory under data/{kind}/")
-    };
+    let data = format!("no database rows, no directory under data/{kind}/");
     let mut message = format!(
         "no {kind} named {old:?}: doozers.toml has no `[{kind}.{old}]` table and there is no {kind} \
          data under that name ({data})"
@@ -258,8 +249,10 @@ pub async fn rename_instance(
     old: &str,
     new: &str,
 ) -> Result<RenameReport, RenameError> {
-    if kind == Kind::Provider {
-        return Err(RenameError::Provider);
+    match kind {
+        Kind::Provider => return Err(RenameError::Provider),
+        Kind::Channel => return Err(RenameError::Channel),
+        Kind::Environment | Kind::Toolset => {}
     }
     if kind == Kind::Toolset {
         return Err(RenameError::Toolset);
@@ -297,9 +290,9 @@ pub async fn rename_instance(
         Kind::ALL
             .into_iter()
             .filter(|other| {
-                // A provider or a toolset has no command: it is renamed in the web UI.
+                // A provider, a channel, or a toolset has no command: it is renamed in the web UI.
                 *other != kind
-                    && !matches!(*other, Kind::Provider | Kind::Toolset)
+                    && !matches!(*other, Kind::Provider | Kind::Channel | Kind::Toolset)
                     && configured.contains(&(*other, name.to_owned()))
             })
             .collect()
@@ -324,16 +317,7 @@ pub async fn rename_instance(
         .map_err(RenameError::Store)?;
     let dirs = dirs::scan_dirs(root).map_err(|(path, source)| RenameError::Io { path, source })?;
     let kind_dirs = dirs::of_kind(&dirs, kind);
-    // Routes name a channel instance without being data, but a name only they use is still worth
-    // renaming.
-    let routes = if kind == Kind::Channel {
-        store.instance_routes().await.map_err(RenameError::Store)?
-    } else {
-        BTreeMap::new()
-    };
-    let has_data = |name: &str| {
-        rows.contains_key(name) || kind_dirs.contains_key(name) || routes.contains_key(name)
-    };
+    let has_data = |name: &str| rows.contains_key(name) || kind_dirs.contains_key(name);
 
     // Names that differ only in case are the same name.
     if old.eq_ignore_ascii_case(new) {
@@ -386,11 +370,6 @@ pub async fn rename_instance(
     }
 
     let plan = Plan::build(root, old, new, kind, &config_text, &kind_dirs)?;
-    // A memory database from before the groups' instances were ids names them, and is migrated
-    // against the instance table as it is now: do it before the name changes.
-    crate::memory_dbs::migrate_all(root, store, None)
-        .await
-        .map_err(RenameError::Store)?;
     // A remote plugin's connection credentials move with its name.
     let credentials = PluginCredentials::plan(root, &config_text, store, kind, old, new).await?;
     if let Some(credentials) = &credentials {
@@ -418,7 +397,6 @@ pub async fn rename_instance(
             rows,
             plugin_credentials: credentials.is_some(),
             config_table: plan.config_table,
-            legacy_routes: plan.routes,
             agent_files: plan.agent_files.clone(),
             moved: plan
                 .moves
@@ -517,7 +495,7 @@ impl PluginCredentials {
         old: &str,
         new: &str,
     ) -> Result<Option<Self>, RenameError> {
-        if !matches!(kind, Kind::Channel | Kind::Environment) {
+        if kind != Kind::Environment {
             return Ok(None);
         }
         let row = store.plugin(kind, old).await.map_err(RenameError::Store)?;
@@ -699,7 +677,6 @@ struct Plan {
     /// The agent files in `files`, with the references changed in each.
     agent_files: Vec<(PathBuf, usize)>,
     config_table: bool,
-    routes: usize,
 }
 
 impl Plan {
@@ -761,10 +738,10 @@ impl Plan {
                 path: config_path,
                 original: config_text.to_owned(),
                 text: doozers.text,
-                changes: doozers.routes,
+                changes: usize::from(doozers.table_renamed),
             });
         }
-        let (config_table, routes) = (doozers.table_renamed, doozers.routes);
+        let config_table = doozers.table_renamed;
 
         let mut moves = Vec::new();
         for dir in dirs.get(old).into_iter().flatten() {
@@ -804,7 +781,6 @@ impl Plan {
             files,
             moves,
             config_table,
-            routes,
         })
     }
 

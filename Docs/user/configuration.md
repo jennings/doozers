@@ -250,11 +250,11 @@ Providers, channels, environments, and toolsets are configured as instances, one
 - `[toolset.<name>]`
 
 An instance name is how you refer to the instance in routes, agent settings, commands, and tool
-names (`<instance>__<tool>`). To change the name of a provider or a toolset, use its page in the web
-UI: [Model providers](web.md#renaming-a-provider) or [MCP servers](web.md#renaming-an-mcp-server).
-To change the name of a channel or an environment, use the rename command for its kind:
+names (`<instance>__<tool>`). To change the name of a provider, a channel, or a toolset, use its page
+in the web UI: [Model providers](web.md#renaming-a-provider),
+[Channels](web.md#renaming-a-channel), or [MCP servers](web.md#renaming-an-mcp-server). To change
+the name of an environment, use its rename command:
 
-- [`doozers channel rename`](cli.md#doozers-channel-rename-old-new)
 - [`doozers environment rename`](cli.md#doozers-environment-rename-old-new)
 
 Renaming the table in `doozers.toml` alone starts a new instance with none of the old one's history

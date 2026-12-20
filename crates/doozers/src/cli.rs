@@ -33,8 +33,6 @@ pub enum Command {
     Toolset(ToolsetArgs),
     /// Write a consistent snapshot of the data root (database and files) to a directory.
     Backup(BackupArgs),
-    /// Manage channels with the daemon stopped.
-    Channel(ChannelArgs),
     /// Manage environments with the daemon stopped.
     Environment(EnvironmentArgs),
     /// Run a command in the plugin sandbox (internal: the daemon launches plugins through it).
@@ -124,8 +122,7 @@ pub struct ToolsetNameArgs {
     pub name: String,
 }
 
-/// Arguments to `doozers channel rename`, `doozers environment rename`, and
-/// `doozers toolset rename`.
+/// Arguments to `doozers environment rename` and `doozers toolset rename`.
 #[derive(Debug, Args)]
 pub struct RenameArgs {
     /// The name now.
@@ -148,21 +145,6 @@ pub struct SetToolsetArgs {
     /// ...), or `-` for standard input. The output of `doozers toolset show` is one.
     #[arg(long, value_name = "FILE")]
     pub file: PathBuf,
-}
-
-/// Arguments to `doozers channel`.
-#[derive(Debug, Args)]
-pub struct ChannelArgs {
-    /// What to do.
-    #[command(subcommand)]
-    pub command: ChannelCommand,
-}
-
-/// The `doozers channel` subcommands.
-#[derive(Debug, Subcommand)]
-pub enum ChannelCommand {
-    /// Rename a channel: its database rows, directories, and config. Stop the daemon first.
-    Rename(RenameArgs),
 }
 
 /// Arguments to `doozers environment`.
@@ -358,15 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_and_environment_rename_take_two_names() {
-        let cli = Cli::try_parse_from(["doozers", "channel", "rename", "libera", "oftc"]).unwrap();
-        let Command::Channel(ChannelArgs {
-            command: ChannelCommand::Rename(args),
-        }) = cli.command
-        else {
-            panic!("{:?}", cli.command);
-        };
-        assert_eq!((args.old.as_str(), args.new.as_str()), ("libera", "oftc"));
+    fn environment_rename_takes_two_names() {
         let cli = Cli::try_parse_from(["doozers", "environment", "rename", "box", "dev"]).unwrap();
         let Command::Environment(EnvironmentArgs {
             command: EnvironmentCommand::Rename(args),
@@ -375,22 +349,22 @@ mod tests {
             panic!("{:?}", cli.command);
         };
         assert_eq!((args.old.as_str(), args.new.as_str()), ("box", "dev"));
-        for kind in ["channel", "environment"] {
-            for args in [
-                &["doozers", kind][..],
-                &["doozers", kind, "rename"],
-                &["doozers", kind, "rename", "a"],
-                &["doozers", kind, "rename", "a", "b", "c"],
-            ] {
-                assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
-            }
+        for args in [
+            &["doozers", "environment"][..],
+            &["doozers", "environment", "rename"],
+            &["doozers", "environment", "rename", "a"],
+            &["doozers", "environment", "rename", "a", "b", "c"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
     }
 
     #[test]
-    fn providers_are_renamed_in_the_web_ui_not_with_a_command() {
-        let args = ["doozers", "provider", "rename", "ollama", "local"];
-        assert!(Cli::try_parse_from(args).is_err());
+    fn providers_and_channels_are_renamed_in_the_web_ui_not_with_a_command() {
+        for kind in ["provider", "channel"] {
+            let args = ["doozers", kind, "rename", "libera", "local"];
+            assert!(Cli::try_parse_from(args).is_err(), "{kind}");
+        }
     }
 
     #[test]

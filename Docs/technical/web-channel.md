@@ -1107,7 +1107,7 @@ the archived list, the heading, and the document title.
   retitled, however little of it is stored. Other open pages of a renamed chat show the new name
   when they are reloaded or the chat is opened again.
 - **Deleting and renaming the instance.** `Store::delete_conversation` deletes the row, and so does
-  forgetting a user for the conversations nothing else is in. `doozers channel rename` leaves
+  forgetting a user for the conversations nothing else is in. Renaming the instance leaves
   `conversation_titles` alone: its rows refer to the instance by id.
 
 ## Archiving and deleting chats
