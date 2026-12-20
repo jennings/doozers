@@ -30,18 +30,26 @@
 //!    sweep, and the row, now without the user, stays until then.
 //! 5. **Deletes their secrets**, everything under `users/<user>/` in the secret store (their SSH
 //!    keys among them).
-//! 6. **Deletes their private memories** in every agent's `memory.db`. A shared memory they wrote
-//!    stays for everyone, without an author.
-//! 7. **Removes `users/<user>/`** (`USER.md` and anything else in it).
-//! 8. **Deletes the user** ([`Users::remove`]), whose row cascades to their identities.
-//! 9. **Writes the summaries of group sessions again** ([`GroupSummaries`]). Summaries are
-//!    cumulative, so deleting the ones that covered the user's messages (step 3) dropped a long
-//!    group's whole compacted history, which may not fit a model's context. The agent loop
-//!    compacts those sessions as a turn would, with the agent's compaction model, from the
-//!    tombstoned messages. It starts right after step 3, because only that call knows which
-//!    sessions lost summaries, and runs in the background: the admin doesn't wait for the model,
-//!    and the removal's lock is released. It is best effort: a provider that can't be reached is
-//!    logged, and the session's next turn compacts what is left.
+//! 6. **Deletes the agents they own** ([`AgentConfig::owner`](crate::config::AgentConfig)), under
+//!    the agent manager's lock: each is taken out of the running configuration, its memory
+//!    database is closed, its runtime jobs are deleted, and its directory, with `agent.toml`,
+//!    `SOUL.md`, skills, and `memory.db`, shared memories included, is renamed atomically to
+//!    `agents/.<agent>.deleting` (which config loading skips) and then deleted. Nothing is moved to
+//!    the trash, since the agent's memories are the user's data. If the jobs or the rename fail,
+//!    the agent is put back untouched and the removal fails; removing the user again retries it.
+//!    If deleting the renamed directory fails, that is logged and the startup sweep finishes it.
+//! 7. **Deletes their private memories** in the `memory.db` of every other agent. A shared memory
+//!    they wrote stays for everyone, without an author.
+//! 8. **Removes `users/<user>/`** (`USER.md` and anything else in it).
+//! 9. **Deletes the user** ([`Users::remove`]), whose row cascades to their identities.
+//! 10. **Writes the summaries of group sessions again** ([`GroupSummaries`]). Summaries are
+//!     cumulative, so deleting the ones that covered the user's messages (step 3) dropped a long
+//!     group's whole compacted history, which may not fit a model's context. The agent loop
+//!     compacts those sessions as a turn would, with the agent's compaction model, from the
+//!     tombstoned messages. It starts right after step 3, because only that call knows which
+//!     sessions lost summaries, and runs in the background: the admin doesn't wait for the model,
+//!     and the removal's lock is released. It is best effort: a provider that can't be reached is
+//!     logged, and the session's next turn compacts what is left.
 //!
 //! # What stays
 //!
@@ -52,6 +60,7 @@
 //! after their turn ended, ends when it does.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -62,12 +71,14 @@ use doozers_store::{
 use doozers_types::{AgentId, ConversationId, UserId};
 use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::agent_loop::AgentLoop;
+use crate::agents::create::deleting_name;
 use crate::approvals::ApprovalBoard;
 use crate::memory_dbs::MemoryDbs;
 use crate::paths::DataRoot;
+use crate::registry::Registry;
 use crate::scheduler::{JobChanges, Scheduler};
 use crate::secrets::{SecretError, SecretPath, SecretProvider};
 use crate::sessions::{Clock, Sessions};
@@ -131,6 +142,11 @@ pub struct ForgetOptions {
     pub root: DataRoot,
     /// The agents' memory databases.
     pub memory_dbs: MemoryDbs,
+    /// The registry, whose running configuration the agents a user owns are taken out of.
+    pub registry: Arc<Registry>,
+    /// The agent manager's lock, held while a user's agents are deleted so that no agent is
+    /// created or edited meanwhile.
+    pub agent_lock: Arc<Mutex<()>>,
     /// The secret store, from which everything under `users/<user>/` is deleted.
     pub secrets: Arc<dyn SecretProvider>,
     /// The workspaces, deleted through their environments.
@@ -208,8 +224,11 @@ pub struct ForgetPreview {
     pub user: User,
     /// What they have in the database.
     pub data: UserData,
-    /// Their private memories, in each agent that has some.
+    /// Their private memories, in each agent that has some. Agents they own aren't in the list:
+    /// they are deleted whole.
     pub memories: Vec<AgentMemories>,
+    /// The agents they own, which are deleted with all that is in them.
+    pub agents: Vec<AgentId>,
     /// How many secrets are in their space of the secret store, SSH keys included.
     pub secrets: usize,
     /// Whether `users/<user>/` exists.
@@ -241,10 +260,12 @@ pub struct Forgotten {
     /// The conversations of their deleted direct sessions, as (channel instance, conversation id):
     /// what a channel keeps live for one (the web channel's chat state) is the channel's to drop.
     pub conversations: Vec<(String, ConversationId)>,
-    /// Private memories deleted.
+    /// Private memories deleted, in agents they didn't own.
     pub memories: u64,
     /// Shared memories that stay, now without an author.
     pub shared_memories: u64,
+    /// The agents they owned, deleted.
+    pub agents: Vec<AgentId>,
     /// Secrets deleted.
     pub secrets: usize,
     /// Live workspaces deleted.
@@ -434,8 +455,12 @@ impl Forgetter {
     ) -> Result<ForgetPreview, ForgetError> {
         let options = self.options();
         let found = self.find(user)?;
+        let agents = self.owned_agents(user);
         let mut memories = Vec::new();
         for agent in self.memory_agents().await? {
+            if agents.contains(&agent) {
+                continue;
+            }
             let count = options
                 .memory_dbs
                 .get(&agent)
@@ -457,6 +482,7 @@ impl Forgetter {
             refusal: self.refusal(acting, &found),
             data: options.store.user_data(user).await?,
             memories,
+            agents,
             secrets: self.user_secrets(user).await?.len(),
             profile,
             workspaces: options.store.user_workspaces(user).await?,
@@ -526,6 +552,7 @@ impl Forgetter {
 
         let workspaces = self.delete_workspaces(user).await?;
         let secrets = self.delete_secrets(user).await?;
+        let agents = self.delete_agents(user).await?;
         let (memories, shared_memories) = self.delete_memories(user).await?;
         let profile = self.delete_profile(user).await?;
         let removed = options
@@ -537,6 +564,7 @@ impl Forgetter {
             %user,
             by = %acting,
             sessions = data.direct_sessions + data.job_sessions,
+            agents = agents.len(),
             memories,
             secrets,
             workspaces,
@@ -548,6 +576,7 @@ impl Forgetter {
             conversations,
             memories,
             shared_memories,
+            agents,
             secrets,
             workspaces,
             approvals,
@@ -618,6 +647,88 @@ impl Forgetter {
             }
         }
         Ok(deleted)
+    }
+
+    /// The agents `user` owns, by id.
+    fn owned_agents(&self, user: &UserId) -> Vec<AgentId> {
+        let mut agents: Vec<AgentId> = self
+            .options()
+            .registry
+            .config()
+            .agents
+            .values()
+            .filter(|agent| agent.owner.as_ref() == Some(user))
+            .map(|agent| agent.id.clone())
+            .collect();
+        agents.sort();
+        agents
+    }
+
+    /// Deletes the agents `user` owns, one after the other, under the agent manager's lock.
+    /// Returns their ids. An agent whose files can't be deleted is put back in the configuration,
+    /// and the removal stops with the error.
+    async fn delete_agents(&self, user: &UserId) -> Result<Vec<AgentId>, ForgetError> {
+        let options = self.options();
+        let _agents = options.agent_lock.lock().await;
+        let live = options.registry.live_config();
+        let mut deleted = Vec::new();
+        for id in self.owned_agents(user) {
+            let Some(agent) = live.remove_agent(&id) else {
+                continue;
+            };
+            // Closed first, so a turn or a tool call that began before the take-out can't keep
+            // the database open while its directory is deleted: none can start for an agent that
+            // is out of the configuration.
+            options.memory_dbs.close(&id).await;
+            let gone = self.delete_agent_files(&id, &agent.dir).await;
+            options.jobs.notify();
+            if let Err(error) = gone {
+                if let Err(put_back) = live.add_agent(agent) {
+                    error!(agent = %id, error = %put_back, "cannot put the agent back");
+                }
+                return Err(error);
+            }
+            info!(agent = %id, %user, "agent deleted with its owner");
+            deleted.push(id);
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes `id`'s runtime jobs and its directory `dir`. The directory is first renamed
+    /// atomically to `agents/.<id>.deleting` (config loading skips dot names), so a failure can
+    /// never leave a half-deleted `agents/<id>/` that would stop the next start, then deleted. An
+    /// error means the agent is as it was; a deletion of the renamed directory that fails is
+    /// logged and left for the sweep at startup.
+    async fn delete_agent_files(&self, id: &AgentId, dir: &Path) -> Result<(), ForgetError> {
+        self.options().store.agent_jobs_delete(id.clone()).await?;
+        let io_error = |path: &Path, source| ForgetError::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let Some(parent) = dir.parent() else {
+            return Ok(());
+        };
+        let staging = parent.join(deleting_name(id.as_str()));
+        // What an earlier deletion of an agent with this id left, if it did.
+        match tokio::fs::remove_dir_all(&staging).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(dir = %staging.display(), %error, "cannot clear an earlier deletion")
+            }
+        }
+        match tokio::fs::rename(dir, &staging).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => return Err(io_error(dir, source)),
+        }
+        if let Err(error) = tokio::fs::remove_dir_all(&staging).await {
+            warn!(
+                dir = %staging.display(), %error,
+                "cannot finish deleting an agent's directory; it is removed at the next start"
+            );
+        }
+        Ok(())
     }
 
     /// Deletes the user's private memories in every agent's `memory.db`. Returns how many it

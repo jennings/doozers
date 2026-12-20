@@ -534,7 +534,9 @@ Nothing happens until you press **Remove user**. Removing a user deletes everyth
 about them, at once, and **can't be undone**:
 
 - Their chats and scheduled job runs, with every message and summary in them.
-- Their private memories in every agent, and their profile, `USER.md`, with the rest of
+- Their agents, with everything in them: settings, `SOUL.md`, skills, and every memory, shared ones
+  included. The page lists them. They aren't moved to `trash/agents/`.
+- Their private memories in every other agent, and their profile, `USER.md`, with the rest of
   `users/<id>/` in the data root.
 - Their channel identities and pending link codes, their password, passkeys, and identity provider
   connections, their logins, and invite or recovery links.
@@ -552,7 +554,8 @@ These stay:
 
 - The usage records, with their token counts and without the user.
 - The invite and recovery links they made for other people, without a creator.
-- A shared memory they wrote, which belongs to everyone, without an author.
+- A shared memory they wrote in an agent they don't own, which belongs to everyone, without an
+  author.
 
 Pictures and files that only their messages used are deleted by Doozers' regular clean-up of unused
 files. Doozers doesn't touch `trash/agents/`, where the files of agents you removed earlier are, so

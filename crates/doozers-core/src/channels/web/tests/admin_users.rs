@@ -96,6 +96,8 @@ impl Pages {
             users: users.clone(),
             root,
             memory_dbs: env.memory_dbs.clone(),
+            registry: env.registry.clone(),
+            agent_lock: Arc::default(),
             secrets,
             workspaces: workspaces.clone(),
             approvals: Arc::new(ApprovalBoard::default()),
@@ -449,6 +451,51 @@ async fn removing_a_user_needs_the_csrf_token_then_forgets_them_and_says_so() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, ..) = p.post("/admin/users/mia/remove").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_confirmation_lists_the_agents_the_user_owns_and_removing_them_deletes_them() {
+    let p = Pages::new().await;
+    let source = "models = [\"fake/test-model\"]\nowner = \"mia\"\n";
+    let dir = p.env.root().agents_dir().join("mia-helper");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), source).unwrap();
+    let agent = p
+        .env
+        .registry
+        .config()
+        .validate_agent(p.env.root(), "mia-helper", source)
+        .unwrap();
+    p.env.registry.live_config().add_agent(agent).unwrap();
+    let store = p
+        .env
+        .memory_dbs
+        .get(&AgentId::new("mia-helper").unwrap())
+        .await
+        .unwrap();
+    drop(store);
+    assert!(dir.join("memory.db").exists());
+
+    let (status, html, _) = p.get("/admin/users/mia/remove").await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains(
+            "1 agent they own, with everything in it, including its memories: mia-helper."
+        ),
+        "{html}"
+    );
+
+    let (status, _, location) = p.post("/admin/users/mia/remove").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/users?removed=mia"));
+    assert!(!dir.exists());
+    assert!(
+        !p.env
+            .registry
+            .config()
+            .agents
+            .contains_key(&AgentId::new("mia-helper").unwrap())
+    );
 }
 
 #[tokio::test]

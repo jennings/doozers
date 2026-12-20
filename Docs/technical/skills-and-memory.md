@@ -158,7 +158,9 @@ visibility, limits, all enforced inside the write transaction) is
   `data/`) holds the agent's memories. It is created on first use with mode 0600, and moves with the
   agent when it is removed or restored, is part of every backup, and is rewritten by an instance
   rename ([Storage](storage.md#memory-database), [Backups](backups.md),
-  [Instance rename](instance-rename.md)).
+  [Instance rename](instance-rename.md)). Forgetting a user deletes `memory.db` with the rest of
+  each agent the user owns, and doesn't move it to the trash
+  ([Storage](storage.md#forgetting-a-user)).
 - `users/<user>/USER.md` is the person-written profile, the only memory-related file left. People
   edit it, and the prompt loads it in a user's direct and job sessions; no tool reads or writes it.
 - Nothing reads or writes `MEMORY.md` any more, at any level. Existing files stay on disk and are
@@ -173,9 +175,9 @@ the journal mode of `[core] journal_mode` as for `doozers.db`, and keeps it open
 calls open the file once (one `OnceCell` per agent), and a failed open isn't remembered. A database
 nothing asks for is never opened, so an agent that never remembered anything has no `memory.db`
 until its first `get`. `close(agent)` drops the registry's handle so the writer checkpoints and the
-`-wal` and `-shm` files go away (removing an agent calls it before moving the directory). Callers
-therefore never keep a `MemoryStore` between calls or turns: each use gets a handle with `get` and
-drops it.
+`-wal` and `-shm` files go away (removing an agent calls it before moving the directory, and
+forgetting a user before deleting it). Callers therefore never keep a `MemoryStore` between calls or
+turns: each use gets a handle with `get` and drops it.
 
 ### Who sees what
 

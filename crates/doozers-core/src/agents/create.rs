@@ -287,10 +287,21 @@ fn staging_name(id: &str) -> String {
 /// The suffix of staging directories ([`staging_name`]).
 const STAGING_SUFFIX: &str = ".creating";
 
+/// The name an agent's directory is renamed to before it is deleted when its owner is removed:
+/// `agents/.<id>.deleting/`. Like [`staging_name`] it starts with `.`, so config loading skips it
+/// and a half-deleted agent can't stop startup. [`remove_stale_staging`] sweeps what is left.
+pub fn deleting_name(id: &str) -> String {
+    format!(".{id}{DELETING_SUFFIX}")
+}
+
+/// The suffix of directories being deleted ([`deleting_name`]).
+const DELETING_SUFFIX: &str = ".deleting";
+
 /// Removes the staging directories left in `agents_dir` by a creation that never finished (the
-/// process died mid-write). Called when the daemon's manager is built at startup, before any
-/// creation runs (the data root's instance lock makes this daemon the only writer), so none is in
-/// use. A leftover never breaks startup anyway: config loading skips it like any dot directory.
+/// process died mid-write), and the directories of agents deleted with their owner that were only
+/// partly deleted ([`deleting_name`]). Called when the daemon's manager is built at startup, before
+/// any creation runs (the data root's instance lock makes this daemon the only writer), so none is
+/// in use. A leftover never breaks startup anyway: config loading skips it like any dot directory.
 pub(super) fn remove_stale_staging(agents_dir: &Path) {
     let Ok(entries) = fs::read_dir(agents_dir) else {
         return;
@@ -299,7 +310,8 @@ pub(super) fn remove_stale_staging(agents_dir: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir && name.starts_with('.') && name.ends_with(STAGING_SUFFIX) {
+        let leftover = name.ends_with(STAGING_SUFFIX) || name.ends_with(DELETING_SUFFIX);
+        if is_dir && name.starts_with('.') && leftover {
             let dir = entry.path();
             match fs::remove_dir_all(&dir) {
                 Ok(()) => info!(dir = %dir.display(), "removed an unfinished agent creation"),
@@ -525,17 +537,21 @@ mod tests {
     }
 
     #[test]
-    fn staging_left_by_a_crash_is_removed_and_nothing_else() {
+    fn staging_and_deletions_left_by_a_crash_are_removed_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let stale = dir.path().join(staging_name("butler"));
         fs::create_dir_all(&stale).unwrap();
         fs::write(stale.join(".agent.toml.tmp"), "models = [").unwrap();
+        let half_deleted = dir.path().join(deleting_name("wooster"));
+        fs::create_dir_all(half_deleted.join("skills")).unwrap();
+        fs::write(half_deleted.join("SOUL.md"), "left over").unwrap();
         for keep in ["jeeves", ".git", ".notes.creating.bak"] {
             fs::create_dir(dir.path().join(keep)).unwrap();
         }
         fs::write(dir.path().join(".file.creating"), "a file, not a directory").unwrap();
         remove_stale_staging(dir.path());
         assert!(!stale.exists());
+        assert!(!half_deleted.exists());
         for keep in ["jeeves", ".git", ".notes.creating.bak", ".file.creating"] {
             assert!(dir.path().join(keep).exists(), "{keep}");
         }
