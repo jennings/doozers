@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use doozers_store::Store;
+use doozers_store::{Access, Store};
 use doozers_types::{Kind, MediaRef, Timestamp};
 use serde_json::{Value, json};
 
@@ -1080,4 +1080,216 @@ async fn a_running_provider_knows_the_instance_it_runs_as() {
         .resolve_model(Some(&alice), &user_model)
         .unwrap();
     assert_eq!(id_of(resolved), Some(mine.id));
+}
+
+fn user(id: &str) -> UserId {
+    UserId::new(id).unwrap()
+}
+
+fn only(ids: &[&str]) -> Access {
+    Access::Users(ids.iter().map(|id| user(id)).collect())
+}
+
+/// Whether `who`'s own agent may use `model`, and whether a global agent may.
+fn may_use(fixture: &Fixture, who: &str, model: &str) -> Result<(), RegistryError> {
+    fixture
+        .registry
+        .resolve_model(Some(&user(who)), &model.parse().unwrap())
+        .map(drop)
+}
+
+#[tokio::test]
+async fn who_may_use_a_global_provider_limits_a_user_agent_and_follows_the_provider() {
+    let mut fixture = Fixture::start(OLLAMA_PLUGIN).await;
+    let added = fixture
+        .manager
+        .add(
+            "ollama",
+            "local",
+            settings(json!({ "base_url": "http://localhost:11434/v1" })),
+        )
+        .await
+        .unwrap();
+    // Everyone, until an admin says otherwise.
+    assert_eq!(
+        fixture.manager.access("local").await.unwrap(),
+        Access::Everyone
+    );
+    may_use(&fixture, "ann", "local/m").unwrap();
+    may_use(&fixture, "bob", "local/m").unwrap();
+
+    fixture
+        .manager
+        .set_access("local", only(&["ann"]))
+        .await
+        .unwrap();
+    may_use(&fixture, "ann", "local/m").unwrap();
+    let refused = may_use(&fixture, "bob", "local/m").unwrap_err();
+    assert!(
+        matches!(&refused, RegistryError::ProviderNotAllowed(name) if name.as_str() == "local"),
+        "{refused}"
+    );
+    assert_eq!(
+        fixture
+            .registry
+            .model_problem(Some(&user("bob")), &"local/m".parse().unwrap()),
+        Some(refused.to_string())
+    );
+    // A global agent uses any global provider, whoever it is talking to.
+    fixture.resolve("local/m").unwrap();
+    let offered = |who: Option<&str>| -> Vec<String> {
+        fixture
+            .registry
+            .providers_for(who.map(user).as_ref())
+            .into_iter()
+            .map(|listed| listed.reference)
+            .collect()
+    };
+    assert_eq!(offered(Some("ann")), ["local"]);
+    assert!(offered(Some("bob")).is_empty());
+    assert_eq!(offered(None), ["local"]);
+    // Only a provider that exists is limited: another name is still unknown to bob.
+    assert!(matches!(
+        may_use(&fixture, "bob", "other/m"),
+        Err(RegistryError::UnknownProvider(_))
+    ));
+
+    // The limit holds through an edit that restarts the provider, a rename, and a restart.
+    fixture
+        .manager
+        .update(
+            "local",
+            settings(json!({ "base_url": "http://localhost:11435/v1" })),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(may_use(&fixture, "bob", "local/m").is_err());
+    fixture.manager.rename("local", "home").await.unwrap();
+    assert!(may_use(&fixture, "bob", "home/m").is_err());
+    may_use(&fixture, "ann", "home/m").unwrap();
+    assert!(matches!(
+        may_use(&fixture, "bob", "local/m"),
+        Err(RegistryError::UnknownProvider(_))
+    ));
+    fixture.restart(OLLAMA_PLUGIN).await;
+    assert_eq!(
+        fixture.manager.access("home").await.unwrap(),
+        only(&["ann"])
+    );
+    assert!(may_use(&fixture, "bob", "home/m").is_err());
+    may_use(&fixture, "ann", "home/m").unwrap();
+    // An instance that is disabled is limited too, and says why it isn't running.
+    fixture.restart("").await;
+    assert!(matches!(
+        may_use(&fixture, "bob", "home/m"),
+        Err(RegistryError::ProviderNotAllowed(_))
+    ));
+    fixture.restart(OLLAMA_PLUGIN).await;
+
+    // Everyone again.
+    fixture
+        .manager
+        .set_access("home", Access::Everyone)
+        .await
+        .unwrap();
+    may_use(&fixture, "bob", "home/m").unwrap();
+
+    // Removing it forgets its list, so a provider added with the name is open to everyone.
+    fixture.manager.set_access("home", only(&[])).await.unwrap();
+    assert!(may_use(&fixture, "ann", "home/m").is_err());
+    fixture.manager.remove("home").await.unwrap();
+    assert!(fixture.store.instance_access(added.id).await.is_err());
+    fixture
+        .manager
+        .add("ollama", "home", settings(json!({})))
+        .await
+        .unwrap();
+    may_use(&fixture, "ann", "home/m").unwrap();
+    may_use(&fixture, "bob", "home/m").unwrap();
+}
+
+#[tokio::test]
+async fn forgetting_a_user_takes_them_out_of_the_lists_and_tells_the_registry() {
+    let fixture = Fixture::start(OLLAMA_PLUGIN).await;
+    for name in ["a", "b", "c"] {
+        fixture
+            .manager
+            .add("ollama", name, settings(json!({})))
+            .await
+            .unwrap();
+    }
+    fixture
+        .manager
+        .set_access("a", only(&["ann", "bob"]))
+        .await
+        .unwrap();
+    fixture
+        .manager
+        .set_access("b", only(&["ann"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.manager.access_lists_of(&user("ann")).await.unwrap(),
+        ["a", "b"]
+    );
+
+    assert_eq!(
+        fixture.manager.forget_access(&user("ann")).await.unwrap(),
+        ["a", "b"]
+    );
+    assert_eq!(fixture.manager.access("a").await.unwrap(), only(&["bob"]));
+    // A list the user was alone on stays a list: no user's agent may use `b` now.
+    assert_eq!(fixture.manager.access("b").await.unwrap(), only(&[]));
+    assert!(fixture.manager.access("c").await.unwrap().is_everyone());
+    may_use(&fixture, "bob", "a/m").unwrap();
+    assert!(may_use(&fixture, "ann", "a/m").is_err());
+    assert!(may_use(&fixture, "bob", "b/m").is_err());
+    may_use(&fixture, "ann", "c/m").unwrap();
+    assert!(
+        fixture
+            .manager
+            .forget_access(&user("ann"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_provider_added_with_a_list_is_never_open_to_everyone() {
+    let fixture = Fixture::start(OLLAMA_PLUGIN).await;
+    let local = || settings(json!({ "base_url": "http://localhost:11434/v1" }));
+    let manager = &fixture.manager;
+    manager
+        .add_with_access("ollama", "local", local(), only(&["ann"]))
+        .await
+        .unwrap();
+    manager
+        .add_with_access("ollama", "nobody", local(), only(&[]))
+        .await
+        .unwrap();
+    manager
+        .add_with_access("ollama", "all", local(), Access::Everyone)
+        .await
+        .unwrap();
+    // The list is what the database has, and the registry applied it with the first start.
+    assert_eq!(manager.access("local").await.unwrap(), only(&["ann"]));
+    assert_eq!(manager.access("nobody").await.unwrap(), only(&[]));
+    assert_eq!(manager.access("all").await.unwrap(), Access::Everyone);
+    may_use(&fixture, "ann", "local/m").unwrap();
+    assert!(may_use(&fixture, "bob", "local/m").is_err());
+    assert!(may_use(&fixture, "ann", "nobody/m").is_err());
+    may_use(&fixture, "bob", "all/m").unwrap();
+    fixture.resolve("local/m").unwrap();
+
+    // An add that is refused leaves no list behind for the next instance of the name.
+    let error = manager
+        .add_with_access("missing", "later", local(), only(&[]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, InstanceError::Invalid { .. }), "{error}");
+    manager.add("ollama", "later", local()).await.unwrap();
+    assert_eq!(manager.access("later").await.unwrap(), Access::Everyone);
+    may_use(&fixture, "bob", "later/m").unwrap();
 }

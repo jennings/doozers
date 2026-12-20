@@ -1,0 +1,12 @@
+<fieldset class="field access">
+<legend>Who may use it</legend>
+<p class="help">Global agents use any global provider, whoever talks to them. This is about the agents that users create for themselves. A user who may not use the provider sees a warning on the agent's page, and the agent's turns fail with the reason.</p>
+<label class="check"><input type="radio" name="access" value="everyone"{% if !listed %} checked{% endif %}> <span>Every user</span></label>
+<label class="check"><input type="radio" name="access" value="listed"{% if listed %} checked{% endif %}> <span>Only the users ticked below</span></label>
+<div class="access-users">
+{%- for user in users %}
+<label class="check"><input type="checkbox" name="access_user:{{ user.id }}"{% if user.checked %} checked{% endif %}> <span>{{ user.label }}</span></label>
+{%- endfor %}
+</div>
+<p class="help">The ticks only count when you choose the users ticked. A user's own providers are theirs alone, whatever you choose here.</p>
+</fieldset>

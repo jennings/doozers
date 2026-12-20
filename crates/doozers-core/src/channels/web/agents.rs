@@ -304,7 +304,7 @@ struct AgentsPage {
 
 /// How a page names the owner of an agent: `Global` for none, else the user as `Name (id)`, or
 /// the id alone if there is no such user or the name is the id.
-fn owner_label(users: &UserDirectory, owner: Option<&UserId>) -> String {
+pub(super) fn owner_label(users: &UserDirectory, owner: Option<&UserId>) -> String {
     match owner {
         None => "Global".to_owned(),
         Some(id) => match users.user(id) {

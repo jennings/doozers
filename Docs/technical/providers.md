@@ -552,3 +552,26 @@ A turn records its usage against the instance id, which the manager gave the pro
 `ProviderSettings::id`, so renaming or removing the provider during the turn doesn't lose the row.
 The usage totals label a user's provider `my:<name>`. A message from it keeps the label `my:<name>`
 in its metadata.
+
+## Who may use a global provider
+
+A global provider has an access (`doozers_store::Access`): every user, the default, or a list of
+users. The store keeps it with the instance's row (`instances.access_listed` and `instance_access`).
+The instance manager writes it with the row of a new global instance, in one transaction
+(`InstanceManager::add_with_access`), reads it before each start of a global instance, and gives it
+to the host (`InstanceHost::set_access`), so a new provider is registered with its access before it
+starts. `InstanceManager::set_access` changes it without restarting the provider. The provider host
+puts it in the registry with `Registry::set_provider_access`, which keeps it with the provider slots
+under one lock.
+
+The registry applies it where a model is resolved. `resolve_model` and `model_problem` refuse a
+global provider's model for the agent of a user who isn't on the list, with
+`RegistryError::ProviderNotAllowed`. A global agent has no owner, so access never limits it, and a
+user's `my:` provider has no access. `providers_for` leaves the provider out of what a user's forms
+suggest. An agent whose owner lost access is flagged the way an agent with a missing provider is, by
+`agents::model_problems`, and its turns fail with the same reason.
+
+Withdrawing a global provider from the registry forgets its access, and the manager tells the
+registry again before it starts the instance from the database: at startup, on a restart, and after
+a rename. An edit replaces the running provider and leaves the access as it is. An access that can't
+be read closes the provider to every user's agents until the next start.

@@ -246,9 +246,19 @@ does a model of a user whose account is disabled (`ProviderOwnerDisabled`). A mi
 `my:` provider has its own errors (`UnknownUserProvider`, `UserProviderDisabled`), which name the
 provider as the owner wrote it. Any other model is looked up among the global providers.
 
-`providers_for(owner)` lists the running providers an agent of `owner` may name: the global ones,
-and for a user's agent also the owner's own as `my:<name>`. The agent forms' model suggestions use
-it.
+`providers_for(owner)` lists the running providers an agent of `owner` may name: the global ones the
+owner may use ([below](#who-may-use-a-global-provider)), and for a user's agent also the owner's own
+as `my:<name>`. The agent forms' model suggestions use it.
+
+### Who may use a global provider
+
+`set_provider_access(&InstanceName, Access)` records who may use a global provider in their own
+agents, with the provider slots under one lock. `lookup_model` checks it for a model of a global
+provider that an agent with an owner names, and answers `RegistryError::ProviderNotAllowed` for an
+owner who isn't allowed. It never checks a global agent or a `my:` model. A provider with no
+recorded access is open to everyone, and withdrawing it (`unregister_provider`) forgets the record.
+[Providers](providers.md#who-may-use-a-global-provider) says how the instance manager keeps it
+current.
 
 ## Blob media
 

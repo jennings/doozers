@@ -1856,19 +1856,34 @@ plugins page's `plugin_row`) and the registry for the tool list, because the man
 
 ## Provider pages
 
-The sidebar entry is Model providers, at `/admin/providers`. In `providers.rs`:
-`web.install_providers(builder, manager)`, with the `Arc<InstanceManager<ProviderHost>>` of the
-runtime ([Instances in the database](instances.md)). Like the toolset pages: the same authentication
-middleware, `may_administer` on every route including the POSTs, `no-store` on every answer, and
-`check_csrf` on every POST. Every change is one manager call, which validates the settings, stores
-the secrets and the row, and registers the provider before it returns, so the next turn uses it.
+In `providers.rs`: `web.install_providers(builder, manager)`, with the
+`Arc<InstanceManager<ProviderHost>>` of the runtime ([Instances in the database](instances.md)). It
+mounts the pages twice from one set of handlers and templates (`provider_routes`), each with its own
+`ProviderPages` state whose `Section` says which set it is:
+
+- `Section::Admin` is `/admin/providers`, nested under `/admin`, with the sidebar entry Model
+  providers in "Admin". It is the admin pages' set over the global providers, which every agent may
+  use. `may_administer` (admins only; a member gets 403, no login 401) applies on every route
+  including the POSTs.
+- `Section::Mine` is `/providers`, for every signed-in user and the providers they own, which only
+  their own agents use, written `my:<name>/<model>`. Its nav link is Model providers in the "You"
+  group. Every handler reaches the providers through `InstanceManager::owned_by(user)`
+  (`ProviderPages::providers`), which finds only that owner's rows. A provider page, edit form,
+  removal page, or post for any other provider, a global one or another user's, is a 404, as if it
+  didn't exist, and the admin pages never list a user's providers.
+
+Both have the same authentication middleware, `no-store` on every answer, and `check_csrf` on every
+POST. The templates take a `base` (`/admin/providers` or `/providers`) for every link and form
+action, and `mine` for the few differences (the wording, no Who may use it section). Every change is
+one manager call, which validates the settings, stores the secrets and the row, and registers the
+provider before it returns, so the next turn uses it. The routes below are under either base.
 
 | Route                                      | Does                                                       |
 | ------------------------------------------ | ---------------------------------------------------------- |
 | `GET /admin/providers`                     | every provider: name, plugin, state, why it isn't running  |
 | `GET /admin/providers/new`                 | the plugins to choose from; with `?plugin=`, its form      |
-| `POST /admin/providers`                    | `InstanceManager::add`, then 303 to the provider's page    |
-| `GET /admin/providers/<name>`              | the settings, the models, the agents that use it, buttons  |
+| `POST /admin/providers`                    | `add`, or `add_with_access` with an access, then 303 to the provider's page |
+| `GET /admin/providers/<name>`              | the settings, the models, who may use it, the agents that use it, buttons |
 | `GET /admin/providers/<name>/edit`         | the form, filled in, with `updated_at`                     |
 | `POST /admin/providers/<name>/edit`        | `InstanceManager::update`, then 303 to the page            |
 | `GET /admin/providers/<name>/remove`       | the confirmation, with the agents that name the provider   |
@@ -1876,6 +1891,8 @@ the secrets and the row, and registers the provider before it returns, so the ne
 | `GET /admin/providers/<name>/rename`       | the form; with `?new=`, `rename_preview` and the button    |
 | `POST /admin/providers/<name>/rename`      | `InstanceManager::rename`, then 303 to the new page        |
 | `POST /admin/providers/<name>/restart`     | `InstanceManager::restart`, then 303 to the page           |
+
+On `/providers` the same routes call the `OwnedInstances` operations of the same names.
 
 - **The form** is built from the plugin's settings fields, not written for the plugin:
   `instance_form.rs` turns each `InstanceField` into a control named `f.<key>` (a dotted key stays
@@ -1913,6 +1930,23 @@ the secrets and the row, and registers the provider before it returns, so the ne
   The preview lists the agents whose models change and how many. The POST runs the rename, which the
   manager does under the agent manager's lock
   ([Instance rename](instance-rename.md#renaming-a-stored-instance)).
+- **The copy field.** A provider's page has a read-only field with the start of a model that names
+  it (`ollama/` or `my:ollama/`), in an `.input-group` with a `button[data-copy-from]`, and loads
+  `copy-button.js` in the `head` block, as the SSH keys page does. The agent's `models` setting is
+  this followed by a model id.
+- **Who may use it.** Only the admin pages have it, because a user's own provider is used by that
+  user's agents alone. The provider's page shows what `InstanceManager::access` says: every user, no
+  user, or the listed users. The new and edit forms have the section (`admin_provider_access.html`):
+  the radio `access`, with the value `everyone` or `listed`, and a box `access_user:<id>` for every
+  user of the channel's `UserList`, which counts only for `listed`. A ticked id that is no user,
+  such as a removed one, is shown as "(not a user)" so the form never drops it unseen.
+  `ProviderPages::parse_access` reads it, on the admin pages only: a post without `access` leaves
+  the access as it is, a new provider is open to every user, `listed` with an id that isn't a user
+  is a 400, and any other value is a 400. Creating calls `InstanceManager::add_with_access`, which
+  stores the access with the row and registers it before the provider starts. Editing calls
+  `InstanceManager::set_access` after the update, which doesn't restart the provider. A post to
+  `/providers` ignores `access` and `access_user:<id>`. See
+  [Who may use a global provider](providers.md#who-may-use-a-global-provider).
 
 ## Channel pages
 

@@ -33,11 +33,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use doozers_store::Access;
 use doozers_types::{Timestamp, UserId};
 use serde_json::{Map, Value};
 use tracing::error;
 
 use super::admin::{forbidden, may_administer};
+use super::agents::owner_label;
 use super::auth::{WebUser, check_csrf};
 use super::instance_form::{
     self, Choice, FieldError, FieldView, FormView, KindLabels, Setting, settings_of,
@@ -141,15 +143,21 @@ impl Providers<'_> {
         }
     }
 
+    /// Adds the provider. `access` is who may use a global one, stored with it: a member's own
+    /// provider has none.
     async fn add(
         &self,
         plugin: &str,
         name: &str,
         input: Settings,
+        access: Option<Access>,
     ) -> Result<InstanceView, InstanceError> {
-        match self {
-            Self::Global(manager) => manager.add(plugin, name, input).await,
-            Self::Owned(owned) => owned.add(plugin, name, input).await,
+        match (self, access) {
+            (Self::Global(manager), Some(access)) => {
+                manager.add_with_access(plugin, name, input, access).await
+            }
+            (Self::Global(manager), None) => manager.add(plugin, name, input).await,
+            (Self::Owned(owned), _) => owned.add(plugin, name, input).await,
         }
     }
 
@@ -382,12 +390,21 @@ struct Mention {
     label: String,
     /// The `<provider>/<model>` entries of `models`, `compaction_model`, and the jobs' `model`.
     models: Vec<String>,
+    /// Its owner may not use the provider, so its turns fail with the reason.
+    blocked: bool,
 }
 
 /// The agents whose `models`, `compaction_model`, or a job's `model` name the provider `name`: the
 /// global provider of that name for [`Section::Admin`], and for [`Section::Mine`] the user's own,
-/// in their agents (`my:<name>`).
-fn mentions(config: &Config, section: Section, user: &UserId, name: &str) -> Vec<Mention> {
+/// in their agents (`my:<name>`). `access` is who may use the global provider in their own
+/// agents, which marks the agents whose owner may not.
+fn mentions(
+    config: &Config,
+    section: Section,
+    user: &UserId,
+    name: &str,
+    access: &Access,
+) -> Vec<Mention> {
     config
         .agents
         .values()
@@ -413,9 +430,21 @@ fn mentions(config: &Config, section: Section, user: &UserId, name: &str) -> Vec
                 id: agent.id.to_string(),
                 label: agent_label(config, &agent.id),
                 models,
+                blocked: !section.is_mine()
+                    && agent
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| !access.allows(owner)),
             })
         })
         .collect()
+}
+
+/// Who may use a global provider in their own agents, as the detail page says it.
+struct AccessFacts {
+    everyone: bool,
+    /// The users listed, as the pages name them.
+    users: Vec<String>,
 }
 
 #[derive(Template)]
@@ -436,12 +465,14 @@ struct ProviderPage<'a> {
     updated: TimeView,
     settings: Vec<Setting>,
     models: Vec<ModelFacts>,
+    /// Who may use it, for a global provider.
+    access: Option<AccessFacts>,
     agents: Vec<Mention>,
 }
 
 /// `GET /admin/providers/<name>` or `/providers/<name>`: the settings (a secret only as stored or
-/// not), whether it runs, the models it has settings for, the agents that use it, and the
-/// buttons.
+/// not), whether it runs, the models it has settings for, who may use it, the agents that use it,
+/// and the buttons.
 async fn detail_page(
     State(pages): State<ProviderPages>,
     user: WebUser,
@@ -454,6 +485,26 @@ async fn detail_page(
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider unavailable"),
     };
+    let access = match pages.section {
+        Section::Admin => match pages.manager.access(&view.name).await {
+            Ok(access) => access,
+            Err(err) => return failed(&err, "Provider unavailable"),
+        },
+        Section::Mine => Access::Everyone,
+    };
+    let facts = (pages.section == Section::Admin).then(|| {
+        let directory = pages.app.inner.channel.users().get();
+        AccessFacts {
+            everyone: access.is_everyone(),
+            users: match &access {
+                Access::Everyone => Vec::new(),
+                Access::Users(users) => users
+                    .iter()
+                    .map(|id| owner_label(&directory, Some(id)))
+                    .collect(),
+            },
+        }
+    });
     let times = pages.app.times(&user.user);
     let (state, class, reason) = state_of(&view.status);
     http::render(&ProviderPage {
@@ -464,7 +515,14 @@ async fn detail_page(
         mine: pages.section.is_mine(),
         settings: settings_of(&view, &["models"]),
         models: model_facts(&view.settings),
-        agents: mentions(&pages.config.get(), pages.section, &user.user, &view.name),
+        access: facts,
+        agents: mentions(
+            &pages.config.get(),
+            pages.section,
+            &user.user,
+            &view.name,
+            &access,
+        ),
         created: times.show(view.created_at),
         updated: times.show(view.updated_at),
         reference_prefix: pages.section.reference_prefix(&view.name),
@@ -695,8 +753,110 @@ struct FormState {
     fields: Vec<FieldView>,
     models: Option<Vec<ModelRow>>,
     models_error: Option<String>,
+    /// Who may use the provider, on the admin's form.
+    access: Option<AccessSection>,
     problem: Option<Problem>,
     notice: Option<String>,
+}
+
+/// One user on the access section's list.
+struct AccessUser {
+    id: String,
+    label: String,
+    checked: bool,
+}
+
+/// The Access section of the admin's form: who may use the global provider in their own agents.
+#[derive(Template)]
+#[template(path = "web/admin_provider_access.html")]
+struct AccessSection {
+    /// Whether only the users ticked may.
+    listed: bool,
+    users: Vec<AccessUser>,
+}
+
+/// The name of the box that ticks a user of the access list.
+const ACCESS_USER_PREFIX: &str = "access_user:";
+
+impl ProviderPages {
+    /// The access section as `access` has it, on the admin's pages. `None` on a user's: a user's
+    /// own provider is used by their agents only.
+    fn access_section(&self, access: &Access) -> Option<AccessSection> {
+        let (listed, ticked) = match access {
+            Access::Everyone => (false, BTreeSet::new()),
+            Access::Users(users) => (true, users.iter().map(ToString::to_string).collect()),
+        };
+        self.access_choices(listed, &ticked)
+    }
+
+    /// The access section as a form posted it, shown again.
+    fn posted_access(&self, posted: &HashMap<String, String>) -> Option<AccessSection> {
+        let ticked = posted
+            .keys()
+            .filter_map(|key| key.strip_prefix(ACCESS_USER_PREFIX))
+            .map(str::to_owned)
+            .collect();
+        self.access_choices(
+            posted.get("access").is_some_and(|mode| mode == "listed"),
+            &ticked,
+        )
+    }
+
+    /// Every user as a box to tick, and a ticked id that is no user (a removed user, or a posted
+    /// id) so the form never drops it silently.
+    fn access_choices(&self, listed: bool, ticked: &BTreeSet<String>) -> Option<AccessSection> {
+        if self.section != Section::Admin {
+            return None;
+        }
+        let directory = self.app.inner.channel.users().get();
+        let mut users: Vec<AccessUser> = directory
+            .users()
+            .iter()
+            .map(|user| AccessUser {
+                id: user.id.to_string(),
+                label: owner_label(&directory, Some(&user.id)),
+                checked: ticked.contains(user.id.as_str()),
+            })
+            .collect();
+        for id in ticked {
+            if !users.iter().any(|user| user.id == *id) {
+                users.push(AccessUser {
+                    id: id.clone(),
+                    label: format!("{id} (not a user)"),
+                    checked: true,
+                });
+            }
+        }
+        Some(AccessSection { listed, users })
+    }
+
+    /// The access a posted admin form chose, or why it is refused. `None` if the form has no
+    /// access section, which leaves the access as it is.
+    fn parse_access(&self, posted: &HashMap<String, String>) -> Result<Option<Access>, String> {
+        if self.section != Section::Admin {
+            return Ok(None);
+        }
+        match posted.get("access").map(String::as_str) {
+            None => Ok(None),
+            Some("everyone") => Ok(Some(Access::Everyone)),
+            Some("listed") => {
+                let directory = self.app.inner.channel.users().get();
+                let mut users = BTreeSet::new();
+                for id in posted
+                    .keys()
+                    .filter_map(|key| key.strip_prefix(ACCESS_USER_PREFIX))
+                {
+                    let user = UserId::new(id)
+                        .ok()
+                        .filter(|user| directory.user(user).is_some())
+                        .ok_or_else(|| format!("there is no user `{id}`"))?;
+                    users.insert(user);
+                }
+                Ok(Some(Access::Users(users)))
+            }
+            Some(_) => Err("choose every user or the users listed".to_owned()),
+        }
+    }
 }
 
 /// What is wrong with a posted form, and the status that says so.
@@ -754,18 +914,28 @@ const MINE_KIND: KindLabels = KindLabels {
 };
 
 fn render_form(user: &WebUser, section: Section, editing: bool, state: FormState) -> Response {
-    // The Models section is the one part of the form that only some plugins have.
-    let extra = state.models.map(|rows| {
-        ModelsSection {
-            rows,
-            error: state.models_error,
-        }
-        .render()
-        .unwrap_or_else(|error| {
-            error!(%error, "cannot render the Models section");
+    // The sections that only some forms have: the Models of a plugin that keeps a `models`
+    // setting, and who may use a global provider.
+    let mut extra = String::new();
+    if let Some(rows) = state.models {
+        extra.push_str(
+            &ModelsSection {
+                rows,
+                error: state.models_error,
+            }
+            .render()
+            .unwrap_or_else(|error| {
+                error!(%error, "cannot render the Models section");
+                String::new()
+            }),
+        );
+    }
+    if let Some(access) = state.access {
+        extra.push_str(&access.render().unwrap_or_else(|error| {
+            error!(%error, "cannot render the Access section");
             String::new()
-        })
-    });
+        }));
+    }
     instance_form::render(
         user,
         section.labels(),
@@ -775,7 +945,7 @@ fn render_form(user: &WebUser, section: Section, editing: bool, state: FormState
             plugin: state.plugin,
             updated_at: state.updated_at,
             fields: state.fields,
-            extra,
+            extra: (!extra.is_empty()).then_some(extra),
             stale: state.problem.as_ref().is_some_and(|problem| problem.stale),
             problem: state
                 .problem
@@ -814,6 +984,7 @@ async fn new_page(
                     fields: instance_form::from_settings(&fields, &Value::Null, &BTreeSet::new()),
                     models: has_models(manager, plugin).then(|| model_rows(&Value::Null)),
                     models_error: None,
+                    access: pages.access_section(&Access::Everyone),
                     problem: None,
                     notice: None,
                 },
@@ -843,7 +1014,7 @@ fn read_form(
     plugin: &str,
     posted: &HashMap<String, String>,
     stored: &BTreeSet<String>,
-) -> Result<Settings, Box<FormState>> {
+) -> Result<(Settings, Option<Access>), Box<FormState>> {
     let fields = match pages.manager.fields(plugin) {
         Ok(fields) => fields,
         Err(reason) => {
@@ -854,6 +1025,7 @@ fn read_form(
                 fields: Vec::new(),
                 models: None,
                 models_error: None,
+                access: None,
                 problem: Some(Problem::invalid(reason)),
                 notice: None,
             }));
@@ -883,6 +1055,16 @@ fn read_form(
             }
         }
     }
+    let access = match pages.parse_access(posted) {
+        Ok(access) => access,
+        Err(reason) => {
+            errors.push(FieldError {
+                key: "access".to_owned(),
+                reason,
+            });
+            None
+        }
+    };
     if !errors.is_empty() {
         let message = errors
             .iter()
@@ -896,12 +1078,13 @@ fn read_form(
             fields: instance_form::from_posted(&fields, posted, stored, &errors),
             models: models_wanted.then(|| posted_model_rows(posted)),
             models_error,
+            access: pages.posted_access(posted),
             problem: Some(Problem::invalid(message)),
             notice: None,
         }));
     }
     let clear = instance_form::cleared(&fields, posted);
-    Ok(Settings { values, clear })
+    Ok((Settings { values, clear }, access))
 }
 
 /// The form shown again after the manager refused `err`, with what was posted.
@@ -929,6 +1112,7 @@ fn refused(
         fields: instance_form::from_posted(&fields, posted, stored, &key_errors),
         models: has_models(&pages.manager, plugin).then(|| posted_model_rows(posted)),
         models_error,
+        access: pages.posted_access(posted),
         problem: Some(problem),
         notice: None,
     })
@@ -953,19 +1137,24 @@ async fn create(
         .map_or("", |plugin| plugin.trim())
         .to_owned();
     let name = posted.get("name").map_or("", |name| name.trim()).to_owned();
-    let settings = match read_form(&pages, &plugin, &posted, &BTreeSet::new()) {
+    let (settings, access) = match read_form(&pages, &plugin, &posted, &BTreeSet::new()) {
         Ok(read) => read,
         Err(state) => return render_form(&user, pages.section, false, *state),
     };
-    match pages.providers(&user).add(&plugin, &name, settings).await {
-        Ok(view) => {
-            Redirect::to(&format!("{}/{}", pages.section.base(), view.name)).into_response()
+    let added = match pages
+        .providers(&user)
+        .add(&plugin, &name, settings, access)
+        .await
+    {
+        Ok(view) => view,
+        Err(err) => {
+            return match refused(&pages, &plugin, &posted, &BTreeSet::new(), &err) {
+                Some(state) => render_form(&user, pages.section, false, state),
+                None => failed(&err, "Provider not added"),
+            };
         }
-        Err(err) => match refused(&pages, &plugin, &posted, &BTreeSet::new(), &err) {
-            Some(state) => render_form(&user, pages.section, false, state),
-            None => failed(&err, "Provider not added"),
-        },
-    }
+    };
+    Redirect::to(&format!("{}/{}", pages.section.base(), added.name)).into_response()
 }
 
 /// `GET /admin/providers/<name>/edit` or `/providers/<name>/edit`: the form, filled in from the
@@ -999,6 +1188,13 @@ async fn edit_page(
         _ => None,
     };
     let models = has_models(&pages.manager, &view.plugin).then(|| model_rows(&view.settings));
+    let access = match pages.section {
+        Section::Admin => match pages.manager.access(&view.name).await {
+            Ok(access) => pages.access_section(&access),
+            Err(err) => return failed(&err, "Provider not changed"),
+        },
+        Section::Mine => None,
+    };
     render_form(
         &user,
         pages.section,
@@ -1010,6 +1206,7 @@ async fn edit_page(
             updated_at: view.updated_at.to_string(),
             models,
             models_error: None,
+            access,
             problem: None,
             notice,
         },
@@ -1052,22 +1249,28 @@ async fn update(
             }
         },
     };
-    let settings = match read_form(&pages, &view.plugin, &posted, &view.secrets_set) {
+    let (settings, access) = match read_form(&pages, &view.plugin, &posted, &view.secrets_set) {
         Ok(read) => read,
         Err(mut state) => {
             state.name.clone_from(&view.name);
             return render_form(&user, pages.section, true, *state);
         }
     };
-    match providers.update(&view.name, settings, expected).await {
-        Ok(updated) => {
-            Redirect::to(&format!("{}/{}", pages.section.base(), updated.name)).into_response()
+    let updated = match providers.update(&view.name, settings, expected).await {
+        Ok(updated) => updated,
+        Err(err) => {
+            return match refused(&pages, &view.plugin, &posted, &view.secrets_set, &err) {
+                Some(state) => render_form(&user, pages.section, true, state),
+                None => failed(&err, "Provider not changed"),
+            };
         }
-        Err(err) => match refused(&pages, &view.plugin, &posted, &view.secrets_set, &err) {
-            Some(state) => render_form(&user, pages.section, true, state),
-            None => failed(&err, "Provider not changed"),
-        },
+    };
+    if let Some(access) = access
+        && let Err(err) = pages.manager.set_access(&updated.name, access).await
+    {
+        return failed(&err, "Provider changed, but not who may use it");
     }
+    Redirect::to(&format!("{}/{}", pages.section.base(), updated.name)).into_response()
 }
 
 /// The form of `view` shown again with what was posted.
@@ -1084,6 +1287,7 @@ fn reshown(
         // Whether the plugin has the section doesn't depend on there being any model stored.
         models: has_models(&pages.manager, &view.plugin).then(|| posted_model_rows(posted)),
         models_error: None,
+        access: pages.posted_access(posted),
         problem: None,
         notice: None,
     }
@@ -1121,7 +1325,13 @@ async fn remove_page(
         base: pages.section.base(),
         agents_base: pages.section.agents_base(),
         mine: pages.section.is_mine(),
-        agents: mentions(&pages.config.get(), pages.section, &user.user, &view.name),
+        agents: mentions(
+            &pages.config.get(),
+            pages.section,
+            &user.user,
+            &view.name,
+            &Access::Everyone,
+        ),
         name: view.name,
     })
 }

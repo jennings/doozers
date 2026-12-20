@@ -970,3 +970,159 @@ async fn a_members_pages_list_their_agents_that_use_the_provider_and_a_rename_re
     assert_eq!(models("ann-helper"), ["my:local/sonnet"]);
     assert_eq!(models("shared"), ["claude/haiku"]);
 }
+
+#[tokio::test]
+async fn the_admins_forms_choose_who_may_use_a_provider_and_a_member_form_has_no_such_section() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.providers().await;
+    let agents = env.manager().await;
+    let ann = member("ann");
+
+    // Every user may, unless the admin lists some; the form says so and lists the users.
+    let (_, html) = t.get("/admin/providers/new?plugin=anthropic").await;
+    assert!(html.contains("<legend>Who may use it</legend>"), "{html}");
+    for expected in [
+        r#"name="access" value="everyone" checked"#,
+        r#"name="access" value="listed">"#,
+        r#"name="access_user:ann""#,
+        r#"name="access_user:bob""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    let (_, html, _) = t
+        .send(
+            ann.clone(),
+            Method::GET,
+            "/providers/new?plugin=anthropic",
+            None,
+        )
+        .await;
+    assert!(!html.contains("Who may use it"), "{html}");
+
+    // Added for Ann only.
+    let mut listed = ANTHROPIC.to_vec();
+    listed.extend([("access", "listed"), ("access_user:ann", "on")]);
+    let (status, _, _) = t.post("/admin/providers", &listed).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        t.manager.access("claude").await.unwrap(),
+        doozers_store::Access::Users([user("ann")].into())
+    );
+
+    // Each of them has an agent on it. Bob's is flagged, and its turns fail with the reason.
+    let for_user = |id: &str, owner: &str| {
+        let mut agent = new_agent(id, Some(owner), &[]);
+        agent.models = vec!["claude/haiku".into()];
+        agent
+    };
+    let anns = agents.create(&for_user("ann-helper", "ann")).await.unwrap();
+    let bobs = agents.create(&for_user("bob-helper", "bob")).await.unwrap();
+    assert!(agents.reference_problems(&anns).is_empty());
+    let problems = agents.reference_problems(&bobs);
+    assert_eq!(problems.len(), 1);
+    assert!(
+        problems[0]
+            .reason
+            .contains("may not use the provider `claude`"),
+        "{}",
+        problems[0].reason
+    );
+    assert!(
+        env.registry
+            .resolve_model(Some(&user("bob")), &bobs.models[0])
+            .is_err()
+    );
+
+    // The provider's page says who may use it, and which agents can't.
+    let (_, html) = t.get("/admin/providers/claude").await;
+    assert!(html.contains("Only these users may use it"), "{html}");
+    assert!(html.contains("Ann Example (ann)"), "{html}");
+    let flagged = html
+        .split("Agents that use it")
+        .nth(1)
+        .expect("the agents section");
+    let (ann_part, bob_part) = flagged.split_once("bob-helper").expect("both agents");
+    assert!(ann_part.contains("ann-helper") && !ann_part.contains("Its owner may not"));
+    assert!(
+        bob_part.contains("Its owner may not use this provider"),
+        "{html}"
+    );
+    // The edit form has Ann ticked and Bob not.
+    let (_, html) = t.get("/admin/providers/claude/edit").await;
+    assert!(
+        html.contains(r#"name="access" value="listed" checked"#),
+        "{html}"
+    );
+    assert!(html.contains(r#"name="access_user:ann" checked"#), "{html}");
+    assert!(
+        !html.contains(r#"name="access_user:bob" checked"#),
+        "{html}"
+    );
+
+    // An edit that leaves the section out leaves the list as it is.
+    let (status, _, _) = t
+        .post(
+            "/admin/providers/claude/edit",
+            &[("plugin", "anthropic"), ("f.max_tokens", "1024")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        t.manager.access("claude").await.unwrap(),
+        doozers_store::Access::Users([user("ann")].into())
+    );
+    // A user that doesn't exist is refused, the form keeps what was typed, and nothing changes.
+    let (status, html, _) = t
+        .post(
+            "/admin/providers/claude/edit",
+            &[
+                ("plugin", "anthropic"),
+                ("f.max_tokens", "512"),
+                ("access", "listed"),
+                ("access_user:zed", "on"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("there is no user `zed`"), "{html}");
+    assert_eq!(
+        t.manager.get("claude").await.unwrap().settings,
+        serde_json::json!({ "max_tokens": 1024 })
+    );
+    // Both users, then everyone: Bob's agent works again at once.
+    let (status, _, _) = t
+        .post(
+            "/admin/providers/claude/edit",
+            &[
+                ("plugin", "anthropic"),
+                ("f.max_tokens", "1024"),
+                ("access", "everyone"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(
+        env.registry
+            .resolve_model(Some(&user("bob")), &bobs.models[0])
+            .is_ok()
+    );
+    assert!(agents.reference_problems(&bobs).is_empty());
+
+    // A member's own form never changes a global provider's access: it ignores the field.
+    let (status, _, _) = t
+        .send(
+            ann,
+            Method::POST,
+            "/providers",
+            Some(&[
+                ("plugin", "anthropic"),
+                ("name", "mine"),
+                ("f.api_key", "k"),
+                ("access", "listed"),
+            ]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(t.manager.access("claude").await.unwrap().is_everyone());
+}

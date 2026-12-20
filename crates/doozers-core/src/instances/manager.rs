@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use doozers_store::{Instance, InstanceId, Store};
+use doozers_store::{Access, Instance, InstanceId, Store};
 use doozers_types::{InstanceField, Kind, Timestamp, UserId, validate_settings, without_blank};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -158,13 +158,15 @@ impl<H: InstanceHost> InstanceManager<H> {
     }
 
     /// Adds the instance `name` of `plugin` for `owner` (`None`: a global one) with `input`, and
-    /// starts it.
+    /// starts it. A global instance that has an `access` is stored with it and registered with it
+    /// before it starts; the access of a user's instance is always `None`.
     pub(super) async fn add_in(
         &self,
         owner: Option<&UserId>,
         plugin: &str,
         name: &str,
         mut input: Settings,
+        access: Option<&Access>,
     ) -> Result<InstanceView, InstanceError> {
         if let Some(reason) = self.owner_refusal(owner) {
             return Err(InstanceError::Refused { reason });
@@ -189,13 +191,25 @@ impl<H: InstanceHost> InstanceManager<H> {
                 .filter(|row| row.plugin.is_empty()),
             Some(_) => None,
         };
-        let row = match owner {
-            None => {
+        let row = match (owner, access) {
+            (None, None) => {
                 self.store
                     .instance_create(self.kind(), name, plugin, &settings, Timestamp::now())
                     .await?
             }
-            Some(owner) => {
+            (None, Some(access)) => {
+                self.store
+                    .instance_create_with_access(
+                        self.kind(),
+                        name,
+                        plugin,
+                        &settings,
+                        access,
+                        Timestamp::now(),
+                    )
+                    .await?
+            }
+            (Some(owner), _) => {
                 self.store
                     .instance_create_owned(
                         self.kind(),
@@ -215,6 +229,10 @@ impl<H: InstanceHost> InstanceManager<H> {
         if let Err(error) = self.write_secrets(&row, &fields, &changes).await {
             self.discard(&row, before.as_ref()).await;
             return Err(error);
+        }
+        // Before the start, so the instance never runs open to users it wasn't opened to.
+        if let Some(access) = access {
+            self.host.set_access(&instance_name, access);
         }
         self.run(&row, &candidate, refused).await;
         info!(kind = %self.kind(), instance = %row.name, plugin, "instance added");
@@ -422,6 +440,8 @@ impl<H: InstanceHost> InstanceManager<H> {
     /// Validates and starts a stored instance, and records the outcome. Never fails: an instance
     /// that can't run is disabled.
     pub(super) async fn load(&self, row: &Instance) {
+        // Before the start, so the instance is never running with the access of one before it.
+        self.sync_access(row).await;
         let outcome = self.try_load(row).await;
         let status = match outcome {
             Ok(()) => InstanceStatus::Running,
@@ -503,6 +523,27 @@ impl<H: InstanceHost> InstanceManager<H> {
             }
         };
         lock(&self.state).insert(row.id, status);
+    }
+
+    /// Tells the host who may use the global instance `row` in their own agents, as the database
+    /// has it. A failure to read it is logged, and the instance is closed to every user's agents
+    /// until the next start: no one gets access they weren't given. A new instance is open to
+    /// everyone, which is what the host has until it is told.
+    pub(super) async fn sync_access(&self, row: &Instance) {
+        if row.owner.is_some() || !self.host.supports_access() {
+            return;
+        }
+        let Ok(name) = InstanceName::new(row.name.clone()) else {
+            return;
+        };
+        let access = match self.store.instance_access(row.id).await {
+            Ok(access) => access,
+            Err(error) => {
+                warn!(kind = %self.kind(), instance = %row.name, %error, "cannot read who may use the instance");
+                Access::Users(BTreeSet::new())
+            }
+        };
+        self.host.set_access(&name, &access);
     }
 
     /// Checks `settings` and `secrets` as the plugin's: the fields' types and requirements, then

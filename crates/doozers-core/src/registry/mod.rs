@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use doozers_store::Access;
 use doozers_types::{AgentId, Channel, Environment, EnvironmentInfo, Provider, Toolset, UserId};
 use futures::future::join_all;
 use tokio::sync::watch;
@@ -90,6 +91,12 @@ pub enum RegistryError {
     /// A global agent names `my:<name>`: a user's own provider is for that user's agents.
     #[error("a global agent may use only global providers, and `my:{0}` is a user's own provider")]
     UserProviderForGlobalAgent(InstanceName),
+    /// A user's agent names a global provider that its owner may not use: an admin limited the
+    /// provider to listed users, and the owner isn't one.
+    #[error(
+        "the owner of this agent may not use the provider `{0}`: an admin limited it to some users"
+    )]
+    ProviderNotAllowed(InstanceName),
     /// A model names `my:<name>`, but the agent's owner is disabled, and a disabled user's
     /// providers aren't used.
     #[error("the owner of this agent is disabled, so their provider `my:{0}` isn't used")]
@@ -268,11 +275,16 @@ enum ProviderSlot {
 }
 
 /// Every provider instance's slot: the global ones by name, and each user's own by owner and
-/// name. A user's `ollama` and the global `ollama` are different providers.
+/// name. A user's `ollama` and the global `ollama` are different providers. The same lock holds
+/// who may use each global provider in their own agents, so a turn never sees a provider with
+/// the access of the one before it.
 #[derive(Default)]
 struct Providers {
     global: BTreeMap<InstanceName, ProviderSlot>,
     users: BTreeMap<UserId, BTreeMap<InstanceName, ProviderSlot>>,
+    /// The global providers that aren't open to every user, by name. A name that isn't here is
+    /// open to everyone.
+    access: BTreeMap<InstanceName, Access>,
 }
 
 impl Providers {
@@ -306,6 +318,13 @@ impl Providers {
                 removed
             }
         }
+    }
+
+    /// Whether the user agent of `user` may use the global provider `name`.
+    fn allows(&self, name: &str, user: &UserId) -> bool {
+        self.access
+            .get(name)
+            .is_none_or(|access| access.allows(user))
     }
 }
 
@@ -608,12 +627,14 @@ impl Registry {
         owner: Option<&UserId>,
         name: &InstanceName,
     ) -> Option<Arc<dyn Provider>> {
-        match self
+        let mut providers = self
             .providers
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(owner, name)
-        {
+            .unwrap_or_else(PoisonError::into_inner);
+        if owner.is_none() {
+            providers.access.remove(name);
+        }
+        match providers.remove(owner, name) {
             Some(ProviderSlot::Running(entry)) => Some(entry.provider),
             _ => None,
         }
@@ -624,6 +645,23 @@ impl Registry {
     /// is withdrawn in the same step, and registering one clears the reason.
     pub fn set_provider_disabled(&self, name: &InstanceName, reason: Option<String>) {
         self.disable_provider(None, name, reason);
+    }
+
+    /// Sets who may use the global provider `name` in their own agents: every user, or listed
+    /// users. A user agent of anyone else is refused its models ([`RegistryError::ProviderNotAllowed`]),
+    /// and the provider isn't offered in the model suggestions of their forms. Global agents use
+    /// any global provider, so this never changes what they do. Withdrawing the provider
+    /// ([`unregister_provider`](Self::unregister_provider)) forgets it, so a provider that is
+    /// registered again needs it set again.
+    pub fn set_provider_access(&self, name: &InstanceName, access: Access) {
+        let mut providers = self
+            .providers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        match access {
+            Access::Everyone => providers.access.remove(name),
+            listed => providers.access.insert(name.clone(), listed),
+        };
     }
 
     /// [`set_provider_disabled`](Self::set_provider_disabled) for the provider instance `name`
@@ -883,12 +921,19 @@ impl Registry {
         } else {
             None
         };
-        match self
+        let providers = self
             .providers
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(provider_owner, name.as_str())
+            .unwrap_or_else(PoisonError::into_inner);
+        let slot = providers.get(provider_owner, name.as_str());
+        // Access limits what a user's agent uses of the global providers, never a global agent
+        // or a user's own provider.
+        if let (false, Some(owner), Some(_)) = (model.user, agent_owner, slot)
+            && !providers.allows(name.as_str(), owner)
         {
+            return Err(RegistryError::ProviderNotAllowed(name.clone()));
+        }
+        match slot {
             Some(ProviderSlot::Running(entry)) => Ok(entry.clone()),
             Some(ProviderSlot::Disabled(reason)) if model.user => {
                 Err(RegistryError::UserProviderDisabled {
@@ -983,7 +1028,8 @@ impl Registry {
     }
 
     /// The providers an agent owned by `owner` (`None`: a global agent) may use, running now: the
-    /// global ones, and, for a user's agent, the user's own as `my:<name>`.
+    /// global ones (for a user's agent, those its owner may use), and, for a user's agent, the
+    /// user's own as `my:<name>`.
     pub fn providers_for(&self, owner: Option<&UserId>) -> Vec<ListedProvider> {
         let providers = self
             .providers
@@ -1004,6 +1050,9 @@ impl Registry {
                 .collect::<Vec<_>>()
         };
         let mut all = listed("", &providers.global);
+        if let Some(owner) = owner {
+            all.retain(|provider| providers.allows(&provider.reference, owner));
+        }
         if let Some(own) = own {
             all.extend(listed(USER_PREFIX, own));
         }

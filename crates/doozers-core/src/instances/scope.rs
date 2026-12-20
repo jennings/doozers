@@ -4,8 +4,9 @@
 //! manager's one lock; a name is looked up among the instances of its owner only, so a user's
 //! `ollama` and the global `ollama` are two instances.
 
-use doozers_store::Instance;
+use doozers_store::{Access, Instance};
 use doozers_types::{Timestamp, UserId};
+use tracing::info;
 
 use super::{
     InstanceError, InstanceHost, InstanceManager, InstanceView, RenamePreview, Renamed, Settings,
@@ -45,7 +46,27 @@ impl<H: InstanceHost> InstanceManager<H> {
         name: &str,
         input: Settings,
     ) -> Result<InstanceView, InstanceError> {
-        self.add_in(None, plugin, name, input).await
+        self.add_in(None, plugin, name, input, None).await
+    }
+
+    /// [`add`](Self::add) for a kind of instance with an access, with who may use the new
+    /// instance in their own agents. The access is stored in the same transaction as the row and
+    /// registered with the host before the instance starts, so the instance is never open to
+    /// users it wasn't opened to, whether or not the add succeeds.
+    ///
+    /// # Errors
+    ///
+    /// As [`add`](Self::add), and [`InstanceError::Refused`] for a kind of instance that has no
+    /// access.
+    pub async fn add_with_access(
+        &self,
+        plugin: &str,
+        name: &str,
+        input: Settings,
+        access: Access,
+    ) -> Result<InstanceView, InstanceError> {
+        self.require_access()?;
+        self.add_in(None, plugin, name, input, Some(&access)).await
     }
 
     /// Replaces the settings of the global instance `name` with `input`, and restarts it with
@@ -117,6 +138,93 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.rename_in(None, old, new).await
     }
 
+    /// Who may use the global instance `name` in their own agents.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::NotFound`], [`InstanceError::Refused`] for a kind of instance that has no
+    /// access, or [`InstanceError::Store`].
+    pub async fn access(&self, name: &str) -> Result<Access, InstanceError> {
+        self.require_access()?;
+        let row = self.find(None, name).await?;
+        Ok(self.store.instance_access(row.id).await?)
+    }
+
+    /// Sets who may use the global instance `name` in their own agents, and tells the host at
+    /// once. It never restarts the instance: a global agent uses any global instance, so only a
+    /// user's agent can start being refused, with the reason, on its next turn.
+    ///
+    /// # Errors
+    ///
+    /// As [`access`](Self::access).
+    pub async fn set_access(&self, name: &str, access: Access) -> Result<(), InstanceError> {
+        self.require_access()?;
+        let _changing = self.changing.lock().await;
+        let row = self.find(None, name).await?;
+        self.store.instance_access_set(row.id, &access).await?;
+        self.sync_access(&row).await;
+        info!(kind = %self.kind(), instance = %row.name, "who may use the instance changed");
+        Ok(())
+    }
+
+    /// The names of the global instances whose access list names `user`. Empty for a kind that
+    /// has no access.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`].
+    pub async fn access_lists_of(&self, user: &UserId) -> Result<Vec<String>, InstanceError> {
+        if !self.host.supports_access() {
+            return Ok(Vec::new());
+        }
+        let ids = self.store.instance_access_of(user).await?;
+        self.names_of(ids).await
+    }
+
+    /// Takes `user` out of every access list, and tells the host. Returns the names of the
+    /// instances whose list had them. A list that is left empty stays a list: the instance is
+    /// open to no user's agents.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`].
+    pub async fn forget_access(&self, user: &UserId) -> Result<Vec<String>, InstanceError> {
+        if !self.host.supports_access() {
+            return Ok(Vec::new());
+        }
+        let _changing = self.changing.lock().await;
+        let ids = self.store.instance_access_forget_user(user).await?;
+        for id in &ids {
+            if let Some(row) = self.store.instance_by_id(*id).await? {
+                self.sync_access(&row).await;
+            }
+        }
+        self.names_of(ids).await
+    }
+
+    fn require_access(&self) -> Result<(), InstanceError> {
+        if self.host.supports_access() {
+            return Ok(());
+        }
+        Err(InstanceError::Refused {
+            reason: format!("a {} has no setting for who may use it", self.kind()),
+        })
+    }
+
+    /// The names of the live instances with `ids`, in the order of `ids`.
+    async fn names_of(
+        &self,
+        ids: Vec<doozers_store::InstanceId>,
+    ) -> Result<Vec<String>, InstanceError> {
+        let mut names = Vec::new();
+        for id in ids {
+            if let Some(row) = self.store.instance_by_id(id).await? {
+                names.push(row.name);
+            }
+        }
+        Ok(names)
+    }
+
     /// The instances `owner` owns: the same operations as the manager's own, over a user's
     /// instances. A user's instance is used by that user's agents only.
     pub fn owned_by<'a>(&'a self, owner: &'a UserId) -> OwnedInstances<'a, H> {
@@ -183,7 +291,7 @@ impl<H: InstanceHost> OwnedInstances<'_, H> {
         input: Settings,
     ) -> Result<InstanceView, InstanceError> {
         self.manager
-            .add_in(Some(self.owner), plugin, name, input)
+            .add_in(Some(self.owner), plugin, name, input, None)
             .await
     }
 
