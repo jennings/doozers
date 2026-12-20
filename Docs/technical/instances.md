@@ -195,10 +195,12 @@ is still launching waits for the old plugin's stop, so two copies never share a 
   `core.unknown_senders` has one choice, `disabled`: a message from a sender who is nobody's
   identity is dropped and logged. Nothing reads the value yet, because pairing and open senders
   aren't built.
-- **Remote plugins serve one instance.** The SDK's remote server takes one core's connection with
-  one `Configure`. `check` refuses a second instance of a remote plugin until
-  [#227](https://github.com/jennings/doozers/issues/227) lets a plugin take a connection for each
-  instance.
+- **Remote plugins serve an instance for each connection.** `check` has no limit on the instances of
+  a remote plugin. Each instance has its own supervisor, which opens a connection with the
+  instance's `Configure`, and the SDK's remote server builds a channel for each connection
+  ([Plugin host](plugin-host.md#one-connection-for-each-instance)). A settings change or removal
+  closes that instance's connection and destroys its channel, and the other instances keep working.
+  One server holds every connected instance's secrets, which the docs say plainly.
 - **Removing** stops the supervisor and plugin, unregisters the channel, and then `removed(id)`
   deletes what the plugin host kept under the id: the data directory, pid file, sandbox spec, and
   `Describe` cache entry. The secrets are deleted by the manager.

@@ -991,13 +991,22 @@ write-only: a page says whether one is set and never shows it, and a blank field
   `DOOZERS_<KIND>_<NAME>_TOKEN` or `token_file` (refused if group or others can read it), and
   `serve` won't start without one unless `--no-auth` says to accept anyone. OAuth verification isn't
   part of it: a plugin that wants it calls `serve_remote` itself.
-- The plugin's own settings (a Discord bot token, an IRC server) come from the instance's `config`
-  in the core's `doozers.toml`, as for a launched plugin (section 7.7), so they cross the network to
-  the plugin. A remote plugin builds its channel from the first `Configure` it gets and refuses a
-  different config until it restarts. Reading plugin settings on the plugin's own machine, so that a
-  secret never leaves it, is deferred.
-- Environment plugins are the exception to the last bullet. A remote environment plugin reads its
-  own settings from the `[config]` table of its `--config` file, and the core refuses `config`
+- The plugin's own settings (a Discord bot token, an IRC server) belong to each channel instance
+  (section 7.7), so they cross the network to the plugin in that instance's `Configure`. Reading
+  plugin settings on the plugin's own machine, so that a secret never leaves it, is deferred.
+- A remote channel plugin serves many instances. The core opens one connection per instance, and
+  each connection has its own `Configure`, event stream, and blobs. The SDK builds one component
+  from each connection's `Configure`, and closing the connection destroys it. Nothing carries over
+  to the next connection: its data directory is new and empty, and the events the core hadn't acked
+  are lost. One instance's backlog can't hold up another's, and one can't fetch another's blobs. A
+  plugin without an instance (a `Describe` to build a form) is a connection that configures nothing,
+  so it doesn't disturb the running ones.
+- Isolation between instances of a remote plugin is the plugin's. One remote plugin server holds
+  every connected instance's settings, secrets included, in memory. Only the plugin's code and its
+  operator keep users apart, so plugins whose users don't trust each other are launched, one process
+  and data directory per instance. The docs say so plainly.
+- Environment plugins are the exception to the last three bullets. A remote environment plugin reads
+  its own settings from the `[config]` table of its `--config` file, and the core refuses `config`
   together with `address` for an environment instance (the SDK also refuses a non-empty `config` in
   `Configure`). Its settings are mostly credentials for something on the plugin's own host, such as
   a container engine or registry logins, so they stay there instead of crossing the network.

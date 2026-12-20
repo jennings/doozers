@@ -340,7 +340,8 @@ Install or fix the plugin and press Restart to retry at once.
 
 After the import, Doozers ignores `config` and logs a warning at every start.
 **Remove `config` from the table once the channel is imported.** A channel that can't start is
-disabled with the reason, and Doozers starts without it. A remote plugin serves one channel.
+disabled with the reason, and Doozers starts without it. A remote plugin serves every channel of its
+plugin, [one connection each](remote-plugins.md#run-several-channels-on-one-plugin).
 
 | Key           | Applies to        | Default    | Meaning                                                  |
 | ------------- | ----------------- | ---------- | -------------------------------------------------------- |
