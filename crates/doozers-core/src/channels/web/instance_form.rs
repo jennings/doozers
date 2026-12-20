@@ -1,6 +1,6 @@
 //! The form of an instance's settings, built from the plugin's [`InstanceField`]s (PLAN section
 //! 8.2), and what the form posts back: the part of the instance pages that doesn't depend on the
-//! kind of instance. The Model providers pages use it, and so will the channel and toolset pages.
+//! kind of instance. The Model providers and Channels pages use it, and so will the toolset pages.
 //!
 //! Each field becomes one control named `f.<key>`, by its type:
 //!

@@ -1,0 +1,39 @@
+{% extends "web/app.html" %}
+
+{% block title %}Rename {{ name }} - Channels - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="/admin/channels/{{ name }}">{{ name }}</a>
+<h1>Rename {{ name }}</h1>
+{%- if let Some(error) = error %}
+<p class="banner banner-error" role="alert">{{ error }}</p>
+{%- endif %}
+{%- if let Some(failure) = failure %}
+<div class="banner banner-error" role="alert">
+<p>Renaming can't go ahead. It failed while {{ failure.step }}: {{ failure.error }}</p>
+{%- if failure.undo_errors.is_empty() %}
+<p>Nothing was changed.</p>
+{%- else %}
+<p>Undoing the earlier steps failed too, so the rename is partly done. Put these right by hand:</p>
+<ul>
+{%- for undo in failure.undo_errors %}
+<li>{{ undo }}</li>
+{%- endfor %}
+</ul>
+{%- endif %}
+</div>
+{%- endif %}
+<p class="lede">The name is how routes, the Plugins page, and the log call the channel. Routes, chats, and users' identities follow the channel to its new name, and no agent changes. The channel restarts under the new name, so it disconnects and connects again.</p>
+<form class="card form" method="post" action="/admin/channels/{{ name }}/rename">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field">
+<label for="new">New name</label>
+<input id="new" name="new" value="{{ new }}" required class="mono">
+<p class="help">Letters, digits, and <code>-</code>, such as <code>libera-chat</code>.</p>
+</div>
+<div class="form-actions">
+<button type="submit" class="button-primary">Rename</button>
+<a class="button button-quiet" href="/admin/channels/{{ name }}">Cancel</a>
+</div>
+</form>
+{% endblock %}

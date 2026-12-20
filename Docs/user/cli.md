@@ -10,7 +10,7 @@ Most of them need Doozers to be running. If it isn't, they fail with
 `doozers is not running (nothing listens on <data root>/run/admin.sock)`. The command that renames
 an environment works differently: `doozers environment rename` needs Doozers stopped. You rename a
 provider on the [Model providers](web.md#renaming-a-provider) page of the web UI, and a channel on
-the [Channels page](web.md#renaming-a-channel).
+the [Channels](web.md#renaming-a-channel) page.
 
 ## `doozers status`
 

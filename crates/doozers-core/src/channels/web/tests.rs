@@ -49,6 +49,7 @@ mod agent_edit;
 mod agent_environments;
 mod agent_remove;
 mod agents;
+mod channels;
 mod chat_actions;
 mod fake_oidc;
 mod identities;

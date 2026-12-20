@@ -1849,6 +1849,56 @@ the secrets and the row, and registers the provider before it returns, so the ne
   manager does under the agent manager's lock
   ([Instance rename](instance-rename.md#renaming-a-stored-instance)).
 
+## Channel pages
+
+The sidebar entry is Channels, at `/admin/channels`. In `channel_instances.rs`:
+`web.install_channels(builder, manager)`, with the `Arc<InstanceManager<ChannelHost>>` that
+`Runtime::start_channels` returns ([Instances in the database](instances.md)). The handlers are
+generic over the [`InstanceHost`](instances.md), so a test drives them with a recording host
+(`instances::fake::FakeHost`) and no plugin host. They follow the provider pages: the same
+authentication middleware, `may_administer` on every route including the POSTs, `no-store` on every
+answer, `check_csrf` on every POST, and the form built by `instance_form.rs`.
+
+| Route                                         | Does                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `GET /admin/channels`                         | every channel: name, plugin, state, why; a restart per plugin |
+| `GET /admin/channels/new`                     | the plugins to choose from; with `?plugin=`, its form         |
+| `POST /admin/channels`                        | `InstanceManager::add`, then 303 to the channel's page        |
+| `GET /admin/channels/<name>`                  | the settings, the state, and the buttons                      |
+| `GET /admin/channels/<name>/edit`             | the form, filled in, with `updated_at`                        |
+| `POST /admin/channels/<name>/edit`            | `InstanceManager::update`, then 303 to the page               |
+| `GET /admin/channels/<name>/remove`           | the confirmation                                              |
+| `POST /admin/channels/<name>/remove`          | `InstanceManager::remove`, then 303 to the list               |
+| `GET /admin/channels/<name>/rename`           | the form                                                      |
+| `POST /admin/channels/<name>/rename`          | `InstanceManager::rename`, then 303 to the new page           |
+| `POST /admin/channels/<name>/restart`         | `InstanceManager::restart`, then 303 to the page              |
+| `POST /admin/channel-plugins/<plugin>/restart` | `InstanceManager::restart_plugin`, then 303 to the list      |
+
+- **The form** has the plugin's fields from its `Describe` and the `core.*` group that
+  `ChannelHost::fields` adds. A control is named `f.core.<key>`, and `instance_form::parse` sets the
+  dotted key, so the settings have a `core` object that the host reads and the plugin never sees.
+  The plugin is asked before its form is built: the page calls `InstanceManager::refresh`, which
+  launches a plugin that hasn't been asked (or connects to a remote one), and the host caches the
+  answer ([Plugin host](plugin-host.md)). A plugin that can't be asked is listed as unavailable with
+  the reason.
+- **State.** `InstanceView::status` is the host's report, read when the page is rendered: `Running`,
+  `Starting`, `BackingOff { until, error }`, `Failed`, or `Disabled`. The list shows the state as a
+  pill, the error, and the time of the next attempt. A change returns once the program is launched,
+  so a channel that is slow to come up shows `starting` at first. Nothing updates the page: the
+  reader reloads it.
+- **The web channel** is the one instance of the built-in plugin `web`, which `InstanceHost::locked`
+  marks. Its page offers no Edit (it has no fields), Rename, or Remove, the routes answer 409 with
+  the host's reason, and Restart works. The plugin picker doesn't list `web`, so it can't be added
+  again.
+- **Restart** calls `InstanceManager::restart`, which has the host forget a failed ask of the plugin
+  (`InstanceHost::retry`) and starts the instance again from its stored settings. The list's
+  per-plugin button calls `restart_plugin`, which does that once for the plugin and then restarts
+  its instances in name order under one lock. The route is under `/admin/channel-plugins/`, not
+  `/admin/channels/`, where the second segment is a channel's name.
+- **Conflicts.** As for providers: a refused name or setting is a 400 on the form, a name in use or
+  a stale `updated_at` a 409, a channel that is gone a 404, and a rename that failed part-way a 500
+  that lists what couldn't be undone. A rename has no preview, because no agent refers to a channel.
+
 ## Connections page
 
 In `connections.rs`: `web.install_connections(builder, manager)`, which `serve` calls before the

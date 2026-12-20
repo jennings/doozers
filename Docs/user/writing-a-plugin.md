@@ -11,8 +11,8 @@ Model providers are built in for now. Toolsets are ordinary MCP servers and need
 ## What Doozers does for you
 
 Doozers starts the plugin in a sandbox. The only directory it can write to is the instance's data
-directory, `<DOOZERS_HOME>/data/channel/<id>/`, named by the instance's id, so a rename moves
-nothing.
+directory, `<DOOZERS_HOME>/data/channel/<id>/`, named by the instance's id (shown as **Id** on the
+channel's page in the web UI), so a rename moves nothing.
 
 Doozers sends the plugin the instance's `config` table with secrets already filled in. A plugin
 never reads `doozers.toml` or `secrets.toml`, and never listens on a socket.

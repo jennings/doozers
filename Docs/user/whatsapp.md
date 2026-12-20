@@ -24,17 +24,21 @@ account, nothing you type there reaches the agent, including the "Message yourse
 
 ## Setting up
 
-Add the channel to `doozers.toml`:
+Define the plugin in `doozers.toml`:
 
 ```toml
 [channel.whatsapp]
 component = "whatsapp"
 ```
 
+Then add the channel on the [Channels page](web.md#adding-a-channel) of the web UI: choose the
+plugin `whatsapp`, name it, and save. Every [setting](#settings) is optional, so the form can stay
+as it is.
+
 Your own WhatsApp number is your [identity](#identities).
 
-Start Doozers and [link the account](#linking). Then send a message from your WhatsApp to Doozers'
-number, and [pick an agent for the chat](#conversations).
+[Link the account](#linking). Then send a message from your WhatsApp to Doozers' number, and
+[pick an agent for the chat](#conversations).
 
 ## Settings
 
@@ -95,8 +99,9 @@ The status turns to `connected`, and the phone lists the new device under **Link
 the name from `device_name`.
 
 The plugin keeps its session in `data/channel/<id>/whatsapp.db`, where `<id>` is the number of the
-channel instance. It isn't included in [backups](backups.md), so link the device again after a
-restore. **Anyone who can read that file can act as the linked device.**
+channel instance, shown as **Id** on the channel's page on the [Channels page](web.md#channels). It
+isn't included in [backups](backups.md), so link the device again after a restore.
+**Anyone who can read that file can act as the linked device.**
 
 An earlier release kept the session in `data/plugins/<instance>/`. Doozers doesn't move it, so link
 the device again after you upgrade. Then remove the old device under **Linked devices** on your

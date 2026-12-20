@@ -7,7 +7,12 @@ new mail and answers by SMTP, in the same thread.
 
 Give Doozers a mailbox of its own. It reads every new message in the folder it watches.
 
-[Install the plugin](configuration.md#instances) and add an instance:
+[Install the plugin](configuration.md#instances), with its table `[channel.mail]` and
+`component = "email"` in `doozers.toml`, and add the channel on the
+[Channels page](web.md#adding-a-channel): choose the plugin `email`, name it, and fill in the form.
+The form's fields are the settings in the table below, with the same names (`imap.host`,
+`smtp.user`, and so on). The first time Doozers starts, it also creates a channel from each table
+that has a `config`, such as this one, and then ignores `config`:
 
 ```toml
 [channel.mail]

@@ -237,8 +237,9 @@ These built-in plugins are always available under their own names, with no table
 - Toolset `mcp`, a remote MCP server.
 
 The [Plugins page](web.md#plugins) of the web UI lists every plugin with the component or address it
-runs and whether it's connected. You create provider, channel, and toolset instances in the web UI.
-An environment's table still holds the settings of its one instance, as described below.
+runs and whether it's connected. You create provider and toolset instances in the web UI, and
+channel instances on the [Channels page](web.md#adding-a-channel). An environment's table still
+holds the settings of its one instance, as described below.
 
 ### Instances
 
@@ -250,8 +251,8 @@ Providers, channels, environments, and toolsets are configured as instances, one
 - `[toolset.<name>]`
 
 An instance name is how you refer to the instance in routes, agent settings, commands, and tool
-names (`<instance>__<tool>`). To change the name of a provider, a channel, or a toolset, use its page
-in the web UI: [Model providers](web.md#renaming-a-provider),
+names (`<instance>__<tool>`). To change the name of a provider, a channel, or a toolset, use its
+page in the web UI: [Model providers](web.md#renaming-a-provider),
 [Channels](web.md#renaming-a-channel), or [MCP servers](web.md#renaming-an-mcp-server). To change
 the name of an environment, use its rename command:
 
@@ -333,9 +334,9 @@ plugin has answered Doozers, which is how Doozers learns which settings are secr
 keeps the settings in the database and the secrets in the secret store.
 
 A plugin that isn't installed, or that Doozers can't reach, doesn't stop the import. Its channel
-shows on the Channels page of the web UI as retrying, with the error, and `doozers status` reports
-the same. Doozers keeps retrying, and imports the settings as soon as the plugin answers. Install or
-fix the plugin and press Restart to retry at once.
+shows on the [Channels page](web.md#channels) as retrying, with the error, and `doozers status`
+reports the same. Doozers keeps retrying, and imports the settings as soon as the plugin answers.
+Install or fix the plugin and press Restart to retry at once.
 
 After the import, Doozers ignores `config` and logs a warning at every start.
 **Remove `config` from the table once the channel is imported.** A channel that can't start is

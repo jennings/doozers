@@ -128,6 +128,12 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.host.refresh(plugin).await;
     }
 
+    /// Why the instances of `plugin` can't be removed or renamed, if they can't (see
+    /// [`InstanceHost::locked`]): a page hides the buttons and says why.
+    pub fn locked(&self, plugin: &str) -> Option<String> {
+        self.host.locked(plugin)
+    }
+
     /// Every instance, by name.
     ///
     /// # Errors

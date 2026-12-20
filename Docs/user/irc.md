@@ -2,7 +2,13 @@
 
 The IRC channel plugin, `doozers-channel-irc`, lets you talk to the agent on an IRC network.
 
-Each instance of component `irc` connects to one network. For two networks, add two instances.
+Each channel of component `irc` connects to one network. For two networks, add two channels.
+
+Define the plugin in `doozers.toml` with `[channel.irc]` and `component = "irc"`, then add each
+network on the [Channels page](web.md#adding-a-channel): choose the plugin `irc`, name the channel
+after the network (`libera` here), and fill in the form. The form's fields are the
+[settings](#settings) below, with the same names. The first time Doozers starts, it also creates a
+channel from each table that has a `config`, such as this one, and then ignores `config`:
 
 ```toml
 [channel.libera]

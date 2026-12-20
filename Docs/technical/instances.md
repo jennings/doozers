@@ -130,7 +130,9 @@ keeps changing, so `status` lets the host report it. `InstanceStatus` is `Runnin
 their settings are by being asked (a launched plugin's `Describe`) asks in `refresh`, which the
 manager calls before it reads the fields to add or start an instance, and which a form for a new
 instance calls first (`InstanceManager::refresh`). A host that remembers a failed ask for a moment
-forgets it in `retry`, which a restart of one instance or of a plugin's instances calls first.
+forgets it in `retry`, which a restart of one instance or of a plugin's instances calls first. A
+page asks `InstanceManager::locked(plugin)` why an instance can't be removed or renamed, to leave
+out those buttons and say why.
 
 ## Importing doozers.toml
 
