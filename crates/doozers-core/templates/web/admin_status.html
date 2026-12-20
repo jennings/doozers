@@ -4,6 +4,7 @@
 
 {% block head %}
 {%- if refresh %}
+<script src="{{ crate::http::assets::copy_script_path() }}" defer></script>
 <meta http-equiv="refresh" content="{{ refresh_secs }}">
 {%- endif %}
 {% endblock %}
@@ -64,17 +65,28 @@
 <p class="warn-text">{{ error }}</p>
 {%- endif %}
 {%- if let Some(code) = linking.pair_code %}
-<p>Enter this code in the app you're linking:</p>
-<p class="pair-code">{{ code }}</p>
+<div class="field">
+<label for="pair-code-{{ channel.instance }}">Pair code</label>
+<div class="input-group">
+<input id="pair-code-{{ channel.instance }}" class="mono" readonly value="{{ code }}">
+<button type="button" class="input-group-button" data-copy-from="pair-code-{{ channel.instance }}" aria-label="Copy pair code" title="Copy pair code" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+<p class="help">Enter this code in the app you're linking.</p>
+</div>
 {%- endif %}
 {%- if let Some(url) = linking.url %}
-<p>Open this address to log in:
+<div class="field">
+<label for="login-url-{{ channel.instance }}">Address to open</label>
+<div class="input-group">
+<input id="login-url-{{ channel.instance }}" class="mono" readonly value="{{ url }}">
+<button type="button" class="input-group-button" data-copy-from="login-url-{{ channel.instance }}" aria-label="Copy address" title="Copy address" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
 {%- if let Some(href) = linking.url_href %}
-<a href="{{ href }}" rel="noreferrer noopener" target="_blank">{{ url }}</a>
+<p class="help">Open it to log in: <a href="{{ href }}" rel="noreferrer noopener" target="_blank">{{ href }}</a></p>
 {%- else %}
-<code>{{ url }}</code>
+<p class="help">Open it in a browser to log in.</p>
 {%- endif %}
-</p>
+</div>
 {%- endif %}
 {%- if let Some(expires) = linking.expires %}
 <p class="muted">Expires {{ expires }}.</p>
