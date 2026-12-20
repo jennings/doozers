@@ -19,6 +19,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 use tonic::{Request, Response};
 
+use doozers_proto::plugin::v1::PutBlobRequest;
+
 use super::*;
 use crate::config::Secret;
 
