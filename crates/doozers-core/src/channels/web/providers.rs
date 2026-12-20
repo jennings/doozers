@@ -33,13 +33,14 @@ use tracing::error;
 
 use super::admin::{forbidden, may_administer};
 use super::auth::{WebUser, check_csrf};
-use super::instance_form::{self, Choice, FieldError, FieldView, FormView, KindLabels};
+use super::instance_form::{
+    self, Choice, FieldError, FieldView, FormView, KindLabels, Setting, settings_of,
+};
 use super::pages::{WebApp, agent_label, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::TimeView;
 use crate::config::{Config, LiveConfig};
 use crate::http::{self, RouterBuilder};
-use crate::instances::settings;
 use crate::instances::{
     AgentRewritten, InstanceError, InstanceManager, InstanceStatus, InstanceView, Settings,
 };
@@ -168,60 +169,6 @@ async fn list_page(State(pages): State<ProviderPages>, user: WebUser) -> Respons
     })
 }
 
-/// One row of an instance's settings: a label and what it is set to.
-pub(super) struct Setting {
-    pub(super) label: String,
-    pub(super) value: String,
-}
-
-/// What a setting is shown as, for its page: the value, or only whether a secret is stored.
-pub(super) fn settings_of(view: &InstanceView) -> Vec<Setting> {
-    let mut out = Vec::new();
-    for field in &view.fields {
-        if field.secret {
-            let value = if view.secrets_set.contains(&field.key) {
-                "stored"
-            } else {
-                "not set"
-            };
-            out.push(Setting {
-                label: field.label.clone(),
-                value: value.to_owned(),
-            });
-        } else if let Some(value) = settings::get(&view.settings, &field.key) {
-            out.push(Setting {
-                label: field.label.clone(),
-                value: shown(value),
-            });
-        }
-    }
-    if view.fields.is_empty() {
-        // The plugin isn't available, so there are no labels: show the keys as stored.
-        if let Some(object) = view.settings.as_object() {
-            for (key, value) in object.iter().filter(|(key, _)| key.as_str() != "models") {
-                out.push(Setting {
-                    label: key.clone(),
-                    value: shown(value),
-                });
-            }
-        }
-    }
-    out
-}
-
-/// A setting's value as text: a string as it is, a list comma-separated.
-fn shown(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-        other => other.to_string(),
-    }
-}
-
 /// A model of the provider's `models` setting, for the detail page.
 struct ModelFacts {
     id: String,
@@ -335,7 +282,7 @@ async fn detail_page(
     http::render(&ProviderPage {
         shell: Shell::new(&user, Nav::Providers),
         csrf: &user.csrf,
-        settings: settings_of(&view),
+        settings: settings_of(&view, &["models"]),
         models: model_facts(&view.settings),
         agents: mentions(&pages.config.get(), &view.name),
         created: times.show(view.created_at),

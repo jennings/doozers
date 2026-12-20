@@ -44,9 +44,8 @@ use super::WebChannel;
 use super::admin::{PluginRow, call_failed, forbidden, may_administer, plugin_row};
 use super::auth::{WebUser, check_csrf};
 use super::connections::callback_path;
-use super::instance_form::{self, FieldError, FormView, KindLabels};
+use super::instance_form::{self, FieldError, FormView, KindLabels, Setting, settings_of};
 use super::pages::{WebApp, agent_label, error_page, no_store};
-use super::providers::{Setting, settings_of};
 use super::shell::{Nav, Shell};
 use super::times::{TimeView, Times};
 use crate::config::{Config, LiveConfig, MCP_TOOLSET};
@@ -333,7 +332,7 @@ async fn detail_page(
     http::render(&ToolsetPage {
         shell: Shell::new(&user, Nav::McpServers),
         csrf: &user.csrf,
-        settings: settings_of(&view),
+        settings: settings_of(&view, &[]),
         created: times.show(view.created_at),
         updated: times.show(view.updated_at),
         disabled: match &view.status {
