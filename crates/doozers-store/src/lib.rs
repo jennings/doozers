@@ -22,6 +22,7 @@ mod db;
 mod error;
 mod inbox;
 mod instance_access;
+mod instance_admin;
 mod instance_settings;
 mod instances;
 mod jobs;

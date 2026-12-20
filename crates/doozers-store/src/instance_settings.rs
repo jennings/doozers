@@ -269,7 +269,7 @@ impl Store {
             let live = conn
                 .prepare_cached(
                     "UPDATE instances
-                     SET deleted_at = ?3, settings = '{}', state = NULL
+                     SET deleted_at = ?3, settings = '{}', state = NULL, admin_disabled = 0
                      WHERE owner = ?1 AND kind = ?2 AND deleted_at IS NULL",
                 )?
                 .execute(params![user, kind.as_str(), to_millis(at)])?;

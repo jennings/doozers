@@ -1016,6 +1016,54 @@ async fn a_disabled_users_instances_dont_run_until_the_user_is_active_again() {
 }
 
 #[tokio::test]
+async fn an_admin_disables_a_users_server_and_its_tools_stay_away_until_an_admin_enables_it() {
+    use crate::instances::ADMIN_DISABLED;
+    let f = Fixture::start("", &AGENTS, &["notes"]).await;
+    let ann = user("ann");
+    let owned = f.manager.owned_by(&ann);
+    owned
+        .add("mcp", "notes", mcp("https://notes.example.com/mcp"))
+        .await
+        .unwrap();
+    assert_eq!(f.offered_to("ann-helper", "ann").await.len(), 2);
+
+    let view = owned.set_admin_disabled("notes", true).await.unwrap();
+    assert!(view.admin_disabled);
+    assert_eq!(
+        view.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    assert!(f.offered_to("ann-helper", "ann").await.is_empty());
+    // The settings are kept, and the owner can't bring it back by restarting or editing it.
+    assert_eq!(view.settings["url"], "https://notes.example.com/mcp");
+    let restarted = owned.restart("notes").await.unwrap();
+    assert_eq!(
+        restarted.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    let edited = owned
+        .update("notes", mcp("https://notes.example.com/v2"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        edited.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    assert!(f.offered_to("ann-helper", "ann").await.is_empty());
+
+    let enabled = owned.set_admin_disabled("notes", false).await.unwrap();
+    assert_eq!(enabled.status, InstanceStatus::Running);
+    assert_eq!(enabled.settings["url"], "https://notes.example.com/v2");
+    assert_eq!(f.offered_to("ann-helper", "ann").await.len(), 2);
+
+    // An admin's delete is the owner's.
+    owned.set_admin_disabled("notes", true).await.unwrap();
+    owned.remove("notes").await.unwrap();
+    assert!(f.manager.list_user_instances().await.unwrap().is_empty());
+    assert!(f.offered_to("ann-helper", "ann").await.is_empty());
+}
+
+#[tokio::test]
 async fn a_user_whose_id_is_used_again_is_followed_as_the_user_they_are_now() {
     use doozers_store::UserState::{Active, Disabled};
     let f = Fixture::start("", &AGENTS, &["notes"]).await;

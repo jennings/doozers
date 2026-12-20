@@ -69,6 +69,17 @@
 //! ([`InstanceHost::owner_unavailable`], a channel's owner being disabled): the manager shows them
 //! disabled, and [`InstanceManager::sync_owners`] stops and starts them as the users change.
 //!
+//! # Admin oversight
+//!
+//! An admin can list every user's instances ([`InstanceManager::list_user_instances`]), and
+//! disable, enable, and remove any of them through the owner's own operations
+//! ([`OwnedInstances::set_admin_disabled`], [`OwnedInstances::remove`]). The admin's pages show
+//! who owns an instance, its plugin, and its state, and no settings or secrets. A disabled
+//! instance is kept as the store's `admin_disabled` flag says, so it stays so across a restart:
+//! starting it (at startup, on a restart, after an edit, when the plugin's instances restart) is
+//! refused with [`ADMIN_DISABLED`], the host is told it is disabled like any other, and what
+//! refers to it (a `my:` model, a `my_` tool) says so. Only an admin's enable clears the flag.
+//!
 //! # Renaming
 //!
 //! [`InstanceManager::rename`] changes the name, and rewrites what refers to it in the agents'
@@ -99,10 +110,14 @@ use crate::secrets::SecretError;
 
 pub use manager::{InstanceManager, InstanceManagerOptions};
 pub use rename::{AgentRewritten, RenamePreview, Renamed};
-pub use scope::{OwnedInstances, UserInstances};
+pub use scope::{AdminInstances, OwnedInstances, UserInstances};
 
 /// The name the web form for a new instance has in its address, so no instance can use it.
 pub const RESERVED_NAME: &str = "new";
+
+/// Why an instance that an admin disabled isn't running, as its owner's page and the agents that
+/// refer to it say it.
+pub const ADMIN_DISABLED: &str = "An admin disabled it";
 
 /// What an instance is built from: its plugin, and its settings with the secrets in place and the
 /// blank values left out (what the plugin gets).
@@ -418,6 +433,8 @@ pub struct InstanceView {
     /// import is waiting for its plugin to answer (`InstanceHost::start_awaiting`): `settings`
     /// is empty until then.
     pub awaiting_import: bool,
+    /// Whether an admin disabled it ([`ADMIN_DISABLED`]). Only a user's instance can be.
+    pub admin_disabled: bool,
 }
 
 /// What an add or an edit gives: the settings as the form has them, with a new secret in place,

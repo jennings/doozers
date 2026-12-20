@@ -61,6 +61,124 @@ impl<H: InstanceHost> UserInstances for InstanceManager<H> {
 }
 
 impl<H: InstanceHost> InstanceManager<H> {
+    /// Every instance that users own, by owner and then name. What an admin's pages list.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`] or [`InstanceError::Secrets`].
+    pub async fn list_user_instances(&self) -> Result<Vec<InstanceView>, InstanceError> {
+        let rows = self.store.managed_instances(self.kind()).await?;
+        let mut views = Vec::new();
+        for row in rows.iter().filter(|row| row.owner.is_some()) {
+            views.push(self.view_of(row).await?);
+        }
+        views.sort_by_cached_key(|view| {
+            (
+                view.owner.as_ref().map(ToString::to_string),
+                view.name.to_lowercase(),
+            )
+        });
+        Ok(views)
+    }
+
+    /// Disables or enables the instance `name` of `owner`: see
+    /// [`OwnedInstances::set_admin_disabled`].
+    pub(super) async fn set_admin_disabled_in(
+        &self,
+        owner: &UserId,
+        name: &str,
+        disabled: bool,
+    ) -> Result<InstanceView, InstanceError> {
+        let _changing = self.changing.lock().await;
+        let row = self.find(Some(owner), name).await?;
+        self.store
+            .instance_admin_disabled_set(row.id, disabled)
+            .await?;
+        // Starts the instance, or stops it and tells the host and the agents why.
+        self.load(&row).await;
+        info!(
+            kind = %self.kind(), instance = %row.name, %owner, disabled,
+            "an admin changed whether an instance runs"
+        );
+        self.view_of(&row).await
+    }
+}
+
+/// The instances users own, as an admin's pages need them: every user's, and changing one on its
+/// owner's behalf. Every [`InstanceManager`] is one, so a page of one kind of instance acts
+/// through the manager of its kind, whatever its host.
+#[async_trait]
+pub trait AdminInstances: Send + Sync {
+    /// The instance `name` of `owner`, as [`OwnedInstances::get`] finds it.
+    ///
+    /// # Errors
+    ///
+    /// As [`OwnedInstances::get`].
+    async fn get_user_instance(
+        &self,
+        owner: &UserId,
+        name: &str,
+    ) -> Result<InstanceView, InstanceError>;
+
+    /// Every instance of the kind that users own.
+    ///
+    /// # Errors
+    ///
+    /// As [`InstanceManager::list_user_instances`].
+    async fn list_user_instances(&self) -> Result<Vec<InstanceView>, InstanceError>;
+
+    /// Disables or enables the instance `name` of `owner`, as
+    /// [`OwnedInstances::set_admin_disabled`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`OwnedInstances::set_admin_disabled`].
+    async fn set_admin_disabled(
+        &self,
+        owner: &UserId,
+        name: &str,
+        disabled: bool,
+    ) -> Result<InstanceView, InstanceError>;
+
+    /// Stops and removes the instance `name` of `owner`, as the owner's own removal does.
+    ///
+    /// # Errors
+    ///
+    /// As [`OwnedInstances::remove`].
+    async fn remove_user_instance(&self, owner: &UserId, name: &str) -> Result<(), InstanceError>;
+}
+
+#[async_trait]
+impl<H: InstanceHost> AdminInstances for InstanceManager<H> {
+    async fn get_user_instance(
+        &self,
+        owner: &UserId,
+        name: &str,
+    ) -> Result<InstanceView, InstanceError> {
+        self.owned_by(owner).get(name).await
+    }
+
+    async fn list_user_instances(&self) -> Result<Vec<InstanceView>, InstanceError> {
+        InstanceManager::list_user_instances(self).await
+    }
+
+    async fn set_admin_disabled(
+        &self,
+        owner: &UserId,
+        name: &str,
+        disabled: bool,
+    ) -> Result<InstanceView, InstanceError> {
+        self.owned_by(owner)
+            .set_admin_disabled(name, disabled)
+            .await
+    }
+
+    async fn remove_user_instance(&self, owner: &UserId, name: &str) -> Result<(), InstanceError> {
+        self.owned_by(owner).remove(name).await
+    }
+}
+
+impl<H: InstanceHost> InstanceManager<H> {
     /// Every global instance, by name.
     ///
     /// # Errors
@@ -400,5 +518,24 @@ impl<H: InstanceHost> OwnedInstances<'_, H> {
     /// As [`InstanceManager::rename`].
     pub async fn rename(&self, old: &str, new: &str) -> Result<Renamed, InstanceError> {
         self.manager.rename_in(Some(self.owner), old, new).await
+    }
+
+    /// Disables (`true`) or enables (`false`) the user's instance `name` on an admin's behalf,
+    /// and starts or stops it at once. A disabled instance keeps its settings and secrets, shows
+    /// [`ADMIN_DISABLED`](super::ADMIN_DISABLED) as the reason it doesn't run, and isn't started
+    /// by a restart, an edit, or the next start of Doozers: only enabling it starts it. It is
+    /// the web pages' task to call this for an admin only.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::NotFound`], [`InstanceError::Store`], or [`InstanceError::Secrets`].
+    pub async fn set_admin_disabled(
+        &self,
+        name: &str,
+        disabled: bool,
+    ) -> Result<InstanceView, InstanceError> {
+        self.manager
+            .set_admin_disabled_in(self.owner, name, disabled)
+            .await
     }
 }

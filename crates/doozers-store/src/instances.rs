@@ -523,7 +523,8 @@ impl Store {
             let id = find_owned(conn, kind, &owner_id, &name)?.map(|found| found.id);
             let removed = conn
                 .prepare_cached(
-                    "UPDATE instances SET deleted_at = ?4, settings = '{}', state = NULL
+                    "UPDATE instances
+                     SET deleted_at = ?4, settings = '{}', state = NULL, admin_disabled = 0
                      WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND owner = ?3
                        AND deleted_at IS NULL",
                 )?

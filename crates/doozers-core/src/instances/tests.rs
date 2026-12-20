@@ -13,8 +13,8 @@ use doozers_types::{Kind, MediaRef, Timestamp};
 use serde_json::{Value, json};
 
 use super::{
-    AgentRewritten, InstanceError, InstanceManager, InstanceManagerOptions, InstanceStatus,
-    Settings,
+    ADMIN_DISABLED, AdminInstances, AgentRewritten, InstanceError, InstanceManager,
+    InstanceManagerOptions, InstanceStatus, Settings,
 };
 use crate::config::{Config, LoadOptions};
 use crate::paths::DataRoot;
@@ -1292,4 +1292,168 @@ async fn a_provider_added_with_a_list_is_never_open_to_everyone() {
     manager.add("ollama", "later", local()).await.unwrap();
     assert_eq!(manager.access("later").await.unwrap(), Access::Everyone);
     may_use(&fixture, "bob", "later/m").unwrap();
+}
+
+#[tokio::test]
+async fn an_admin_disables_a_users_provider_and_only_an_admin_enables_it() {
+    let mut fixture = Fixture::start(OLLAMA_PLUGIN).await;
+    let (ann, bob) = (user("ann"), user("bob"));
+    let local = |key: &str| settings(json!({ "api_key": key }));
+    fixture
+        .manager
+        .add("anthropic", "shared", local("g"))
+        .await
+        .unwrap();
+    let mine = fixture
+        .manager
+        .owned_by(&ann)
+        .add("anthropic", "mine", local("a"))
+        .await
+        .unwrap();
+    fixture
+        .manager
+        .owned_by(&bob)
+        .add("anthropic", "mine", local("b"))
+        .await
+        .unwrap();
+    let resolves = |fixture: &Fixture, who: &UserId| {
+        fixture
+            .registry
+            .resolve_model(Some(who), &"my:mine/m".parse().unwrap())
+            .map(drop)
+    };
+
+    // The list has every user's instances and no global one, by owner.
+    let listed = fixture.manager.list_user_instances().await.unwrap();
+    let names: Vec<_> = listed
+        .iter()
+        .map(|view| (view.owner.clone().unwrap(), view.name.as_str()))
+        .collect();
+    assert_eq!(names, [(ann.clone(), "mine"), (bob.clone(), "mine")]);
+    assert!(listed.iter().all(|view| !view.admin_disabled));
+    assert!(
+        listed
+            .iter()
+            .all(|view| view.secrets_set.contains("api_key"))
+    );
+    resolves(&fixture, &ann).unwrap();
+    // One owner's instance is found by its owner and name, and a global one isn't found.
+    let found = AdminInstances::get_user_instance(&*fixture.manager, &ann, "mine").await;
+    assert_eq!(found.unwrap().owner, Some(ann.clone()));
+    let global = AdminInstances::get_user_instance(&*fixture.manager, &ann, "shared").await;
+    assert!(matches!(global, Err(InstanceError::NotFound)));
+
+    // Disabled: the owner sees it, and its `my:` models say why. No one else's is touched.
+    let view = fixture
+        .manager
+        .owned_by(&ann)
+        .set_admin_disabled("mine", true)
+        .await
+        .unwrap();
+    assert!(view.admin_disabled);
+    assert_eq!(
+        view.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    let seen = fixture.manager.owned_by(&ann).get("mine").await.unwrap();
+    assert_eq!(
+        seen.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    let err = resolves(&fixture, &ann).unwrap_err();
+    assert!(err.to_string().contains(ADMIN_DISABLED), "{err}");
+    let problem = fixture
+        .registry
+        .model_problem(Some(&ann), &"my:mine/m".parse().unwrap());
+    assert!(problem.unwrap().contains(ADMIN_DISABLED));
+    resolves(&fixture, &bob).unwrap();
+    fixture.resolve("shared/m").unwrap();
+    assert!(!fixture.manager.get("shared").await.unwrap().admin_disabled);
+
+    // The owner can neither restart it nor edit it back to life, and the edit is kept.
+    let owned = fixture.manager.owned_by(&ann);
+    let restarted = owned.restart("mine").await.unwrap();
+    assert_eq!(
+        restarted.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    let edited = owned
+        .update(
+            "mine",
+            local(""),
+            Some(owned.get("mine").await.unwrap().updated_at),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        edited.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    assert!(resolves(&fixture, &ann).is_err());
+    fixture.manager.restart_plugin("anthropic").await.unwrap();
+    assert!(resolves(&fixture, &ann).is_err());
+    resolves(&fixture, &bob).unwrap();
+
+    // It stays disabled across a restart, with the secret kept.
+    fixture.restart(OLLAMA_PLUGIN).await;
+    let after = fixture.manager.owned_by(&ann).get("mine").await.unwrap();
+    assert!(after.admin_disabled);
+    assert_eq!(
+        after.status,
+        InstanceStatus::Disabled(ADMIN_DISABLED.to_owned())
+    );
+    assert!(after.secrets_set.contains("api_key"));
+    assert!(resolves(&fixture, &ann).is_err());
+    resolves(&fixture, &bob).unwrap();
+
+    // Enabled: it runs again on what the owner last saved.
+    let enabled = fixture
+        .manager
+        .owned_by(&ann)
+        .set_admin_disabled("mine", false)
+        .await
+        .unwrap();
+    assert!(!enabled.admin_disabled);
+    assert_eq!(enabled.status, InstanceStatus::Running);
+    resolves(&fixture, &ann).unwrap();
+
+    // Another owner's name, and a global instance, are not found through an owner.
+    let missing = fixture
+        .manager
+        .owned_by(&ann)
+        .set_admin_disabled("shared", true)
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, InstanceError::NotFound), "{missing}");
+    assert!(!fixture.manager.get("shared").await.unwrap().admin_disabled);
+
+    // Deleting goes the owner's way: the secrets and the flag go, and the name is free.
+    fixture
+        .manager
+        .owned_by(&ann)
+        .set_admin_disabled("mine", true)
+        .await
+        .unwrap();
+    fixture.manager.owned_by(&ann).remove("mine").await.unwrap();
+    assert!(
+        fixture
+            .secret(&format!("users/ann/instances/{}/api_key", mine.id))
+            .await
+            .is_none()
+    );
+    assert!(
+        fixture
+            .store
+            .instance_admin_disabled(mine.id)
+            .await
+            .is_err()
+    );
+    let again = fixture
+        .manager
+        .owned_by(&ann)
+        .add("anthropic", "mine", local("a2"))
+        .await
+        .unwrap();
+    assert!(!again.admin_disabled);
+    assert_eq!(again.status, InstanceStatus::Running);
 }
