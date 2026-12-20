@@ -8,6 +8,7 @@ pub mod edit;
 pub mod environment_picker;
 pub mod files;
 mod manager;
+pub mod references;
 pub mod remove;
 pub mod tool_picker;
 
@@ -21,6 +22,7 @@ pub use files::{
     AgentFile, AgentFiles, Content, FileKind, MAX_DEPTH, MAX_FILE_BYTES, MAX_FILES,
     MAX_TOTAL_BYTES, list_files,
 };
-pub use manager::{AgentManager, AgentManagerOptions, ModelProblem};
+pub use manager::{AgentManager, AgentManagerOptions};
+pub use references::{ReferenceProblem, scope_problems};
 pub use remove::{AgentActivity, DaemonActivity, RemovalPreview, RemoveError, Removed, RouteRef};
 pub use tool_picker::{ToolChoice, ToolPicker, ToolState};

@@ -121,8 +121,10 @@ message the failed turn shows ("there is no provider `x`: add it on the Model pr
 change the model that names it"). A model on a disabled provider fails with
 `RegistryError::ProviderDisabled` and the reason the instance is disabled.
 `Registry::provider_problem` gives the same reason without resolving, and
-`AgentManager::model_problems` lists, for one agent, every model among `models`, `compaction_model`,
-and the jobs' `model` whose provider can't serve it. The agent's page shows them.
+`AgentManager::reference_problems` lists, for one agent, every model among `models`,
+`compaction_model`, and the jobs' `model` whose provider can't serve it, and every tool glob its
+owner doesn't allow it (a global agent naming a user's toolset, `my_<name>__<tool>`). The agent's
+page shows them, and a turn that meets a reference its owner doesn't allow fails with the reason.
 
 ## Registering components later
 

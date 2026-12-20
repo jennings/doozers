@@ -15,10 +15,10 @@
 </div>
 {%- if !problems.is_empty() %}
 <div class="banner banner-warn" role="alert">
-<p>{% if problems.len() == 1 %}A model of this agent can't be used{% else %}Some models of this agent can't be used{% endif %}. Its turns that need {% if problems.len() == 1 %}it{% else %}them{% endif %} fail until a provider with that name works again, or the agent names another model:</p>
+<p>{% if problems.len() == 1 %}Something this agent names can't be used{% else %}Some things this agent names can't be used{% endif %}. Its turns that need {% if problems.len() == 1 %}it{% else %}them{% endif %} fail until {% if problems.len() == 1 %}it works{% else %}they work{% endif %} again, or the agent stops naming {% if problems.len() == 1 %}it{% else %}them{% endif %}:</p>
 <ul>
 {%- for problem in problems %}
-<li><code>{{ problem.model }}</code>: {{ problem.reason }}</li>
+<li><code>{{ problem.reference }}</code>: {{ problem.reason }}</li>
 {%- endfor %}
 </ul>
 </div>

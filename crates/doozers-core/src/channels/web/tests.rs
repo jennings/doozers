@@ -64,6 +64,7 @@ mod routes;
 mod ssh_hosts;
 mod ssh_keys;
 mod toolsets;
+mod user_agents;
 mod users;
 mod workspaces;
 

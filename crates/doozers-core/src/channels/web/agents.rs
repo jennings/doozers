@@ -29,7 +29,7 @@ use super::shell::{Nav, Shell};
 use crate::agents::{
     AdvancedSettings, AgentEdit, AgentFile, AgentForm, AgentManager, Content, CreateError,
     DEFAULT_SOUL, EditError, EnvironmentNotes, EnvironmentPicker, MAX_FILE_BYTES, MAX_FILES,
-    MAX_TOTAL_BYTES, ModelProblem, NewAgent, RemovalPreview, RemoveError, Removed, ToolPicker,
+    MAX_TOTAL_BYTES, NewAgent, ReferenceProblem, RemovalPreview, RemoveError, Removed, ToolPicker,
     agent_id_from_name, environment_picker, list_files, split_list, tool_picker,
 };
 use crate::config::{AgentConfig, Config};
@@ -323,8 +323,9 @@ struct AgentPage {
     files_error: Option<String>,
     truncated: bool,
     max_files: usize,
-    /// Models the agent names whose provider can't serve them.
-    problems: Vec<ModelProblem>,
+    /// What the agent names that it can't use: a model whose provider doesn't run, or something
+    /// its owner doesn't allow it.
+    problems: Vec<ReferenceProblem>,
 }
 
 /// `GET /admin/agents/<agent>`: the agent's settings and the files in its directory that the
@@ -385,7 +386,7 @@ async fn agent_page(
         files_error,
         truncated,
         max_files: MAX_FILES,
-        problems: pages.manager.model_problems(&agent),
+        problems: pages.manager.reference_problems(&agent),
     })
 }
 

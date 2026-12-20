@@ -30,6 +30,7 @@ use serde::Serialize;
 use tracing::{debug, info};
 
 use super::manager::AgentManager;
+use super::references;
 use crate::config::{AgentConfig, ConfigError};
 
 /// Agent ids the web UI won't create: `new` is the address of the form itself
@@ -236,6 +237,9 @@ impl AgentManager {
         let config = self.registry.config();
         let validated = config
             .validate_agent(root, &agent.id, &source)
+            .map_err(|e| CreateError::Invalid(Box::new(e)))?;
+        references::allowed(&validated).map_err(|e| CreateError::Invalid(Box::new(e)))?;
+        references::owner_exists(&self.registry, &validated)
             .map_err(|e| CreateError::Invalid(Box::new(e)))?;
         if RESERVED_AGENT_IDS
             .iter()

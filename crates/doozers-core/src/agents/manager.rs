@@ -11,22 +11,13 @@ use tracing::debug;
 use doozers_store::Store;
 
 use super::create::remove_stale_staging;
+use super::references::{self, ReferenceProblem};
 use super::remove::AgentActivity;
 use crate::config::{AgentConfig, LiveConfig};
 use crate::memory_dbs::MemoryDbs;
 use crate::registry::Registry;
 use crate::routes::Routes;
 use crate::scheduler::JobChanges;
-
-/// A model an agent names that its provider can't serve now, and why: what an agent's page
-/// flags, since the agent's turns fail with the same reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelProblem {
-    /// The model as the agent writes it, `<provider>/<model id>`.
-    pub model: String,
-    /// Why its provider can't serve it.
-    pub reason: String,
-}
 
 /// How long the form waits for each provider's model list.
 const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,27 +85,10 @@ impl AgentManager {
         self.registry.live_config()
     }
 
-    /// The models `agent` names (`models`, `compaction_model`, and each job's `model`) whose
-    /// provider can't serve them, in the order the agent names them, each once. An agent loads
-    /// whatever its models say, because providers change while Doozers runs.
-    pub fn model_problems(&self, agent: &AgentConfig) -> Vec<ModelProblem> {
-        let jobs = agent.jobs.iter().filter_map(|job| job.model.as_ref());
-        let mut seen = std::collections::BTreeSet::new();
-        agent
-            .models
-            .iter()
-            .chain(agent.compaction_model.iter())
-            .chain(jobs)
-            .filter(|model| seen.insert(model.to_string()))
-            .filter_map(|model| {
-                self.registry
-                    .provider_problem(&model.provider)
-                    .map(|reason| ModelProblem {
-                        model: model.to_string(),
-                        reason,
-                    })
-            })
-            .collect()
+    /// What `agent` refers to that it can't use now, which its page flags and its turns fail
+    /// with ([`references::problems`](super::references::problems)).
+    pub fn reference_problems(&self, agent: &AgentConfig) -> Vec<ReferenceProblem> {
+        references::problems(&self.registry, agent)
     }
 
     /// Every `<provider>/<model>` the registered providers list, sorted, for the form to offer.

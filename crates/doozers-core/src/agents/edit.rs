@@ -37,7 +37,9 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 use super::create::{AdvancedSettings, MAX_SOUL_BYTES};
 use super::manager::AgentManager;
+use super::references;
 use crate::config::{AgentConfig, ConfigError};
+use crate::routes::{HoldError, RoutesHold};
 
 /// The biggest `agent.toml` or `SOUL.md` the edit form takes on. A bigger file is the owner's to
 /// edit by hand: the form would show a page of it.
@@ -124,6 +126,13 @@ pub enum EditError {
     /// The files can't be edited with the form; the message says why and what to do.
     #[error("{0}")]
     Unsupported(String),
+    /// The new owner can't have the agent: no such user, or something that works only while the
+    /// agent is global or the other user's depends on it. The message says what to change first.
+    #[error("{0}")]
+    OwnerChange(String),
+    /// What the owner change depends on couldn't be read.
+    #[error("cannot check what depends on the agent: {0}")]
+    Database(String),
     /// Reading or writing the files failed.
     #[error("cannot write {path}: {source}")]
     Io {
@@ -151,7 +160,7 @@ impl EditError {
 
     /// Whether the owner can fix it in the form (else it's the server's problem).
     pub fn is_invalid_input(&self) -> bool {
-        !matches!(self, Self::Io { .. } | Self::Task(_))
+        !matches!(self, Self::Io { .. } | Self::Task(_) | Self::Database(_))
     }
 }
 
@@ -623,6 +632,56 @@ impl AgentManager {
             .ok_or_else(|| EditError::NotFound(id.to_owned()))
     }
 
+    /// Checks what an owner change to `agent`'s new owner depends on, as the references it has
+    /// are checked again ([`references::allowed`]): the user exists, and, if it becomes a user
+    /// agent, no route names it (a route may name only a global agent) and no other user has a
+    /// scheduled job on it (a job may target only agents its user can use).
+    async fn check_owner_change(
+        &self,
+        agent: &AgentConfig,
+    ) -> Result<Option<RoutesHold<'_>>, EditError> {
+        references::owner_exists(&self.registry, agent)
+            .map_err(|e| EditError::Invalid(Box::new(e)))?;
+        let Some(owner) = &agent.owner else {
+            return Ok(None);
+        };
+        // Held until the edit is done, so no route is made for the agent meanwhile.
+        let hold = match self.routes.hold_unrouted(&agent.id).await {
+            Ok(hold) => hold,
+            Err(HoldError::Routed(routes)) => {
+                let positions: Vec<String> = routes
+                    .iter()
+                    .map(|route| route.position.to_string())
+                    .collect();
+                return Err(EditError::OwnerChange(format!(
+                    "route {} names this agent, and a route may name only a global agent: \
+                     change {} on the Routes page first",
+                    positions.join(", "),
+                    if routes.len() == 1 { "it" } else { "them" },
+                )));
+            }
+            Err(HoldError::Routes(error)) => return Err(EditError::Database(error.to_string())),
+        };
+        let others = self
+            .store
+            .jobs(Some(agent.id.clone()), None)
+            .await
+            .map_err(|e| EditError::Database(e.to_string()))?
+            .into_iter()
+            .filter(|job| &job.creator != owner)
+            .count();
+        if others > 0 {
+            return Err(EditError::OwnerChange(format!(
+                "{others} scheduled {} of other users {} this agent, and only {owner} could use \
+                 it afterwards: have them delete {} first",
+                if others == 1 { "job" } else { "jobs" },
+                if others == 1 { "targets" } else { "target" },
+                if others == 1 { "it" } else { "them" },
+            )));
+        }
+        Ok(Some(hold))
+    }
+
     /// What the edit form shows for agent `id`, read from its files.
     ///
     /// # Errors
@@ -686,6 +745,13 @@ impl AgentManager {
             .config()
             .validate_agent(self.registry.root(), agent.id.as_str(), &toml)
             .map_err(|e| EditError::Invalid(Box::new(e)))?;
+        references::allowed(&validated).map_err(|e| EditError::Invalid(Box::new(e)))?;
+        // Held until the agent is replaced in the configuration.
+        let _routes_held = if validated.owner != agent.owner {
+            self.check_owner_change(&validated).await?
+        } else {
+            None
+        };
         let write_toml = (toml != files.toml).then_some(toml);
         let write_soul = soul_changed.then(|| edit.soul.clone());
         if write_toml.is_some() || write_soul.is_some() {

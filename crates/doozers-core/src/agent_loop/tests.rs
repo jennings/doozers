@@ -1275,6 +1275,30 @@ async fn a_turn_of_another_user_for_a_user_agent_fails_with_a_notice() {
 }
 
 #[tokio::test]
+async fn a_turn_of_a_global_agent_that_names_a_user_toolset_fails_with_the_reason() {
+    let mut h = Harness::with_agent(
+        "models = [\"anthropic/test-model\"]\ntools = [\"memory_recall\", \"my_gmail__*\"]\n",
+    )
+    .await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    let reason = "this agent can't use `my_gmail__*`: a global agent may use only global \
+                  toolsets, and this names a user's toolset";
+    assert_eq!(outcome, TurnOutcome::Failed(reason.to_owned()));
+    assert_eq!(h.sent(), [format!("Sorry, something went wrong: {reason}")]);
+    assert!(h.provider.requests().is_empty());
+
+    // The same agent owned by a user is that user's to use.
+    let mut h = Harness::with_agent(
+        "owner = \"owner\"\nmodels = [\"anthropic/test-model\"]\ntools = [\"my_gmail__*\"]\n",
+    )
+    .await;
+    h.provider.push(text("Hello."));
+    let (turn, _) = h.turn(&["Hi"]);
+    assert_eq!(h.agent_loop().run_turn(turn).await, TurnOutcome::Completed);
+}
+
+#[tokio::test]
 async fn the_user_timezone_falls_back_to_the_core_timezone() {
     let mut h = Harness::with_agent("models = [\"anthropic/test-model\"]\n").await;
     let config = h.registry.config();

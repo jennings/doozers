@@ -223,7 +223,7 @@ async fn an_agents_page_flags_a_model_whose_provider_is_missing() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        html.contains("Some models of this agent can't be used"),
+        html.contains("Some things this agent names can't be used"),
         "{html}"
     );
     for model in ["gone/m", "gone/n", "other/m"] {
