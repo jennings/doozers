@@ -383,7 +383,7 @@ fn downgrade_to_v1(path: &Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
         "CREATE TEMP TABLE kept_job_runs AS SELECT * FROM job_runs;
-         DROP TABLE instances_awaiting_import;
+         DROP TABLE instance_access; DROP TABLE instances_awaiting_import;
          DROP TABLE instances_imported; DROP TABLE plugins_imported; DROP TABLE plugins;
          DROP TABLE conversation_titles; DROP TABLE user_link_codes;
          DROP TABLE user_oidc_connections; DROP TABLE oidc_providers;

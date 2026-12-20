@@ -21,6 +21,7 @@ mod conversations;
 mod db;
 mod error;
 mod inbox;
+mod instance_access;
 mod instance_settings;
 mod instances;
 mod jobs;
@@ -60,6 +61,7 @@ pub use conversations::{
 pub use db::{OpenOptions, Store};
 pub use error::{BoxError, Error, Result};
 pub use inbox::{InboxEntry, InboxId, InboxState, NewInboxEvent};
+pub use instance_access::Access;
 pub use instance_settings::NewInstance;
 pub use instances::{Instance, InstanceId, InstanceKey, InstanceRows, RenamedRows};
 pub use jobs::{JobKey, RuntimeJob, RuntimeJobId};
