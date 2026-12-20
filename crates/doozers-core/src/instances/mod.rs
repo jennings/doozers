@@ -48,7 +48,9 @@
 //! One async lock per manager, so per kind, spans each change, `host.start` included. That keeps
 //! what runs the same as what is stored: no change begins while another's start is unfinished, and
 //! two starts of one instance never overlap. A provider starts in the time it takes to build an
-//! HTTP client, so the lock is never held long. A kind whose instances take a while to start (a
+//! HTTP client, so the lock is never held long. What can wait on the network, the host's
+//! [`check_saved`](InstanceHost::check_saved), runs before the lock is taken, on an add or an
+//! edit, and never on a start. A kind whose instances take a while to start (a
 //! channel launching a program) has the host return from `start` as soon as the instance is
 //! launched, and report what happens after that through [`InstanceHost::status`]
 //! ([`InstanceStatus::Starting`], [`BackingOff`](InstanceStatus::BackingOff),
@@ -193,6 +195,19 @@ pub trait InstanceHost: Send + Sync + 'static {
     ///
     /// The reason it can't run. Never contains a secret value.
     fn check(&self, candidate: &Candidate) -> Result<(), String>;
+
+    /// The check of `candidate` that waits on the network (a provider looks up the host name of
+    /// its `base_url`), made when an instance is added or edited, so the person who saves it
+    /// hears the reason. The manager makes it before taking its lock, and an instance that fails
+    /// it is stored and shown disabled with the reason. Starting an instance doesn't repeat it.
+    /// The default has nothing to check.
+    ///
+    /// # Errors
+    ///
+    /// The reason it can't run. Never contains a secret value.
+    async fn check_saved(&self, _candidate: &Candidate) -> Result<(), String> {
+        Ok(())
+    }
 
     /// The key of the setting a refusal from [`check`](Self::check) is about, so a form can show
     /// the reason next to it. Empty for a refusal of the instance as a whole. A reason may start

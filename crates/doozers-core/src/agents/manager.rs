@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use doozers_types::UserId;
 use tracing::debug;
 
 use doozers_store::Store;
@@ -91,21 +92,25 @@ impl AgentManager {
         references::problems(&self.registry, agent)
     }
 
-    /// Every `<provider>/<model>` the registered providers list, sorted, for the form to offer.
-    /// A provider whose listing fails or takes longer than 5 seconds offers nothing (logged at
-    /// `debug`, with secrets scrubbed); its models can still be typed.
-    pub async fn known_models(&self) -> Vec<String> {
-        let registry = &self.registry;
-        let listings = registry.providers().into_iter().map(|(name, provider)| {
+    /// Every `<provider>/<model>` the providers an agent owned by `owner` may use list (`None`:
+    /// a global agent's, which are the global providers; a user's also lists their own as
+    /// `my:<provider>/<model>`), sorted, for the form to offer. A provider whose listing fails or
+    /// takes longer than 5 seconds offers nothing (logged at `debug`, with secrets scrubbed); its
+    /// models can still be typed.
+    pub async fn known_models(&self, owner: Option<&UserId>) -> Vec<String> {
+        let listings = self.registry.providers_for(owner).into_iter().map(|listed| {
             async move {
-                match tokio::time::timeout(LIST_MODELS_TIMEOUT, provider.list_models()).await {
+                let name = listed.reference;
+                match tokio::time::timeout(LIST_MODELS_TIMEOUT, listed.provider.list_models())
+                    .await
+                {
                     Ok(Ok(models)) => models
                         .into_iter()
                         .map(|model| format!("{name}/{}", model.id))
                         .collect(),
                     Ok(Err(error)) => {
                         let error = error.to_string();
-                        let error = match registry.provider_settings(name.as_str()) {
+                        let error = match &listed.settings {
                             Some(instance) => instance.config.scrub(&error),
                             None => error,
                         };

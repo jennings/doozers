@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use doozers_types::{MediaRef, Provider, Result};
+use doozers_store::InstanceId;
+use doozers_types::{MediaRef, Provider, Result, UserId};
 
 use crate::config::{InstanceName, KeyPath, PluginConfig, ProviderInstance};
+use crate::net::AddressPolicy;
 
 mod host;
 mod import;
@@ -38,13 +40,19 @@ pub trait MediaSource: Send + Sync {
     async fn read(&self, media: &MediaRef) -> Result<Bytes>;
 }
 
-/// What a built-in provider is built from: the instance's name, the component it runs (`anthropic`
-/// or `openai`), and its settings as JSON, with the secrets in place. `Debug` shows the secrets
-/// as `<redacted>`.
+/// What a built-in provider is built from: the instance's name, owner and id, the component it runs
+/// (`anthropic` or `openai`), and its settings as JSON, with the secrets in place. `Debug` shows
+/// the secrets as `<redacted>`.
 #[derive(Debug, Clone)]
 pub struct ProviderSettings {
     /// The instance name.
     pub name: InstanceName,
+    /// The user who owns the instance, or `None` for a global one.
+    pub owner: Option<UserId>,
+    /// The instance's id, for one the instance manager started: what a turn records its usage
+    /// against, so a rename or removal during the turn doesn't lose it. `None` for a provider
+    /// built from a configuration table or for a test.
+    pub id: Option<InstanceId>,
     /// The built-in component.
     pub component: String,
     /// The settings.
@@ -55,6 +63,8 @@ impl From<&ProviderInstance> for ProviderSettings {
     fn from(instance: &ProviderInstance) -> Self {
         Self {
             name: instance.name.clone(),
+            owner: None,
+            id: None,
             component: instance.component.clone(),
             config: instance.config.clone(),
         }
@@ -107,15 +117,21 @@ pub fn unknown_keys(component: &str, config: &serde_json::Value) -> Vec<KeyPath>
 /// table in `doozers.toml` and the reason it can't be built.
 pub type Built = std::result::Result<(Arc<dyn Provider>, Vec<KeyPath>), (&'static str, String)>;
 
-/// Builds the built-in provider `settings` describes, reading attachment bytes from `media`. One
-/// arm per component name. The error is the key (`component`, or `config` for settings the
-/// component rejects) and the reason, which never shows a secret. Every provider built here is one
-/// an admin created, so none is address-restricted.
+/// Builds the built-in provider `settings` describes, reading attachment bytes from `media` and
+/// connecting only where `addresses` allows: [`AddressPolicy::unrestricted`] for a provider an
+/// admin created, and the user policy for one a user owns
+/// ([`CoreConfig::addresses_for`](crate::config::CoreConfig::addresses_for)). One arm per
+/// component name. The error is the key (`component`, or `config` for settings the component
+/// rejects) and the reason, which never shows a secret.
 #[cfg_attr(
     not(any(feature = "provider-anthropic", feature = "provider-openai")),
     allow(unused_variables)
 )]
-pub fn build(settings: &ProviderSettings, media: &Arc<dyn MediaSource>) -> Built {
+pub fn build(
+    settings: &ProviderSettings,
+    media: &Arc<dyn MediaSource>,
+    addresses: &AddressPolicy,
+) -> Built {
     #[cfg(any(feature = "provider-anthropic", feature = "provider-openai"))]
     let invalid = |e: doozers_types::Error| ("config", settings.config.scrub(&e.to_string()));
     match settings.component.as_str() {
@@ -124,9 +140,8 @@ pub fn build(settings: &ProviderSettings, media: &Arc<dyn MediaSource>) -> Built
             use anthropic::{AnthropicConfig, AnthropicProvider};
             let config = AnthropicConfig::from_json(&settings.config.to_json()).map_err(invalid)?;
             let unknown = config.unknown_keys.clone();
-            let addresses = crate::net::AddressPolicy::unrestricted();
             let provider =
-                AnthropicProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
+                AnthropicProvider::new(config, media.clone(), addresses).map_err(invalid)?;
             Ok((Arc::new(provider), unknown))
         }
         #[cfg(not(feature = "provider-anthropic"))]
@@ -139,9 +154,8 @@ pub fn build(settings: &ProviderSettings, media: &Arc<dyn MediaSource>) -> Built
             use openai::{OpenAiConfig, OpenAiProvider};
             let config = OpenAiConfig::from_json(&settings.config.to_json()).map_err(invalid)?;
             let unknown = config.unknown_keys.clone();
-            let addresses = crate::net::AddressPolicy::unrestricted();
             let provider =
-                OpenAiProvider::new(config, media.clone(), &addresses).map_err(invalid)?;
+                OpenAiProvider::new(config, media.clone(), addresses).map_err(invalid)?;
             Ok((Arc::new(provider), unknown))
         }
         #[cfg(not(feature = "provider-openai"))]

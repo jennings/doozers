@@ -218,7 +218,9 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         agent_loop.clock.now(),
     );
     let model = match turn.job.as_ref().and_then(|job| job.model.as_ref()) {
-        Some(model) => agent_loop.registry.resolve_model(model)?,
+        Some(model) => agent_loop
+            .registry
+            .resolve_model(agent.owner.as_ref(), model)?,
         None => agent_loop.registry.agent_model(agent)?,
     };
     // The model's context window (compaction) and media types, looked up once per turn.
@@ -307,7 +309,7 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         }
 
         let mut meta = MessageMeta::new(agent_loop.clock.now());
-        meta.provider = Some(model.instance.to_string());
+        meta.provider = Some(model.label());
         meta.model = Some(model.model.clone());
         meta.usage = Some(response.usage);
         let message = Message {
@@ -449,12 +451,21 @@ fn provider_error(model: &ResolvedModel, error: &dyn std::fmt::Display) -> TurnE
     TurnError::Provider(model.scrub(&error.to_string()))
 }
 
-/// Records one `usage` row (PLAN section 11.7). A failure is logged; the turn goes on.
+/// Records one `usage` row (PLAN section 11.7). A failure is logged; the turn goes on. The row goes
+/// to the instance the turn resolved, by its id, so renaming or removing it meanwhile doesn't lose
+/// the row.
 async fn record_usage(agent_loop: &AgentLoop, turn: &Turn, model: &ResolvedModel, usage: Usage) {
+    let provider_instance = model.settings.as_ref().and_then(|settings| settings.id);
+    if model.provider_owner.is_some() && provider_instance.is_none() {
+        // A user's provider is registered by its manager, with its id. Without one, the name
+        // would find a global instance.
+        error!(session = %turn.session.id, provider = %model.label(), "cannot record usage: no instance id");
+        return;
+    }
     let record = UsageRecord {
         at: agent_loop.clock.now(),
         provider: model.instance.to_string(),
-        provider_instance: None,
+        provider_instance,
         model: model.model.clone(),
         agent: turn.session.agent.clone(),
         user: turn.requester.clone(),

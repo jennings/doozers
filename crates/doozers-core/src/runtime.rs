@@ -877,7 +877,7 @@ mod tests {
         // Agents' references stay as they were, and the provider has what it was built from.
         let model = runtime
             .registry
-            .resolve_model(&"anthropic/m".parse().unwrap())
+            .resolve_model(None, &"anthropic/m".parse().unwrap())
             .unwrap();
         assert_eq!(model.scrub("key sk-ant-1"), "key <redacted>");
         drop(runtime);
@@ -922,7 +922,7 @@ mod tests {
         assert!(!reason.contains("sk-secret-value"), "{reason}");
         let err = runtime
             .registry
-            .resolve_model(&"anthropic/m".parse().unwrap())
+            .resolve_model(None, &"anthropic/m".parse().unwrap())
             .unwrap_err();
         assert_eq!(
             err.to_string(),

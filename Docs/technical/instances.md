@@ -43,14 +43,17 @@ the secrets back as they were.
 
 ## Changes
 
-One async lock spans each change:
+A change starts with the checks of step 1, made without the lock. One async lock spans the rest:
 
 1. Let the host adjust the settings (`InstanceHost::adjust`), for a plugin whose settings depend on
    each other: a toolset of the `mcp` plugin drops the credentials of the authentication methods it
    doesn't use and puts their secrets in `Settings::clear`. Then validate the settings: the fields'
    types and requirements, then the host's check, which for a provider builds the provider from the
    settings and drops it. A refusal is an `InstanceError::Invalid` with the key, and nothing is
-   written.
+   written. Then the host's `check_saved`, for what waits on the network: a user's provider's
+   `base_url` is looked up here. It runs before the lock is taken, and an add or an edit that fails
+   it is stored and shown disabled with the reason, without starting. An edit that finds the
+   instance changed when it takes the lock is `Stale`.
 2. Write the secrets that changed.
 3. Write the row. `instance_update` takes the `updated_at` the form was loaded with, and fails with
    `Stale` if it has moved. A failure puts the secrets back.
@@ -66,10 +69,12 @@ toolset's data directory, its sandbox spec, and its users' tokens). `restart` va
 the stored instance again, and `restart_plugin` does that for every instance of a plugin.
 
 The lock is held across the host's `start`, which keeps what runs the same as what is stored. A
-provider starts in the time it takes to build an HTTP client. A kind whose instances take longer to
-start returns from `start` once the instance is launched and reports what follows through
-`InstanceHost::status` (`Starting`, then `Running`, `BackingOff`, or `Failed`), and queues a change
-to an instance that is still launching behind the launch, so the lock is never held for a launch.
+provider starts in the time it takes to build an HTTP client, and a start never looks a host name
+up: the address policy checks what a name resolves to each time the provider connects. A kind whose
+instances take longer to start returns from `start` once the instance is launched and reports what
+follows through `InstanceHost::status` (`Starting`, then `Running`, `BackingOff`, or `Failed`), and
+queues a change to an instance that is still launching behind the launch, so the lock is never held
+for a launch.
 
 The names are valid instance names, and `new` is reserved because it is the address of the form for
 a new instance. They are unique among the live instances of a kind ignoring case, which the store

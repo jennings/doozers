@@ -101,6 +101,71 @@ async fn a_global_agent_is_refused_a_reference_that_isnt_global_and_a_user_agent
 }
 
 #[tokio::test]
+async fn a_global_agent_is_refused_my_models_and_a_user_agent_uses_its_owners_provider() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    let with_model = |id: &str, owner: Option<&str>| {
+        let mut agent = new_agent(id, owner, &[]);
+        agent.models = vec!["my:ollama/qwen3:8b".into()];
+        agent
+    };
+    let Err(err @ CreateError::Invalid(_)) = manager.create(&with_model("helper", None)).await
+    else {
+        panic!("a global agent may not name a user's provider");
+    };
+    assert_eq!(
+        err.form_message(),
+        "models[0]: a global agent may use only global providers, and this names a user's own \
+         provider"
+    );
+    assert_eq!(env.agent_dirs(), ["bunter", "jeeves"]);
+
+    // A user agent may name its owner's provider; until it exists, the agent is flagged.
+    let mine = manager
+        .create(&with_model("ann-helper", Some("ann")))
+        .await
+        .unwrap();
+    assert!(crate::agents::scope_problems(&mine).is_empty());
+    let problems = manager.reference_problems(&mine);
+    assert_eq!(problems.len(), 1);
+    assert!(
+        problems[0]
+            .reason
+            .starts_with("there is no provider `my:ollama`"),
+        "{}",
+        problems[0].reason
+    );
+    let register = |owner: &str| {
+        env.registry.register_provider_settings(
+            crate::providers::ProviderSettings {
+                name: crate::config::InstanceName::new("ollama").unwrap(),
+                owner: Some(user(owner)),
+                id: None,
+                component: "openai".to_owned(),
+                config: crate::config::PluginConfig::from_settings(
+                    serde_json::json!({}),
+                    Default::default(),
+                ),
+            },
+            Arc::new(SlowProvider),
+        );
+    };
+    // Another user's provider of that name is no use to Ann.
+    register("bob");
+    assert_eq!(manager.reference_problems(&mine).len(), 1);
+    register("ann");
+    assert!(manager.reference_problems(&mine).is_empty());
+    let model = "my:ollama/qwen3:8b".parse().unwrap();
+    assert!(
+        env.registry
+            .resolve_model(Some(&user("ann")), &model)
+            .is_ok()
+    );
+    assert!(env.registry.resolve_model(None, &model).is_err());
+}
+
+#[tokio::test]
 async fn an_owner_must_be_a_user() {
     let env = env().await;
     with_users(&env);

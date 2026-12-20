@@ -3,7 +3,7 @@
 //!
 //! | | Global agent | User agent |
 //! |---|---|---|
-//! | Providers | Global only | Global only until user providers exist (`my:<name>/<model>`) |
+//! | Providers | Global only | Global ones its owner may use, plus the owner's own `my:<name>/<model>` |
 //! | Toolsets | Global only | Global, plus `my_<name>__<tool>` once users have toolsets |
 //! | Environments | All | All |
 //!
@@ -21,7 +21,7 @@
 //! case for the user agent. `[[jobs]]` are a case of the file, not of a reference: a user agent
 //! with them doesn't load ([`AgentConfig::owner`]).
 
-use crate::config::{AgentConfig, ConfigError, KeyPath};
+use crate::config::{AgentConfig, ConfigError, KeyPath, ModelRef};
 use crate::registry::{PREFIX_SEPARATOR, Registry};
 
 /// Something an agent refers to that it can't use, and why.
@@ -48,13 +48,38 @@ fn names_user_toolset(glob: &str) -> bool {
         .is_some_and(|(toolset, _)| toolset.contains('_'))
 }
 
+/// The models `agent` names (`models`, `compaction_model`, and each job's `model`) with the key
+/// that names each, in the order the agent names them, each reference once.
+fn named_models(agent: &AgentConfig) -> Vec<(KeyPath, &ModelRef)> {
+    let root = KeyPath::root();
+    let models = agent
+        .models
+        .iter()
+        .enumerate()
+        .map(|(i, model)| (root.key("models").index(i), model));
+    let compaction = agent
+        .compaction_model
+        .iter()
+        .map(|model| (root.key("compaction_model"), model));
+    let jobs = agent.jobs.iter().enumerate().filter_map(|(i, job)| {
+        let key = root.key("jobs").index(i).key("model");
+        job.model.as_ref().map(|model| (key, model))
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    models
+        .chain(compaction)
+        .chain(jobs)
+        .filter(|(_, model)| seen.insert(model.to_string()))
+        .collect()
+}
+
 /// The references of `agent` that its owner doesn't allow it, in file order.
 pub fn scope_problems(agent: &AgentConfig) -> Vec<ReferenceProblem> {
     if !agent.is_global() {
         return Vec::new();
     }
     let root = KeyPath::root();
-    [("tools", &agent.tools), ("ask", &agent.ask)]
+    let toolsets = [("tools", &agent.tools), ("ask", &agent.ask)]
         .into_iter()
         .flat_map(|(key, globs)| {
             let root = &root;
@@ -69,8 +94,18 @@ pub fn scope_problems(agent: &AgentConfig) -> Vec<ReferenceProblem> {
                              user's toolset"
                         .to_owned(),
                 })
-        })
-        .collect()
+        });
+    let providers = named_models(agent)
+        .into_iter()
+        .filter(|(_, model)| model.user)
+        .map(|(key, model)| ReferenceProblem {
+            key,
+            reference: model.to_string(),
+            reason: "a global agent may use only global providers, and this names a user's own \
+                     provider"
+                .to_owned(),
+        });
+    toolsets.chain(providers).collect()
 }
 
 /// The first reference `agent`'s owner doesn't allow it, as a configuration error at its key in
@@ -99,31 +134,17 @@ pub(super) fn owner_exists(registry: &Registry, agent: &AgentConfig) -> Result<(
 }
 
 /// The models `agent` names (`models`, `compaction_model`, and each job's `model`) whose provider
-/// can't serve them now, in the order the agent names them, each once. An agent loads whatever its
-/// models say, because providers change while Doozers runs.
+/// can't serve them now, in the order the agent names them, each once: the provider is missing or
+/// disabled, or, for a user's `my:` model, its owner is disabled. A global agent's `my:` model is
+/// a [`scope_problems`] case and isn't repeated here. An agent loads whatever its models say,
+/// because providers change while Doozers runs.
 pub fn model_problems(registry: &Registry, agent: &AgentConfig) -> Vec<ReferenceProblem> {
-    let root = KeyPath::root();
-    let models = agent
-        .models
-        .iter()
-        .enumerate()
-        .map(|(i, model)| (root.key("models").index(i), model));
-    let compaction = agent
-        .compaction_model
-        .iter()
-        .map(|model| (root.key("compaction_model"), model));
-    let jobs = agent.jobs.iter().enumerate().filter_map(|(i, job)| {
-        let key = root.key("jobs").index(i).key("model");
-        job.model.as_ref().map(|model| (key, model))
-    });
-    let mut seen = std::collections::BTreeSet::new();
-    models
-        .chain(compaction)
-        .chain(jobs)
-        .filter(|(_, model)| seen.insert(model.to_string()))
+    named_models(agent)
+        .into_iter()
+        .filter(|(_, model)| !(model.user && agent.is_global()))
         .filter_map(|(key, model)| {
             registry
-                .provider_problem(&model.provider)
+                .model_problem(agent.owner.as_ref(), model)
                 .map(|reason| ReferenceProblem {
                     key,
                     reference: model.to_string(),

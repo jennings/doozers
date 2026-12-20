@@ -16,7 +16,7 @@ use super::{
     AgentRewritten, InstanceError, InstanceManager, InstanceManagerOptions, InstanceStatus,
     Settings,
 };
-use crate::config::{Config, InstanceName, LoadOptions};
+use crate::config::{Config, LoadOptions};
 use crate::paths::DataRoot;
 use crate::providers::{MediaSource, ProviderHost};
 use crate::registry::{Registry, RegistryError};
@@ -100,7 +100,7 @@ impl Fixture {
     }
 
     fn resolve(&self, model: &str) -> Result<crate::registry::ResolvedModel, RegistryError> {
-        self.registry.resolve_model(&model.parse().unwrap())
+        self.registry.resolve_model(None, &model.parse().unwrap())
     }
 }
 
@@ -531,7 +531,7 @@ async fn an_instance_whose_plugin_is_gone_is_disabled_and_comes_back_with_it() {
     assert_eq!(
         fixture
             .registry
-            .provider_problem(&InstanceName::new("local").unwrap()),
+            .model_problem(None, &"local/m".parse().unwrap()),
         Some(err.to_string())
     );
     // It can't be edited until its plugin is back, but an admin can delete it.
@@ -1054,4 +1054,30 @@ async fn restarting_a_plugin_restarts_each_of_its_instances_and_no_others() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_running_provider_knows_the_instance_it_runs_as() {
+    let fixture = Fixture::start("").await;
+    let alice = doozers_types::UserId::new("alice").unwrap();
+    let key = || settings(json!({ "api_key": "sk" }));
+    let global = fixture
+        .manager
+        .add("anthropic", "claude", key())
+        .await
+        .unwrap();
+    let mine = fixture
+        .manager
+        .owned_by(&alice)
+        .add("anthropic", "claude", key())
+        .await
+        .unwrap();
+    let id_of = |model: crate::registry::ResolvedModel| model.settings.unwrap().id;
+    assert_eq!(id_of(fixture.resolve("claude/m").unwrap()), Some(global.id));
+    let user_model = "my:claude/m".parse().unwrap();
+    let resolved = fixture
+        .registry
+        .resolve_model(Some(&alice), &user_model)
+        .unwrap();
+    assert_eq!(id_of(resolved), Some(mine.id));
 }

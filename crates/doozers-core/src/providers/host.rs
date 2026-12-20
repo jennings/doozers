@@ -10,8 +10,9 @@ use doozers_store::InstanceId;
 use doozers_types::{InstanceField, Kind, UserId};
 
 use super::{MediaSource, ProviderSettings, build, extra_setting_keys, instance_fields};
-use crate::config::{InstanceName, PluginConfig};
+use crate::config::{InstanceName, PluginConfig, USER_PREFIX};
 use crate::instances::{Candidate, InstanceHost, Rewrite};
+use crate::net::AddressPolicy;
 use crate::registry::Registry;
 use crate::rename::rename_model_references;
 
@@ -45,16 +46,52 @@ impl ProviderHost {
             })
     }
 
-    /// What `candidate` is built from.
-    fn settings_of(&self, candidate: &Candidate) -> Result<ProviderSettings, String> {
+    /// What `candidate` is built from, as the instance `id` (`None` when only checking it).
+    fn settings_of(
+        &self,
+        id: Option<InstanceId>,
+        candidate: &Candidate,
+    ) -> Result<ProviderSettings, String> {
         Ok(ProviderSettings {
             name: candidate.name.clone(),
+            owner: candidate.owner.clone(),
+            id,
             component: self.component(&candidate.plugin)?,
             config: PluginConfig::from_settings(
                 candidate.settings.clone(),
                 candidate.secret_paths.clone(),
             ),
         })
+    }
+
+    /// What the instance of `owner` (`None`: a global one) may reach: everything for an admin's
+    /// provider, and public addresses (and what `[core] user_networks` adds) for a user's.
+    fn addresses_for(&self, owner: Option<&UserId>) -> AddressPolicy {
+        self.registry.config().core.addresses_for(owner)
+    }
+
+    /// Refuses a provider whose `base_url` resolves to an address `addresses` doesn't allow, which
+    /// names the reason where the connection would fail from deep in the HTTP client
+    /// ([`AddressPolicy::check_saved`]).
+    async fn check_resolved(
+        settings: &ProviderSettings,
+        addresses: &AddressPolicy,
+    ) -> Result<(), String> {
+        if !addresses.is_restricted() {
+            return Ok(());
+        }
+        let json = settings.config.to_json();
+        let Some(url) = json
+            .get("base_url")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|url| url::Url::parse(url).ok())
+        else {
+            return Ok(());
+        };
+        addresses
+            .check_saved(&url)
+            .await
+            .map_err(|refusal| format!("`base_url` is refused: {refusal}"))
     }
 }
 
@@ -93,10 +130,17 @@ impl InstanceHost for ProviderHost {
     }
 
     fn check(&self, candidate: &Candidate) -> Result<(), String> {
-        let settings = self.settings_of(candidate)?;
-        build(&settings, &self.media)
+        let settings = self.settings_of(None, candidate)?;
+        let addresses = self.addresses_for(candidate.owner.as_ref());
+        build(&settings, &self.media, &addresses)
             .map(drop)
             .map_err(|(_, reason)| reason)
+    }
+
+    async fn check_saved(&self, candidate: &Candidate) -> Result<(), String> {
+        let settings = self.settings_of(None, candidate)?;
+        let addresses = self.addresses_for(candidate.owner.as_ref());
+        Self::check_resolved(&settings, &addresses).await
     }
 
     fn refused_key(&self, plugin: &str, reason: &str) -> String {
@@ -107,27 +151,50 @@ impl InstanceHost for ProviderHost {
             .map_or_else(String::new, |key| (*key).to_owned())
     }
 
-    async fn start(&self, _id: InstanceId, candidate: &Candidate) -> Result<(), String> {
-        let settings = self.settings_of(candidate)?;
-        let (provider, _) = build(&settings, &self.media).map_err(|(_, reason)| reason)?;
+    async fn start(&self, id: InstanceId, candidate: &Candidate) -> Result<(), String> {
+        let settings = self.settings_of(Some(id), candidate)?;
+        // The address policy checks a host name's addresses each time the provider connects, so
+        // starting needs no lookup of its own.
+        let addresses = self.addresses_for(candidate.owner.as_ref());
+        let (provider, _) =
+            build(&settings, &self.media, &addresses).map_err(|(_, reason)| reason)?;
         self.registry.register_provider_settings(settings, provider);
         Ok(())
     }
 
-    async fn stop(&self, _id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
-        self.registry.unregister_provider(name);
+    async fn stop(&self, _id: InstanceId, owner: Option<&UserId>, name: &InstanceName) {
+        match owner {
+            None => self.registry.unregister_provider(name),
+            Some(owner) => self.registry.unregister_user_provider(owner, name),
+        };
     }
 
     async fn disabled(
         &self,
         _id: InstanceId,
-        _owner: Option<&UserId>,
+        owner: Option<&UserId>,
         name: &InstanceName,
         reason: &str,
     ) {
         // One step, so a turn never finds the name with neither a provider nor the reason.
-        self.registry
-            .set_provider_disabled(name, Some(reason.to_owned()));
+        let reason = Some(reason.to_owned());
+        match owner {
+            None => self.registry.set_provider_disabled(name, reason),
+            Some(owner) => self
+                .registry
+                .set_user_provider_disabled(owner, name, reason),
+        }
+    }
+
+    fn allows_user_instances(&self) -> bool {
+        true
+    }
+
+    fn reference_name(&self, owner: Option<&UserId>, name: &str) -> String {
+        match owner {
+            None => name.to_owned(),
+            Some(_) => format!("{USER_PREFIX}{name}"),
+        }
     }
 
     fn rewrite_references(

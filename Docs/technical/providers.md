@@ -531,3 +531,24 @@ a mid-stream upstream error), and Ollama (whole tool calls, `reasoning`, no key)
 headers, exact event sequences, that the stored blocks of a response are sent back correctly (tool
 calls, relocated tool-result images, reasoning), the HTTP and mid-stream error mapping with
 `Retry-After`, key redaction, and the three model lists. Nothing calls a real API.
+
+## User providers
+
+A provider instance can have an owner (`instances.owner`). The registry keeps a user's providers in
+a map of their own, by owner and name, so a user's `ollama` and the global `ollama` are different
+providers. A model reference starting with `my:` (`ModelRef::user`) resolves in the registry of the
+agent's owner only: `resolve_model` takes the owner of the agent, and a global agent has no owner,
+so it is refused. `agents/references.rs` reports that as a scope problem, and a missing, disabled,
+or owner-disabled provider as a model problem.
+
+A user's provider is built with `CoreConfig::addresses_for(owner)`. Its constructor refuses a
+`base_url` the policy rejects (`check_url`), and the client filters what a host name resolves to on
+each connection. The host's `check_saved` (`AddressPolicy::check_saved`) looks the name up when the
+provider is added or edited, before the instance manager takes its lock: a name that resolves only
+to refused addresses is stored and shown disabled with the reason. Starting the provider makes no
+lookup. Its secrets are kept at `users/<user>/instances/<id>/<field>`.
+
+A turn records its usage against the instance id, which the manager gave the provider as
+`ProviderSettings::id`, so renaming or removing the provider during the turn doesn't lose the row.
+The usage totals label a user's provider `my:<name>`. A message from it keeps the label `my:<name>`
+in its metadata.
