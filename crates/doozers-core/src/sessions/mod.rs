@@ -9,6 +9,7 @@
 //! become `unknown`, and each requester is told.
 
 mod driver;
+mod hold;
 mod inbound;
 mod recovery;
 mod turn;
@@ -35,6 +36,7 @@ use crate::registry::Registry;
 use crate::router::{LinkRequest, Routed, Router};
 use crate::workspaces::{DeleteReason, Recreation, WorkspaceOwner, Workspaces};
 
+pub use hold::HeldRunner;
 pub use inbound::ChannelStatusRecord;
 pub use turn::{JobTurn, Reply, Steering, Turn, TurnMessage, TurnOutcome, TurnRunner};
 

@@ -195,6 +195,24 @@ forgets it in `retry`, which a restart of one instance or of a plugin's instance
 page asks `InstanceManager::locked(plugin)` why an instance can't be removed or renamed, to leave
 out those buttons and say why.
 
+### Starting later
+
+A host whose instances run in something that doesn't exist yet when `InstanceManager::start` runs
+says so in `InstanceHost::starts_later(plugin)`. `start` leaves the instances of such a plugin out,
+records them as `Starting`, and tells the host about each one with `deferred(id, owner, name)`, so
+that it can say why a model on the instance doesn't work yet. A turn that runs before then fails
+with that reason, so a caller that runs turns at its own start holds them until the host is ready
+([`HeldRunner`](sessions.md#holding-turns)). `start_deferred` starts the left-out instances, as
+`start` does, once the caller says the host is ready, and does nothing when none waited. It never
+fails: an instance that can't start is disabled with the reason. The instances added after that
+start at once.
+
+An instance the manager would refuse whatever its plugin does (a user's instance whose owner is
+disabled, or that an admin disabled) isn't left out: `start` disables it at once, with the reason,
+so it never shows as starting. Until the host is ready, `sync_owners` leaves the user instances of
+its plugins alone, and `start_deferred` ends by catching up with the owners, so an owner who was
+enabled in the meantime gets the instance as soon as the host is ready.
+
 ## Importing doozers.toml
 
 On the first start each `[provider.<name>]` table becomes the global instance `<name>` of the plugin

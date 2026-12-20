@@ -173,6 +173,20 @@ pub trait InstanceHost: Send + Sync + 'static {
     /// The names of the plugins an instance can be of now, sorted.
     fn plugins(&self) -> Vec<String>;
 
+    /// Whether the instances of `plugin` can't be started yet, because what runs them doesn't
+    /// exist while [`InstanceManager::start`] runs (a provider plugin's instances run in the
+    /// plugin host, which is made after the runtime). The manager leaves them out, shows them as
+    /// [starting](InstanceStatus::Starting), and starts them in
+    /// [`InstanceManager::start_deferred`], which the caller calls once the host is ready.
+    fn starts_later(&self, _plugin: &str) -> bool {
+        false
+    }
+
+    /// Tells the host that the instance `id` called `name` that `owner` owns, which
+    /// [`starts_later`](Self::starts_later), waits for [`InstanceManager::start_deferred`], so
+    /// what refers to it says so until then.
+    async fn deferred(&self, _id: InstanceId, _owner: Option<&UserId>, _name: &InstanceName) {}
+
     /// Why the instances of `plugin` can't be removed or renamed, if they can't: a kind has an
     /// instance that is part of the core (the web channel). Such an instance can still be
     /// restarted.
