@@ -202,12 +202,14 @@ impl Linker for NoLinks {
 }
 
 /// The per-agent settings the session code uses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentPolicy {
     /// What happens to the requester's new messages while a turn runs.
     pub busy_mode: BusyMode,
     /// End a session that has been quiet this long when the next message arrives.
     pub idle_reset: Option<Duration>,
+    /// The user the agent belongs to, who is the only one who uses it; `None` for a global agent.
+    pub owner: Option<UserId>,
 }
 
 impl AgentPolicy {
@@ -216,7 +218,13 @@ impl AgentPolicy {
         Self {
             busy_mode: agent.busy_mode,
             idle_reset: agent.idle_reset,
+            owner: agent.owner.clone(),
         }
+    }
+
+    /// Whether `user` may use the agent: see [`AgentConfig::usable_by`].
+    pub fn usable_by(&self, user: &UserId) -> bool {
+        self.owner.as_ref().is_none_or(|owner| owner == user)
     }
 }
 
@@ -237,7 +245,7 @@ impl AgentPolicies for LiveConfig {
 /// A fixed set, for tests.
 impl AgentPolicies for HashMap<AgentId, AgentPolicy> {
     fn policy(&self, agent: &AgentId) -> Option<AgentPolicy> {
-        self.get(agent).copied()
+        self.get(agent).cloned()
     }
 }
 

@@ -39,6 +39,10 @@ const MAX_NOTICE_ERROR_CHARS: usize = 300;
 pub(super) enum TurnError {
     #[error("agent `{0}` is not configured")]
     UnknownAgent(String),
+    /// The requester isn't the owner of the user agent. The router and the web pages keep this
+    /// from happening; this is for an agent whose owner changed under a session that was open.
+    #[error("agent `{0}` belongs to another user")]
+    NotYourAgent(String),
     #[error(transparent)]
     Model(#[from] RegistryError),
     #[error(transparent)]
@@ -158,6 +162,13 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         .agents
         .get(&session.agent)
         .ok_or_else(|| TurnError::UnknownAgent(session.agent.to_string()))?;
+    if turn
+        .requester
+        .as_ref()
+        .is_some_and(|requester| !agent.usable_by(requester))
+    {
+        return Err(TurnError::NotYourAgent(agent.id.to_string()));
+    }
 
     // The messages (a job run's prompt) are part of the transcript however the turn ends.
     let tz = history::message_timezone(

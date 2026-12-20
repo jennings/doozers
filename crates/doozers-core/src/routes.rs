@@ -470,11 +470,22 @@ fn validate(spec: &RouteSpec, config: &Config) -> Result<Route, RouteError> {
         ));
     }
     let agent = AgentId::new(agent).map_err(|e| invalid(RouteField::Agent, e.to_string()))?;
-    if !config.agents.contains_key(&agent) {
-        return Err(invalid(
-            RouteField::Agent,
-            format!("no agent `{agent}` (agents/{agent}/agent.toml)"),
-        ));
+    match config.agents.get(&agent) {
+        None => {
+            return Err(invalid(
+                RouteField::Agent,
+                format!("no agent `{agent}` (agents/{agent}/agent.toml)"),
+            ));
+        }
+        // A route serves every user who writes in the conversation, so it may name only an agent
+        // every user may use.
+        Some(configured) if !configured.is_global() => {
+            return Err(invalid(
+                RouteField::Agent,
+                format!("`{agent}` is a user agent: a route may name only a global agent"),
+            ));
+        }
+        Some(_) => {}
     }
     Ok(Route {
         channel,
@@ -598,8 +609,14 @@ fn describe(entries: &[Entry], config: &Config) -> Vec<RouteView> {
             {
                 problems.push(format!("There is no channel instance {channel}."));
             }
-            if !config.agents.contains_key(&route.agent) {
-                problems.push(format!("There is no agent {}.", route.agent));
+            match config.agents.get(&route.agent) {
+                None => problems.push(format!("There is no agent {}.", route.agent)),
+                Some(agent) if !agent.is_global() => problems.push(format!(
+                    "{} is a user agent: a route may name only a global agent, and messages \
+                     from anyone but its owner are dropped.",
+                    route.agent
+                )),
+                Some(_) => {}
             }
             RouteView {
                 id: id.expect("stored routes have ids"),
@@ -1466,6 +1483,65 @@ mod tests {
                 "There is no channel instance oftc.",
                 "There is no agent wooster."
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_may_name_only_a_global_agent() {
+        let h = Harness::new().await;
+        let root = DataRoot::new(h.dir.path(), &h.dir.path().join("tmp")).unwrap();
+        let user_agent = h
+            .routes
+            .config()
+            .get()
+            .validate_agent(
+                &root,
+                "ann-helper",
+                "owner = \"ann\"\nmodels = [\"fake/m\"]\n",
+            )
+            .unwrap();
+        h.routes.config().add_agent(user_agent).unwrap();
+
+        let err = h
+            .routes
+            .add(&spec("", "", "", "ann-helper"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RouteError::Invalid {
+                    field: RouteField::Agent,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("may name only a global agent"),
+            "{err}"
+        );
+        assert!(h.store.routes().await.unwrap().is_empty());
+
+        // A route stored before the agent had an owner is kept and flagged.
+        h.store
+            .route_insert(
+                0,
+                NewRoute {
+                    channel: None,
+                    kind: None,
+                    conversation: None,
+                    agent: AgentId::new("ann-helper").unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let views = h.routes.view().await.unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(
+            views[0].problems[0].contains("a user agent"),
+            "{:?}",
+            views[0].problems
         );
     }
 

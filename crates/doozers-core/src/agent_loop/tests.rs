@@ -1259,6 +1259,22 @@ async fn a_turn_for_an_unknown_agent_fails_with_a_notice() {
 }
 
 #[tokio::test]
+async fn a_turn_of_another_user_for_a_user_agent_fails_with_a_notice() {
+    let mut h = Harness::with_agent("owner = \"ann\"\nmodels = [\"anthropic/test-model\"]\n").await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Failed("agent `jeeves` belongs to another user".to_owned())
+    );
+    assert_eq!(
+        h.sent(),
+        ["Sorry, something went wrong: agent `jeeves` belongs to another user"]
+    );
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
 async fn the_user_timezone_falls_back_to_the_core_timezone() {
     let mut h = Harness::with_agent("models = [\"anthropic/test-model\"]\n").await;
     let config = h.registry.config();
