@@ -1126,3 +1126,211 @@ async fn the_admins_forms_choose_who_may_use_a_provider_and_a_member_form_has_no
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(t.manager.access("claude").await.unwrap().is_everyone());
 }
+
+const ADMIN_DISABLED: &str = crate::instances::ADMIN_DISABLED;
+
+#[tokio::test]
+async fn an_admin_lists_every_users_providers_with_the_owner_and_never_a_secret() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.providers().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+    for who in [&ann, &bob] {
+        let (status, _, _) = t
+            .send(who.clone(), Method::POST, "/providers", Some(ANTHROPIC))
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+    // A global provider is listed where it always was, and not in the users' section.
+    t.post("/admin/providers", &global_provider("shared")).await;
+
+    let (status, html) = t.get("/admin/providers").await;
+    assert_eq!(status, StatusCode::OK);
+    let (global, users) = html.split_once("Users' providers").expect(&html);
+    assert!(global.contains(r#"id="provider-shared""#), "{html}");
+    assert!(!global.contains(r#"id="provider-claude""#), "{html}");
+    for expected in [
+        "Ann Example (ann)",
+        r#"id="user-instance-ann-claude""#,
+        r#"id="user-instance-bob-claude""#,
+        "/admin/providers/users/ann/claude/disable",
+        "/admin/providers/users/bob/claude/disable",
+        "/admin/providers/users/ann/claude/remove",
+    ] {
+        assert!(users.contains(expected), "{expected}\n{html}");
+    }
+    assert!(!users.contains("shared"), "{html}");
+    // Nothing the owner typed reaches the admin: not the key, and not even the settings.
+    for page in [
+        "/admin/providers",
+        "/admin/providers/users/ann/claude/remove",
+    ] {
+        let (_, html) = t.get(page).await;
+        assert!(!html.contains("sk-ant-secret"), "{page}\n{html}");
+        assert!(!html.contains("2048"), "{page}\n{html}");
+    }
+
+    // A member's own page has no such section, and no admin page is theirs.
+    let (_, html, _) = t.send(ann.clone(), Method::GET, "/providers", None).await;
+    assert!(!html.contains("Users' providers"), "{html}");
+    assert!(!html.contains("Ann Example"), "{html}");
+
+    // A provider named like the section's path keeps its own pages.
+    t.post("/admin/providers", &global_provider("users")).await;
+    for path in ["/admin/providers/users", "/admin/providers/users/edit"] {
+        let (status, _) = t.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_admin_disables_enables_and_deletes_a_members_provider_and_only_an_admin_can() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.providers().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+    for who in [&ann, &bob] {
+        t.send(who.clone(), Method::POST, "/providers", Some(ANTHROPIC))
+            .await;
+    }
+    let view = t.manager.owned_by(&ann.user).get("claude").await.unwrap();
+    let problem = |who: &WebUser| {
+        env.registry
+            .model_problem(Some(&who.user), &"my:claude/m".parse().unwrap())
+    };
+    assert_eq!(problem(&ann), None);
+
+    // No member gets any of the forms, and the right form with the wrong token changes nothing.
+    for (method, action) in [
+        (Method::GET, "remove"),
+        (Method::POST, "disable"),
+        (Method::POST, "enable"),
+        (Method::POST, "remove"),
+    ] {
+        let path = format!("/admin/providers/users/ann/claude/{action}");
+        for who in [ann.clone(), bob.clone(), guest()] {
+            let pairs = (method == Method::POST).then_some(&[][..]);
+            let (status, _, _) = t.send(who, method.clone(), &path, pairs).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+        if method == Method::POST {
+            let response = call(
+                t.router(Some(owner())),
+                Method::POST,
+                &path,
+                &[],
+                Some(&encode(&[("csrf", "wrong")])),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    let now = t.manager.owned_by(&ann.user).get("claude").await.unwrap();
+    assert_eq!(now, view, "nothing changed");
+
+    // Disabled: 303 to the list, the owner sees it on her page and in her agents' models.
+    let (status, _, location) = t
+        .post("/admin/providers/users/ann/claude/disable", &[])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers#user-instances"));
+    assert!(problem(&ann).unwrap().contains(ADMIN_DISABLED));
+    assert_eq!(problem(&bob), None);
+    for path in ["/providers", "/providers/claude"] {
+        let (_, html, _) = t.send(ann.clone(), Method::GET, path, None).await;
+        assert!(html.contains("disabled"), "{path}\n{html}");
+        assert!(html.contains(ADMIN_DISABLED), "{path}\n{html}");
+    }
+    let (_, html) = t.get("/admin/providers").await;
+    assert!(
+        html.contains("/admin/providers/users/ann/claude/enable"),
+        "{html}"
+    );
+    assert!(
+        html.contains("/admin/providers/users/bob/claude/disable"),
+        "{html}"
+    );
+
+    // Her restart doesn't bring it back.
+    let (status, _, _) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/providers/claude/restart",
+            Some(&[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(problem(&ann).unwrap().contains(ADMIN_DISABLED));
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/providers/claude", None)
+        .await;
+    assert!(html.contains(ADMIN_DISABLED), "{html}");
+
+    // Enabled: running again.
+    let (status, _, location) = t
+        .post("/admin/providers/users/ann/claude/enable", &[])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers#user-instances"));
+    assert_eq!(problem(&ann), None);
+    let again = t.manager.owned_by(&ann.user).get("claude").await.unwrap();
+    assert_eq!(again.status, InstanceStatus::Running);
+    assert!(!again.admin_disabled);
+
+    // Deleting asks first, then removes it as the owner's Remove does, with its secret.
+    let (status, html) = t.get("/admin/providers/users/ann/claude/remove").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("Delete Ann Example (ann)'s claude?"),
+        "{html}"
+    );
+    assert!(
+        t.manager.owned_by(&ann.user).get("claude").await.is_ok(),
+        "the page changes nothing"
+    );
+    let (status, _, location) = t
+        .post("/admin/providers/users/ann/claude/remove", &[])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers#user-instances"));
+    assert!(
+        t.manager
+            .owned_by(&ann.user)
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(user_secret(&env, "ann", view.id, "api_key").await, None);
+    assert!(t.manager.owned_by(&bob.user).get("claude").await.is_ok());
+    let (_, html) = t.get("/admin/providers").await;
+    assert!(!html.contains("user-instance-ann-claude"), "{html}");
+    assert!(html.contains("user-instance-bob-claude"), "{html}");
+
+    // What isn't there is a 404, not a change: a gone instance, an unknown or invalid owner.
+    for (method, path) in [
+        (Method::POST, "/admin/providers/users/ann/claude/disable"),
+        (Method::POST, "/admin/providers/users/ann/claude/remove"),
+        (Method::GET, "/admin/providers/users/ann/claude/remove"),
+        (Method::POST, "/admin/providers/users/nobody/claude/enable"),
+        (
+            Method::POST,
+            "/admin/providers/users/NOT_A_USER/claude/enable",
+        ),
+    ] {
+        let pairs = (method == Method::POST).then_some(&[][..]);
+        let (status, _, _) = t.send(owner(), method, path, pairs).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// The fields for a global Anthropic provider called `name`.
+fn global_provider(name: &str) -> [(&str, &str); 4] {
+    [
+        ("plugin", "anthropic"),
+        ("name", name),
+        ("f.api_key", "sk-global"),
+        ("f.max_tokens", "100"),
+    ]
+}

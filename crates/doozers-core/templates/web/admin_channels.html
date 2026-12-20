@@ -57,4 +57,7 @@
 </section>
 {%- endif %}
 {%- endif %}
+{%- if !mine %}
+{% include "web/user_instances.html" %}
+{%- endif %}
 {% endblock %}

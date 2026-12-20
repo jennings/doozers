@@ -48,6 +48,7 @@ use super::instance_form::{self, FieldError, FormView, KindLabels, Setting, sett
 use super::pages::{WebApp, agent_label, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::{TimeView, Times};
+use super::user_instances::{self, MCP_SERVERS, Section as UserSection};
 use crate::config::{Config, LiveConfig, MCP_TOOLSET, TOOL_USER_PREFIX};
 use crate::http::{self, RouterBuilder};
 use crate::instances::{
@@ -385,9 +386,10 @@ impl WebApp {
                 .route_layer(auth.clone())
                 .route_layer(map_response(async |response: Response| no_store(response)))
         };
+        let users_of = user_instances::routes(self, pages.manager.clone(), &MCP_SERVERS);
         builder.merge(
             Router::new()
-                .nest("/admin", section(Scope::Admin))
+                .nest("/admin", section(Scope::Admin).merge(users_of))
                 .merge(section(Scope::Mine)),
         )
     }
@@ -480,11 +482,14 @@ struct ToolsetRow {
 
 #[derive(Template)]
 #[template(path = "web/admin_toolsets.html")]
-struct ToolsetsPage {
+struct ToolsetsPage<'a> {
     shell: Shell,
+    csrf: &'a str,
     base: &'static str,
     mine: bool,
     toolsets: Vec<ToolsetRow>,
+    /// The servers users own, for an admin.
+    user_instances: UserSection,
     not_imported: Vec<NotImported>,
 }
 
@@ -542,11 +547,21 @@ async fn list_page(State(pages): State<ToolsetPages>, user: WebUser) -> Response
             }
         })
         .collect();
+    let user_instances = if pages.scope.is_mine() {
+        UserSection::none(&MCP_SERVERS)
+    } else {
+        match pages.manager.list_user_instances().await {
+            Ok(views) => UserSection::of(&MCP_SERVERS, views, &pages.channel.users().get()),
+            Err(err) => return failed(&err, "MCP servers unavailable"),
+        }
+    };
     http::render(&ToolsetsPage {
         shell: Shell::new(&user, pages.scope.nav()),
+        csrf: &user.csrf,
         base: pages.scope.base(),
         mine: pages.scope.is_mine(),
         toolsets,
+        user_instances,
         not_imported: if pages.scope.is_mine() {
             Vec::new()
         } else {

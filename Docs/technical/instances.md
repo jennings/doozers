@@ -143,6 +143,10 @@ secrets. The operations are the owner's own, taken on the owner's behalf:
 - **A global instance is never found.** The operations look a name up among the owner's instances,
   and the store refuses the flag on a global one.
 
+The web pages call the manager through `AdminInstances`, which every manager implements, so one set
+of handlers serves the three kinds
+([Users' instances for admins](web-channel.md#users-instances-for-admins)).
+
 ## Disabled instances
 
 `InstanceManager::start` goes through the stored instances as a change would and starts the ones

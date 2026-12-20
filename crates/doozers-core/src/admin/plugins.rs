@@ -248,11 +248,15 @@ pub(super) fn plugin_instances(
 
 /// A channel's status as `Status` and `ListPlugins` show it. The pair code, QR code or address of a
 /// user's channel that needs linking are for its owner alone, so the operator is only told that the
-/// owner must link it.
+/// owner must link it. What a user's channel reported when it failed can carry an address its owner
+/// keeps private, so the operator is only told that it isn't working.
 fn listed_status(instance: &InstanceName, status: ChannelStatus) -> ChannelStatus {
     match status {
         ChannelStatus::NeedsAuth { .. } if instance.is_owned() => ChannelStatus::Error {
             message: "waiting for its owner to link it".to_owned(),
+        },
+        ChannelStatus::Error { .. } if instance.is_owned() => ChannelStatus::Error {
+            message: "not working; its owner can see why".to_owned(),
         },
         other => other,
     }
@@ -290,7 +294,9 @@ fn apply_runtime(instance: &mut pb::PluginInstance, runtime: PluginRuntime) {
         instance.location = binary.display().to_string();
     }
     instance.restarts = runtime.restarts;
-    instance.last_error = runtime.last_error;
+    // What a user's program or server said when it failed can carry an address its owner keeps
+    // private, so the operator only sees the state.
+    instance.last_error = runtime.last_error.filter(|_| !runtime.instance.is_owned());
     instance.version = runtime.version;
     instance.requested_grants = runtime.requested_grants;
     instance.tool_count = runtime.tool_count;

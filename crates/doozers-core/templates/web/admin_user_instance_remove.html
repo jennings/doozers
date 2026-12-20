@@ -1,0 +1,27 @@
+{% extends "web/app.html" %}
+
+{% block title %}Delete {{ name }} - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="{{ base }}#user-instances">{{ plural }}</a>
+<section class="card confirm">
+<h1>Delete {{ owner }}'s {{ name }}?</h1>
+<p>Deleting the {{ noun }} <code>{{ name }}</code> of the plugin <code>{{ plugin }}</code> does what its owner's Remove button does:</p>
+<ul>
+<li>Stops it at once.</li>
+<li>Deletes its settings, its secrets, and the files its plugin kept for it. Nothing outside Doozers is touched.</li>
+{%- if let Some(extra) = extra %}
+<li>{{ extra }}</li>
+{%- endif %}
+<li>Leaves its owner's agents as they are. They say it doesn't exist until its owner adds another with the same name.</li>
+</ul>
+<p>You can't undo it, and its owner can't see what was in it. To stop it without losing its settings, disable it instead.</p>
+<div class="form-actions">
+<form method="post" action="{{ path }}/remove">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="button-danger-solid">Delete {{ noun }}</button>
+</form>
+<a class="button button-quiet" href="{{ base }}#user-instances">Cancel</a>
+</div>
+</section>
+{% endblock %}

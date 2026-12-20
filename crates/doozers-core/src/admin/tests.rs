@@ -890,6 +890,66 @@ async fn the_link_challenge_of_a_users_channel_is_not_listed() {
     h.stop().await;
 }
 
+#[tokio::test]
+async fn what_a_users_channel_reported_when_it_failed_is_not_listed() {
+    let user_key = InstanceName::from_key("alice:mine").unwrap();
+    let crashed = |instance: InstanceName, error: &str| PluginRuntime {
+        instance,
+        last_error: Some(error.to_owned()),
+        ..failed(Kind::Channel, "libera")
+    };
+    let control = Arc::new(FakeControl {
+        plugins: vec![
+            crashed(InstanceName::new("libera").unwrap(), "global crashed"),
+            crashed(
+                user_key,
+                "dial https://irc.example/?token=ALICE-TOKEN failed",
+            ),
+        ],
+        ..FakeControl::default()
+    });
+    let h = Harness::start(Fakes {
+        control: Some(control),
+        user_channel: true,
+        ..Fakes::default()
+    })
+    .await;
+    let broken = |message: &str| ChannelStatus::Error {
+        message: message.to_owned(),
+    };
+    h.statuses.set("libera", broken("global refused"), at(1));
+    h.statuses.set(
+        "alice:mine",
+        broken("connect to https://irc.example/?token=ALICE-TOKEN refused"),
+        at(2),
+    );
+
+    let list = h
+        .client()
+        .await
+        .list_plugins(pb::ListPluginsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let find = |name: &str| {
+        list.plugins
+            .iter()
+            .find(|plugin| plugin.instance == name)
+            .unwrap_or_else(|| panic!("{name} isn't listed: {:?}", list.plugins))
+    };
+    // The operator's own channel keeps its error. A user's shows the state and nothing it said.
+    assert_eq!(find("libera").last_error.as_deref(), Some("global crashed"));
+    let users = find("alice:mine");
+    assert_eq!(users.state, pb::PluginState::Failed as i32);
+    assert_eq!(users.last_error, None);
+    assert!(matches!(
+        users.channel_status.clone().unwrap().state,
+        Some(channel_pb::channel_status::State::Error(m)) if m == "not working; its owner can see why"
+    ));
+    assert!(!format!("{:?}", list.plugins).contains("ALICE-TOKEN"));
+    h.stop().await;
+}
+
 async fn restart(h: &Harness, kind: pb::InstanceKind, instance: &str) -> Result<(), Code> {
     restart_as(h, kind.into(), instance).await
 }

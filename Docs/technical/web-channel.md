@@ -1904,7 +1904,8 @@ mounts the pages twice from one set of handlers and templates (`provider_routes`
   group. Every handler reaches the providers through `InstanceManager::owned_by(user)`
   (`ProviderPages::providers`), which finds only that owner's rows. A provider page, edit form,
   removal page, or post for any other provider, a global one or another user's, is a 404, as if it
-  didn't exist, and the admin pages never list a user's providers.
+  didn't exist. The admin's list shows the providers users own in a section of its own
+  ([Users' instances for admins](#users-instances-for-admins)), and has no page for one.
 
 Both have the same authentication middleware, `no-store` on every answer, and `check_csrf` on every
 POST. The templates take a `base` (`/admin/providers` or `/providers`) for every link and form
@@ -2061,7 +2062,8 @@ list a user's channels. The `/admin/channel-plugins/<plugin>/restart` route exis
   `ChannelStatuses`. A `NeedsAuth` status shows as the QR code, pair code, or address, through the
   same `linking_of` the admin status page uses, with a read-only field and a copy button for the
   pair code and the address, and the page reloads itself while it shows one. Only the owner's page
-  reads it. Admins see a user's channel on the Plugins page, with its state, but no secrets.
+  reads it. Admins see a user's channel on the Plugins page, with its state, but no secrets, and in
+  the section of their Channels page that lists users' channels, with no status at all.
 - **Routes.** `channel_routes.rs` adds the owner's routes of a channel, under
   `/channels/<name>/routes`. The channel is found through `owned_by`, and the routes through
   `Routes::of` with the channel's `<owner>:<name>`, which reads and changes only the routes that
@@ -2079,6 +2081,55 @@ list a user's channels. The `/admin/channel-plugins/<plugin>/restart` route exis
 | `POST /channels/<name>/routes/<id>`          | `update`, keeping the route's place                         |
 | `POST /channels/<name>/routes/<id>/remove`   | `remove`, then 303 to the list                              |
 | `POST /channels/<name>/routes/<id>/move`     | `move_route` up or down, refused if it would hide a route   |
+
+## Users' instances for admins
+
+An admin lists, disables, enables, and deletes the providers, MCP servers, and channels that users
+own. The three admin list pages (`/admin/providers`, `/admin/mcp-servers`, `/admin/channels`) each
+end with a section **Users' providers** (and so on) from the shared template `user_instances.html`.
+The section is not a page of its own and is not an owner filter, because a user's name is only
+unique among their own instances, so the same list page serves each kind. A member's pages
+(`Section::Mine`) don't get the section. Each page builds it with
+`InstanceManager::list_user_instances` and `user_instances::Section::of`, and the page's `install_*`
+function mounts `user_instances::routes` with its manager beside the admin routes, nested under
+`/admin`.
+
+`user_instances.rs` holds the section and the forms. They don't depend on the kind of instance:
+`routes` takes the kind's `AdminInstances` (every `InstanceManager` is one,
+[Instances in the database](instances.md#admin-oversight)) and a `UserKind` that names the kind
+(`PROVIDERS`, `MCP_SERVERS`, `CHANNELS`) and what its deletion also deletes.
+
+| Route                                                 | Does                                                  |
+| ----------------------------------------------------- | ----------------------------------------------------- |
+| `POST /admin/<kind>/users/<owner>/<name>/disable`     | `set_admin_disabled(true)`, then 303 to the section   |
+| `POST /admin/<kind>/users/<owner>/<name>/enable`      | `set_admin_disabled(false)`, then 303 to the section  |
+| `GET /admin/<kind>/users/<owner>/<name>/remove`       | the confirmation, from `list_user_instances`          |
+| `POST /admin/<kind>/users/<owner>/<name>/remove`      | `remove_user_instance`, then 303 to the section       |
+
+`<kind>` is `providers`, `mcp-servers`, or `channels`. A segment `users` after it is a static
+segment next to the `{name}` of the global instance pages, which axum resolves, so a global provider
+named `users` keeps its own pages (a test checks it).
+
+- **Who may.** Every handler checks `may_administer` first (403 for a member, 401 without a login),
+  before the CSRF token (`check_csrf`, header or field) and before anything is read. The GET of the
+  confirmation is gated too. The `routes` are never mounted under `Section::Mine`.
+- **What is found.** The owner is parsed as a `UserId` and the name is looked up among that owner's
+  instances through `OwnedInstances`. An invalid or unknown owner, a name that is gone, and a global
+  instance's name all answer 404, so these routes can't act on a global instance.
+- **What an admin sees.** The section shows the owner as the pages name users (`owner_label`), the
+  name, the plugin, the state, and for a disabled instance the reason the core gave
+  (`ADMIN_DISABLED`, a missing plugin, a disabled owner). It shows no setting and no secret, and
+  there is no detail page. A backoff or failure shows the state only: what the program or server
+  said can carry the address its owner gave, and an address can carry a token. A channel's status
+  (its pairing challenge, QR code, and address) isn't read, so none of it is in the page. The secret
+  fields are not in `InstanceView` as values at all, only as `secrets_set`. The Plugins page and
+  `doozers status` come from the admin service, which does the same for a user's instance:
+  `listed_status` replaces a channel's pairing challenge and its error text with a fixed message,
+  and `apply_runtime` leaves out `last_error` for an owned instance.
+- **What the owner sees.** The change is in the manager, so the owner's own page shows the state
+  `disabled` and the reason "An admin disabled it", and their agents' `my:` models and `my_` tools
+  are flagged as for any disabled instance. Their Restart and their edits leave it disabled.
+- **Logging.** A change is logged with the admin, the kind, the owner, and the instance name.
 
 ## Connections page
 

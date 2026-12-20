@@ -221,12 +221,12 @@ impl Toolsets {
         (status, body_text(response).await, location)
     }
 
-    async fn get(&self, path: &str) -> (StatusCode, String) {
+    pub(super) async fn get(&self, path: &str) -> (StatusCode, String) {
         let (status, html, _) = self.send(Method::GET, path, None).await;
         (status, html)
     }
 
-    async fn post(
+    pub(super) async fn post(
         &self,
         path: &str,
         pairs: &[(&str, &str)],

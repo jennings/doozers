@@ -1505,3 +1505,197 @@ async fn the_owner_sees_and_revokes_the_accounts_linked_through_their_channel() 
         .await;
     assert!(!html.contains("irc:libera.chat:pal"), "{html}");
 }
+
+#[tokio::test]
+async fn an_admin_lists_members_channels_without_what_only_the_owner_sees() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.channels().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+    for who in [&ann, &bob] {
+        t.send(who.clone(), Method::POST, "/channels", Some(MINE))
+            .await;
+    }
+    t.add("irc", "global").await;
+    // Ann's channel needs linking, and shows the owner a pair code and its server.
+    t.statuses.0.lock().unwrap().insert(
+        InstanceName::owned(&ann.user, &InstanceName::new("libera").unwrap()),
+        ChannelStatusRecord {
+            status: ChannelStatus::NeedsAuth {
+                challenge: doozers_types::AuthChallenge::PairCode {
+                    code: "ABCD-EFGH".to_owned(),
+                },
+                expires_at: None,
+            },
+            at: Timestamp::now(),
+        },
+    );
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    assert!(html.contains("ABCD-EFGH"), "{html}");
+
+    let (status, html) = t.get("/admin/channels").await;
+    assert_eq!(status, StatusCode::OK);
+    let (global, users) = html.split_once("Users' channels").expect(&html);
+    assert!(global.contains(r#"id="channel-global""#), "{html}");
+    assert!(!global.contains(r#"id="channel-libera""#), "{html}");
+    for expected in [
+        "Ann Example (ann)",
+        r#"id="user-instance-ann-libera""#,
+        r#"id="user-instance-bob-libera""#,
+        "/admin/channels/users/ann/libera/disable",
+        "/admin/channels/users/bob/libera/remove",
+    ] {
+        assert!(users.contains(expected), "{expected}\n{html}");
+    }
+    // Not a pairing challenge, a secret, or the server the owner connects to.
+    for page in ["/admin/channels", "/admin/channels/users/ann/libera/remove"] {
+        let (_, html) = t.get(page).await;
+        for hidden in [
+            "ABCD-EFGH",
+            "tok-secret",
+            "irc.libera.chat",
+            "Link this channel",
+        ] {
+            assert!(!html.contains(hidden), "{hidden} on {page}\n{html}");
+        }
+    }
+    // The owner's own pages are still the only ones with it, and the admin has no detail page of
+    // a member's channel: that address is the global channel of the name, which doesn't exist.
+    let (status, _, _) = t
+        .send(owner(), Method::GET, "/admin/channels/libera", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, html, _) = t.send(ann.clone(), Method::GET, "/channels", None).await;
+    assert!(!html.contains("Users' channels"), "{html}");
+}
+
+#[tokio::test]
+async fn an_admin_disables_enables_and_deletes_a_members_channel_as_the_owner_would() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.channels().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+    for who in [&ann, &bob] {
+        t.send(who.clone(), Method::POST, "/channels", Some(MINE))
+            .await;
+    }
+    let view = t.manager.owned_by(&ann.user).get("libera").await.unwrap();
+    t.host.clear_calls();
+
+    // Only an admin, with the token.
+    for (method, action) in [
+        (Method::GET, "remove"),
+        (Method::POST, "disable"),
+        (Method::POST, "enable"),
+        (Method::POST, "remove"),
+    ] {
+        let path = format!("/admin/channels/users/ann/libera/{action}");
+        for who in [ann.clone(), bob.clone()] {
+            let pairs: Option<&[(&str, &str)]> = (method == Method::POST).then_some(&[]);
+            let (status, _, _) = t.send(who, method.clone(), &path, pairs).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+        if method == Method::POST {
+            let status = t.send_forged(&owner(), &path, &[]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    assert_eq!(t.host.calls(), Vec::<String>::new());
+
+    // Disabled: the host stops it and is told why, and Ann's page says an admin did it. Her
+    // restart doesn't start it.
+    let (status, _, location) = t
+        .post("/admin/channels/users/ann/libera/disable", &[])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/channels#user-instances"));
+    assert!(t.host.calls().contains(&"disabled:ann/libera".to_owned()));
+    for path in ["/channels", "/channels/libera"] {
+        let (_, html, _) = t.send(ann.clone(), Method::GET, path, None).await;
+        assert!(
+            html.contains(crate::instances::ADMIN_DISABLED),
+            "{path}\n{html}"
+        );
+    }
+    t.host.clear_calls();
+    let (status, _, _) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/channels/libera/restart",
+            Some(&[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(t.host.calls(), ["retry:irc", "disabled:ann/libera"]);
+    assert!(
+        !t.manager
+            .owned_by(&bob.user)
+            .get("libera")
+            .await
+            .unwrap()
+            .admin_disabled
+    );
+    let (_, html) = t.get("/admin/channels").await;
+    assert!(
+        html.contains("/admin/channels/users/ann/libera/enable"),
+        "{html}"
+    );
+
+    // Enabled: it starts.
+    t.host.clear_calls();
+    let (status, _, _) = t.post("/admin/channels/users/ann/libera/enable", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(
+        t.host.calls().contains(&"start:ann/libera".to_owned()),
+        "{:?}",
+        t.host.calls()
+    );
+    assert_eq!(
+        t.manager
+            .owned_by(&ann.user)
+            .get("libera")
+            .await
+            .unwrap()
+            .status,
+        InstanceStatus::Running
+    );
+
+    // Deleted after a question: stopped and gone, with its secret.
+    let (status, html) = t.get("/admin/channels/users/ann/libera/remove").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("Delete Ann Example (ann)'s libera?"),
+        "{html}"
+    );
+    assert!(t.manager.owned_by(&ann.user).get("libera").await.is_ok());
+    t.host.clear_calls();
+    let (status, _, location) = t.post("/admin/channels/users/ann/libera/remove", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/channels#user-instances"));
+    assert!(
+        t.host.calls().contains(&"stop:ann/libera".to_owned()),
+        "{:?}",
+        t.host.calls()
+    );
+    assert!(
+        t.manager
+            .owned_by(&ann.user)
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(user_secret(&env, "ann", view.id, "token").await, None);
+    assert_eq!(t.manager.list_user_instances().await.unwrap().len(), 1);
+
+    let (status, _, _) = t
+        .post("/admin/channels/users/ann/libera/disable", &[])
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The web channel is global: it is never found through an owner.
+    let (status, _, _) = t.post("/admin/channels/users/ann/web/disable", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

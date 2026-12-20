@@ -141,7 +141,7 @@ async fn a_member_adds_edits_renames_and_removes_their_own_server_and_nobody_els
     let (_, html, _) = t
         .send_as(owner(), Method::GET, "/admin/mcp-servers", None)
         .await;
-    assert!(!html.contains("notes"), "{html}");
+    assert!(!html.contains(r#"id="toolset-notes""#), "{html}");
     for (method, path) in [
         (Method::GET, "/mcp-servers/notes"),
         (Method::GET, "/mcp-servers/notes/edit"),
@@ -593,4 +593,127 @@ async fn only_the_agents_of_the_owner_have_a_box_for_a_members_server() {
     );
     assert!(html.contains("The owner's MCP servers"), "{html}");
     assert!(!has(&html, "my_wiki__*"), "{html}");
+}
+
+#[tokio::test]
+async fn an_admin_lists_disables_enables_and_deletes_members_servers_and_no_member_can() {
+    let env = env().await;
+    let t = env.toolsets("").await;
+    t.set_members(&["guest", "bob"]);
+    for who in [me(), bob()] {
+        let (status, _, _) = t
+            .send_as(who, Method::POST, "/mcp-servers", Some(&add_form("notes")))
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+    let guest_id = me().user;
+    let state = || async { t.manager.owned_by(&guest_id).get("notes").await.unwrap() };
+
+    // Listed with their owners, and nothing the owners typed.
+    let (status, html) = t.get("/admin/mcp-servers").await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, users) = html.split_once("Users' MCP servers").expect(&html);
+    for expected in [
+        r#"id="user-instance-guest-notes""#,
+        r#"id="user-instance-bob-notes""#,
+        "/admin/mcp-servers/users/guest/notes/disable",
+        "/admin/mcp-servers/users/bob/notes/remove",
+    ] {
+        assert!(users.contains(expected), "{expected}\n{html}");
+    }
+    assert!(!users.contains("mcp.example.invalid"), "{html}");
+    let (_, html, _) = t.send_as(me(), Method::GET, "/mcp-servers", None).await;
+    assert!(!html.contains("Users' MCP servers"), "{html}");
+
+    // Only an admin, with the token.
+    for (method, action) in [
+        (Method::GET, "remove"),
+        (Method::POST, "disable"),
+        (Method::POST, "enable"),
+        (Method::POST, "remove"),
+    ] {
+        let path = format!("/admin/mcp-servers/users/guest/notes/{action}");
+        for who in [me(), bob()] {
+            let pairs: Option<&[(&str, &str)]> = (method == Method::POST).then_some(&[]);
+            let (status, _, _) = t.send_as(who, method.clone(), &path, pairs).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+        if method == Method::POST {
+            let response = call(
+                t.router(Some(owner())),
+                Method::POST,
+                &path,
+                &[],
+                Some("csrf=wrong"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    assert!(!state().await.admin_disabled);
+
+    // Disabled: the owner's page says an admin did it, and her restart doesn't undo it.
+    let (status, _, location) = t
+        .post("/admin/mcp-servers/users/guest/notes/disable", &[])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        location.as_deref(),
+        Some("/admin/mcp-servers#user-instances")
+    );
+    assert!(state().await.admin_disabled);
+    for path in ["/mcp-servers", "/mcp-servers/notes"] {
+        let (_, html, _) = t.send_as(me(), Method::GET, path, None).await;
+        assert!(
+            html.contains(crate::instances::ADMIN_DISABLED),
+            "{path}\n{html}"
+        );
+    }
+    let (status, _, _) = t
+        .send_as(me(), Method::POST, "/mcp-servers/notes/restart", Some(&[]))
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(matches!(
+        state().await.status,
+        crate::instances::InstanceStatus::Disabled(ref reason) if reason == crate::instances::ADMIN_DISABLED
+    ));
+    let bobs = t.manager.owned_by(&bob().user).get("notes").await.unwrap();
+    assert!(!bobs.admin_disabled);
+    let (_, html) = t.get("/admin/mcp-servers").await;
+    assert!(
+        html.contains("/admin/mcp-servers/users/guest/notes/enable"),
+        "{html}"
+    );
+
+    // Enabled, and then deleted as the owner's Remove does.
+    let (status, _, _) = t
+        .post("/admin/mcp-servers/users/guest/notes/enable", &[])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(!state().await.admin_disabled);
+    let (status, html) = t.get("/admin/mcp-servers/users/guest/notes/remove").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Delete guest's notes?"), "{html}");
+    let (status, _, location) = t
+        .post("/admin/mcp-servers/users/guest/notes/remove", &[])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        location.as_deref(),
+        Some("/admin/mcp-servers#user-instances")
+    );
+    assert!(
+        t.manager
+            .owned_by(&guest_id)
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(t.manager.list_user_instances().await.unwrap().len(), 1);
+
+    let (status, _, _) = t
+        .post("/admin/mcp-servers/users/guest/notes/disable", &[])
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
