@@ -15,6 +15,7 @@ mod admin;
 mod agents;
 mod auth;
 mod channel_instances;
+mod channel_routes;
 mod chat_actions;
 mod config;
 mod connections;

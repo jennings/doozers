@@ -121,6 +121,12 @@ secrets such as a Discord bot token.** Only the plugin's code and the person who
 channels apart. If the people who use the channels don't trust each other, let Doozers launch the
 plugin, which gives each channel a process of its own.
 
+**Users can add channels of their own on any plugin you define, and Doozers offers every plugin to
+every user.** A channel a user adds on a plugin you run on another machine is served by the same
+process, so their token sits in its memory next to every other channel's, yours included. Define a
+remote plugin only if you trust everyone with an account. Doozers launches a plugin that has no
+`address` once for each channel, so no channel shares a process or sees another's secrets.
+
 ## Where the plugin keeps a channel's state
 
 The plugin keeps what a channel needs between connections, such as the messages Doozers hasn't

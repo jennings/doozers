@@ -749,3 +749,24 @@ async fn ids_that_are_not_routes_are_a_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(stored(&env).await.is_empty());
 }
+
+#[tokio::test]
+async fn the_admins_form_doesnt_offer_a_users_channel() {
+    let env = env().await;
+    let routes = env.routes().await;
+    let ann = UserId::new("ann").unwrap();
+    let libera = InstanceName::new("libera").unwrap();
+    env.registry
+        .live_config()
+        .set_channel_instance(crate::config::ChannelInstanceRecord::new(
+            InstanceName::owned(&ann, &libera),
+            libera,
+            "irc",
+        ));
+    let (status, html, _) = env
+        .route_call(&routes, Method::GET, "/admin/routes/new", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"value="web""#), "{html}");
+    assert!(!html.contains("ann:libera"), "{html}");
+}

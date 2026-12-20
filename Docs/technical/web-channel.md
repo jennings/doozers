@@ -1578,9 +1578,12 @@ the module docs; in short, under the manager's lock:
    reads the agent's configuration, until it ends. Busy is `RemoveError::Busy` (a 409 page).
 2. `Routes::hold_unrouted(agent)` takes the routes' change lock, reads the stored routes of the
    global channels, and returns the guard only if none names the agent (`HoldError::Routed`
-   otherwise, which the page lists with links `/admin/routes#route-<id>`, numbered in the admin's
-   list). The routes of users' channels that name the agent don't hold it: `RemovalPreview` lists
-   them (`channel_routes`), and they stay, flagged on their owners' routes pages. `Routes::add` and
+   otherwise, which the page lists, numbered in the admin's list, with links to
+   `/admin/routes#route-<id>` for an admin and none for a member, who is told to ask an admin). The
+   routes of users' channels that name the agent don't hold it: `RemovalPreview` lists them
+   (`channel_routes`) on the confirmation page, and they stay, flagged on their owners' routes
+   pages. A member sees each with a link to the page of their channel, `/channels/<name>/routes`,
+   and an admin sees the channel and its owner and has no page to link to. `Routes::add` and
    `update` now validate (the agent exists) *after* taking the same lock, so no route can be made
    for an agent between the check and its removal, and none for a removed agent afterwards.
 3. `LiveConfig::remove_agent`, then `is_busy` again. From the take-out on no turn or job run can
@@ -1982,12 +1985,17 @@ On `/providers` the same routes call the `OwnedInstances` operations of the same
 ## Channel pages
 
 The sidebar entry is Channels, at `/admin/channels`. In `channel_instances.rs`:
-`web.install_channels(builder, manager)`, with the `Arc<InstanceManager<ChannelHost>>` that
-`Runtime::start_channels` returns ([Instances in the database](instances.md)). The handlers are
-generic over the [`InstanceHost`](instances.md), so a test drives them with a recording host
+`web.install_channels(builder, manager, routes, statuses)`, with the
+`Arc<InstanceManager<ChannelHost>>` that `Runtime::start_channels` returns
+([Instances in the database](instances.md)), the core's `Routes`, and the `ChannelStatuses` the
+admin service reads (the session manager). The handlers are generic over the
+[`InstanceHost`](instances.md), so a test drives them with a recording host
 (`instances::fake::FakeHost`) and no plugin host. They follow the provider pages: the same
-authentication middleware, `may_administer` on every route including the POSTs, `no-store` on every
-answer, `check_csrf` on every POST, and the form built by `instance_form.rs`.
+authentication middleware, `no-store` on every answer, `check_csrf` on every POST, and the form
+built by `instance_form.rs`. As for the providers, the routes are mounted twice from one set of
+handlers and templates (`channel_routes_of`), once per `Section`: `Admin` (`/admin/channels`,
+`may_administer` on every route including the POSTs) and `Mine` (`/channels`, see
+[User channel pages](#user-channel-pages)). The routes below are under `/admin/channels`.
 
 | Route                                         | Does                                                          |
 | --------------------------------------------- | ------------------------------------------------------------- |
@@ -2003,6 +2011,12 @@ answer, `check_csrf` on every POST, and the form built by `instance_form.rs`.
 | `POST /admin/channels/<name>/rename`          | `InstanceManager::rename`, then 303 to the new page           |
 | `POST /admin/channels/<name>/restart`         | `InstanceManager::restart`, then 303 to the page              |
 | `POST /admin/channel-plugins/<plugin>/restart` | `InstanceManager::restart_plugin`, then 303 to the list      |
+| `POST /channels/<name>/links/remove`          | a member's own channel only: `Users::remove_channel_link`, then 303 to the page |
+
+A member's channel page also lists the accounts linked through the channel (`Users::channel_links`,
+the `user_channel_identities` of its instance) with a **Remove** button for each. The post is
+CSRF-checked and scoped like every member page: the channel is found among the signed-in user's own,
+so another user's channel is a 404, and the admin's path answers 404.
 
 - **The form** has the plugin's fields from its `Describe` and the `core.*` group that
   `ChannelHost::fields` adds. A control is named `f.core.<key>`, and `instance_form::parse` sets the
@@ -2028,6 +2042,43 @@ answer, `check_csrf` on every POST, and the form built by `instance_form.rs`.
 - **Conflicts.** As for providers: a refused name or setting is a 400 on the form, a name in use or
   a stale `updated_at` a 409, a channel that is gone a 404, and a rename that failed part-way a 500
   that lists what couldn't be undone. A rename has no preview, because no agent refers to a channel.
+
+### User channel pages
+
+`Section::Mine` is `/channels`, in the "You" group of the sidebar, for every signed-in user and the
+channels they own. Every handler reaches the channels through `InstanceManager::owned_by(user)`
+(`ChannelPages::channels`), which finds only that owner's rows, so a page or a post for any other
+channel, a global one or another user's, is a 404 as if it didn't exist, and the admin pages never
+list a user's channels. The `/admin/channel-plugins/<plugin>/restart` route exists only under
+`/admin`. The templates take a `base` and `mine`, as the provider pages do.
+
+- **The form** leaves out `core.unknown_senders` (`ChannelPages::visible`): the setting says what to
+  do with a sender who is nobody's identity, and a user's channel drops every sender but its owner
+  ([Identity and routing](identity-and-routing.md)). The same filter applies when a form is read, so
+  a posted `f.core.unknown_senders` is ignored, and to the fields of a stored channel, so the detail
+  and edit pages don't show it.
+- **Linking.** The channel's page reads the channel's last status, keyed by `<owner>:<name>`, from
+  `ChannelStatuses`. A `NeedsAuth` status shows as the QR code, pair code, or address, through the
+  same `linking_of` the admin status page uses, with a read-only field and a copy button for the
+  pair code and the address, and the page reloads itself while it shows one. Only the owner's page
+  reads it. Admins see a user's channel on the Plugins page, with its state, but no secrets.
+- **Routes.** `channel_routes.rs` adds the owner's routes of a channel, under
+  `/channels/<name>/routes`. The channel is found through `owned_by`, and the routes through
+  `Routes::of` with the channel's `<owner>:<name>`, which reads and changes only the routes that
+  name that channel. A route id that belongs to another channel is `RouteError::NotFound`, a 404.
+  The form has no channel box, and the agent box lists the agents `AgentConfig::usable_by` the
+  owner. The admin's route form doesn't list a user's channel, and the admin's route list never
+  shows these routes.
+
+| Route                                        | Does                                                        |
+| -------------------------------------------- | ----------------------------------------------------------- |
+| `GET /channels/<name>/routes`                | the channel's routes in order, with what is wrong with each |
+| `GET /channels/<name>/routes/new`            | the form, with the global agents and the owner's own        |
+| `POST /channels/<name>/routes`               | `Routes::of(channel).add`, then 303 to the list             |
+| `GET /channels/<name>/routes/<id>/edit`      | the form, filled in                                         |
+| `POST /channels/<name>/routes/<id>`          | `update`, keeping the route's place                         |
+| `POST /channels/<name>/routes/<id>/remove`   | `remove`, then 303 to the list                              |
+| `POST /channels/<name>/routes/<id>/move`     | `move_route` up or down, refused if it would hide a route   |
 
 ## Connections page
 

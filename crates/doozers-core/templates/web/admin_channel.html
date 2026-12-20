@@ -2,21 +2,31 @@
 
 {% block title %}{{ name }} - Channels - Doozers{% endblock %}
 
+{% block head %}
+{%- if linking.is_some() %}
+<script src="{{ crate::http::assets::copy_script_path() }}" defer></script>
+<meta http-equiv="refresh" content="{{ refresh_secs }}">
+{%- endif %}
+{% endblock %}
+
 {% block content %}
-<a class="back" href="/admin/channels">Channels</a>
+<a class="back" href="{{ base }}">Channels</a>
 <div class="page-head">
 <h1>{{ name }}</h1>
 <div class="actions">
 {%- if editable %}
-<a class="button button-primary" href="/admin/channels/{{ name }}/edit">Edit</a>
+<a class="button button-primary" href="{{ base }}/{{ name }}/edit">Edit</a>
 {%- endif %}
-<form method="post" action="/admin/channels/{{ name }}/restart">
+{%- if mine %}
+<a class="button" href="{{ base }}/{{ name }}/routes">Routes</a>
+{%- endif %}
+<form method="post" action="{{ base }}/{{ name }}/restart">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <button type="submit">Restart</button>
 </form>
 {%- if locked.is_none() %}
-<a class="button" href="/admin/channels/{{ name }}/rename">Rename</a>
-<a class="button button-danger" href="/admin/channels/{{ name }}/remove">Remove</a>
+<a class="button" href="{{ base }}/{{ name }}/rename">Rename</a>
+<a class="button button-danger" href="{{ base }}/{{ name }}/remove">Remove</a>
 {%- endif %}
 </div>
 </div>
@@ -29,17 +39,96 @@
 {%- if awaiting_import %}
 <p class="banner banner-info" role="status">Running on <code>[channel.{{ plugin }}] config</code> from doozers.toml until its plugin answers; saving replaces those settings. Doozers imports them as soon as the plugin says what its settings are.</p>
 {%- endif %}
+{%- if let Some(linking) = linking %}
+<section class="card highlight linking" id="linking" aria-labelledby="linking-heading">
+<h2 id="linking-heading">Link this channel</h2>
+{%- if let Some(qr) = linking.qr %}
+<details class="qr-toggle">
+<summary aria-label="Show QR code for {{ name }}">Show QR code</summary>
+{{ qr|safe }}
+</details>
+<p>Scan this QR code with the app you're linking (WhatsApp: <em>Linked devices</em>, <em>Link a device</em>). The page reloads every {{ refresh_secs }} seconds to show the newest code.</p>
+{%- endif %}
+{%- if let Some(error) = linking.qr_error %}
+<p class="warn-text">{{ error }}</p>
+{%- endif %}
+{%- if let Some(code) = linking.pair_code %}
+<div class="field">
+<label for="pair-code">Pair code</label>
+<div class="input-group">
+<input id="pair-code" class="mono" readonly value="{{ code }}">
+<button type="button" class="input-group-button" data-copy-from="pair-code" aria-label="Copy pair code" title="Copy pair code" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+<p class="help">Enter this code in the app you're linking. The page reloads every {{ refresh_secs }} seconds to show the newest code.</p>
+</div>
+{%- endif %}
+{%- if let Some(url) = linking.url %}
+<div class="field">
+<label for="login-url">Address to open</label>
+<div class="input-group">
+<input id="login-url" class="mono" readonly value="{{ url }}">
+<button type="button" class="input-group-button" data-copy-from="login-url" aria-label="Copy address" title="Copy address" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+{%- if let Some(href) = linking.url_href %}
+<p class="help">Open it to log in: <a href="{{ href }}" rel="noreferrer noopener" target="_blank">{{ href }}</a></p>
+{%- else %}
+<p class="help">Open it in a browser to log in.</p>
+{%- endif %}
+</div>
+{%- endif %}
+{%- if let Some(expires) = linking.expires %}
+<p class="muted">Expires {{ expires }}.</p>
+{%- endif %}
+</section>
+{%- endif %}
+{%- if mine %}
+<p class="banner banner-info" role="status">Only you can use this channel. It drops a message from anyone else, and it answers you through the <a href="{{ base }}/{{ name }}/routes">routes you set for it</a>. To chat on it, make a code on the <a href="/account/identities">Identities page</a>, then send <code>/link</code> and the code to this channel from your account on the chat service. An account you link this way works on this channel only.</p>
+<section class="card" id="links" aria-labelledby="links-heading">
+<h2 id="links-heading">Accounts linked through this channel</h2>
+{%- if links.is_empty() %}
+<p class="muted">None. Your identities from the Identities page work here too.</p>
+{%- else %}
+<div class="table-wrap">
+<table class="table">
+<thead><tr><th>Account</th><th>Linked</th><th><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>
+{%- for link in links %}
+<tr>
+<td data-label="Account" class="m-title"><code>{{ link.identity }}</code></td>
+<td data-label="Linked">{{ link.linked }}</td>
+<td class="row-actions">
+<form method="post" action="{{ base }}/{{ name }}/links/remove">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="identity" value="{{ link.identity }}">
+<button type="submit" class="button-small button-danger" aria-label="Remove {{ link.identity }}">Remove</button>
+</form>
+</td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+</div>
+<p class="help">Removing an account stops its messages from reaching your agents through this channel. Link it again with a new code if you want it back.</p>
+{%- endif %}
+</section>
+{%- endif %}
 <dl class="card facts">
 <dt>Plugin</dt>
 <dd><code>{{ plugin }}</code></dd>
+{%- if !mine %}
 <dt>Id</dt>
 <dd><code>{{ id }}</code>, which names its data directory, <code>data/channel/{{ id }}/</code>, if the plugin runs on this machine</dd>
+{%- endif %}
 <dt>State</dt>
 <dd><span class="pill pill-{{ state.class }}">{{ state.label }}</span></dd>
 <dt>Added</dt>
 <dd>{{ created }}</dd>
 <dt>Changed</dt>
 <dd>{{ updated }}</dd>
+{%- if let Some(routes) = routes %}
+<dt>Routes</dt>
+<dd><a href="{{ base }}/{{ name }}/routes">{{ routes }} {% if *routes == 1 %}route{% else %}routes{% endif %}</a>{% if *routes == 0 %}. With none, every message to this channel is dropped.{% endif %}</dd>
+{%- endif %}
 {%- for setting in settings %}
 <dt>{{ setting.label }}</dt>
 <dd><code>{{ setting.value }}</code></dd>

@@ -505,6 +505,81 @@ to ask first, write the names or globs, such as `my_notes__search*`, under **Oth
 An agent an admin made can't use your servers, and Doozers refuses to save one that names a `my_`
 tool. Renaming a server rewrites your agents' entries and no one else's.
 
+## Your channels
+
+**Channels** in the **You** group of the sidebar lists the channels you added, such as a Discord bot
+you created. **Only you can use them.** A channel of yours answers your [identities](#identities)
+through your agents. It drops a message from anyone else, whether they are another user or nobody
+Doozers knows, and Doozers logs the message and sends no reply. The channels an admin added, which
+every user can chat on, are under **Channels** in the admin group.
+
+You add, edit, rename, restart, and remove a channel the way an admin does in [Channels](#channels).
+Three things differ:
+
+- You can add a channel of any plugin an admin defined in
+  [`doozers.toml`](configuration.md#channels), except the web chat. If the choice is empty, ask an
+  admin to add a plugin.
+- The form has no **Unknown senders** setting, because the channel never accepts anyone but you.
+- Your name for a channel only has to be free among your own channels. You can have a `libera` when
+  an admin has one too.
+
+A token or a password is a secret. No page shows it again. An admin can see that your channel
+exists, whether it is running, and why not, but not its settings.
+
+A plugin that an admin runs on another machine serves the channels of everyone who uses it, so their
+tokens meet in one process.
+[Running a plugin on another machine](remote-plugins.md#run-several-channels-on-one-plugin) says
+what that means for you. Doozers starts a plugin it runs itself once for each channel, so channels
+don't share one.
+
+### Using a channel
+
+A new channel answers nobody. To chat on it:
+
+1. Link your account on the chat service, unless it is on your [Identities](#identities) page
+   already. Make a code there for the channel's plugin, such as `discord`, and send it to your bot
+   in a direct message from your account. Only your own code works through your channel.
+2. Open the channel and choose **Routes**. Add a route that names the agent that answers you.
+
+An account you link through your channel works on that channel only. It isn't one of your
+identities, so the Identities page doesn't list it, and its messages on a channel an admin added
+aren't yours. Link the account on an admin's channel too if you want to chat from it there. Linking
+through your channel suits an account only that channel sees, such as a nick on an IRC network of
+your own. A scheduled job's reply goes to the conversation you scheduled it in, otherwise to your
+default identity, and Doozers never sends anything you didn't start to an account you linked this
+way.
+
+The channel's page lists the accounts linked through it under
+**Accounts linked through this channel**. **Remove** revokes one, so its messages stop reaching your
+agents through this channel. You can link it again with a new code. The links also go when you
+remove the channel.
+
+A channel that needs a login or a link, such as WhatsApp before you've linked it, shows what it
+needs on its page. It reloads itself until the channel connects:
+
+- A QR code: scan it with the app (WhatsApp: **Linked devices**, **Link a device**).
+- A pair code: enter it in the app. The page has a button that copies the code.
+- An address to open, with a button that copies it.
+
+### Routes of a channel
+
+**Routes** on a channel's page lists its routes, which pick the agent for each conversation on that
+channel. They work like the admin's [Routes](#routes): a route can set the conversation kind and the
+conversation id, the first one that matches wins, and a message in a conversation no route matches
+is dropped. You add a route with **New route**, and each route has **Edit**, **Up**, **Down**, and
+**Remove** buttons.
+
+The differences:
+
+- A route is for the channel it is on. It has no **Channel** setting, and an admin's routes never
+  apply to your channel.
+- A route can name an agent an admin made, or one of [your own agents](#your-agents). It can't name
+  another user's agent.
+- A route whose agent is gone, because you or an admin removed it, stays in the list with a note
+  that there is no such agent. Point it at another agent or remove it.
+
+Removing a channel deletes its routes.
+
 ## Admin pages
 
 The **Admin** group in the sidebar opens the admin pages. Only admins see it and can open them. A
@@ -616,6 +691,7 @@ reason and what you typed.
 - Pauses their scheduled jobs. A job that repeats skips the times that pass while they are disabled,
   and runs at its next time after you enable them. A job that runs once waits, and runs as soon as
   you enable them.
+- Stops the channels they own, which connect again when you enable them.
 
 Everything they own stays. **Enable** lets them sign in again with a password, a passkey, an
 identity provider, or a new link that you make on their page, and starts their jobs again. Their
@@ -783,6 +859,11 @@ Removing an agent:
   be opened.
 - Stops its `[[jobs]]`, and deletes the jobs it scheduled itself with the `schedule` tool.
 - Keeps its chats, messages, and usage in the database, out of sight.
+- Leaves the routes of [channels users added](#your-channels) that name the agent. Each shows as
+  broken on its owner's routes page until the owner points it at another agent or removes it. When
+  you remove your own agent, the page lists the routes on your channels, with a link to each
+  channel, and only counts the routes on other users' channels. An admin sees the owner of each
+  channel and has no page for these routes.
 
 To bring the agent back, move its directory back to `agents/<id>/` and restart Doozers. Doozers
 never empties or backs up `trash/`, so delete what you don't want yourself.
@@ -793,7 +874,8 @@ answers them with its own settings. To start clean, pick another id.
 Doozers refuses to remove an agent in two cases:
 
 - **Routes still name it.** The page lists the routes on the [routes page](#routes) that name it.
-  Point each at another agent or remove it, then try again.
+  Point each at another agent or remove it, then try again. Only the routes of the channels an admin
+  added count.
 - **It is working right now.** A chat turn or one of its jobs is running, or messages are waiting.
   Stop the chat with `/stop` or wait, then try again.
 
@@ -828,9 +910,10 @@ memories. Nobody else can see or change a group's memories.
 
 ## Routes
 
-**Routes** in the sidebar decides which agent answers each conversation, on every channel. A message
-in a conversation that no route matches is dropped. A fresh Doozers has no routes, and answers
-nobody until you add one.
+**Routes** in the sidebar decides which agent answers each conversation, on every channel of the
+[Channels](#channels) page. A message in a conversation that no route matches is dropped. A fresh
+Doozers has no routes, and answers nobody until you add one. A channel a user added has routes of
+its own, which only its owner makes: see [Your channels](#your-channels).
 
 Routes are tried from the top, and the first match wins. Put a route for one conversation before a
 broader one for a whole channel or everything.
@@ -868,6 +951,10 @@ Here you add, edit, rename, restart, and remove channels, and the change applies
 restart. The **web** channel is the chat you're using. It's part of Doozers, so you can restart it,
 but you can't edit, rename, or remove it, and you can't add another. Its settings are in
 [`doozers.toml`](configuration.md#channels).
+
+The channels here are the ones everyone chats on. Channels that users add for themselves aren't
+listed. The [Plugins](#plugins) page lists them, with their state, and no page shows an admin their
+settings or secrets.
 
 ### Adding a channel
 

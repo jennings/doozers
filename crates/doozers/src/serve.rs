@@ -297,7 +297,13 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
             let builder = web.install_trusted_proxy(builder, runtime.secrets.clone());
             let builder = web.install_connections(builder, sign_ins.clone());
             let builder = web.install_providers(builder, runtime.providers.clone());
-            let builder = web.install_channels(builder, channels.manager.clone());
+            let builder = web.install_channels(
+                builder,
+                channels.manager.clone(),
+                runtime.routes.clone(),
+                runtime.users.clone(),
+                Arc::new(sessions.clone()),
+            );
             let builder = web.install_toolsets(
                 builder,
                 toolset_instances.clone(),
