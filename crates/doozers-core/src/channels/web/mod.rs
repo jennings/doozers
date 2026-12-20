@@ -52,6 +52,7 @@ mod ssh_keys;
 mod times;
 mod toolsets;
 mod trusted_proxy;
+mod user_instances;
 mod users;
 mod users_manage;
 mod workspaces;

@@ -1,0 +1,38 @@
+<section class="section" id="user-instances">
+<h2>Users' {{ user_instances.plural }}</h2>
+<p>These are the {{ user_instances.plural }} that users added for themselves. Only their owners use them. You see who owns each one and whether it runs, and never its settings or secrets. Disable one to stop it and keep it stopped: its owner sees that an admin disabled it, and can't start it again until you enable it. Delete one to remove it as its owner would.</p>
+{%- if user_instances.rows.is_empty() %}
+<p>No user has added a {{ user_instances.noun }}.</p>
+{%- else %}
+<div class="table-wrap">
+<table class="table table-wide">
+<thead><tr><th>Owner</th><th>Name</th><th>Plugin</th><th>State</th><th>Why it isn't running</th><th><span class="sr-only">Actions</span></th></tr></thead>
+<tbody>
+{%- for row in user_instances.rows %}
+<tr id="{{ row.anchor }}">
+<td data-label="Owner" class="m-title"><strong>{{ row.owner }}</strong></td>
+<td data-label="Name" class="m-body">{{ row.name }}</td>
+<td data-label="Plugin" class="secondary m-meta"><code>{{ row.plugin }}</code></td>
+<td data-label="State" class="m-aside"><span class="pill pill-{{ row.class }}">{{ row.state }}</span></td>
+<td data-label="Why it isn't running" class="long m-body m-label">{% if let Some(reason) = row.reason %}<span class="warn-text">{{ reason }}</span>{% endif %}</td>
+<td class="row-actions">
+{%- if row.admin_disabled %}
+<form method="post" action="{{ row.path }}/enable">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="button-small" aria-label="Enable {{ row.owner }}'s {{ row.name }}">Enable</button>
+</form>
+{%- else %}
+<form method="post" action="{{ row.path }}/disable">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="button-small" aria-label="Disable {{ row.owner }}'s {{ row.name }}">Disable</button>
+</form>
+{%- endif %}
+<a class="button button-small button-danger" href="{{ row.path }}/remove" aria-label="Delete {{ row.owner }}'s {{ row.name }}">Delete</a>
+</td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+</div>
+{%- endif %}
+</section>

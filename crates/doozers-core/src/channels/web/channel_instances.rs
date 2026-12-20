@@ -55,6 +55,7 @@ use super::instance_form::{
 use super::pages::{WebApp, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::{TimeView, Times};
+use super::user_instances::{self, CHANNELS, Section as UserSection};
 use crate::admin::ChannelStatuses;
 use crate::config::InstanceName;
 use crate::http::{self, RouterBuilder};
@@ -278,7 +279,8 @@ impl WebApp {
             )
             .with_state(section(Section::Admin))
             .route_layer(auth())
-            .route_layer(map_response(async |response: Response| no_store(response)));
+            .route_layer(map_response(async |response: Response| no_store(response)))
+            .merge(user_instances::routes(self, manager.clone(), &CHANNELS));
         let mine = channel_routes_of::<H>()
             .with_state(section(Section::Mine))
             .route_layer(auth())
@@ -381,11 +383,13 @@ struct ChannelsPage<'a> {
     mine: bool,
     channels: Vec<ChannelRow>,
     plugins: Vec<PluginRow>,
+    /// The channels users own, for an admin.
+    user_instances: UserSection,
 }
 
 /// `GET /admin/channels` or `/channels`: the channels with their plugin and how they are doing
 /// now. An admin's lists the global channels, with a button to restart all the channels of each
-/// plugin, and a user's the ones they own.
+/// plugin, then the ones users own with their owners, and a user's the ones they own.
 async fn list_page<H: InstanceHost>(
     State(pages): State<ChannelPages<H>>,
     user: WebUser,
@@ -419,6 +423,13 @@ async fn list_page<H: InstanceHost>(
             .map(|(plugin, channels)| PluginRow { plugin, channels })
             .collect()
     };
+    let user_instances = match pages.section {
+        Section::Admin => match pages.manager.list_user_instances().await {
+            Ok(views) => UserSection::of(&CHANNELS, views, &pages.app.inner.channel.users().get()),
+            Err(err) => return failed(&err, "Channels unavailable"),
+        },
+        Section::Mine => UserSection::none(&CHANNELS),
+    };
     http::render(&ChannelsPage {
         shell: Shell::new(&user, pages.section.nav()),
         csrf: &user.csrf,
@@ -426,6 +437,7 @@ async fn list_page<H: InstanceHost>(
         mine: pages.section.is_mine(),
         channels,
         plugins,
+        user_instances,
     })
 }
 

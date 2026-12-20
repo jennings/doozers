@@ -47,6 +47,7 @@ use super::instance_form::{
 use super::pages::{WebApp, agent_label, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::TimeView;
+use super::user_instances::{self, PROVIDERS, Section as UserSection};
 use crate::config::{Config, LiveConfig, USER_PREFIX};
 use crate::http::{self, RouterBuilder};
 use crate::instances::{
@@ -243,9 +244,10 @@ impl WebApp {
                 .route_layer(from_fn_with_state(self.clone(), super::login::authenticate))
                 .route_layer(map_response(async |response: Response| no_store(response)))
         };
+        let users_of = user_instances::routes(self, manager.clone(), &PROVIDERS);
         builder.merge(
             Router::new()
-                .nest("/admin", section(Section::Admin))
+                .nest("/admin", section(Section::Admin).merge(users_of))
                 .merge(section(Section::Mine)),
         )
     }
@@ -305,15 +307,19 @@ struct ProviderRow {
 
 #[derive(Template)]
 #[template(path = "web/admin_providers.html")]
-struct ProvidersPage {
+struct ProvidersPage<'a> {
     shell: Shell,
+    csrf: &'a str,
     base: &'static str,
     mine: bool,
     providers: Vec<ProviderRow>,
+    /// The providers users own, for an admin.
+    user_instances: UserSection,
 }
 
 /// `GET /admin/providers` or `/providers`: the providers with their plugin, their state, and why
-/// one is disabled. An admin's lists the global providers, a user's the ones they own.
+/// one is disabled. An admin's lists the global providers, then the ones users own with their
+/// owners; a user's lists the ones they own.
 async fn list_page(State(pages): State<ProviderPages>, user: WebUser) -> Response {
     if let Err(denied) = pages.gate(&user) {
         return *denied;
@@ -335,11 +341,20 @@ async fn list_page(State(pages): State<ProviderPages>, user: WebUser) -> Respons
             }
         })
         .collect();
+    let user_instances = match pages.section {
+        Section::Admin => match pages.manager.list_user_instances().await {
+            Ok(views) => UserSection::of(&PROVIDERS, views, &pages.app.inner.channel.users().get()),
+            Err(err) => return failed(&err, "Providers unavailable"),
+        },
+        Section::Mine => UserSection::none(&PROVIDERS),
+    };
     http::render(&ProvidersPage {
         shell: Shell::new(&user, pages.section.nav()),
+        csrf: &user.csrf,
         base: pages.section.base(),
         mine: pages.section.is_mine(),
         providers,
+        user_instances,
     })
 }
 

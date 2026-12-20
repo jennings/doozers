@@ -441,7 +441,9 @@ page that removes a provider lists your agents that use it. Their turns fail unt
 models or add a provider with the same name.
 
 A provider's API key and headers are secrets. Doozers keeps them in your own space of the secret
-store, and no page shows them again.
+store, and no page shows them again. An admin can see that your provider exists and whether it runs,
+but not its settings. An admin can also disable it, and then its page says "An admin disabled it",
+your `my:` models fail with that reason, and you can't start it again. An admin can delete it too.
 
 ## Your MCP servers
 
@@ -452,7 +454,10 @@ agents can use them. The servers an admin set up, which every agent can use, are
 A server's page shows its settings, its state, and the name and description of each tool. **Edit**,
 **Rename**, **Restart**, and **Remove** work as they do for an admin, in
 [Editing and removing an MCP server](#editing-and-removing-an-mcp-server) and
-[Renaming an MCP server](#renaming-an-mcp-server). A change applies at once.
+[Renaming an MCP server](#renaming-an-mcp-server). A change applies at once. An admin can see that
+your server exists and whether it runs, but not its settings. An admin can also disable it, and then
+its page says "An admin disabled it", its `my_` tools aren't offered, and you can't start it again.
+An admin can delete it too.
 
 ### Adding a server
 
@@ -524,7 +529,9 @@ Three things differ:
   an admin has one too.
 
 A token or a password is a secret. No page shows it again. An admin can see that your channel
-exists, whether it is running, and why not, but not its settings.
+exists, whether it is running, and why not, but not its settings, its pair code, or its QR code. An
+admin can also disable it, and then its page says "An admin disabled it" and you can't start it
+again. An admin can delete it too.
 
 A plugin that an admin runs on another machine serves the channels of everyone who uses it, so their
 tokens meet in one process.
@@ -590,6 +597,27 @@ admins.
 `/admin` shows what [`doozers status`](cli.md) shows, including each channel's last status.
 
 `/admin/plugins` is the [Plugins page](#plugins).
+
+### Instances that users own
+
+Members can add their own model providers, MCP servers, and channels. The admin page of each kind
+has a section at the bottom that lists every user's, such as **Users' providers**. Each row shows
+the owner, the instance's name and plugin, its state, and why it isn't running if Doozers knows.
+
+- **Disable** stops the instance and keeps its settings. Its owner sees it as **disabled** on their
+  own page, with the reason "An admin disabled it", and their agents' `my:` models and `my_` tools
+  say so. The owner can't start it again, whether they restart it or edit it. Disabling lasts until
+  you select **Enable**, including across a restart of Doozers. The owner can still remove a
+  disabled instance and add another with the same name, which runs. To stop that, disable the
+  [user](#disabling-a-user).
+- **Enable** starts it again with the settings its owner last saved.
+- **Delete** opens a page that says what it does. Nothing happens until you select the red button.
+  Doozers removes the instance as its owner's **Remove** would, which includes deleting its secrets
+  and, for a channel, its routes. You can't undo it.
+
+You never see a user's settings or secrets, and no page shows you a channel's QR code, pair code, or
+address. A row shows only a short state for an instance that failed, not what it reported. You can't
+chat with a user's agents or edit their instances. A member's pages never show these controls.
 
 ### Plugins
 
@@ -954,9 +982,10 @@ restart. The **web** channel is the chat you're using. It's part of Doozers, so 
 but you can't edit, rename, or remove it, and you can't add another. Its settings are in
 [`doozers.toml`](configuration.md#channels).
 
-The channels here are the ones everyone chats on. Channels that users add for themselves aren't
-listed. The [Plugins](#plugins) page lists them, with their state, and no page shows an admin their
-settings or secrets.
+The channels here are the ones everyone chats on. The channels that users add for themselves are in
+the **Users' channels** section below them, where you can
+[disable, enable, and delete them](#instances-that-users-own). The [Plugins](#plugins) page lists
+them too, with their state, and no page shows an admin their settings or secrets.
 
 ### Adding a channel
 
@@ -1042,7 +1071,8 @@ models by naming them `<provider>/<model id>`, as [Providers](providers.md) desc
 
 Here you add, edit, rename, restart, and remove providers, and the change applies at once, without a
 restart. A conversation that is already going keeps the provider it started with until its next
-turn.
+turn. The providers that members added for themselves are in the **Users' providers** section below,
+where you can [disable, enable, and delete them](#instances-that-users-own).
 
 ### Adding a provider
 
@@ -1137,7 +1167,8 @@ button.
 
 Here you add, edit, rename, and remove servers, and the change applies at once, without a restart. A
 conversation that is already going keeps the tools it started with. New conversations get the new
-list.
+list. The servers that members added for themselves are in the **Users' MCP servers** section below,
+where you can [disable, enable, and delete them](#instances-that-users-own).
 
 A server is an instance of a plugin. A remote server is an instance of the built-in `mcp` plugin. A
 server that Doozers runs on this machine, a stdio server, is an instance of a plugin that you define
