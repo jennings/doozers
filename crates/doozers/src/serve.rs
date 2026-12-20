@@ -200,8 +200,9 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     // in it; it deletes the chat's workspaces), the admin pages over the admin service, the agent
     // pages, which create, edit, and remove agents in the running configuration (the registry's,
     // which the web app also reads), the route pages, which change the routes the router reads, and
-    // the toolset pages, which change the stored toolsets through the manager and show how each is
-    // doing from the admin service, the workspaces page, which lists, stops, and deletes
+    // the Providers pages, which change the stored providers through their manager, the toolset
+    // pages, which change the stored toolsets through the manager and show how each is doing from
+    // the admin service, the workspaces page, which lists, stops, and deletes
     // environment workspaces, and the user pages, which list users and forget one (refused while the
     // session manager is working for them).
     #[cfg(feature = "channel-web")]
@@ -233,6 +234,7 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
             let builder = web.install_routes(builder, runtime.routes.clone());
             let builder = web.install_oidc(builder, runtime.secrets.clone());
             let builder = web.install_connections(builder, toolset_manager.clone());
+            let builder = web.install_providers(builder, runtime.providers.clone());
             let builder = web.install_toolsets(
                 builder,
                 toolset_manager.clone(),

@@ -1,27 +1,25 @@
 # Model providers
 
-A provider instance connects Doozers to a model API.
+A provider connects Doozers to a model API. Agents name a model as `<provider>/<model id>`, for
+example `anthropic/claude-opus-5-5`.
 
-Each instance is a `[provider.<instance>]` table in `doozers.toml`. Agents name a model as
-`<instance>/<model id>`, for example `anthropic/claude-opus-5-5`.
+You add and change providers on the [Model providers](web.md#model-providers) page of the web UI,
+while Doozers runs. Choose a plugin, name the provider, and fill in the plugin's settings. The
+tables below list the settings of each plugin. The key is the setting's name, which
+[`doozers.toml`](configuration.md#providers) uses when it imports a provider.
 
-The provider's settings go in the instance's `config` table. Write secrets there as
-[references](configuration.md#secrets): `{ secret = "name" }` for a secret in `secrets.toml`, or
-`{ env = "VAR" }` for an environment variable.
+API keys and header values are secrets. Doozers keeps them encrypted and never shows them again.
 
 ## Anthropic
 
 The built-in `anthropic` component talks to the Anthropic Messages API.
 
-```toml
-[provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
-```
+To add it, choose the `anthropic` plugin, name the provider `anthropic`, and enter the API key.
 
 | Key                 | Default                     | Meaning                                                        |
 | ------------------- | --------------------------- | -------------------------------------------------------------- |
 | `api_key`           | required                    | The API key                                                    |
-| `base_url`          | `https://api.anthropic.com` | The API root without `/v1`, such as a gateway's; may be `http` |
+| `base_url`          | `https://api.anthropic.com` | The API root without `/v1`, such as a gateway's. It may be `http` |
 | `anthropic_version` | `2023-06-01`                | The `anthropic-version` header                                 |
 | `beta`              | `[]`                        | Beta feature names, sent in the `anthropic-beta` header        |
 | `max_tokens`        | the model's maximum         | Default output limit (16384 for unknown models)                |
@@ -43,28 +41,15 @@ That includes most gateways and these servers:
 - vLLM
 - llama.cpp
 
-Add one instance per server. Set `component = "openai"` when the instance has another name.
+Add one provider per server, with the `openai` plugin:
 
-```toml
-[provider.openai]
-config = { api_key = { secret = "openai" }, reasoning = true }
-
-[provider.openrouter]
-component = "openai"
-
-[provider.openrouter.config]
-base_url = "https://openrouter.ai/api/v1"
-api_key = { env = "OPENROUTER_API_KEY" }
-headers = { "HTTP-Referer" = "https://doozers.example", "X-Title" = "Doozers" }
-
-[provider.ollama]
-component = "openai"
-
-[provider.ollama.config]
-base_url = "http://localhost:11434/v1"
-models."qwen2.5vl:7b" = { media_types = ["image/png", "image/jpeg"] }
-models."qwen3:8b" = { reasoning = true, context_window = 40960 }
-```
+- **OpenAI:** name it `openai`, and enter the API key. The base URL defaults to OpenAI's.
+- **OpenRouter:** name it `openrouter`, set the base URL to `https://openrouter.ai/api/v1`, and
+  enter the API key. Add the extra headers `HTTP-Referer` and `X-Title`, one `Name: value` per line,
+  if you want OpenRouter to credit your app.
+- **Ollama:** name it `ollama`, and set the base URL to `http://localhost:11434/v1`. Leave the API
+  key empty. Describe your models in the Models section, as
+  [Describing your models](#describing-your-models) says.
 
 | Key              | Default                         | Meaning                                                                            |
 | ---------------- | ------------------------------- | ---------------------------------------------------------------------------------- |
@@ -76,9 +61,9 @@ models."qwen3:8b" = { reasoning = true, context_window = 40960 }
 | `media_types`    | see [Attachments](#attachments) | Attachment types the models accept                                                 |
 | `context_window` | reported by the server          | The models' context window in tokens, for compaction                               |
 | `reasoning`      | `false`                         | Whether the models reason; reasoning settings are sent only to models that do      |
-| `models`         | none                            | Per-model settings: `max_tokens`, `media_types`, `context_window`, and `reasoning` |
+| `models`         | none                            | The Models section: per-model `max_tokens`, `media_types`, `context_window`, and `reasoning` |
 
-Settings under `models."<model id>"` override the instance's settings for that model.
+The settings of a model in the Models section override the provider's settings for that model.
 
 The dialect is `openai` for `api.openai.com`, `openrouter` for `openrouter.ai`, and `generic`
 otherwise. Set `dialect` when a proxy sits in front of OpenAI or OpenRouter.
@@ -92,8 +77,8 @@ by default.
 
 ### Describing your models
 
-OpenAI and Ollama report only their model ids. Set `context_window`, `media_types`, and `reasoning`
-for their models yourself.
+OpenAI and Ollama report only their model ids. Add a row to the Models section for each model, and
+set its context window, media types, and whether it reasons.
 
 OpenRouter reports context windows, output limits, and which models take images, PDFs, or audio.
 
@@ -112,3 +97,10 @@ servers get no attachments, since vision support varies by local model.
 the conversation.
 
 Attachments a model doesn't take reach it only as a text reference.
+
+## Starting from doozers.toml
+
+On the first start, Doozers imports each `[provider.<name>]` table of `doozers.toml` as a provider
+with the table's name, so an install that had providers keeps them, with the same names and history.
+The [configuration](configuration.md#providers) describes the `[provider.<name>]` tables. After
+that, change the providers on the web page.

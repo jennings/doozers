@@ -294,9 +294,9 @@ The built-in providers are:
 Provider plugins aren't supported yet, so `component` must name one of these.
 
 The table defines the plugin. The providers themselves are kept in the database and changed on the
-Model providers page of the web UI. On the first start, Doozers imports the `config` of each table
-as a provider with the table's name, and keeps its secrets in the secret store. Agents' models keep
-working, because the names stay the same.
+[Model providers](web.md#model-providers) page of the web UI. On the first start, Doozers imports
+the `config` of each table as a provider with the table's name, and keeps its secrets in the secret
+store. Agents' models keep working, because the names stay the same.
 
 After the import, Doozers ignores `config` and logs a warning at every start.
 **Remove `config` from the table once the provider is imported.** A provider that can't start, for

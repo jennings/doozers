@@ -1800,6 +1800,66 @@ for what `ListPlugins` knows (state, last error, and tool count, built by the pl
 
   The page says that running conversations keep the old tool names.
 
+## Provider pages
+
+The sidebar entry is Model providers, at `/admin/providers`. In `providers.rs`:
+`web.install_providers(builder, manager)`, with the `Arc<InstanceManager<ProviderHost>>` of the
+runtime ([Instances in the database](instances.md)). Like the toolset pages: the same authentication
+middleware, `may_administer` on every route including the POSTs, `no-store` on every answer, and
+`check_csrf` on every POST. Every change is one manager call, which validates the settings, stores
+the secrets and the row, and registers the provider before it returns, so the next turn uses it.
+
+| Route                                      | Does                                                       |
+| ------------------------------------------ | ---------------------------------------------------------- |
+| `GET /admin/providers`                     | every provider: name, plugin, state, why it isn't running  |
+| `GET /admin/providers/new`                 | the plugins to choose from; with `?plugin=`, its form      |
+| `POST /admin/providers`                    | `InstanceManager::add`, then 303 to the provider's page    |
+| `GET /admin/providers/<name>`              | the settings, the models, the agents that use it, buttons  |
+| `GET /admin/providers/<name>/edit`         | the form, filled in, with `updated_at`                     |
+| `POST /admin/providers/<name>/edit`        | `InstanceManager::update`, then 303 to the page            |
+| `GET /admin/providers/<name>/remove`       | the confirmation, with the agents that name the provider   |
+| `POST /admin/providers/<name>/remove`      | `InstanceManager::remove`, then 303 to the list            |
+| `GET /admin/providers/<name>/rename`       | the form; with `?new=`, `rename_preview` and the button    |
+| `POST /admin/providers/<name>/rename`      | `InstanceManager::rename`, then 303 to the new page        |
+| `POST /admin/providers/<name>/restart`     | `InstanceManager::restart`, then 303 to the page           |
+
+- **The form** is built from the plugin's settings fields, not written for the plugin:
+  `instance_form.rs` turns each `InstanceField` into a control named `f.<key>` (a dotted key stays
+  dotted) and reads the posted text back into the settings JSON. It is the part the channel and
+  toolset pages reuse. The controls are chosen by the type:
+
+  | Field                          | Control                                                        |
+  | ------------------------------ | -------------------------------------------------------------- |
+  | string, integer, duration, size | a text box, with the default as its placeholder               |
+  | multiline string               | a text area                                                    |
+  | list of strings                | a text area, one entry per line                                |
+  | table of strings               | a text area, `Name: value` per line                            |
+  | enum                           | a select with a blank "Default" choice, unless required        |
+  | boolean                        | a select of Default, Yes, and No: a check box can't say unset  |
+
+  A blank control is a setting that isn't set. A value that isn't of its type (a number that isn't
+  one, a line of a table without a colon) is a 400 that names the field and keeps what was typed,
+  before the manager is called. A secret field is a password box (a text area for a table) that is
+  never filled in. The page says "stored; leave blank to keep it" when `InstanceView::secrets_set`
+  has the key, and a field that isn't required has a "Remove the stored value" box (`clear.<key>`),
+  which the manager reads as a secret to delete. A typed secret is not shown again after an error.
+- **Models.** A plugin whose `extra_keys` has `models` gets the Models section: a row for each model
+  of the settings and a blank row to add one, named `model.<n>.<column>` (`id`, `context_window`,
+  `max_tokens`, `media_types`, `reasoning`). A row with no id and nothing else is dropped, a row
+  with settings and no id, an id twice, and a number that isn't one are errors of `models`. The rows
+  become the `models` object that the provider's own parser validates, so a value out of range comes
+  back from the manager and is shown above the section. Emptying every id removes the setting.
+- **Disabled providers** are listed with the reason. The page keeps their settings, shows the keys
+  as stored when the plugin has no fields, and offers Restart, Rename, and Remove. Edit is a 409
+  until the plugin is back.
+- **Conflicts.** A refused name or setting is a 400 on the form, a name in use or a stale
+  `updated_at` a 409 (with a link to reload the form), and a failed rename step a 500 that lists
+  what couldn't be undone, as for toolsets. A provider that is gone is a 404.
+- **Rename.** The form is a plain `GET` with the new name in `?new=`, so the preview needs no state.
+  The preview lists the agents whose models change and how many. The POST runs the rename, which the
+  manager does under the agent manager's lock
+  ([Instance rename](instance-rename.md#renaming-a-stored-instance)).
+
 ## Connections page
 
 In `connections.rs`: `web.install_connections(builder, manager)`, which `serve` calls before the

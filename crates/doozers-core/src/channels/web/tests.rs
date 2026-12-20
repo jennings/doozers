@@ -57,6 +57,7 @@ mod memory;
 mod oidc;
 mod passkeys;
 mod passwords;
+mod providers;
 mod reverify;
 mod routes;
 mod ssh_hosts;

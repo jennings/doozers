@@ -707,6 +707,83 @@ with a warning under it.
 Doozers imports `[[routes]]` from an older `doozers.toml` once. After that you can delete them from
 the file. See [Configuration](configuration.md#routes).
 
+## Model providers
+
+**Model providers** in the sidebar lists the providers that connect Doozers to model APIs. Each row
+shows the provider's plugin, whether it's running, and why it isn't. An agent uses a provider's
+models by naming them `<provider>/<model id>`, as [Providers](providers.md) describes.
+
+Here you add, edit, rename, restart, and remove providers, and the change applies at once, without a
+restart. A conversation that is already going keeps the provider it started with until its next
+turn.
+
+### Adding a provider
+
+1. Open **New provider** and choose the plugin: `anthropic` for the Anthropic API, `openai` for any
+   OpenAI-compatible server, or a plugin that you defined in `doozers.toml`.
+2. Enter a **Name**, such as `ollama`. Agents use it in their models (`ollama/qwen3:8b`). It uses
+   letters, digits, and `-`, and it can't be `new`. Names are unique, ignoring case.
+3. Fill in the settings. The form has a box for each setting of the plugin, with its default shown
+   in the empty box. Leave a box empty to use the default.
+4. Select **Add**.
+
+An API key and the values of extra headers are secrets. Their boxes are write-only: Doozers keeps
+the value encrypted, never shows it again, and the page only says that one is stored.
+
+If something is wrong, the form shows the setting and the reason, keeps what you typed, and stores
+nothing.
+
+### Models of an OpenAI-compatible provider
+
+The form of an `openai` provider has a **Models** section for settings of single models, such as the
+context window of an Ollama model. Each row is one model:
+
+- **Model id** is the id the server uses, such as `qwen3:8b`.
+- **Context window** and **Output limit** are in tokens.
+- **Media types** are the attachment types the model accepts, separated by spaces.
+- **Reasons** says whether the model reasons.
+
+Use the last row to add a model. Empty a row's **Model id** to remove the model. See
+[Describing your models](providers.md#describing-your-models) for what to set.
+
+### Editing, restarting, and removing a provider
+
+**Edit** opens the form filled in. A box for a stored secret is empty and says that a value is
+stored. Leave it empty to keep the value, or type a new one to replace it. Tick
+**Remove the stored value** to delete the value of a secret that isn't required. The name can't
+change there. Use **Rename** for that. Saving restarts the provider with the new settings. If
+someone changed the provider after you opened the form, saving is refused. Use the form's link to
+reload the current values.
+
+A provider that isn't running is shown **disabled**, with the reason:
+
+- Its plugin isn't in `doozers.toml` and isn't built in. Doozers keeps the provider's settings and
+  secrets. Restore the plugin, then select **Restart**.
+- Its settings no longer work. Fix them in the form and save.
+
+An agent whose model names a disabled or missing provider still loads. Its page shows a warning, and
+its turns fail with the reason.
+
+**Remove** opens a page that says what removing does. Nothing happens until you select
+**Remove provider**. Doozers stops the provider and deletes its settings and secrets. It keeps the
+provider's usage history. The page lists the agents whose models name the provider. Doozers leaves
+those agents as they are.
+
+### Renaming a provider
+
+Agents name a provider in their models, so a rename changes more than the name. To rename a
+provider:
+
+1. Open the provider's page and select **Rename**.
+2. Enter the **New name** and select **Show the changes**.
+3. Check the list of agents. Doozers rewrites the `<old name>/` in each agent's `models`,
+   `compaction_model`, and jobs' `model` to `<new name>/`.
+4. Select **Rename to** `<new name>`.
+
+If a step fails, Doozers undoes the steps before it, and the page says which step failed and why.
+The provider keeps its usage history. Only a turn that starts while the rename runs fails. Every
+later turn, in a conversation that is already going too, uses the new name.
+
 ## MCP servers
 
 **MCP servers** in the sidebar lists the MCP servers that give your agents more tools. Each row

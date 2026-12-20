@@ -17,6 +17,7 @@ pub(super) enum Nav {
     Status,
     Plugins,
     Agents,
+    Providers,
     Users,
     Routes,
     McpServers,
@@ -34,10 +35,11 @@ const YOU: [(Nav, &str, &str); 5] = [
     (Nav::SshKeys, "SSH keys", "/ssh-keys"),
     (Nav::Account, "Account", "/account"),
 ];
-const ADMIN: [(Nav, &str, &str); 10] = [
+const ADMIN: [(Nav, &str, &str); 11] = [
     (Nav::Status, "Status", "/admin"),
     (Nav::Plugins, "Plugins", "/admin/plugins"),
     (Nav::Agents, "Agents", "/admin/agents"),
+    (Nav::Providers, "Model providers", "/admin/providers"),
     (Nav::Users, "Users", "/admin/users"),
     (Nav::Routes, "Routes", "/admin/routes"),
     (Nav::McpServers, "MCP servers", "/admin/mcp-servers"),
@@ -179,6 +181,7 @@ mod tests {
                         "Status",
                         "Plugins",
                         "Agents",
+                        "Model providers",
                         "Users",
                         "Routes",
                         "MCP servers",

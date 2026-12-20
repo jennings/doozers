@@ -1,0 +1,752 @@
+//! Router-level tests of the Providers pages over the test configuration (the plugin `fake`, a
+//! table of `doozers.toml`, and the agents `jeeves` and `bunter`, whose models name `fake`), a real
+//! [`InstanceManager`] over the provider host, and the secret store of the test root.
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use doozers_types::MediaRef;
+
+use super::agents::guest;
+use super::*;
+use crate::instances::{InstanceManager, InstanceManagerOptions, InstanceStatus};
+use crate::providers::{MediaSource, ProviderHost};
+use crate::secrets::SecretPath;
+
+type Manager = InstanceManager<ProviderHost>;
+
+struct NoMedia;
+
+#[async_trait]
+impl MediaSource for NoMedia {
+    async fn read(&self, media: &MediaRef) -> doozers_types::Result<Bytes> {
+        Err(doozers_types::Error::NotFound(media.id.to_string()))
+    }
+}
+
+const XSS: &str = "<script>alert(1)</script>";
+
+fn encode(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
+}
+
+/// The provider pages over this environment's registry and secret store.
+pub(super) struct Providers {
+    app: WebApp,
+    pub(super) manager: Arc<Manager>,
+}
+
+impl Env {
+    pub(super) async fn providers(&self) -> Providers {
+        let manager = InstanceManager::start(InstanceManagerOptions {
+            store: self.store.clone(),
+            root: self.root().clone(),
+            secrets: self.secrets.clone(),
+            config: self.registry.live_config().clone(),
+            host: Arc::new(ProviderHost::new(self.registry.clone(), Arc::new(NoMedia))),
+            agent_lock: Arc::default(),
+        })
+        .await
+        .unwrap();
+        Providers {
+            app: self.app.clone(),
+            manager,
+        }
+    }
+}
+
+impl Providers {
+    fn router(&self, user: Option<WebUser>) -> axum::Router {
+        let app = self
+            .app
+            .install_providers(RouterBuilder::new(), self.manager.clone())
+            .build();
+        match user {
+            Some(user) => app.layer(Extension(user)),
+            None => app,
+        }
+    }
+
+    async fn send(
+        &self,
+        user: WebUser,
+        method: Method,
+        path: &str,
+        pairs: Option<&[(&str, &str)]>,
+    ) -> (StatusCode, String, Option<String>) {
+        let form = pairs.map(|pairs| {
+            let mut all = vec![("csrf", CSRF)];
+            all.extend_from_slice(pairs);
+            encode(&all)
+        });
+        let response = call(self.router(Some(user)), method, path, &[], form.as_deref()).await;
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store", "{path}");
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .map(|l| l.to_str().unwrap().to_owned());
+        (status, body_text(response).await, location)
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, String) {
+        let (status, html, _) = self.send(owner(), Method::GET, path, None).await;
+        (status, html)
+    }
+
+    async fn post(
+        &self,
+        path: &str,
+        pairs: &[(&str, &str)],
+    ) -> (StatusCode, String, Option<String>) {
+        self.send(owner(), Method::POST, path, Some(pairs)).await
+    }
+}
+
+async fn secret(env: &Env, id: doozers_store::InstanceId, key: &str) -> Option<String> {
+    let path = SecretPath::new(format!("instances/{id}/{key}")).unwrap();
+    env.secrets
+        .get(&path)
+        .await
+        .unwrap()
+        .map(|secret| secret.expose().to_owned())
+}
+
+/// The fields a browser posts for a new Anthropic provider.
+const ANTHROPIC: &[(&str, &str)] = &[
+    ("plugin", "anthropic"),
+    ("name", "claude"),
+    ("f.api_key", "sk-ant-secret"),
+    ("f.base_url", ""),
+    ("f.max_tokens", "2048"),
+];
+
+#[tokio::test]
+async fn only_an_admin_gets_the_pages_and_a_change_needs_the_csrf_token() {
+    let env = env().await;
+    let t = env.providers().await;
+    for path in ["/admin/providers", "/admin/providers/new"] {
+        let (status, _, _) = t.send(guest(), Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _, _) = t
+        .send(guest(), Method::POST, "/admin/providers", Some(ANTHROPIC))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // No login at all.
+    let response = call(t.router(None), Method::GET, "/admin/providers", &[], None).await;
+    assert_ne!(response.status(), StatusCode::OK);
+    // The right form, with the wrong token.
+    let response = call(
+        t.router(Some(owner())),
+        Method::POST,
+        "/admin/providers",
+        &[],
+        Some(&encode(&[("csrf", "wrong"), ("plugin", "anthropic")])),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(t.manager.list().await.unwrap().is_empty());
+}
+
+/// Every change is a form post, and none of them goes through with the wrong token.
+#[tokio::test]
+async fn a_wrong_csrf_token_stops_every_change_of_an_existing_provider() {
+    let env = env().await;
+    let t = env.providers().await;
+    t.post(
+        "/admin/providers",
+        &[
+            ("plugin", "openai"),
+            ("name", "fake"),
+            ("f.base_url", "http://127.0.0.1:9/v1"),
+        ],
+    )
+    .await;
+    let before = t.manager.get("fake").await.unwrap();
+
+    for (path, pairs) in [
+        (
+            "/admin/providers/fake/edit",
+            vec![
+                ("plugin", "openai"),
+                ("f.base_url", "http://127.0.0.1:1/v1"),
+            ],
+        ),
+        ("/admin/providers/fake/rename", vec![("new", "local")]),
+        ("/admin/providers/fake/remove", vec![]),
+        ("/admin/providers/fake/restart", vec![]),
+    ] {
+        let mut all = vec![("csrf", "wrong")];
+        all.extend(pairs);
+        let response = call(
+            t.router(Some(owner())),
+            Method::POST,
+            path,
+            &[],
+            Some(&encode(&all)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(t.manager.get("fake").await.unwrap(), before);
+    assert!(env.registry.provider("fake").is_some());
+}
+
+/// The form shown again after a bad `updated_at` still has the Models section, though the stored
+/// settings have no `models`.
+#[tokio::test]
+async fn a_form_shown_again_keeps_the_models_section_of_a_provider_without_models() {
+    let env = env().await;
+    let t = env.providers().await;
+    t.post(
+        "/admin/providers",
+        &[
+            ("plugin", "openai"),
+            ("name", "fake"),
+            ("f.base_url", "http://127.0.0.1:9/v1"),
+        ],
+    )
+    .await;
+    assert!(
+        t.manager
+            .get("fake")
+            .await
+            .unwrap()
+            .settings
+            .get("models")
+            .is_none()
+    );
+
+    let (status, html, _) = t
+        .post(
+            "/admin/providers/fake/edit",
+            &[
+                ("plugin", "openai"),
+                ("updated_at", "not a time"),
+                ("f.base_url", "http://127.0.0.1:9/v1"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("<legend>Models</legend>"), "{html}");
+}
+
+#[tokio::test]
+async fn the_new_provider_page_offers_the_plugins_and_then_the_form_of_the_one_chosen() {
+    let env = env().await;
+    let t = env.providers().await;
+    let (status, html) = t.get("/admin/providers/new").await;
+    assert_eq!(status, StatusCode::OK);
+    for plugin in ["anthropic", "fake", "openai"] {
+        assert!(
+            html.contains(&format!("/admin/providers/new?plugin={plugin}")),
+            "{html}"
+        );
+    }
+
+    let (status, html) = t.get("/admin/providers/new?plugin=anthropic").await;
+    assert_eq!(status, StatusCode::OK);
+    // A box for each field, in the type's control, the secret write-only and required.
+    for expected in [
+        r#"name="f.api_key""#,
+        r#"type="password""#,
+        r#"name="f.base_url""#,
+        r#"placeholder="https://api.anthropic.com""#,
+        r#"name="f.beta""#,
+        r#"name="f.max_tokens""#,
+        r#"name="plugin" value="anthropic""#,
+        r#"name="name""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(
+        !html.contains("Models</legend>"),
+        "anthropic has no models table"
+    );
+    let (_, html) = t.get("/admin/providers/new?plugin=openai").await;
+    assert!(html.contains("Models</legend>"), "{html}");
+    assert!(html.contains(r#"name="f.headers""#) && html.contains(r#"name="f.reasoning""#));
+    let (status, _) = t.get("/admin/providers/new?plugin=nonesuch").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn adding_a_provider_stores_it_runs_it_and_never_shows_its_secret() {
+    let env = env().await;
+    let t = env.providers().await;
+    let (status, _, location) = t.post("/admin/providers", ANTHROPIC).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers/claude"));
+
+    let view = t.manager.get("claude").await.unwrap();
+    assert_eq!(view.status, InstanceStatus::Running);
+    assert_eq!(view.settings, serde_json::json!({ "max_tokens": 2048 }));
+    assert_eq!(
+        secret(&env, view.id, "api_key").await.as_deref(),
+        Some("sk-ant-secret")
+    );
+    assert!(env.registry.provider("claude").is_some());
+
+    // The pages say a key is stored, and no page holds the value.
+    for path in [
+        "/admin/providers",
+        "/admin/providers/claude",
+        "/admin/providers/claude/edit",
+    ] {
+        let (status, html) = t.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(!html.contains("sk-ant-secret"), "{path}\n{html}");
+    }
+    let (_, html) = t.get("/admin/providers/claude").await;
+    assert!(
+        html.contains("running") && html.contains("stored") && html.contains("2048"),
+        "{html}"
+    );
+    let (_, html) = t.get("/admin/providers").await;
+    assert!(
+        html.contains("/admin/providers/claude") && html.contains("anthropic"),
+        "{html}"
+    );
+    let (_, html) = t.get("/admin/providers/claude/edit").await;
+    assert!(html.contains("stored; leave blank to keep it"), "{html}");
+    assert!(
+        !html.contains(r#"name="clear.api_key""#),
+        "a required secret can't be removed"
+    );
+}
+
+#[tokio::test]
+async fn a_form_that_is_refused_is_shown_again_with_the_reason_and_nothing_is_stored() {
+    let env = env().await;
+    let t = env.providers().await;
+    // Not a number: caught by the form.
+    let (status, html, _) = t
+        .post(
+            "/admin/providers",
+            &[
+                ("plugin", "anthropic"),
+                ("name", "claude"),
+                ("f.api_key", "sk"),
+                ("f.max_tokens", "many"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        html.contains("must be a whole number") && html.contains(r#"value="many""#),
+        "{html}"
+    );
+    // A required setting missing: caught by the manager, and shown next to its field.
+    let (status, html, _) = t
+        .post(
+            "/admin/providers",
+            &[("plugin", "anthropic"), ("name", "claude")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("api_key: is required"), "{html}");
+    // The name: reserved, invalid, and escaped when shown again.
+    for name in ["new", "bad name", XSS] {
+        let (status, html, _) = t
+            .post(
+                "/admin/providers",
+                &[("plugin", "anthropic"), ("name", name), ("f.api_key", "sk")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        assert!(!html.contains(XSS), "{html}");
+    }
+    // A typed secret isn't filled in again.
+    let (_, html, _) = t
+        .post(
+            "/admin/providers",
+            &[
+                ("plugin", "anthropic"),
+                ("name", "x"),
+                ("f.api_key", "sk-typed"),
+                ("f.max_tokens", "many"),
+            ],
+        )
+        .await;
+    assert!(!html.contains("sk-typed"), "{html}");
+    assert!(t.manager.list().await.unwrap().is_empty());
+
+    // A name in use is a conflict, in any case.
+    t.post("/admin/providers", ANTHROPIC).await;
+    let (status, html, _) = t
+        .post(
+            "/admin/providers",
+            &[
+                ("plugin", "anthropic"),
+                ("name", "CLAUDE"),
+                ("f.api_key", "sk"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        html.contains("already an instance with that name"),
+        "{html}"
+    );
+}
+
+#[tokio::test]
+async fn the_models_section_adds_edits_and_removes_models_and_its_problems_are_shown() {
+    let env = env().await;
+    let t = env.providers().await;
+    let (status, _, _) = t
+        .post(
+            "/admin/providers",
+            &[
+                ("plugin", "openai"),
+                ("name", "ollama"),
+                ("f.base_url", "http://localhost:11434/v1"),
+                ("model.0.id", "qwen3:8b"),
+                ("model.0.context_window", "40960"),
+                ("model.0.reasoning", "true"),
+                ("model.1.id", ""),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let view = t.manager.get("ollama").await.unwrap();
+    assert_eq!(
+        view.settings["models"],
+        serde_json::json!({ "qwen3:8b": { "context_window": 40960, "reasoning": true } })
+    );
+    let (_, html) = t.get("/admin/providers/ollama").await;
+    assert!(
+        html.contains("qwen3:8b") && html.contains("context_window: 40960"),
+        "{html}"
+    );
+
+    // The edit form shows the model, plus a blank row.
+    let (_, html) = t.get("/admin/providers/ollama/edit").await;
+    assert!(
+        html.contains(r#"name="model.0.id" value="qwen3:8b""#),
+        "{html}"
+    );
+    assert!(html.contains(r#"name="model.1.id" value="""#), "{html}");
+
+    // Adding a model, and editing the first.
+    let updated = view.updated_at.to_string();
+    let (status, _, _) = t
+        .post(
+            "/admin/providers/ollama/edit",
+            &[
+                ("updated_at", &updated),
+                ("f.base_url", "http://localhost:11434/v1"),
+                ("model.0.id", "qwen3:8b"),
+                ("model.0.context_window", "8192"),
+                ("model.1.id", "llava"),
+                ("model.1.media_types", "image/png image/jpeg"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let view = t.manager.get("ollama").await.unwrap();
+    assert_eq!(
+        view.settings["models"],
+        serde_json::json!({
+            "qwen3:8b": { "context_window": 8192 },
+            "llava": { "media_types": ["image/png", "image/jpeg"] },
+        })
+    );
+
+    // A model the provider refuses is shown in the section, and nothing changes.
+    let updated = view.updated_at.to_string();
+    let (status, html, _) = t
+        .post(
+            "/admin/providers/ollama/edit",
+            &[
+                ("updated_at", &updated),
+                ("f.base_url", "http://localhost:11434/v1"),
+                ("model.0.id", "qwen3:8b"),
+                ("model.0.max_tokens", "0"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("models.qwen3:8b.max_tokens"), "{html}");
+    assert!(
+        html.contains(r#"name="model.0.max_tokens" value="0""#),
+        "{html}"
+    );
+    // Not a number.
+    let (status, html, _) = t
+        .post(
+            "/admin/providers/ollama/edit",
+            &[
+                ("updated_at", &updated),
+                ("model.0.id", "m"),
+                ("model.0.context_window", "big"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        html.contains("`m`: context_window must be a whole number"),
+        "{html}"
+    );
+
+    // Emptying every id removes the models.
+    let (status, _, _) = t
+        .post(
+            "/admin/providers/ollama/edit",
+            &[
+                ("updated_at", &updated),
+                ("f.base_url", "http://localhost:11434/v1"),
+                ("model.0.id", ""),
+                ("model.1.id", ""),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(
+        t.manager
+            .get("ollama")
+            .await
+            .unwrap()
+            .settings
+            .get("models")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_edit_keeps_a_blank_secret_replaces_a_typed_one_and_refuses_a_stale_form() {
+    let env = env().await;
+    let t = env.providers().await;
+    t.post("/admin/providers", ANTHROPIC).await;
+    let view = t.manager.get("claude").await.unwrap();
+    let updated = view.updated_at.to_string();
+
+    let (status, _, location) = t
+        .post(
+            "/admin/providers/claude/edit",
+            &[
+                ("updated_at", &updated),
+                ("f.api_key", ""),
+                ("f.max_tokens", "4096"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers/claude"));
+    assert_eq!(
+        secret(&env, view.id, "api_key").await.as_deref(),
+        Some("sk-ant-secret")
+    );
+    assert_eq!(
+        t.manager.get("claude").await.unwrap().settings["max_tokens"],
+        4096
+    );
+
+    // The form was loaded before that change: a conflict, and a link to reload it.
+    let (status, html, _) = t
+        .post(
+            "/admin/providers/claude/edit",
+            &[
+                ("updated_at", &updated),
+                ("f.api_key", "sk-new"),
+                ("f.max_tokens", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains("Reload the current values"), "{html}");
+    assert_eq!(
+        secret(&env, view.id, "api_key").await.as_deref(),
+        Some("sk-ant-secret")
+    );
+
+    let updated = t
+        .manager
+        .get("claude")
+        .await
+        .unwrap()
+        .updated_at
+        .to_string();
+    t.post(
+        "/admin/providers/claude/edit",
+        &[("updated_at", &updated), ("f.api_key", "sk-new")],
+    )
+    .await;
+    assert_eq!(
+        secret(&env, view.id, "api_key").await.as_deref(),
+        Some("sk-new")
+    );
+    let (status, html, _) = t
+        .post(
+            "/admin/providers/claude/edit",
+            &[("updated_at", "yesterday")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("reload the form"), "{html}");
+    let (status, _, _) = t.post("/admin/providers/nonesuch/edit", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_stored_secret_can_be_removed_when_the_field_is_optional() {
+    let env = env().await;
+    let t = env.providers().await;
+    t.post(
+        "/admin/providers",
+        &[
+            ("plugin", "openai"),
+            ("name", "router"),
+            ("f.api_key", "sk-r"),
+            ("f.headers", "X-Gateway: hunter2"),
+        ],
+    )
+    .await;
+    let view = t.manager.get("router").await.unwrap();
+    let (_, html) = t.get("/admin/providers/router/edit").await;
+    assert!(
+        html.contains(r#"name="clear.api_key""#) && html.contains(r#"name="clear.headers""#),
+        "{html}"
+    );
+    assert!(!html.contains("hunter2"), "the headers are secret: {html}");
+    let (status, _, _) = t
+        .post(
+            "/admin/providers/router/edit",
+            &[
+                ("updated_at", &view.updated_at.to_string()),
+                ("clear.api_key", "on"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(secret(&env, view.id, "api_key").await, None);
+    assert!(secret(&env, view.id, "headers").await.is_some());
+}
+
+#[tokio::test]
+async fn removing_a_provider_says_what_it_does_and_deletes_it_and_its_secrets() {
+    let env = env().await;
+    let t = env.providers().await;
+    t.post(
+        "/admin/providers",
+        &[
+            ("plugin", "openai"),
+            ("name", "fake"),
+            ("f.api_key", "sk-f"),
+            ("f.base_url", "http://127.0.0.1:9/v1"),
+        ],
+    )
+    .await;
+    let view = t.manager.get("fake").await.unwrap();
+    // The agents of the test configuration name it.
+    let (status, html) = t.get("/admin/providers/fake/remove").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("These agents name") && html.contains("fake/test-model"),
+        "{html}"
+    );
+    assert!(
+        html.contains("/admin/agents/jeeves/edit") && html.contains("/admin/agents/bunter/edit"),
+        "{html}"
+    );
+    assert!(
+        t.manager.get("fake").await.is_ok(),
+        "the page changes nothing"
+    );
+
+    let (status, _, location) = t.post("/admin/providers/fake/remove", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers"));
+    assert!(t.manager.list().await.unwrap().is_empty());
+    assert_eq!(secret(&env, view.id, "api_key").await, None);
+    assert!(env.registry.provider("fake").is_none());
+    let (status, _) = t.get("/admin/providers/fake").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = t.post("/admin/providers/fake/remove", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_rename_shows_the_agents_it_changes_and_then_rewrites_them() {
+    let env = env().await;
+    let t = env.providers().await;
+    t.post(
+        "/admin/providers",
+        &[
+            ("plugin", "openai"),
+            ("name", "fake"),
+            ("f.base_url", "http://127.0.0.1:9/v1"),
+        ],
+    )
+    .await;
+    let (status, html) = t.get("/admin/providers/fake/rename").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("What changes"), "{html}");
+    let (status, html) = t.get("/admin/providers/fake/rename?new=local").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("What changes") && html.contains("Rename to local"),
+        "{html}"
+    );
+    assert!(html.contains("jeeves") && html.contains("bunter"), "{html}");
+    assert_eq!(t.manager.get("fake").await.unwrap().name, "fake");
+
+    // Refused: the same name, one that is taken, and one that isn't a name.
+    let (status, html) = t.get("/admin/providers/fake/rename?new=fake").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("already has that name"), "{html}");
+    let (status, _) = t.get("/admin/providers/fake/rename?new=bad%20name").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = t.post("/admin/providers/fake/rename", &[("new", "")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, location) = t
+        .post("/admin/providers/fake/rename", &[("new", "local")])
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers/local"));
+    let toml = std::fs::read_to_string(env.root().agents_dir().join("bunter/agent.toml")).unwrap();
+    assert_eq!(toml, "models = [\"local/test-model\"]\n");
+    assert!(env.registry.provider("local").is_some() && env.registry.provider("fake").is_none());
+    let (_, html) = t.get("/admin/providers/local").await;
+    assert!(html.contains("local/test-model"), "{html}");
+}
+
+#[tokio::test]
+async fn a_disabled_provider_says_why_and_a_restart_tries_it_again() {
+    let env = env().await;
+    // A row of a plugin that doesn't exist, as after its table is removed from `doozers.toml`.
+    env.store
+        .instance_create(
+            doozers_types::Kind::Provider,
+            "gone",
+            "gone-plugin",
+            &serde_json::json!({ "base_url": "http://x/v1" }),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    let t = env.providers().await;
+    let (_, html) = t.get("/admin/providers").await;
+    assert!(
+        html.contains("disabled") && html.contains("no provider plugin `gone-plugin`"),
+        "{html}"
+    );
+    let (_, html) = t.get("/admin/providers/gone").await;
+    assert!(
+        html.contains("isn't running") && html.contains("base_url"),
+        "{html}"
+    );
+    // No fields to build the form from.
+    let (status, html) = t.get("/admin/providers/gone/edit").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains("until its plugin is back"), "{html}");
+    // Restarting tells why it still doesn't run, and the admin can delete it.
+    let (status, _, location) = t.post("/admin/providers/gone/restart", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/providers/gone"));
+    let (status, _, _) = t.post("/admin/providers/gone/remove", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+}
