@@ -340,8 +340,7 @@ impl Daemon {
         let provider = Arc::new(FakeProvider::default());
         runtime
             .registry
-            .register_provider(&name("anthropic"), provider.clone())
-            .unwrap();
+            .register_provider(&name("anthropic"), provider.clone());
         let (log, tool_log) = mpsc::unbounded_channel();
         let toolset = || {
             Arc::new(FakeToolset {

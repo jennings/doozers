@@ -63,6 +63,15 @@ pub enum RegistryError {
          names it"
     )]
     UnknownProvider(InstanceName),
+    /// A model names a provider instance that is registered as disabled: its plugin is missing,
+    /// or its settings no longer validate.
+    #[error("the provider `{name}` is disabled: {reason}")]
+    ProviderDisabled {
+        /// The provider instance.
+        name: InstanceName,
+        /// Why it isn't running.
+        reason: String,
+    },
     /// The agent lists no models.
     #[error("agent `{0}` has no models")]
     NoModels(AgentId),
@@ -216,6 +225,15 @@ struct ProviderEntry {
     generation: u64,
 }
 
+/// What a provider instance's name has in the registry: a running provider, or why the instance
+/// doesn't run. One map holds both, so a turn never sees the name in neither while one replaces
+/// the other.
+#[derive(Clone)]
+enum ProviderSlot {
+    Running(ProviderEntry),
+    Disabled(String),
+}
+
 fn get<T: ?Sized>(map: &Map<T>, name: &str) -> Option<Arc<T>> {
     map.read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -244,7 +262,7 @@ pub struct Registry {
     /// The users and their identities, which the router, the web login, and the time zone and
     /// delivery lookups read.
     users: UserList,
-    providers: RwLock<BTreeMap<InstanceName, ProviderEntry>>,
+    providers: RwLock<BTreeMap<InstanceName, ProviderSlot>>,
     /// The last [`ProviderEntry::generation`] handed out.
     provider_generations: AtomicU64,
     channels: Map<dyn Channel>,
@@ -482,48 +500,79 @@ impl Registry {
             .cloned()
     }
 
-    /// Registers the provider for the configured provider instance `name`, replacing (and
-    /// returning) any earlier one.
-    ///
-    /// # Errors
-    ///
-    /// [`RegistryError::NotConfigured`] if `[provider.<name>]` doesn't exist.
-    pub fn register_provider(
-        &self,
-        name: &InstanceName,
-        provider: Arc<dyn Provider>,
-    ) -> Result<Option<Arc<dyn Provider>>, RegistryError> {
-        self.check_configured(Kind::Provider, name)?;
-        // The settings the table gives it, as when `from_config` builds it.
-        let settings = self
-            .config()
-            .providers
-            .get(name)
-            .map(|instance| Arc::new(ProviderSettings::from(instance)));
-        Ok(self.set_provider(name, provider, settings))
+    /// Registers `provider` for the provider instance `name` with no settings (a fake in a test),
+    /// replacing any earlier one. A provider instance is stored in the database, so the name needs
+    /// no entry in the configuration.
+    pub fn register_provider(&self, name: &InstanceName, provider: Arc<dyn Provider>) {
+        self.set_provider(name, provider, None);
     }
 
-    /// Registers `provider` under `name` with the settings it was built from, replacing (and
-    /// returning) any earlier one. Each registration gets a generation of its own.
+    /// Registers `provider` for the instance `settings` describes, replacing any earlier one, and
+    /// keeps the settings it was built from for the agent loop (scrubbing errors, configured
+    /// context windows). Each registration gets a generation of its own.
+    pub fn register_provider_settings(
+        &self,
+        settings: ProviderSettings,
+        provider: Arc<dyn Provider>,
+    ) {
+        let name = settings.name.clone();
+        self.set_provider(&name, provider, Some(Arc::new(settings)));
+    }
+
+    /// Withdraws the provider instance `name`, running or disabled: models on it fail until it is
+    /// registered again. Returns the provider, or `None` if none was running.
+    pub fn unregister_provider(&self, name: &InstanceName) -> Option<Arc<dyn Provider>> {
+        match self
+            .providers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name)
+        {
+            Some(ProviderSlot::Running(entry)) => Some(entry.provider),
+            _ => None,
+        }
+    }
+
+    /// Says why the provider instance `name` doesn't run (`Some`), so a turn on one of its models
+    /// fails with the reason, or that it needn't say any more (`None`). A running provider is
+    /// withdrawn in the same step, and registering one clears the reason.
+    pub fn set_provider_disabled(&self, name: &InstanceName, reason: Option<String>) {
+        let mut providers = self
+            .providers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        match reason {
+            Some(reason) => {
+                providers.insert(name.clone(), ProviderSlot::Disabled(reason));
+            }
+            None => {
+                if matches!(providers.get(name), Some(ProviderSlot::Disabled(_))) {
+                    providers.remove(name);
+                }
+            }
+        }
+    }
+
+    /// Registers `provider` under `name` with the settings it was built from, replacing any
+    /// earlier one and any reason it was disabled. Each registration gets a generation of its own.
     fn set_provider(
         &self,
         name: &InstanceName,
         provider: Arc<dyn Provider>,
         settings: Option<Arc<ProviderSettings>>,
-    ) -> Option<Arc<dyn Provider>> {
+    ) {
         let generation = self.provider_generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.providers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
                 name.clone(),
-                ProviderEntry {
+                ProviderSlot::Running(ProviderEntry {
                     provider,
                     settings,
                     generation,
-                },
-            )
-            .map(|old| old.provider)
+                }),
+            );
     }
 
     /// Registers the channel for the configured channel instance `name` (the plugin host's
@@ -658,7 +707,8 @@ impl Registry {
     fn check_configured(&self, kind: Kind, name: &InstanceName) -> Result<(), RegistryError> {
         let config = self.config();
         let configured = match kind {
-            Kind::Provider => config.providers.contains_key(name),
+            // A provider instance is a row of the database, not of the configuration.
+            Kind::Provider => true,
             Kind::Channel => config.channels.contains_key(name),
             Kind::Toolset => config.toolsets.contains_key(name),
             Kind::Environment => config.environments.contains_key(name),
@@ -681,17 +731,37 @@ impl Registry {
     /// Why a model on provider instance `name` can't be served, if it can't: no provider is
     /// registered for it. `None` if one is.
     pub fn provider_problem(&self, name: &InstanceName) -> Option<String> {
-        self.provider(name.as_str())
-            .is_none()
-            .then(|| RegistryError::UnknownProvider(name.clone()).to_string())
+        self.provider_error(name).map(|error| error.to_string())
     }
 
-    fn provider_entry(&self, name: &str) -> Option<ProviderEntry> {
-        self.providers
+    /// Why `name` has no provider: it is disabled (with the reason), or there is none. `None` if
+    /// one is registered.
+    fn provider_error(&self, name: &InstanceName) -> Option<RegistryError> {
+        match self
+            .providers
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
-            .cloned()
+        {
+            Some(ProviderSlot::Running(_)) => None,
+            Some(ProviderSlot::Disabled(reason)) => Some(RegistryError::ProviderDisabled {
+                name: name.clone(),
+                reason: reason.clone(),
+            }),
+            None => Some(RegistryError::UnknownProvider(name.clone())),
+        }
+    }
+
+    fn provider_entry(&self, name: &str) -> Option<ProviderEntry> {
+        match self
+            .providers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+        {
+            Some(ProviderSlot::Running(entry)) => Some(entry.clone()),
+            _ => None,
+        }
     }
 
     /// The settings the provider registered for instance `name` was built from: what scrubs its
@@ -758,7 +828,10 @@ impl Registry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|(name, entry)| (name.clone(), entry.provider.clone()))
+            .filter_map(|(name, slot)| match slot {
+                ProviderSlot::Running(entry) => Some((name.clone(), entry.provider.clone())),
+                ProviderSlot::Disabled(_) => None,
+            })
             .collect()
     }
 
@@ -851,7 +924,10 @@ impl Registry {
     pub fn resolve_model(&self, model: &ModelRef) -> Result<ResolvedModel, RegistryError> {
         let entry = self
             .provider_entry(model.provider.as_str())
-            .ok_or_else(|| RegistryError::UnknownProvider(model.provider.clone()))?;
+            .ok_or_else(|| {
+                self.provider_error(&model.provider)
+                    .unwrap_or_else(|| RegistryError::UnknownProvider(model.provider.clone()))
+            })?;
         Ok(ResolvedModel {
             instance: model.provider.clone(),
             provider: entry.provider,

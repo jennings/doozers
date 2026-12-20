@@ -202,12 +202,10 @@ async fn the_list_shows_every_agent_with_its_models_and_links() {
 #[tokio::test]
 async fn an_agents_page_flags_a_model_whose_provider_is_missing() {
     let env = env().await;
-    env.registry
-        .register_provider(
-            &InstanceName::new("fake").unwrap(),
-            Arc::new(ListingProvider),
-        )
-        .unwrap();
+    env.registry.register_provider(
+        &InstanceName::new("fake").unwrap(),
+        Arc::new(ListingProvider),
+    );
     let manager = env.manager().await;
     let source = "models = [\"gone/m\", \"fake/test-model\"]\ncompaction_model = \"gone/n\"\n\
                   [[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"\nmodel = \"other/m\"\n";
@@ -363,12 +361,10 @@ async fn a_page_lists_at_most_max_files() {
 #[tokio::test]
 async fn creating_an_agent_writes_files_that_load_and_makes_it_usable_at_once() {
     let env = env().await;
-    env.registry
-        .register_provider(
-            &InstanceName::new("fake").unwrap(),
-            Arc::new(ListingProvider),
-        )
-        .unwrap();
+    env.registry.register_provider(
+        &InstanceName::new("fake").unwrap(),
+        Arc::new(ListingProvider),
+    );
     let manager = env.manager().await;
     let (status, html, _) = env
         .agents_call(&manager, Method::GET, "/admin/agents/new", None)
