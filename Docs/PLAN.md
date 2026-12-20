@@ -755,6 +755,21 @@ A provider instance is stored in the database and an admin changes it while Dooz
 its page flags the model, and a turn on it fails with the reason ("there is no provider `x`: add it
 on the Model providers page", or "the provider `x` is disabled: …").
 
+A user can own provider instances too (section 11.2). Their agents write them `my:<name>/<model>`,
+split at the first `/` with the leading `my:` marking a user's instance, so `my:ollama/qwen3:8b`
+keeps the `:` of its model id. Only the owner's agents may use one: a global agent that names `my:`
+is refused when it is created or edited, and a user agent whose `my:` provider is missing or
+disabled, or whose owner is disabled, is flagged and fails its turns with the reason. A user's
+provider is a different instance from a global one of the same name, and it can reach only public
+HTTPS addresses. Members manage theirs on their own Model providers page.
+
+Who may use a global provider in their own agents is its access, set on the admin's page: every user
+(the default) or listed users. Access limits a user's agents only. Global agents use any global
+provider, whoever talks to them, and a user's own providers have no access. A user who isn't listed
+is flagged and fails turns the way a missing provider does, with a reason that says an admin limited
+it. Removing a user deletes their provider instances and secrets and takes them off every access
+list.
+
 Fallback rules are reopened (_Deferred, D63_). Current design:
 
 - Each request uses the first model. On a retryable error (rate limit, overloaded, 5xx, timeout) it

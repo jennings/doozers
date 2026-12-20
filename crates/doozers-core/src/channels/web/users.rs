@@ -356,6 +356,28 @@ fn deletes(preview: &ForgetPreview) -> Vec<String> {
             preview.user.id
         ));
     }
+    if !preview.providers.is_empty() {
+        lines.push(format!(
+            "{} they set up, removed with their settings: {}.",
+            counted(
+                preview.providers.len() as u64,
+                "model provider",
+                "model providers"
+            ),
+            preview.providers.join(", ")
+        ));
+    }
+    if !preview.access_lists.is_empty() {
+        lines.push(format!(
+            "They are taken off the list of who may use {}: {}.",
+            counted(
+                preview.access_lists.len() as u64,
+                "global model provider",
+                "global model providers"
+            ),
+            preview.access_lists.join(", ")
+        ));
+    }
     if !preview.workspaces.is_empty() {
         lines.push(format!(
             "{}, with everything in {}.",
@@ -654,6 +676,8 @@ mod tests {
                 .map(|i| AgentId::new(format!("helper-{i}")).unwrap())
                 .collect(),
             secrets: n as usize,
+            providers: (0..n).map(|i| format!("p-{i}")).collect(),
+            access_lists: (0..n).map(|i| format!("g-{i}")).collect(),
             profile: true,
             workspaces: (0..n).map(|_| workspace()).collect(),
             approvals: n as usize,
@@ -682,6 +706,8 @@ mod tests {
                 "1 approval waiting for their answer, which is denied.",
                 "1 SSH key and 1 secret in the secret store under users/mia/, which include their \
                  SSH keys' private keys.",
+                "1 model provider they set up, removed with their settings: p-0.",
+                "They are taken off the list of who may use 1 global model provider: g-0.",
                 "1 workspace, with everything in it.",
             ]
         );
@@ -716,6 +742,8 @@ mod tests {
                 "2 approvals waiting for their answer, which are denied.",
                 "2 SSH keys and 2 secrets in the secret store under users/mia/, which include \
                  their SSH keys' private keys.",
+                "2 model providers they set up, removed with their settings: p-0, p-1.",
+                "They are taken off the list of who may use 2 global model providers: g-0, g-1.",
                 "2 workspaces, with everything in them.",
             ]
         );

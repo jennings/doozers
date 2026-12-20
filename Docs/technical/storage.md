@@ -938,7 +938,13 @@ user disabled:
    `workspaces_forget_user`. A plugin that can't be reached leaves the workspace `deleting`, which
    the sweep finishes.
 5. It deletes every secret under `users/<user>/` in the secret store, SSH keys included.
-6. It deletes the agents the user owns (`AgentConfig::owner`), one by one, holding the agent
+6. It removes the model providers the user owns through the provider manager (`owned_rows`, then
+   `remove` for each, which stops and withdraws the provider and deletes its secrets), then calls
+   `instances_forget_user` for the provider kind, which gives the tombstones no owner and the name
+   `my:<name>` and leaves the user's instances of another kind to that kind's own step. It takes the
+   user out of every global provider's access list (`forget_access`, which also tells the registry).
+   Running it again finds nothing to do.
+7. It deletes the agents the user owns (`AgentConfig::owner`), one by one, holding the agent
    manager's lock so that none is created or edited meanwhile. Each is taken out of the running
    configuration (`LiveConfig::remove_agent`), its `memory.db` is closed (`MemoryDbs::close`), its
    runtime jobs and last-run times are deleted (`agent_jobs_delete`), and `agents/<agent>/` is
@@ -952,11 +958,11 @@ user disabled:
    deleting the renamed directory fails, it is logged and the removal goes on; the sweep of
    unfinished creations at startup (`remove_stale_staging`) deletes `.<agent>.deleting` directories
    too.
-7. It deletes the user's private memories in every other `agents/<agent>/memory.db`. The agents
-   deleted in step 6 are gone from `agents/`, so they have none left to read.
-8. It removes `users/<user>/`.
-9. It deletes the user (`Users::remove`), which cascades to their identities.
-10. It writes the summaries of the group sessions `user_data_forget` returned again
+8. It deletes the user's private memories in every other `agents/<agent>/memory.db`. The agents
+   deleted in step 7 are gone from `agents/`, so they have none left to read.
+9. It removes `users/<user>/`.
+10. It deletes the user (`Users::remove`), which cascades to their identities.
+11. It writes the summaries of the group sessions `user_data_forget` returned again
     (`AgentLoop::recompact_session`). It starts right after step 3, since only that call knows which
     sessions lost summaries, and runs in the background, so the admin doesn't wait for the model and
     the removal's lock is released. It compacts as a turn does, outside a turn: summary requests to
