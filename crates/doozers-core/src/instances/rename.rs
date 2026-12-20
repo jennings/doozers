@@ -7,9 +7,10 @@
 //! after that, the agent manager's (step 2 rewrites agents' files as an agent edit does, so the
 //! two take turns):
 //!
-//! 1. The new name must be valid and free among the instances of the kind, as for a new instance.
-//!    The old name is exempt, so an instance can be renamed to its own name in another case. Then
-//!    every agent's `agent.toml` is read, and the host rewrites what names the instance
+//! 1. The new name must be valid and free among the instances of the kind that have the same
+//!    owner, as for a new instance. The old name is exempt, so an instance can be renamed to its
+//!    own name in another case. Then every agent's `agent.toml` is read (a user's instance: the
+//!    owner's agents' only), and the host rewrites what names the instance
 //!    ([`InstanceHost::rewrite_references`]); a file it can't rewrite refuses the rename, and
 //!    every rewritten agent must still load.
 //! 2. The instance is stopped, so a turn on it fails until it runs under the new name.
@@ -27,7 +28,7 @@
 use std::path::PathBuf;
 
 use doozers_store::Instance;
-use doozers_types::{AgentId, Timestamp};
+use doozers_types::{AgentId, Timestamp, UserId};
 use tracing::{info, warn};
 
 use super::manager::{InstanceManager, check_name};
@@ -111,43 +112,36 @@ enum Step {
 }
 
 impl<H: InstanceHost> InstanceManager<H> {
-    /// What renaming the instance `old` to `new` would change: runs every check of
-    /// [`rename`](Self::rename) and changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// What [`rename`](Self::rename) refuses before it changes anything.
-    pub async fn rename_preview(
+    /// What renaming the instance `old` of `owner` to `new` would change: runs every check of
+    /// [`rename_in`](Self::rename_in) and changes nothing.
+    pub(super) async fn rename_preview_in(
         &self,
+        owner: Option<&UserId>,
         old: &str,
         new: &str,
     ) -> Result<RenamePreview, InstanceError> {
         let _changing = self.changing.lock().await;
-        let plan = self.plan_rename(old, new).await?;
+        let plan = self.plan_rename(owner, old, new).await?;
         Ok(RenamePreview {
             agents: plan.rewritten(),
         })
     }
 
-    /// Renames the instance `old` (ignoring ASCII case) to `new`, and rewrites what refers to its
-    /// name in the agents' files: see the module docs for the steps and their undo. A disabled
-    /// instance is renamed too, and started if it runs now. A turn that starts while the rename
-    /// runs fails, because the instance is stopped; every later turn reads its agent as the
-    /// rename left it and uses the new name.
-    ///
-    /// # Errors
-    ///
-    /// [`InstanceError::NotFound`] if no instance has the name; [`InstanceError::Invalid`] (no key)
-    /// if `new` is the same name, isn't valid, or is reserved; [`InstanceError::Exists`] if another
-    /// instance has `new`; [`InstanceError::Refused`] if an agent's file can't be rewritten;
-    /// [`InstanceError::Store`]. In all of these nothing changed. [`InstanceError::Failed`] if a
-    /// step failed after the first change: the earlier steps were undone, except what the error
-    /// lists.
-    pub async fn rename(&self, old: &str, new: &str) -> Result<Renamed, InstanceError> {
+    /// Renames the instance `old` of `owner` (ignoring ASCII case) to `new`, and rewrites what
+    /// refers to its name in the agents' files: see the module docs for the steps and their undo.
+    /// A disabled instance is renamed too, and started if it runs now. A turn that starts while
+    /// the rename runs fails, because the instance is stopped; every later turn reads its agent as
+    /// the rename left it and uses the new name.
+    pub(super) async fn rename_in(
+        &self,
+        owner: Option<&UserId>,
+        old: &str,
+        new: &str,
+    ) -> Result<Renamed, InstanceError> {
         let _changing = self.changing.lock().await;
         // The agents' files are rewritten, so no agent edit may run meanwhile.
         let _agents = self.agent_lock.lock().await;
-        let plan = self.plan_rename(old, new).await?;
+        let plan = self.plan_rename(owner, old, new).await?;
         let mut done = Vec::new();
         let renamed = match self.carry_out(&plan, &mut done).await {
             Ok(row) => row,
@@ -171,8 +165,13 @@ impl<H: InstanceHost> InstanceManager<H> {
     }
 
     /// Makes every check of a rename and decides every step, changing nothing.
-    async fn plan_rename(&self, old: &str, new: &str) -> Result<Plan, InstanceError> {
-        let row = self.find(old).await?;
+    async fn plan_rename(
+        &self,
+        owner: Option<&UserId>,
+        old: &str,
+        new: &str,
+    ) -> Result<Plan, InstanceError> {
+        let row = self.find(owner, old).await?;
         if let Some(reason) = self.host.locked(&row.plugin) {
             return Err(InstanceError::Refused { reason });
         }
@@ -182,7 +181,11 @@ impl<H: InstanceHost> InstanceManager<H> {
         let new_name = check_name(new)?;
         // The store refuses a name that any live row has, so a row that only names an instance
         // (a removed instance's history) is refused here, before anything changes.
-        if let Some(other) = self.store.instance(self.kind(), new).await?
+        let other = match owner {
+            None => self.store.instance(self.kind(), new).await?,
+            Some(owner) => self.store.instance_owned(self.kind(), owner, new).await?,
+        };
+        if let Some(other) = other
             && other.id != row.id
         {
             return Err(if other.plugin.is_empty() {
@@ -197,7 +200,7 @@ impl<H: InstanceHost> InstanceManager<H> {
                 InstanceError::Exists
             });
         }
-        let agents = self.plan_agents(&row.name, new).await?;
+        let agents = self.plan_agents(owner, &row.name, new).await?;
         Ok(Plan {
             old: InstanceName::new(row.name.clone()).ok(),
             row,
@@ -206,14 +209,25 @@ impl<H: InstanceHost> InstanceManager<H> {
         })
     }
 
-    /// The rewrite of every agent's `agent.toml` that names the instance `old`. Reads the files as
-    /// the agent edit form does, and refuses if the host can't rewrite one, or an agent would
-    /// stop loading.
-    async fn plan_agents(&self, old: &str, new: &str) -> Result<Vec<AgentRewrite>, InstanceError> {
+    /// The rewrite of every agent's `agent.toml` that names the instance `old` of `owner`: every
+    /// agent's for a global instance, which a user's agent may use, and the owner's agents' for a
+    /// user's instance. Reads the files as the agent edit form does, and refuses if the host can't
+    /// rewrite one, or an agent would stop loading.
+    async fn plan_agents(
+        &self,
+        owner: Option<&UserId>,
+        old: &str,
+        new: &str,
+    ) -> Result<Vec<AgentRewrite>, InstanceError> {
         let config = self.config.get();
+        let (old_reference, new_reference) = (
+            self.host.reference_name(owner, old),
+            self.host.reference_name(owner, new),
+        );
         let dirs: Vec<(AgentId, PathBuf)> = config
             .agents
             .values()
+            .filter(|agent| owner.is_none() || agent.owner.as_ref() == owner)
             .map(|agent| (agent.id.clone(), agent.dir.clone()))
             .collect();
         let texts = blocking(move || {
@@ -256,7 +270,10 @@ impl<H: InstanceHost> InstanceManager<H> {
                     });
                 }
             };
-            let (after, changes, details) = match self.host.rewrite_references(&before, old, new) {
+            let rewritten = self
+                .host
+                .rewrite_references(&before, &old_reference, &new_reference);
+            let (after, changes, details) = match rewritten {
                 Ok(Rewrite::Unchanged) => continue,
                 Ok(Rewrite::Rewritten {
                     text,
@@ -297,7 +314,9 @@ impl<H: InstanceHost> InstanceManager<H> {
         done: &mut Vec<Step>,
     ) -> Result<Instance, (String, String)> {
         if let Some(old) = &plan.old {
-            self.host.stop(plan.row.id, old).await;
+            self.host
+                .stop(plan.row.id, plan.row.owner.as_ref(), old)
+                .await;
             done.push(Step::Stopped);
         }
         for agent in &plan.agents {
@@ -312,16 +331,25 @@ impl<H: InstanceHost> InstanceManager<H> {
             done.push(Step::Wrote { dir, before, after });
         }
         let why = "renaming the instance in the database";
-        self.store
-            .rename_instance(
-                self.kind(),
-                &plan.row.name,
-                plan.new.as_str(),
-                Timestamp::now(),
-                |_| Ok(()),
-            )
-            .await
-            .map_err(|error| (why.to_owned(), error.to_string()))?;
+        match &plan.row.owner {
+            None => self
+                .store
+                .rename_instance(
+                    self.kind(),
+                    &plan.row.name,
+                    plan.new.as_str(),
+                    Timestamp::now(),
+                    |_| Ok(()),
+                )
+                .await
+                .map(drop),
+            Some(_) => self
+                .store
+                .instance_rename_owned(plan.row.id, plan.new.as_str(), Timestamp::now())
+                .await
+                .map(drop),
+        }
+        .map_err(|error| (why.to_owned(), error.to_string()))?;
         done.push(Step::Renamed);
         let renamed = self
             .store

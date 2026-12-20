@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use doozers_store::InstanceId;
-use doozers_types::{InstanceField, Kind};
+use doozers_types::{InstanceField, Kind, UserId};
 
 use super::{MediaSource, ProviderSettings, build, extra_setting_keys, instance_fields};
 use crate::config::{InstanceName, PluginConfig};
@@ -114,11 +114,17 @@ impl InstanceHost for ProviderHost {
         Ok(())
     }
 
-    async fn stop(&self, _id: InstanceId, name: &InstanceName) {
+    async fn stop(&self, _id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
         self.registry.unregister_provider(name);
     }
 
-    async fn disabled(&self, _id: InstanceId, name: &InstanceName, reason: &str) {
+    async fn disabled(
+        &self,
+        _id: InstanceId,
+        _owner: Option<&UserId>,
+        name: &InstanceName,
+        reason: &str,
+    ) {
         // One step, so a turn never finds the name with neither a provider nor the reason.
         self.registry
             .set_provider_disabled(name, Some(reason.to_owned()));

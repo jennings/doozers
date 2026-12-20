@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use doozers_store::{Instance, InstanceId, Store};
-use doozers_types::{InstanceField, Kind, check_fields, parse_duration, parse_size};
+use doozers_types::{InstanceField, Kind, UserId, check_fields, parse_duration, parse_size};
 use futures::FutureExt as _;
 use serde_json::Value;
 use tracing::{info, warn};
@@ -650,11 +650,11 @@ impl InstanceHost for ChannelHost {
             .await
     }
 
-    async fn stop(&self, id: InstanceId, name: &InstanceName) {
+    async fn stop(&self, id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
         self.stop_instance(id, name, false).await;
     }
 
-    async fn stop_removed(&self, id: InstanceId, name: &InstanceName) {
+    async fn stop_removed(&self, id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
         self.stop_instance(id, name, true).await;
     }
 
@@ -673,7 +673,13 @@ impl InstanceHost for ChannelHost {
         }
     }
 
-    async fn disabled(&self, id: InstanceId, name: &InstanceName, reason: &str) {
+    async fn disabled(
+        &self,
+        id: InstanceId,
+        _owner: Option<&UserId>,
+        name: &InstanceName,
+        reason: &str,
+    ) {
         self.plugins.remove_channel(id, false).await;
         lock(&self.disabled).insert(id, reason.to_owned());
         // The instance still exists: routes to it stay valid.

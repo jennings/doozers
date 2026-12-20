@@ -451,8 +451,10 @@ async fn legacy_credential(
 /// Deletes what an interrupted import left under the instance's secret paths: it isn't what the
 /// table says now.
 async fn clear(secrets: &dyn SecretProvider, id: InstanceId) -> Result<(), SecretError> {
-    for stale in secrets.list(Some(&secrets_root(id))).await? {
-        secrets.delete(&stale.path).await?;
+    if let Some(root) = secrets_root(None, id) {
+        for stale in secrets.list(Some(&root)).await? {
+            secrets.delete(&stale.path).await?;
+        }
     }
     Ok(())
 }
@@ -464,7 +466,8 @@ async fn put_secret(
     key: &str,
     value: &Value,
 ) -> Result<(), SecretError> {
-    let path = secret_path(id, key).map_err(|reason| SecretError::Unavailable(reason.into()))?;
+    let path =
+        secret_path(None, id, key).map_err(|reason| SecretError::Unavailable(reason.into()))?;
     secrets.put(&path, &secret_text(value), None).await?;
     Ok(())
 }

@@ -173,11 +173,13 @@ pub async fn import_tables(
         }
         // What an interrupted earlier start left at this instance's paths isn't what this table
         // says now.
-        for stale in secrets.list(Some(&secrets_root(row.id))).await? {
-            secrets.delete(&stale.path).await?;
+        if let Some(root) = secrets_root(None, row.id) {
+            for stale in secrets.list(Some(&root)).await? {
+                secrets.delete(&stale.path).await?;
+            }
         }
         for (key, value) in &secret_values {
-            let path = secret_path(row.id, key)
+            let path = secret_path(None, row.id, key)
                 .map_err(|reason| SecretError::Unavailable(reason.into()))?;
             secrets.put(&path, &secret_text(value), None).await?;
         }

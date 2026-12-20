@@ -46,7 +46,7 @@ pub(crate) fn spec_of_view(view: &InstanceView) -> Result<ToolsetSpec, ToolsetEr
     let reference = |key: &str| {
         view.secrets_set
             .contains(key)
-            .then(|| secret_path(view.id, key).ok())
+            .then(|| secret_path(view.owner.as_ref(), view.id, key).ok())
             .flatten()
             .map(|path| json!({ "secret": path.as_str() }))
     };
@@ -143,7 +143,7 @@ pub(crate) fn settings_of_spec(
                       value: Option<&toml::Value>|
      -> Result<(), ToolsetError> {
         let Some(value) = value else { return Ok(()) };
-        let own = existing.and_then(|view| secret_path(view.id, setting).ok());
+        let own = existing.and_then(|view| secret_path(view.owner.as_ref(), view.id, setting).ok());
         match value {
             toml::Value::String(text) => set(values, setting, text.as_str().into()),
             other
