@@ -104,8 +104,13 @@ to find the key's line and column, so it prints as `file:line:col: key: reason` 
 configuration error. Messages from the component pass through `PluginConfig::scrub`, so they never
 show a secret.
 
-Config loading already rejects a model whose provider instance isn't configured, and `from_config`
-either registers every configured provider or fails, so every agent model resolves afterwards.
+Config loading doesn't check an agent's models against providers, so a model can name a provider
+that isn't registered. `resolve_model` then fails with `RegistryError::UnknownProvider`, whose
+message the failed turn shows ("there is no provider `x`: add it on the Model providers page, or
+change the model that names it"). `Registry::provider_problem` gives the same reason without
+resolving, and `AgentManager::model_problems` lists, for one agent, every model among `models`,
+`compaction_model`, and the jobs' `model` whose provider can't serve it. The agent's page shows
+them.
 
 ## Registering components later
 

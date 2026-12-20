@@ -200,6 +200,49 @@ async fn the_list_shows_every_agent_with_its_models_and_links() {
 }
 
 #[tokio::test]
+async fn an_agents_page_flags_a_model_whose_provider_is_missing() {
+    let env = env().await;
+    env.registry
+        .register_provider(
+            &InstanceName::new("fake").unwrap(),
+            Arc::new(ListingProvider),
+        )
+        .unwrap();
+    let manager = env.manager().await;
+    let source = "models = [\"gone/m\", \"fake/test-model\"]\ncompaction_model = \"gone/n\"\n\
+                  [[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"\nmodel = \"other/m\"\n";
+    let dir = env.root().agents_dir().join("wooster");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("agent.toml"), source).unwrap();
+    let agent = env
+        .registry
+        .config()
+        .validate_agent(env.root(), "wooster", source)
+        .unwrap();
+    env.registry.live_config().add_agent(agent).unwrap();
+    let (status, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/wooster", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("Some models of this agent can't be used"),
+        "{html}"
+    );
+    for model in ["gone/m", "gone/n", "other/m"] {
+        assert!(
+            html.contains(&format!("<code>{model}</code>: there is no provider")),
+            "{model}\n{html}"
+        );
+    }
+    assert!(!html.contains("<code>fake/test-model</code>: "), "{html}");
+    // An agent whose providers all exist has no flag.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/bunter", None)
+        .await;
+    assert!(!html.contains("can't be used"), "{html}");
+}
+
+#[tokio::test]
 async fn an_agents_page_shows_its_files_escaped_and_refuses_links() {
     let env = env().await;
     let manager = env.manager().await;
@@ -533,10 +576,10 @@ async fn a_form_posted_without_an_id_comes_back_with_the_derived_id_and_what_was
     let env = env().await;
     let manager = env.manager().await;
     let cases = [
-        // A model that doesn't exist: the derived id is shown, the soul as typed (here: emptied).
+        // No model: the derived id is shown, the soul as typed (here: emptied).
         (
             "Dr.+Who%3F",
-            "nope/m",
+            "",
             "&soul=",
             StatusCode::BAD_REQUEST,
             "dr-who",
@@ -626,13 +669,6 @@ async fn an_invalid_form_is_shown_again_and_writes_nothing() {
         ),
         (
             "butler",
-            "nope/m",
-            "",
-            StatusCode::BAD_REQUEST,
-            "models[0]: no provider instance",
-        ),
-        (
-            "butler",
             "",
             "",
             StatusCode::BAD_REQUEST,
@@ -699,7 +735,7 @@ async fn an_invalid_form_is_shown_again_and_writes_nothing() {
             &manager,
             Method::POST,
             "/admin/agents",
-            Some(&form("other", "nope/m", "&name=%22%3E%3Cscript%3E")),
+            Some(&form("other", "", "&name=%22%3E%3Cscript%3E")),
         )
         .await;
     assert!(html.contains("&#34;&#62;&#60;script&#62;"), "{html}");
