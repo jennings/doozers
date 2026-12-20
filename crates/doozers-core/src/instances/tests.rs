@@ -814,11 +814,13 @@ async fn a_rename_rewrites_the_models_of_the_agents_and_moves_the_running_provid
         [
             AgentRewritten {
                 agent: "jeeves".parse().unwrap(),
-                changes: 3
+                changes: 3,
+                details: Vec::new(),
             },
             AgentRewritten {
                 agent: "wooster".parse().unwrap(),
-                changes: 1
+                changes: 1,
+                details: Vec::new(),
             },
         ]
     );

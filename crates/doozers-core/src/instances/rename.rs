@@ -31,7 +31,7 @@ use doozers_types::{AgentId, Timestamp};
 use tracing::{info, warn};
 
 use super::manager::{InstanceManager, check_name};
-use super::{InstanceError, InstanceHost, InstanceView, Rewrite};
+use super::{InstanceError, InstanceHost, InstanceView, ReferenceChange, Rewrite};
 use crate::agents::EditError;
 use crate::agents::edit::{read_agent_toml, replace_agent_toml};
 use crate::config::{AgentConfig, InstanceName};
@@ -43,6 +43,8 @@ pub struct AgentRewritten {
     pub agent: AgentId,
     /// How many references to the instance its file has.
     pub changes: usize,
+    /// Each reference, if the host itemizes them ([`Rewrite::Rewritten::details`]).
+    pub details: Vec<ReferenceChange>,
 }
 
 /// What a rename would change beyond the instance itself, as
@@ -72,6 +74,7 @@ struct AgentRewrite {
     after: String,
     config: AgentConfig,
     changes: usize,
+    details: Vec<ReferenceChange>,
 }
 
 /// Everything a rename will do, decided (and every check made) before anything changes.
@@ -90,6 +93,7 @@ impl Plan {
             .map(|agent| AgentRewritten {
                 agent: agent.id.clone(),
                 changes: agent.changes,
+                details: agent.details.clone(),
             })
             .collect()
     }
@@ -249,9 +253,13 @@ impl<H: InstanceHost> InstanceManager<H> {
                     });
                 }
             };
-            let (after, changes) = match self.host.rewrite_references(&before, old, new) {
+            let (after, changes, details) = match self.host.rewrite_references(&before, old, new) {
                 Ok(Rewrite::Unchanged) => continue,
-                Ok(Rewrite::Rewritten { text, changes }) => (text, changes),
+                Ok(Rewrite::Rewritten {
+                    text,
+                    changes,
+                    details,
+                }) => (text, changes, details),
                 Err(reason) => {
                     return Err(InstanceError::Refused {
                         reason: format!("the agent `{id}` can't be rewritten: {reason}"),
@@ -272,6 +280,7 @@ impl<H: InstanceHost> InstanceManager<H> {
                 after,
                 config: loaded,
                 changes,
+                details,
             });
         }
         Ok(agents)

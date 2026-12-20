@@ -237,7 +237,11 @@ pub(crate) fn rename_model_references(
 ) -> Result<crate::instances::Rewrite, String> {
     match rename_in_agent_toml(source, Kind::Provider, old, new) {
         Ok(None) => Ok(crate::instances::Rewrite::Unchanged),
-        Ok(Some((text, changes))) => Ok(crate::instances::Rewrite::Rewritten { text, changes }),
+        Ok(Some((text, changes))) => Ok(crate::instances::Rewrite::Rewritten {
+            text,
+            changes,
+            details: Vec::new(),
+        }),
         Err(error) => Err(error.to_string()),
     }
 }

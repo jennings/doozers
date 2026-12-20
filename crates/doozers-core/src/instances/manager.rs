@@ -259,6 +259,7 @@ impl<H: InstanceHost> InstanceManager<H> {
             self.host.stop(row.id, &instance_name).await;
         }
         lock(&self.state).remove(&row.id);
+        self.host.removed(row.id).await;
         let root = secrets_root(row.id);
         for secret in self.secrets.list(Some(&root)).await? {
             self.secrets.delete(&secret.path).await?;
@@ -363,12 +364,15 @@ impl<H: InstanceHost> InstanceManager<H> {
             settings: without_blank(&whole),
             secret_paths,
         };
-        self.host
-            .check(&candidate)
-            .map_err(|reason| InstanceError::Invalid {
-                key: self.host.refused_key(plugin, &reason),
-                reason,
-            })?;
+        self.host.check(&candidate).map_err(|reason| {
+            let key = self.host.refused_key(plugin, &reason);
+            // A reason that starts with the setting it is about gives it as the key instead.
+            let reason = match reason.strip_prefix(&format!("{key}: ")) {
+                Some(rest) if !key.is_empty() => rest.to_owned(),
+                _ => reason,
+            };
+            InstanceError::Invalid { key, reason }
+        })?;
         Ok(candidate)
     }
 
