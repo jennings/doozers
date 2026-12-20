@@ -640,7 +640,7 @@ impl Plugins {
         drop(_changing);
         info!(kind = %kind, plugin = name, method = update.method.as_str(), "connection credentials changed; reconnecting");
         if let Some(control) = self.inner.reconnect.get().and_then(Weak::upgrade) {
-            control.restart(kind, name);
+            control.restart_plugin(kind, name);
         }
         Ok(())
     }

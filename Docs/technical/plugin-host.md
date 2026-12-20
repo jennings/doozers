@@ -460,6 +460,39 @@ appearing or disappearing counts), or on a restart request. A plugin that exits 
 launch is always retried: the trampoline's codes only mean something before the handshake. Shutdown
 interrupts any wait at once.
 
+### Supervision by key
+
+`Supervision` keeps one entry per **key**: what names the instance's files (`data/channel/<key>/`,
+`run/pids/channel/<key>.pid`, `run/sandbox/channel/<key>.json`, and its `Describe` cache entry), and
+what a plugin's instances are told apart by. The key is the instance's id for a channel kept in the
+database, so a rename moves nothing, and the instance's name for one that isn't. Every entry has its
+own task, status, restart backoff, and stop token, so one instance failing, backing off, or being
+replaced doesn't touch the others.
+
+- `PluginHost::start_channel(id, plugin, instance, limits)` supervises the instance under its id. An
+  instance supervised already is replaced. The host first stops the session manager consuming the
+  old instance's events (`Sessions::detach_channel`, which returns after the event being handled),
+  so no event is left stored and unacked. The old supervisor then stops its plugin, and only after
+  that the new one launches, since the two share a data directory and a pid file. The call returns
+  once the new supervisor has started: the launch is the supervisor's, and shows in
+  `channel_status(id)`.
+- `remove_channel(id)` detaches the instance, stops its supervisor and plugin, waits until they have
+  gone, and unregisters the channel. The data directory stays, for `InstanceHost::removed`.
+- `restart_channel(id)` relaunches it now, with the backoff reset.
+- `started()` waits for the first launch attempt of each instance started since the last call.
+- A plugin is `plugin`, the name of its `[channel.<plugin>]` table: its location, sandbox, and (for
+  a remote plugin) its connection credentials. Instances of it are named differently.
+
+A change that reconnects needs nothing more of the core. Events the old plugin sent and the core
+hadn't acked are sent again by the new one, and the inbox drops the ones it had stored by event id.
+Sends the old plugin was making fail as unavailable, and the outbox sends them again.
+
+`ChannelLimits` (`max_blob`, `send_deadline`, `send_concurrency`) is per `RemoteChannel`: a `Send`
+(attachment uploads included) that doesn't end within the deadline fails as unavailable, like one
+cut off by a restart, and the permits of a semaphore cap the sends in flight, so one slow instance
+doesn't use up another's. The `deadline` and `concurrency` keys of the `[channel.<plugin>]` table
+cap them.
+
 ### Status
 
 `PluginHost::statuses()` and `status(instance)` return `PluginStatus`, for `doozers status` and the

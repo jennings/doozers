@@ -41,6 +41,15 @@ pub const DEFAULT_MAX_BLOB: u64 = 50 << 20;
 /// A toolset's per-call deadline when the instance sets no `deadline`: 5 minutes.
 pub const DEFAULT_TOOL_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
+/// How long one call to a channel plugin to send a message may take when the instance sets no
+/// `deadline`: 5 minutes. A call that takes longer fails as unavailable, and the outbox sends it
+/// again.
+pub const DEFAULT_SEND_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+/// How many calls to send a message the core makes to a channel plugin at once when the instance
+/// sets no `concurrency`: 16.
+pub const DEFAULT_SEND_CONCURRENCY: u32 = 16;
+
 /// How long an environment's workspace may sit unused before it is stopped when the instance sets
 /// no `stop_after`: 30 minutes (PLAN section 8.8).
 pub const DEFAULT_STOP_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -77,6 +86,14 @@ pub struct ChannelInstance {
     /// The largest blob the core fetches from the plugin, in bytes (PLAN section 8.3).
     /// [`DEFAULT_MAX_BLOB`] unless set; unused for built-ins.
     pub max_blob: u64,
+    /// How long one call to the plugin to send a message may take: [`DEFAULT_SEND_DEADLINE`]
+    /// unless set. A plugin table's value is the most an instance of it can ask for; unused for
+    /// built-ins.
+    pub deadline: Duration,
+    /// How many calls to send a message the core makes to the plugin at once, at most:
+    /// [`DEFAULT_SEND_CONCURRENCY`] unless set. A plugin table's value is the most an instance of
+    /// it can ask for; unused for built-ins.
+    pub concurrency: u32,
     /// The `config` table for the component.
     pub config: PluginConfig,
     /// The hash of the instance's table as written, for the `Describe` cache (PLAN section 7.9).
@@ -427,6 +444,8 @@ pub(crate) struct RawChannel {
     auth: Option<toml::Value>,
     insecure: Option<bool>,
     max_blob: Option<ByteSize>,
+    deadline: Option<HumanDuration>,
+    concurrency: Option<u32>,
     sandbox: Option<SandboxSpec>,
     unsandboxed: Option<bool>,
 }
@@ -756,6 +775,8 @@ impl Ctx<'_> {
                 self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
                 self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
                 self.forbid(&path, "max_blob", raw.max_blob.is_some(), why)?;
+                self.forbid(&path, "deadline", raw.deadline.is_some(), why)?;
+                self.forbid(&path, "concurrency", raw.concurrency.is_some(), why)?;
                 ChannelRuntime::BuiltIn
             }
             (Component::Plugin { .. }, Some(address)) => {
@@ -786,12 +807,22 @@ impl Ctx<'_> {
         if max_blob == 0 {
             return Err(self.err(path.key("max_blob"), "must be more than 0 bytes"));
         }
+        let deadline = raw.deadline.map_or(DEFAULT_SEND_DEADLINE, |d| d.0);
+        if deadline.is_zero() {
+            return Err(self.err(path.key("deadline"), "must be longer than 0s"));
+        }
+        let concurrency = raw.concurrency.unwrap_or(DEFAULT_SEND_CONCURRENCY);
+        if concurrency == 0 {
+            return Err(self.err(path.key("concurrency"), "must be at least 1"));
+        }
         Ok(ChannelInstance {
             config: self.config(&path, raw.config)?,
             component: component.name().to_owned(),
             name,
             runtime,
             max_blob,
+            deadline,
+            concurrency,
             config_hash,
         })
     }

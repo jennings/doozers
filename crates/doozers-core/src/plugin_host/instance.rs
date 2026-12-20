@@ -132,11 +132,23 @@ pub(crate) enum InstanceRuntime {
 #[derive(Debug, Clone)]
 pub(crate) struct PluginInstance {
     pub spec: &'static KindSpec,
+    /// What the instance is called: in logs, to the plugin, and for sessions and routes.
     pub name: InstanceName,
+    /// What keys its files: `data/<kind>/<key>/`, `run/pids/<kind>/<key>.pid`,
+    /// `run/sandbox/<kind>/<key>.json`, and its `Describe` cache. The id of a stored instance, so a
+    /// rename moves nothing; the name of one that isn't stored.
+    pub key: String,
+    /// The plugin it is an instance of: the table of `doozers.toml` that says where it runs, and
+    /// whose connection credentials a remote one uses. The instance's own name for an
+    /// environment.
+    pub plugin: InstanceName,
     pub component: String,
     pub runtime: InstanceRuntime,
     pub config: PluginConfig,
     pub config_hash: ConfigHash,
+    /// Only ask the plugin what it is: `Describe`, and no `Configure`. For learning the settings
+    /// of a plugin that has no instance yet.
+    pub probe: bool,
 }
 
 impl PluginInstance {
@@ -145,8 +157,18 @@ impl PluginInstance {
         self.spec.kind
     }
 
-    /// The plugin channel `instance`, or `None` for a built-in channel.
+    /// The plugin channel `instance`, keyed by its name, or `None` for a built-in channel.
     pub(crate) fn channel(instance: &ChannelInstance) -> Option<Self> {
+        let key = instance.name.to_string();
+        Self::channel_keyed(instance, key, instance.name.clone())
+    }
+
+    /// The plugin channel `instance` of the plugin `plugin`, with its files keyed by `key`.
+    pub(crate) fn channel_keyed(
+        instance: &ChannelInstance,
+        key: String,
+        plugin: InstanceName,
+    ) -> Option<Self> {
         let runtime = match &instance.runtime {
             ChannelRuntime::BuiltIn => return None,
             ChannelRuntime::Plugin(launch) => InstanceRuntime::Launched(launch.clone()),
@@ -155,11 +177,24 @@ impl PluginInstance {
         Some(Self {
             spec: &CHANNEL,
             name: instance.name.clone(),
+            key,
+            plugin,
             component: instance.component.clone(),
             runtime,
             config: instance.config.clone(),
             config_hash: instance.config_hash,
+            probe: false,
         })
+    }
+
+    /// An instance of the plugin that `table` defines that only asks it what it is, in files of
+    /// its own (`probe-<plugin>`).
+    pub(crate) fn channel_probe(table: &ChannelInstance) -> Option<Self> {
+        let mut probe =
+            Self::channel_keyed(table, format!("probe-{}", table.name), table.name.clone())?;
+        probe.config = PluginConfig::from_settings(serde_json::json!({}), Default::default());
+        probe.probe = true;
+        Some(probe)
     }
 
     /// The environment `instance`.
@@ -171,10 +206,13 @@ impl PluginInstance {
         Self {
             spec: &ENVIRONMENT,
             name: instance.name.clone(),
+            key: instance.name.to_string(),
+            plugin: instance.name.clone(),
             component: instance.component.clone(),
             runtime,
             config: instance.config.clone(),
             config_hash: instance.config_hash,
+            probe: false,
         }
     }
 }
