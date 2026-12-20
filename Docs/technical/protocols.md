@@ -14,7 +14,7 @@ Each package lives in `proto/doozers/<package>/v1/<package>.proto`; the `buf` mo
 | ------------------- | --------------------------------------------------------------------- | ----------------------------- |
 | `doozers.types.v1`  | Shared types mirroring `doozers-types`: messages, blocks, `BlobRef`   | `doozers_proto::types::v1`    |
 | `doozers.plugin.v1` | `PluginService` (`Describe`, `Configure`, `Shutdown`, blob transfer)  | `doozers_proto::plugin::v1`   |
-| `doozers.provider.v1` | `ProviderCapabilities` only; `ProviderService` comes with provider plugins | `doozers_proto::provider::v1` |
+| `doozers.provider.v1` | `ProviderService` (`ListModels`, `Complete`), `ProviderCapabilities`, and `ModelInfo` | `doozers_proto::provider::v1` |
 | `doozers.channel.v1` | `ChannelService` (`Events`, `Send`) and `ChannelCapabilities`          | `doozers_proto::channel::v1`  |
 | `doozers.environment.v1` | `EnvironmentService` (workspaces, `Exec`, files, `Find`, `Grep`, `Relay`, `ScanHostKey`) and `EnvironmentCapabilities` | `doozers_proto::environment::v1` |
 | `doozers.admin.v1`  | `AdminService`, served by the core on `run/admin.sock`                | `doozers_proto::admin::v1`    |
@@ -163,7 +163,34 @@ The channel types map onto `doozers.channel.v1`:
 | `SendTarget::{Conversation, Recipient}`        | `SendRequest` `oneof target`: `conversation_id`, `recipient` |
 
 `doozers.provider.v1.ProviderCapabilities { media_types, reasoning }` describes a provider plugin as
-a whole; the per-model `ModelInfo` comes with `ProviderService`.
+a whole, in `DescribeResponse.provider`.
+
+The provider types map onto `doozers.provider.v1`. The `Provider` trait takes and returns
+`doozers-types` values, and `doozers_plugin_sdk::convert::provider` has the conversions in both
+directions: the SDK serves the trait over the service, and the core's `RemoteProvider` adapter calls
+the service and implements the trait.
+
+| `doozers-types`                                  | `doozers.provider.v1`                                      |
+| ------------------------------------------------ | ---------------------------------------------------------- |
+| `Provider::list_models`                          | `ListModels`; `ListModelsResponse.models`                  |
+| `ModelInfo`                                      | `ModelInfo`; the numbers and `display_name` are `optional` |
+| `Provider::complete(CompletionRequest)`          | `Complete(CompleteRequest)`: server stream of `CompleteResponse` |
+| `CompletionRequest { model, system, messages, tools, params }` | `CompleteRequest`, the same fields; `Block`, `Message`, `ToolSpec`, and `GenerationParams` are the `doozers.types.v1` ones |
+| `CompletionEvent::BlockStart { index, kind, tool }` | `BlockStart { index, kind, optional ToolUseStart { id, name } }` |
+| `TextDelta`, `ToolInputDelta`, `ReasoningDelta`  | `TextDelta`, `ToolInputDelta { partial_json }`, `ReasoningDelta`, each with the block's `index` |
+| `CompletionEvent::BlockStop { index, block }`    | `BlockStop { index, block }`, the complete `Block`          |
+| `CompletionEvent::Usage`, `CompletionEvent::Stop` | `CompleteResponse.usage`, `Stop { reason }`                |
+
+A request's media are blob handles: the core uploads each blob the request refers to with `PutBlob`
+before it calls `Complete`, puts the handles the plugin returned in the blocks' `BlobRef`s, and the
+plugin keeps them until the call ends, as a channel plugin does for a `Send`. `MessageMeta.job`
+isn't on the wire. A provider has no use for it, and a message read from the wire has none.
+
+Errors are gRPC statuses, converted the way the channel kind's are: `UNAVAILABLE` is
+`Error::Unavailable`, a failure that may pass on its own, whether the call fails to start or the
+stream ends in it. The core treats `CANCELLED`, `DEADLINE_EXCEEDED`, and `UNKNOWN` the same,
+because that is what a plugin that dies or restarts mid-call gives it. `INVALID_ARGUMENT` is
+`Error::InvalidRequest` and `NOT_FOUND` is `Error::NotFound`.
 
 The environment types map onto `doozers.environment.v1`. The `Environment` trait takes and returns
 `doozers-types` values, and `doozers_plugin_sdk::convert::environment` has the conversions in both
@@ -321,5 +348,7 @@ to match these files. The changes:
   reservations, and `SandboxGrants` is defined in `doozers.plugin.v1`.
 - `CreateWorkspace` reports an id already in use as `INVALID_ARGUMENT`, like refused options, since
   `Error` has no "already exists" variant and the core chooses unique ids.
-- The deferred provider sketch (PLAN section 8.4) follows the same rules: `Complete` streams
-  `CompleteResponse` messages, and `GenerationParams` is `doozers.types.v1.GenerationParams`.
+- `ProviderService` (PLAN section 8.4) follows the same rules: `Complete` streams `CompleteResponse`
+  messages, `GenerationParams` is `doozers.types.v1.GenerationParams`, and a tool use that starts
+  has its call id and name in `BlockStart.tool`, a message of its own (`ToolUseStart`) because
+  `optional` doesn't apply to a pair.
