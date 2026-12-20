@@ -56,10 +56,10 @@ pub use hash::ConfigHash;
 pub(crate) use instances::parse_remote_url;
 pub use instances::{
     Auth, ChannelInstance, ChannelInstanceRecord, ChannelRuntime, DEFAULT_DELETE_AFTER,
-    DEFAULT_MAX_BLOB, DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance,
-    EnvironmentRuntime, Launch, LegacyAuth, OAuthClientCredentials, ProviderInstance, Remote,
-    RemoteAddress, Sandbox, StdioServer, TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec,
-    ToolsetTransport, UserOAuth,
+    DEFAULT_MAX_BLOB, DEFAULT_SEND_CONCURRENCY, DEFAULT_SEND_DEADLINE, DEFAULT_STOP_AFTER,
+    DEFAULT_TOOL_DEADLINE, EnvironmentInstance, EnvironmentRuntime, Launch, LegacyAuth,
+    OAuthClientCredentials, ProviderInstance, Remote, RemoteAddress, Sandbox, StdioServer,
+    TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport, UserOAuth,
 };
 pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,

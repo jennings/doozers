@@ -757,6 +757,7 @@ fn channels() {
     let config = Home::new(&format!(
         "{MINIMAL}[channel.web]\n\
          [channel.libera]\ncomponent = \"irc\"\nmax_blob = \"10 MiB\"\nunsandboxed = true\n\
+         deadline = \"30s\"\nconcurrency = 4\n\
          config = {{ server = \"irc.libera.chat:6697\" }}\n\
          [channel.irc]\n\
          [channel.mail]\ncomponent = \"email\"\naddress = \"https://mail.example.com:7443\"\n\
@@ -772,6 +773,8 @@ fn channels() {
     let libera = &config.channels["libera"];
     assert_eq!(libera.component, "irc");
     assert_eq!(libera.max_blob, 10 << 20);
+    assert_eq!(libera.deadline, Duration::from_secs(30));
+    assert_eq!(libera.concurrency, 4);
     let ChannelRuntime::Plugin(launch) = &libera.runtime else {
         panic!("{:?}", libera.runtime)
     };
@@ -780,6 +783,8 @@ fn channels() {
 
     let irc = &config.channels["irc"];
     assert_eq!(irc.max_blob, DEFAULT_MAX_BLOB);
+    assert_eq!(irc.deadline, DEFAULT_SEND_DEADLINE);
+    assert_eq!(irc.concurrency, DEFAULT_SEND_CONCURRENCY);
     let ChannelRuntime::Plugin(launch) = &irc.runtime else {
         panic!("{:?}", irc.runtime)
     };
@@ -921,6 +926,26 @@ fn channel_rules() {
             "[channel.web]\nunsandboxed = true",
             "channel.web.unsandboxed",
             "built-in",
+        ),
+        (
+            "[channel.web]\ndeadline = \"1m\"",
+            "channel.web.deadline",
+            "built-in",
+        ),
+        (
+            "[channel.web]\nconcurrency = 2",
+            "channel.web.concurrency",
+            "built-in",
+        ),
+        (
+            "[channel.irc]\ndeadline = \"0s\"",
+            "channel.irc.deadline",
+            "longer than 0s",
+        ),
+        (
+            "[channel.irc]\nconcurrency = 0",
+            "channel.irc.concurrency",
+            "at least 1",
         ),
         (
             "[channel.web]\ninsecure = true",

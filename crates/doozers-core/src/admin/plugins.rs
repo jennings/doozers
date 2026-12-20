@@ -28,6 +28,14 @@ pub trait PluginControl: Send + Sync {
     /// or the wait for a new binary. `false` if it isn't supervised: an instance of another kind
     /// with the same name is not it.
     fn restart(&self, kind: Kind, instance: &str) -> bool;
+
+    /// Relaunches (or reconnects) every instance of the plugin `plugin` of `kind` now: what a
+    /// change to the plugin's connection credentials does. `false` if the control supervises none.
+    /// For a kind whose instances are named like their plugin (environments, toolsets) it is
+    /// [`restart`](Self::restart); a control for a kind with instances of its own overrides it.
+    fn restart_plugin(&self, kind: Kind, plugin: &str) -> bool {
+        self.restart(kind, plugin)
+    }
 }
 
 /// Several [`PluginControl`]s as one: `serve` has a plugin host for channel and environment
@@ -62,6 +70,15 @@ impl PluginControl for MergedControl {
         self.controls
             .iter()
             .any(|control| control.restart(kind, instance))
+    }
+
+    fn restart_plugin(&self, kind: Kind, plugin: &str) -> bool {
+        // Every control restarts what it has: a plugin's instances may be in more than one.
+        let mut restarted = false;
+        for control in &self.controls {
+            restarted |= control.restart_plugin(kind, plugin);
+        }
+        restarted
     }
 }
 

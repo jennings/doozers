@@ -330,6 +330,8 @@ someone else runs it.
 | `component`   | all               | name       | The component                                            |
 | `config`      | all               | `{}`       | Settings for the component                               |
 | `max_blob`    | plugins           | `"50 MiB"` | The largest attachment Doozers accepts from the plugin   |
+| `deadline`    | plugins           | `"5m"`     | The longest one call to send a message may take          |
+| `concurrency` | plugins           | `16`       | How many calls to send a message run at once             |
 | `sandbox`     | launched plugins  |            | Extra sandbox grants ([Sandbox](#sandbox))               |
 | `unsandboxed` | launched plugins  | `false`    | Run without a sandbox (logged as a warning at every launch) |
 | `address`     | remote plugins    |            | `https://host:port` (or `http://`) of a running plugin   |
@@ -338,6 +340,9 @@ someone else runs it.
 
 An attachment larger than `max_blob`, or one the plugin fails to hand over, doesn't stop the
 message. The agent gets the message without it, plus a line saying why, so it can tell the sender.
+
+A send that takes longer than `deadline` fails, and Doozers sends it again. `max_blob`, `deadline`,
+and `concurrency` are the most any instance of the plugin can ask for.
 
 Without `insecure`, plain `http://` is accepted only for `localhost`, `127.0.0.0/8`, and `::1`.
 Without TLS, anyone on the network path could inject messages.

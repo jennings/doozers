@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::grpc::hex;
 use super::instance::declared_fields;
 use super::write_private;
-use crate::config::{ConfigHash, InstanceName, Kind};
+use crate::config::{ConfigHash, Kind};
 use crate::paths::DataRoot;
 
 /// What a plugin reported in `Describe`, for `doozers status`.
@@ -104,18 +104,26 @@ impl DescribeCache {
         self.kind
     }
 
-    fn file(&self, instance: &InstanceName) -> PathBuf {
-        self.dir.join(format!("{instance}.json"))
+    fn file(&self, instance: &(impl AsRef<str> + ?Sized)) -> PathBuf {
+        self.dir.join(format!("{}.json", instance.as_ref()))
     }
 
     /// What `instance` reported when it last ran the binary with SHA-256 `binary` under the
     /// config with hash `config`. `None` if it never did, or the file is unreadable.
     pub fn load(
         &self,
-        instance: &InstanceName,
+        instance: &(impl AsRef<str> + ?Sized),
         binary: &[u8; 32],
         config: &ConfigHash,
     ) -> Option<DescribeInfo> {
+        let entry = self.entry(instance)?;
+        (entry.binary_sha256 == hex(binary) && entry.config_hash == config.to_string())
+            .then_some(entry.describe)
+    }
+
+    /// The entry of `instance`, whatever it was recorded for. `None` if there is none, or the file
+    /// is unreadable.
+    fn entry(&self, instance: &(impl AsRef<str> + ?Sized)) -> Option<Entry> {
         let path = self.file(instance);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -125,15 +133,18 @@ impl DescribeCache {
                 return None;
             }
         };
-        let entry: Entry = match serde_json::from_slice(&bytes) {
-            Ok(entry) => entry,
+        match serde_json::from_slice(&bytes) {
+            Ok(entry) => Some(entry),
             Err(error) => {
                 tracing::debug!(path = %path.display(), %error, "ignoring a malformed Describe cache");
-                return None;
+                None
             }
-        };
-        (entry.binary_sha256 == hex(binary) && entry.config_hash == config.to_string())
-            .then_some(entry.describe)
+        }
+    }
+
+    /// What the plugin `plugin` last reported, whatever program (or address) it was then.
+    pub fn last_plugin(&self, plugin: &str) -> Option<DescribeInfo> {
+        self.entry(&plugin_key(plugin)).map(|entry| entry.describe)
     }
 
     /// Records what `instance` reported running the binary with SHA-256 `binary` under the
@@ -144,7 +155,7 @@ impl DescribeCache {
     /// Writing the file failed.
     pub fn store(
         &self,
-        instance: &InstanceName,
+        instance: &(impl AsRef<str> + ?Sized),
         binary: &[u8; 32],
         config: &ConfigHash,
         describe: &DescribeInfo,
@@ -157,6 +168,44 @@ impl DescribeCache {
         let json = serde_json::to_vec_pretty(&entry).map_err(io::Error::other)?;
         write_private(&self.file(instance), &json)
     }
+
+    /// What the plugin `plugin` reported when it was last asked what it is, if that was for the
+    /// program (or, for a remote plugin, the address) that `fingerprint` is the SHA-256 of. The
+    /// settings a plugin declares belong to the plugin, not to an instance, so a form for a new
+    /// instance can be built before there is one.
+    pub fn load_plugin(&self, plugin: &str, fingerprint: &[u8; 32]) -> Option<DescribeInfo> {
+        self.load(&plugin_key(plugin), fingerprint, &plugin_config_hash())
+    }
+
+    /// Records what the plugin `plugin` reported, for `fingerprint`, replacing its earlier entry.
+    ///
+    /// # Errors
+    ///
+    /// Writing the file failed.
+    pub fn store_plugin(
+        &self,
+        plugin: &str,
+        fingerprint: &[u8; 32],
+        describe: &DescribeInfo,
+    ) -> io::Result<()> {
+        self.store(
+            &plugin_key(plugin),
+            fingerprint,
+            &plugin_config_hash(),
+            describe,
+        )
+    }
+}
+
+/// The key of the entry for a plugin, which can't be the key of an instance: an instance's is its
+/// id, and a plugin's name isn't a number.
+fn plugin_key(plugin: &str) -> String {
+    format!("plugin-{plugin}")
+}
+
+/// The config hash recorded with a plugin's entry: a plugin has no config of its own.
+fn plugin_config_hash() -> ConfigHash {
+    ConfigHash::of(&toml::Table::new())
 }
 
 #[cfg(test)]
@@ -166,6 +215,7 @@ mod tests {
     use doozers_proto::plugin::v1::{PluginKind, SandboxGrants, describe_response};
 
     use super::*;
+    use crate::config::InstanceName;
 
     fn config_hash(text: &str) -> ConfigHash {
         ConfigHash::of(&text.parse::<toml::Table>().unwrap())
@@ -359,5 +409,26 @@ mod tests {
                 .join("describe/provider/aperture.json")
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_plugin_has_an_entry_for_its_program_apart_from_its_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DataRoot::new(dir.path().join("home"), dir.path()).unwrap();
+        let cache = DescribeCache::new(&root, Kind::Channel);
+        let (old, new) = ([1; 32], [2; 32]);
+
+        assert_eq!(cache.load_plugin("irc", &old), None);
+        cache.store_plugin("irc", &old, &info("1.0")).unwrap();
+        assert_eq!(cache.load_plugin("irc", &old), Some(info("1.0")));
+        // Another program is another answer, though the last one is kept for a plugin that can't
+        // be asked now.
+        assert_eq!(cache.load_plugin("irc", &new), None);
+        assert_eq!(cache.last_plugin("irc"), Some(info("1.0")));
+        assert_eq!(cache.last_plugin("discord"), None);
+        cache.store_plugin("irc", &new, &info("2.0")).unwrap();
+        assert_eq!(cache.last_plugin("irc"), Some(info("2.0")));
+        // An instance keyed by id is a file of its own.
+        assert_eq!(cache.load("7", &old, &config_hash("")), None);
     }
 }

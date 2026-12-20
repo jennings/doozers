@@ -38,8 +38,10 @@ use tokio_util::io::StreamReader;
 use tonic::{Code, Status, Streaming};
 use tracing::{Instrument as _, debug, info, warn};
 
+use tokio::sync::Semaphore;
+
 use super::{LaunchedPlugin, PluginConnection, RemotePlugin, Secrets};
-use crate::config::InstanceName;
+use crate::config::{DEFAULT_SEND_CONCURRENCY, DEFAULT_SEND_DEADLINE, InstanceName};
 
 /// How long a `GetBlob` call may wait for its response, and a transfer for each chunk, before
 /// the core gives up on it (and leaves the event unacked, to come again).
@@ -47,6 +49,35 @@ pub const BLOB_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a `ReleaseBlob` call may take.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The limits on the calls one channel instance makes to its plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelLimits {
+    /// The largest attachment fetched from the plugin, in bytes.
+    pub max_blob: u64,
+    /// How long one call to send a message (its attachments included) may take.
+    pub send_deadline: Duration,
+    /// How many calls to send a message run at once.
+    pub send_concurrency: usize,
+}
+
+impl ChannelLimits {
+    /// The default send deadline and concurrency ([`DEFAULT_SEND_DEADLINE`],
+    /// [`DEFAULT_SEND_CONCURRENCY`]) and attachments of at most `max_blob` bytes.
+    pub fn new(max_blob: u64) -> Self {
+        Self {
+            max_blob,
+            send_deadline: DEFAULT_SEND_DEADLINE,
+            send_concurrency: DEFAULT_SEND_CONCURRENCY as usize,
+        }
+    }
+}
+
+impl From<u64> for ChannelLimits {
+    fn from(max_blob: u64) -> Self {
+        Self::new(max_blob)
+    }
+}
 
 /// A launched plugin's channel service as a [`Channel`]. One per launch: a restarted plugin gets
 /// a new one.
@@ -70,6 +101,9 @@ struct Shared {
     connection: PluginConnection,
     blobs: BlobStore,
     max_blob: u64,
+    send_deadline: Duration,
+    /// Permits for the calls to send a message that may run at once.
+    sends: Semaphore,
     secrets: Secrets,
     span: tracing::Span,
     /// The ack half of the newest `Events` stream.
@@ -100,7 +134,11 @@ impl RemoteChannel {
     ///
     /// [`Error::InvalidRequest`] if `Describe` has no channel capabilities or no valid output
     /// mode (the launch checks both already).
-    pub fn new(plugin: &LaunchedPlugin, blobs: BlobStore, max_blob: u64) -> Result<Self> {
+    pub fn new(
+        plugin: &LaunchedPlugin,
+        blobs: BlobStore,
+        limits: impl Into<ChannelLimits>,
+    ) -> Result<Self> {
         let parts = Parts {
             instance: &plugin.instance,
             connection: &plugin.connection,
@@ -109,7 +147,7 @@ impl RemoteChannel {
             secrets: Secrets::new(Arc::clone(&plugin.secrets)),
             span: &plugin.span,
         };
-        Self::from_parts(&parts, blobs, max_blob)
+        Self::from_parts(&parts, blobs, limits)
     }
 
     /// [`RemoteChannel::new`] for a remote plugin.
@@ -117,7 +155,11 @@ impl RemoteChannel {
     /// # Errors
     ///
     /// As for [`RemoteChannel::new`].
-    pub fn from_remote(plugin: &RemotePlugin, blobs: BlobStore, max_blob: u64) -> Result<Self> {
+    pub fn from_remote(
+        plugin: &RemotePlugin,
+        blobs: BlobStore,
+        limits: impl Into<ChannelLimits>,
+    ) -> Result<Self> {
         let parts = Parts {
             instance: &plugin.instance,
             connection: &plugin.connection,
@@ -126,11 +168,16 @@ impl RemoteChannel {
             secrets: plugin.secrets.clone(),
             span: &plugin.span,
         };
-        Self::from_parts(&parts, blobs, max_blob)
+        Self::from_parts(&parts, blobs, limits)
     }
 
     /// [`RemoteChannel::new`] from parts.
-    pub(super) fn from_parts(parts: &Parts<'_>, blobs: BlobStore, max_blob: u64) -> Result<Self> {
+    pub(super) fn from_parts(
+        parts: &Parts<'_>,
+        blobs: BlobStore,
+        limits: impl Into<ChannelLimits>,
+    ) -> Result<Self> {
+        let limits = limits.into();
         let Some(describe_response::Capabilities::Channel(capabilities)) =
             &parts.describe.capabilities
         else {
@@ -148,7 +195,9 @@ impl RemoteChannel {
             instance: parts.instance.clone(),
             connection: parts.connection.clone(),
             blobs,
-            max_blob,
+            max_blob: limits.max_blob,
+            send_deadline: limits.send_deadline,
+            sends: Semaphore::new(limits.send_concurrency.max(1)),
             secrets: parts.secrets.clone(),
             span: parts.span.clone(),
             acks: Mutex::new(None),
@@ -210,20 +259,38 @@ impl Channel for RemoteChannel {
 
     async fn send(&self, mut msg: OutboundMessage) -> Result<MessageId> {
         let shared = &self.shared;
-        let attachments = std::mem::take(&mut msg.attachments);
-        let mut request = outbound_to_proto(msg)?;
-        for media in attachments {
-            request.attachments.push(shared.put_blob(media).await?);
-        }
-        let response = shared
-            .connection
-            .channel()
-            .send(request)
-            .instrument(shared.span.clone())
+        // The instance's own limit, so one that is slow doesn't take the others' sends.
+        let _permit = shared
+            .sends
+            .acquire()
             .await
-            .map_err(|status| shared.rpc_error("Send", &status))?;
-        MessageId::new(response.into_inner().message_id)
-            .map_err(|_| Error::other("the plugin's Send returned an empty message id"))
+            .map_err(|_| Error::unavailable("the plugin's channel is closed"))?;
+        let call = async {
+            let attachments = std::mem::take(&mut msg.attachments);
+            let mut request = outbound_to_proto(msg)?;
+            for media in attachments {
+                request.attachments.push(shared.put_blob(media).await?);
+            }
+            let response = shared
+                .connection
+                .channel()
+                .send(request)
+                .instrument(shared.span.clone())
+                .await
+                .map_err(|status| shared.rpc_error("Send", &status))?;
+            MessageId::new(response.into_inner().message_id)
+                .map_err(|_| Error::other("the plugin's Send returned an empty message id"))
+        };
+        // A call that doesn't end in time is unavailable, like one cut off by a restart: the
+        // outbox sends it again.
+        tokio::time::timeout(shared.send_deadline, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::unavailable(format!(
+                    "Send: no answer within {:?}",
+                    shared.send_deadline
+                )))
+            })
     }
 }
 

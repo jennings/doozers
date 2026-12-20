@@ -184,6 +184,7 @@ impl Harness {
 
     fn start(&self) -> oneshot::Receiver<()> {
         self.supervision.supervise(
+            "irc".into(),
             InstanceName::new("irc").unwrap(),
             "irc".into(),
             config_hash(),
@@ -423,6 +424,157 @@ async fn a_restart_request_relaunches_at_once() {
     assert_eq!(second.pid, Some(2));
     h.settle().await;
     assert_eq!(h.status().restarts, 1);
+}
+
+/// Another launch to supervise next to a [`Harness`]'s: its launches and stops, as the test sees
+/// them.
+fn another_launch(
+    plans: &[Plan],
+) -> (
+    Arc<FakeLaunch>,
+    mpsc::UnboundedReceiver<Launched>,
+    mpsc::UnboundedReceiver<u32>,
+) {
+    let (launched_tx, launched) = mpsc::unbounded_channel();
+    let (stopped_tx, stopped) = mpsc::unbounded_channel();
+    let fake = Arc::new(FakeLaunch {
+        plans: Mutex::new(plans.iter().copied().collect()),
+        binary: Mutex::new(Some([1; 32])),
+        launched: launched_tx,
+        stopped: stopped_tx,
+        healthy: Arc::new(AtomicBool::new(true)),
+        health_checks: Arc::new(AtomicU32::new(0)),
+        pids: AtomicU32::new(0),
+    });
+    (fake, launched, stopped)
+}
+
+#[tokio::test(start_paused = true)]
+async fn instances_with_different_keys_have_their_own_status_and_backoff() {
+    let mut h = Harness::new(&[]);
+    let (failing, mut failing_launched, _stopped) = another_launch(&[
+        Plan::Fail { retryable: true },
+        Plan::Fail { retryable: true },
+    ]);
+    // `h` supervises "irc" under the key "irc"; these two are named alike, as two instances of one
+    // plugin are, and keyed by their ids.
+    h.start();
+    let attempted = h.supervision.supervise(
+        "7".into(),
+        InstanceName::new("libera").unwrap(),
+        "irc".into(),
+        config_hash(),
+        failing as Arc<dyn Launch>,
+    );
+    h.next_launch().await;
+    let first = failing_launched.recv().await.unwrap();
+    attempted.await.unwrap();
+    h.settle().await;
+    assert!(matches!(h.status().state, PluginState::Running { .. }));
+    let broken = h.supervision.status_of("7").unwrap();
+    assert!(matches!(broken.state, PluginState::BackingOff { .. }));
+    assert_eq!(broken.instance.as_str(), "libera");
+    assert_eq!(h.status().restarts, 0);
+
+    // It comes back at its own pace, and the other plugin is left alone.
+    let second = failing_launched.recv().await.unwrap();
+    assert_eq!(second.at - first.at, FIRST_BACKOFF);
+    assert!(h.launched.try_recv().is_err());
+    assert!(h.supervision.restart_key("7"));
+    assert!(!h.supervision.restart_key("8"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_instance_launches_after_the_old_plugin_has_stopped() {
+    let mut h = Harness::new(&[]);
+    h.start();
+    h.next_launch().await;
+    h.settle().await;
+    let (replacement, mut launched, _stopped) = another_launch(&[]);
+    let attempted = h.supervision.supervise(
+        "irc".into(),
+        InstanceName::new("irc").unwrap(),
+        "irc".into(),
+        config_hash(),
+        replacement as Arc<dyn Launch>,
+    );
+    let launch = launched.recv().await.unwrap();
+    attempted.await.unwrap();
+    // The old plugin's stop came first: they share a data directory.
+    assert_eq!(h.stopped.try_recv().ok(), Some(1));
+    assert_eq!(launch.pid, Some(1));
+    h.settle().await;
+    assert!(matches!(h.status().state, PluginState::Running { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_instance_is_stopped_and_forgotten() {
+    let mut h = Harness::new(&[]);
+    h.start();
+    h.next_launch().await;
+    h.settle().await;
+    h.supervision.remove("irc").await;
+    assert_eq!(h.stopped.try_recv().ok(), Some(1));
+    assert!(h.supervision.status_of("irc").is_none());
+    assert!(!h.supervision.restart_key("irc"));
+    // Removing what isn't supervised changes nothing.
+    h.supervision.remove("irc").await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(h.launched.try_recv().is_err());
+}
+
+/// What a subscriber wrote, to see how the supervisor's log lines read.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        lock(&self.0).extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_log_line_of_an_instance_is_tagged_with_its_channel() {
+    let logs = Logs::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    // It crashes once, is relaunched, and is stopped: each step logs.
+    let mut h = Harness::new(&[
+        Plan::Up(Some(Duration::from_secs(1))),
+        Plan::Fail { retryable: true },
+    ]);
+    h.start();
+    h.next_launch().await;
+    h.next_launch().await;
+    h.next_launch().await;
+    h.settle().await;
+    h.supervision.stop_all().await;
+
+    let text = String::from_utf8(lock(&logs.0).clone()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() >= 3, "{text}");
+    // The span's field is the instance's name, as `channel{name=irc}`.
+    assert!(
+        lines.iter().all(|line| line.contains("channel{name=irc}")),
+        "{text}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
