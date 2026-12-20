@@ -143,7 +143,7 @@ From top to bottom:
    white text, weight 600, and `aria-current="page"`. The others are secondary text with no fill.
    - **You**: Chats, Scheduled jobs, Connections, SSH keys, Account.
    - **Admin**: Status, Plugins, Agents, Routes, MCP servers, Workspaces, SSH keys, Known SSH hosts,
-     Identity providers. It's shown only to admins.
+     Identity providers, Trusted proxy. It's shown only to admins.
 3. The user footer, pushed to the bottom with a top border: a 30 px initial badge, the user's
    display name, and **Log out**. Log out appears only for a cookie login, since a proxy login can't
    log out. The initial is the first letter of the display name.

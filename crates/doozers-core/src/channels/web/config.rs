@@ -48,6 +48,10 @@ pub struct ProxyConfig {
     pub identity_header: HeaderName,
     /// Where the proxy connects.
     pub listen: ProxyListen,
+    /// The `proxy.secret` the table still has, from before the shared secret moved to the secret
+    /// store. The first start imports it ([`import_secret`](super::import_secret)), and it is
+    /// ignored after that. `Debug` redacts it.
+    pub legacy_secret: Option<Secret>,
 }
 
 /// The dedicated listener for the proxy.
@@ -55,14 +59,13 @@ pub struct ProxyConfig {
 pub enum ProxyListen {
     /// The Unix socket `run/proxy.sock` (mode 0600).
     Unix,
-    /// A TCP address; every request must carry `secret_header: secret`.
+    /// A TCP address; every request must carry `secret_header` with the shared secret, which is
+    /// kept in the secret store and set in the web UI.
     Tcp {
         /// The address.
         addr: SocketAddr,
         /// The header the proxy adds.
         secret_header: HeaderName,
-        /// Its value (`Debug` and `Display` redact it).
-        secret: Secret,
     },
 }
 
@@ -140,6 +143,25 @@ fn header(key: &str, name: &str) -> Result<HeaderName, String> {
     Ok(header)
 }
 
+/// Checks a shared secret the way the proxy listener needs it: at least [`MIN_SECRET_LEN`] bytes,
+/// and a value a proxy can send in a header (printable ASCII, no space at either end).
+///
+/// # Errors
+///
+/// What is wrong with it, never quoting it.
+pub fn check_secret(secret: &str) -> Result<(), String> {
+    if secret.len() < MIN_SECRET_LEN {
+        return Err(format!("must be at least {MIN_SECRET_LEN} bytes"));
+    }
+    if secret != secret.trim() || !secret.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err(
+            "must be printable ASCII, with no space at either end: a proxy sends it in a header"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn proxy(raw: RawProxy) -> Result<ProxyConfig, String> {
     let identity_header = header("proxy.identity_header", &raw.identity_header)?;
     let listen = match raw.listen {
@@ -154,18 +176,6 @@ fn proxy(raw: RawProxy) -> Result<ProxyConfig, String> {
             ProxyListen::Unix
         }
         Some(addr) => {
-            let Some(secret) = raw.secret else {
-                return Err(
-                    "proxy.secret: required with `proxy.listen`: any local process can connect to \
-                     a TCP port"
-                        .to_owned(),
-                );
-            };
-            if secret.len() < MIN_SECRET_LEN {
-                return Err(format!(
-                    "proxy.secret: must be at least {MIN_SECRET_LEN} bytes"
-                ));
-            }
             let secret_header = header(
                 "proxy.secret_header",
                 raw.secret_header
@@ -180,13 +190,13 @@ fn proxy(raw: RawProxy) -> Result<ProxyConfig, String> {
             ProxyListen::Tcp {
                 addr,
                 secret_header,
-                secret: Secret::new(secret),
             }
         }
     };
     Ok(ProxyConfig {
         identity_header,
         listen,
+        legacy_secret: raw.secret.map(Secret::new),
     })
 }
 
@@ -251,14 +261,31 @@ mod tests {
     }
 
     #[test]
-    fn the_proxy_listens_on_the_socket_or_on_tcp_with_a_secret() {
+    fn the_proxy_listens_on_the_socket_or_on_tcp() {
         let config =
             WebConfig::from_json(&json!({"proxy": {"identity_header": "Tailscale-User-Login"}}))
                 .unwrap();
         let proxy = config.proxy.unwrap();
         assert_eq!(proxy.identity_header, "tailscale-user-login");
         assert_eq!(proxy.listen, ProxyListen::Unix);
+        assert_eq!(proxy.legacy_secret, None);
 
+        // The shared secret isn't in the table: `secret` is what a table had before the secret
+        // store, kept for the import.
+        let config = WebConfig::from_json(&json!({"proxy": {
+            "identity_header": "x-user",
+            "listen": "127.0.0.1:8081",
+        }}))
+        .unwrap();
+        let proxy = config.proxy.unwrap();
+        assert_eq!(
+            proxy.listen,
+            ProxyListen::Tcp {
+                addr: "127.0.0.1:8081".parse().unwrap(),
+                secret_header: HeaderName::from_static(DEFAULT_SECRET_HEADER),
+            }
+        );
+        assert_eq!(proxy.legacy_secret, None);
         let config = WebConfig::from_json(&json!({"proxy": {
             "identity_header": "x-user",
             "listen": "127.0.0.1:8081",
@@ -266,12 +293,8 @@ mod tests {
         }}))
         .unwrap();
         assert_eq!(
-            config.proxy.unwrap().listen,
-            ProxyListen::Tcp {
-                addr: "127.0.0.1:8081".parse().unwrap(),
-                secret_header: HeaderName::from_static(DEFAULT_SECRET_HEADER),
-                secret: Secret::new("0123456789abcdef"),
-            }
+            config.proxy.unwrap().legacy_secret,
+            Some(Secret::new("0123456789abcdef"))
         );
 
         for (proxy, error) in [
@@ -285,16 +308,8 @@ mod tests {
                 "proxy.secret: only for a TCP listener",
             ),
             (
-                json!({"identity_header": "x-user", "listen": "127.0.0.1:1"}),
-                "proxy.secret: required",
-            ),
-            (
-                json!({"identity_header": "x-user", "listen": "127.0.0.1:1", "secret": "short"}),
-                "at least 16 bytes",
-            ),
-            (
                 json!({"identity_header": "x-user", "listen": "127.0.0.1:1",
-                       "secret": "0123456789abcdef", "secret_header": "X-User"}),
+                       "secret_header": "X-User"}),
                 "must differ",
             ),
             (
@@ -304,6 +319,21 @@ mod tests {
         ] {
             let err = WebConfig::from_json(&json!({ "proxy": proxy })).unwrap_err();
             assert!(err.contains(error), "{proxy}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_shared_secret_is_long_enough_and_fits_in_a_header() {
+        assert_eq!(check_secret("0123456789abcdef"), Ok(()));
+        assert_eq!(check_secret("a long secret, with spaces"), Ok(()));
+        assert!(check_secret("short").unwrap_err().contains("16 bytes"));
+        for bad in [
+            " 0123456789abcdef",
+            "0123456789abcdef ",
+            "0123456789abcdef\n",
+            "0123456789abcdéf",
+        ] {
+            assert!(check_secret(bad).unwrap_err().contains("printable ASCII"));
         }
     }
 }

@@ -104,6 +104,8 @@ the live-output hook.
 | `POST /admin/identity-providers/<id>/enabled` | Enables or disables the provider (CSRF-checked), 303 to the list. |
 | `GET /admin/identity-providers/<id>/remove` | What removing the provider does, and the button. |
 | `POST /admin/identity-providers/<id>/remove` | Removes the provider, its connections, and its secret (CSRF-checked), 303 to the list. |
+| `GET /admin/trusted-proxy`     | How the trusted-proxy listener is set up, and whether its shared secret is set ([Trusted proxy page](#trusted-proxy-page)). |
+| `POST /admin/trusted-proxy/secret` | Sets the shared secret of a TCP listener (CSRF-checked), 303 back with `?saved=1`; the page again with the reason (400, or 409 for a listener with no secret). |
 | `GET /login/oidc/<id>` | Starts a sign-in: 303 to the provider ([OpenID Connect](#openid-connect)). |
 | `GET /setup/oidc/<id>?csrf=` | Starts connecting an account to the logged-in user: 303 to the provider. |
 | `GET /auth/oidc/<id>/callback` | Where the provider sends the browser back; finishes the sign-in or connection. |
@@ -271,11 +273,15 @@ scrubbed of secrets):
   `core.http_listen` (`WebChannel::set_listen_addr` after the bind, so port 0 shows the real port),
   with an unspecified address shown as loopback.
 - `proxy.identity_header` (required in `proxy`): the header naming the user. `proxy.listen`
-  (optional TCP address) requires `proxy.secret` (at least 16 bytes; held as a `config::Secret`, so
-  `Debug` output of `WebConfig` redacts it) and takes `proxy.secret_header` (default
-  `X-Doozers-Proxy-Secret`, must differ from the identity header); without `listen`, `secret` and
-  `secret_header` are errors and the listener is the Unix socket. Neither header may be
-  `Authorization`, `Cookie`, `Host`, `X-CSRF-Token`, `X-Forwarded-Proto`, or `Last-Event-ID`.
+  (optional TCP address) takes `proxy.secret_header` (default `X-Doozers-Proxy-Secret`, must differ
+  from the identity header); without `listen`, `secret_header` is an error and the listener is the
+  Unix socket. Neither header may be `Authorization`, `Cookie`, `Host`, `X-CSRF-Token`,
+  `X-Forwarded-Proto`, or `Last-Event-ID`.
+- `proxy.secret` isn't a setting any more. The shared secret of a TCP listener is in the secret
+  store at `web/proxy-secret` and is set on the [Trusted proxy page](#trusted-proxy-page). A table
+  that still has `secret` is parsed into `ProxyConfig::legacy_secret` (a `config::Secret`, so
+  `Debug` redacts it) for the import ([The trusted-proxy listener](#the-trusted-proxy-listener)),
+  and a `secret` without `listen` is an error, as it always was.
 
 ### Invite and recovery links
 
@@ -399,12 +405,24 @@ there.
   An existing socket that accepts a connection is `InUse` (another Doozers); a stale one is removed;
   anything that isn't a socket is `NotASocket` and left alone. The new socket is chmod 0600 (the
   directory is 0700 already). For TCP, a plain bind. `doozers serve` binds it before
-  `start_sessions`, so a failure stops startup, and logs `trusted-proxy listener open at=<where>`.
-- `WebApp::proxy_app(app)` wraps the main listener's whole application: the Unix socket marks every
-  request; TCP first compares the SHA-256 of the secret header with the configured secret's and
-  answers a bare 403 (logged) on a mismatch. `ProxyListener::serve(app, shutdown)` serves it like
+  `start_sessions`, so a failure stops startup, and logs `trusted-proxy listener open at=<where>`. A
+  TCP listener whose shared secret isn't set starts anyway, with a warning, so that
+  `doozers admin login-link` and the Trusted proxy page can set it.
+- `WebApp::proxy_app(app, secrets)` wraps the main listener's whole application: the Unix socket
+  marks every request. TCP reads the shared secret at `web/proxy-secret` from the secret store for
+  every request, so a change applies at once, and compares the SHA-256 of the secret header with the
+  stored secret's. A mismatch is a bare 403 (logged). A secret that isn't set is a bare 403 too,
+  logged once each time the secret goes from set to not set, because a proxy's health checks would
+  fill the log. A store that fails is a 503. `ProxyListener::serve(app, shutdown)` serves it like
   `http::serve` and removes the socket file afterwards. `serve` runs both servers in one task that
   ends at the first failure.
+- `import_secret(secrets, &WebConfig)` runs in `Runtime::start`, right after the secret store opens.
+  A `proxy.secret` in the table (`ProxyConfig::legacy_secret`, text or a reference that the
+  configuration resolved) is copied to `web/proxy-secret` if the store has none and it is 16 bytes
+  or more. Only the length is checked, so a secret that worked before the move goes on working even
+  if the page wouldn't take it. If the store has one, the table's is ignored with a warning, so an
+  admin's change on the page is never undone by an old table. It needs no marker: with no secret in
+  the store the import is a copy, and the page can't delete it.
 - With the mark, a request carrying the identity header is that identity: if
   `UserDirectory::resolve("web", value)` finds an active user, a `WebUser` for that user with that
   `sender`; otherwise a 403 page, for a value no user has and for a disabled user (the value is
@@ -2096,6 +2114,25 @@ store.
   then its secret (a failure to delete the secret is logged and doesn't undo the removal).
 
 Everything a provider's name, client id, or issuer says is escaped by the templates.
+
+## Trusted proxy page
+
+In `trusted_proxy.rs`, added by `web.install_trusted_proxy(builder, secrets)`. Admins only, behind
+the login: every route answers 403 to anyone else, and the sidebar's **Trusted proxy** link, last
+under **Admin**, is shown to admins only. Every answer is `no-store`, the `POST` is
+`check_csrf`-checked, and the form works without JavaScript.
+
+The page reads the channel's `proxy` setting, which only `doozers.toml` changes, and shows one of
+three things: no proxy configured, the Unix socket (which needs no secret), or the TCP address with
+whether the secret store has a shared secret, and the form. The address and the headers the proxy
+must use (identity, and for TCP the secret header) are read-only fields with copy buttons, as the
+SSH keys page has. The secret is write-only like every other: it goes to the secret store at
+`web/proxy-secret` with the admin as `updated_by`, the page says only whether one is set
+(`SecretProvider::metadata`), and an empty or invalid value never overwrites it. `check_secret`
+refuses a value shorter than 16 bytes, with a space at either end, or with anything but printable
+ASCII, because a proxy sends it in a header. The listener reads the store for every request, so a
+saved secret applies at once without a restart. There is no way to delete it: an admin who wants the
+listener closed removes `proxy.listen` from `doozers.toml`.
 
 ## User pages
 
