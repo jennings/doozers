@@ -99,7 +99,21 @@ pub enum Rewrite {
         text: String,
         /// How many references changed.
         changes: usize,
+        /// Each reference that changed, in file order, for a page that asks the admin to confirm.
+        /// Empty for a host that only counts.
+        details: Vec<ReferenceChange>,
     },
+}
+
+/// One reference to an instance in an `agent.toml` that a rename rewrites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceChange {
+    /// The key the reference is in, such as `tools` or `ask`.
+    pub key: String,
+    /// The reference as written.
+    pub from: String,
+    /// The reference after the rename.
+    pub to: String,
 }
 
 /// What a kind of instance needs from the core around the manager: which plugins exist, what
@@ -135,7 +149,9 @@ pub trait InstanceHost: Send + Sync + 'static {
     fn check(&self, candidate: &Candidate) -> Result<(), String>;
 
     /// The key of the setting a refusal from [`check`](Self::check) is about, so a form can show
-    /// the reason next to it. Empty for a refusal of the instance as a whole.
+    /// the reason next to it. Empty for a refusal of the instance as a whole. A reason may start
+    /// with `<key>: `, which the manager then drops from the reason it shows, since it shows the
+    /// key with it.
     fn refused_key(&self, _plugin: &str, _reason: &str) -> String {
         String::new()
     }
@@ -149,6 +165,12 @@ pub trait InstanceHost: Send + Sync + 'static {
 
     /// Stops the instance `id` called `name`, if it runs, and forgets why it was disabled.
     async fn stop(&self, id: InstanceId, name: &InstanceName);
+
+    /// Cleans up after the instance `id`, which was removed and stopped: what the host kept for it
+    /// outside the secrets at `instances/<id>` (a data directory, a cache, users' own secrets).
+    /// Called once, after [`stop`](Self::stop), under the manager's lock. A failure is the host's
+    /// to log: the instance is gone.
+    async fn removed(&self, _id: InstanceId) {}
 
     /// Stops the instance `id` called `name`, if it runs, and tells the core why it doesn't run,
     /// so what refers to it can say so.
