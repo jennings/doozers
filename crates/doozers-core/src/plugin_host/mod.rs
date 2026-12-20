@@ -32,6 +32,7 @@ mod remote_channel;
 mod remote_environment;
 mod spec;
 pub mod supervisor;
+mod upload;
 
 use async_trait::async_trait;
 use std::ffi::OsString;

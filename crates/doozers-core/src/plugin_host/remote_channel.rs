@@ -22,25 +22,23 @@ use doozers_proto::channel::v1::{
     self as pb, EventAck, EventsRequest, EventsResponse, events_request,
 };
 use doozers_proto::plugin::v1::{
-    BlobChunk, GetBlobRequest, GetBlobResponse, PutBlobRequest, ReleaseBlobRequest, blob_chunk,
-    describe_response,
+    BlobChunk, GetBlobRequest, GetBlobResponse, ReleaseBlobRequest, blob_chunk, describe_response,
 };
 use doozers_proto::types::v1::BlobRef;
-use doozers_store::{BlobMeta, BlobReader, BlobStore};
+use doozers_store::{BlobMeta, BlobStore};
 use doozers_types::{
     Channel, ChannelEvent, ChannelInfo, Error, EventId, InboundMessage, MediaRef, MessageId,
     OutboundMessage, Result, Timestamp,
 };
 use futures::channel::mpsc;
 use futures::stream::{self, BoxStream, Stream, StreamExt as _};
-use tokio::io::AsyncReadExt as _;
 use tokio_util::io::StreamReader;
 use tonic::{Code, Status, Streaming};
 use tracing::{Instrument as _, debug, info, warn};
 
 use tokio::sync::Semaphore;
 
-use super::{LaunchedPlugin, PluginConnection, RemotePlugin, Secrets};
+use super::{LaunchedPlugin, PluginConnection, RemotePlugin, Secrets, upload};
 use crate::config::{DEFAULT_SEND_CONCURRENCY, DEFAULT_SEND_DEADLINE, InstanceName};
 
 /// How long a `GetBlob` call may wait for its response, and a transfer for each chunk, before
@@ -308,23 +306,10 @@ impl Shared {
         self.secrets.scrub(text)
     }
 
-    /// A failed call as a component error, its message scrubbed: `UNAVAILABLE` stays
-    /// [`Error::Unavailable`] (the outbox retries it), and so do `CANCELLED`, `UNKNOWN`, and
-    /// `DEADLINE_EXCEEDED`, which a call gets when the plugin dies or drains for a restart
-    /// mid-call. `UNKNOWN` is also what the SDK sends for a plugin's own generic errors
-    /// (`Error::Other`, via `status_from_error`), so those are retryable too. `INVALID_ARGUMENT`
-    /// is [`Error::InvalidRequest`], `NOT_FOUND` is [`Error::NotFound`].
+    /// A failed call as a component error, its message scrubbed ([`upload::rpc_error`]): the
+    /// outbox retries an unavailable one.
     fn rpc_error(&self, call: &str, status: &Status) -> Error {
-        let message = self.scrub(status.message());
-        match status.code() {
-            Code::Unavailable => Error::unavailable(format!("{call}: {message}")),
-            code @ (Code::Cancelled | Code::Unknown | Code::DeadlineExceeded) => {
-                Error::unavailable(format!("{call} failed: {code:?}: {message}"))
-            }
-            Code::InvalidArgument => Error::InvalidRequest(format!("{call}: {message}")),
-            Code::NotFound => Error::NotFound(format!("{call}: {message}")),
-            code => Error::other(format!("{call} failed: {code:?}: {message}")),
-        }
+        upload::rpc_error(&self.secrets, call, status)
     }
 
     /// Queues `handles` for release.
@@ -524,78 +509,18 @@ impl Shared {
         get_blob_failed(&self.secrets, status)
     }
 
-    /// Uploads one outbound attachment with `PutBlob` and returns the plugin's handle. The
-    /// header carries the core's id (the content's SHA-256), so a plugin can check the bytes.
+    /// Uploads one outbound attachment with `PutBlob` and returns the plugin's handle
+    /// ([`upload::put_blob`]).
     async fn put_blob(&self, media: MediaRef) -> Result<BlobRef> {
-        let blob = self
-            .blobs
-            .get(&media.id)
-            .await
-            .map_err(|e| Error::other(format!("cannot read attachment {}: {e}", media.id)))?
-            .ok_or_else(|| Error::NotFound(format!("attachment {} is not stored", media.id)))?;
-        let header = PutBlobRequest {
-            chunk: Some(BlobChunk {
-                part: Some(blob_chunk::Part::Header(BlobRef {
-                    id: media.id.to_string(),
-                    media_type: media.media_type,
-                    size: blob.media.size,
-                    name: media.name,
-                })),
-            }),
-        };
-        let read_error = Arc::new(Mutex::new(None));
-        let requests = stream::once(async move { header })
-            .chain(put_chunks(blob.reader, Arc::clone(&read_error)));
-        let response = self
-            .connection
-            .plugin()
-            .put_blob(requests)
-            .instrument(self.span.clone())
-            .await;
-        // A read failure (a damaged blob) cut the upload short; it is the real cause.
-        if let Some(error) = lock(&read_error).take() {
-            return Err(Error::other(format!(
-                "cannot read attachment {}: {error}",
-                media.id
-            )));
-        }
-        response
-            .map_err(|status| self.rpc_error("PutBlob", &status))?
-            .into_inner()
-            .blob
-            .ok_or_else(|| Error::other("the plugin's PutBlob returned no handle"))
+        upload::put_blob(
+            &self.connection,
+            &self.blobs,
+            &self.secrets,
+            &self.span,
+            media,
+        )
+        .await
     }
-}
-
-/// `blob`'s data as `PutBlob` chunks of at most [`MAX_BLOB_CHUNK_SIZE`] bytes. A read error ends
-/// the stream early (so the plugin refuses the short upload) and is kept in `error`.
-fn put_chunks(
-    reader: BlobReader,
-    error: Arc<Mutex<Option<io::Error>>>,
-) -> impl Stream<Item = PutBlobRequest> + Send + 'static {
-    stream::unfold(Some(reader), move |reader| {
-        let error = Arc::clone(&error);
-        async move {
-            let mut reader = reader?;
-            let mut data = Vec::with_capacity(MAX_BLOB_CHUNK_SIZE);
-            let limit = u64::try_from(MAX_BLOB_CHUNK_SIZE).expect("fits in u64");
-            match (&mut reader).take(limit).read_to_end(&mut data).await {
-                Ok(0) => None,
-                Ok(_) => Some((
-                    PutBlobRequest {
-                        chunk: Some(BlobChunk {
-                            part: Some(blob_chunk::Part::Data(data)),
-                        }),
-                    },
-                    Some(reader),
-                )),
-                Err(e) => {
-                    *lock(&error) = Some(e);
-                    None
-                }
-            }
-        }
-    })
 }
 
 /// Why an attachment wasn't stored.
