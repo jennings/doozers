@@ -327,8 +327,11 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
                     workspaces: runtime.workspaces.clone(),
                     approvals: approvals.clone(),
                     jobs: runtime.jobs.clone(),
-                    instances: vec![toolset_instances.clone()
-                        as Arc<dyn doozers_core::instances::UserInstances>],
+                    instances: vec![
+                        toolset_instances.clone()
+                            as Arc<dyn doozers_core::instances::UserInstances>,
+                        channels.manager.clone() as Arc<dyn doozers_core::instances::UserInstances>,
+                    ],
                     activity: Arc::new(doozers_core::forget::DaemonUserActivity {
                         sessions: sessions.clone(),
                         scheduler: scheduler.clone(),
