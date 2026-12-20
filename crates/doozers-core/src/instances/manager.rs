@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use doozers_store::{Instance, InstanceId, Store};
-use doozers_types::{InstanceField, Kind, Timestamp, validate_settings, without_blank};
+use doozers_types::{InstanceField, Kind, Timestamp, UserId, validate_settings, without_blank};
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -134,68 +134,83 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.host.locked(plugin)
     }
 
-    /// Every instance, by name.
-    ///
-    /// # Errors
-    ///
-    /// [`InstanceError::Store`] or [`InstanceError::Secrets`].
-    pub async fn list(&self) -> Result<Vec<InstanceView>, InstanceError> {
+    /// Every instance `owner` owns, or every global instance for `None`, by name.
+    pub(super) async fn list_in(
+        &self,
+        owner: Option<&UserId>,
+    ) -> Result<Vec<InstanceView>, InstanceError> {
         let rows = self.store.managed_instances(self.kind()).await?;
-        let mut views = Vec::with_capacity(rows.len());
-        for row in &rows {
+        let mut views = Vec::new();
+        for row in rows.iter().filter(|row| row.owner.as_ref() == owner) {
             views.push(self.view_of(row).await?);
         }
         Ok(views)
     }
 
-    /// The instance `name`, ignoring ASCII case.
-    ///
-    /// # Errors
-    ///
-    /// [`InstanceError::NotFound`], [`InstanceError::Store`], or [`InstanceError::Secrets`].
-    pub async fn get(&self, name: &str) -> Result<InstanceView, InstanceError> {
-        let row = self.find(name).await?;
+    /// The instance `name` of `owner` (`None`: the global one), ignoring ASCII case.
+    pub(super) async fn get_in(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+    ) -> Result<InstanceView, InstanceError> {
+        let row = self.find(owner, name).await?;
         self.view_of(&row).await
     }
 
-    /// Adds the instance `name` of `plugin` with `input`, and starts it. An instance that is
-    /// valid but doesn't start is stored and shown disabled with the reason.
-    ///
-    /// # Errors
-    ///
-    /// [`InstanceError::Invalid`] if the name isn't valid or is reserved (`new`), the plugin isn't
-    /// available, or the settings are refused (the key says which); [`InstanceError::Exists`] if
-    /// the name is taken, ignoring ASCII case; [`InstanceError::Store`] and
-    /// [`InstanceError::Secrets`]. Nothing is stored in the first three cases.
-    pub async fn add(
+    /// Adds the instance `name` of `plugin` for `owner` (`None`: a global one) with `input`, and
+    /// starts it.
+    pub(super) async fn add_in(
         &self,
+        owner: Option<&UserId>,
         plugin: &str,
         name: &str,
         mut input: Settings,
     ) -> Result<InstanceView, InstanceError> {
         let _changing = self.changing.lock().await;
+        if let Some(reason) = self.owner_refusal(owner) {
+            return Err(InstanceError::Refused { reason });
+        }
         let instance_name = check_name(name)?;
         self.host.refresh(plugin).await;
         let fields = self.host.fields(plugin).map_err(InstanceError::whole)?;
         self.host.adjust(plugin, None, &mut input)?;
         let (settings, secrets) = split(&fields, &input.values);
-        let candidate = self.prepare(&instance_name, plugin, &fields, &settings, &secrets)?;
-        // A row that only names the instance, with history, is adopted by the add. A failed add
-        // gives it back as it was.
-        let before = self
-            .store
-            .instance(self.kind(), name)
-            .await?
-            .filter(|row| row.plugin.is_empty());
-        let row = self
-            .store
-            .instance_create(self.kind(), name, plugin, &settings, Timestamp::now())
-            .await?;
+        let candidate =
+            self.prepare(owner, &instance_name, plugin, &fields, &settings, &secrets)?;
+        // A row that only names a global instance, with history, is adopted by the add. A failed
+        // add gives it back as it was. A user's instance has no such history under its name.
+        let before = match owner {
+            None => self
+                .store
+                .instance(self.kind(), name)
+                .await?
+                .filter(|row| row.plugin.is_empty()),
+            Some(_) => None,
+        };
+        let row = match owner {
+            None => {
+                self.store
+                    .instance_create(self.kind(), name, plugin, &settings, Timestamp::now())
+                    .await?
+            }
+            Some(owner) => {
+                self.store
+                    .instance_create_owned(
+                        self.kind(),
+                        owner,
+                        name,
+                        plugin,
+                        &settings,
+                        Timestamp::now(),
+                    )
+                    .await?
+            }
+        };
         let changes = secrets
             .iter()
             .map(|(key, value)| (key.clone(), Some(value.clone())))
             .collect();
-        if let Err(error) = self.write_secrets(row.id, &fields, &changes).await {
+        if let Err(error) = self.write_secrets(&row, &fields, &changes).await {
             self.discard(&row, before.as_ref()).await;
             return Err(error);
         }
@@ -204,22 +219,18 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.view_of(&row).await
     }
 
-    /// Replaces the settings of the instance `name` with `input`, and restarts it with them. A
-    /// secret that `input` leaves blank keeps its value. `expected` is the `updated_at` of the
-    /// instance as the form read it.
-    ///
-    /// # Errors
-    ///
-    /// As [`add`](Self::add), and [`InstanceError::NotFound`], and [`InstanceError::Stale`] if the
-    /// instance changed since `expected`. The plugin of an instance can't change.
-    pub async fn update(
+    /// Replaces the settings of the instance `name` of `owner` with `input`, and restarts it with
+    /// them. A secret that `input` leaves blank keeps its value. `expected` is the `updated_at` of
+    /// the instance as the form read it.
+    pub(super) async fn update_in(
         &self,
+        owner: Option<&UserId>,
         name: &str,
         mut input: Settings,
         expected: Option<Timestamp>,
     ) -> Result<InstanceView, InstanceError> {
         let _changing = self.changing.lock().await;
-        let row = self.find(name).await?;
+        let row = self.find(owner, name).await?;
         if expected.is_some_and(|at| at != row.updated_at) {
             return Err(InstanceError::Stale);
         }
@@ -231,7 +242,7 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.host
             .adjust(&row.plugin, Some(&row.settings), &mut input)?;
         let (settings, typed) = split(&fields, &input.values);
-        let stored = self.stored_secrets(row.id, &fields).await?;
+        let stored = self.stored_secrets(&row, &fields).await?;
         // What each changed secret becomes: the typed value, or nothing for a cleared one.
         let mut changes: BTreeMap<String, Option<Value>> = fields
             .iter()
@@ -246,11 +257,17 @@ impl<H: InstanceHost> InstanceManager<H> {
                 None => effective.remove(key),
             };
         }
-        let candidate =
-            self.prepare(&instance_name, &row.plugin, &fields, &settings, &effective)?;
+        let candidate = self.prepare(
+            owner,
+            &instance_name,
+            &row.plugin,
+            &fields,
+            &settings,
+            &effective,
+        )?;
 
-        if let Err(error) = self.write_secrets(row.id, &fields, &changes).await {
-            self.put_back(row.id, &fields, &stored, &changes).await;
+        if let Err(error) = self.write_secrets(&row, &fields, &changes).await {
+            self.put_back(&row, &fields, &stored, &changes).await;
             return Err(error);
         }
         let updated = match self
@@ -260,7 +277,7 @@ impl<H: InstanceHost> InstanceManager<H> {
         {
             Ok(updated) => updated,
             Err(error) => {
-                self.put_back(row.id, &fields, &stored, &changes).await;
+                self.put_back(&row, &fields, &stored, &changes).await;
                 return Err(error.into());
             }
         };
@@ -272,53 +289,65 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.view_of(&updated).await
     }
 
-    /// Stops and removes the instance `name`: its row stays as a tombstone, so what refers to it
-    /// keeps its key and its history, and its secrets are deleted.
-    ///
-    /// # Errors
-    ///
-    /// [`InstanceError::NotFound`], [`InstanceError::Store`], or [`InstanceError::Secrets`] if a
-    /// secret couldn't be deleted (the instance is gone, and the secret store has what is left).
-    pub async fn remove(&self, name: &str) -> Result<(), InstanceError> {
+    /// Stops and removes the instance `name` of `owner`: its row stays as a tombstone, so what
+    /// refers to it keeps its key and its history, and its secrets are deleted.
+    pub(super) async fn remove_in(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+    ) -> Result<(), InstanceError> {
         let _changing = self.changing.lock().await;
-        let row = self.find(name).await?;
+        let row = self.find(owner, name).await?;
         if let Some(reason) = self.host.locked(&row.plugin) {
             return Err(InstanceError::Refused { reason });
         }
-        self.store
-            .remove_instance(self.kind(), &row.name, Timestamp::now())
-            .await?;
+        match owner {
+            None => {
+                self.store
+                    .remove_instance(self.kind(), &row.name, Timestamp::now())
+                    .await?;
+            }
+            Some(owner) => {
+                self.store
+                    .remove_owned_instance(self.kind(), owner, &row.name, Timestamp::now())
+                    .await?;
+            }
+        }
         if let Ok(instance_name) = InstanceName::new(row.name.clone()) {
-            self.host.stop_removed(row.id, &instance_name).await;
+            self.host
+                .stop_removed(row.id, row.owner.as_ref(), &instance_name)
+                .await;
         }
         lock(&self.state).remove(&row.id);
         self.host.removed(row.id).await;
-        let root = secrets_root(row.id);
-        for secret in self.secrets.list(Some(&root)).await? {
-            self.secrets.delete(&secret.path).await?;
+        if let Some(root) = secrets_root(row.owner.as_ref(), row.id) {
+            for secret in self.secrets.list(Some(&root)).await? {
+                self.secrets.delete(&secret.path).await?;
+            }
         }
         info!(kind = %self.kind(), instance = %row.name, "instance removed");
         Ok(())
     }
 
-    /// Validates the stored instance `name` again and starts it, replacing the running one: the
-    /// way to try a disabled instance after its plugin came back. It is shown disabled again, with
-    /// the reason, if it doesn't start.
-    ///
-    /// # Errors
-    ///
-    /// [`InstanceError::NotFound`], [`InstanceError::Store`], or [`InstanceError::Secrets`].
-    pub async fn restart(&self, name: &str) -> Result<InstanceView, InstanceError> {
+    /// Validates the stored instance `name` of `owner` again and starts it, replacing the running
+    /// one: the way to try a disabled instance after its plugin came back. It is shown disabled
+    /// again, with the reason, if it doesn't start.
+    pub(super) async fn restart_in(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+    ) -> Result<InstanceView, InstanceError> {
         let _changing = self.changing.lock().await;
-        let row = self.find(name).await?;
+        let row = self.find(owner, name).await?;
         self.host.retry(&row.plugin);
         self.load(&row).await;
         self.view_of(&row).await
     }
 
-    /// [`restart`](Self::restart) for every instance of `plugin` (ignoring ASCII case), in name
-    /// order, under one lock: what changing a plugin's connection credentials does, and the page's
-    /// button that restarts them all.
+    /// [`restart_in`](Self::restart_in) for every instance of `plugin` (ignoring ASCII case),
+    /// whoever owns it, in name order, under one lock: what changing a plugin's connection
+    /// credentials does, and the page's button that restarts them all. Returns the global
+    /// instances, which an admin's page lists; a user's are restarted without being named.
     ///
     /// # Errors
     ///
@@ -333,16 +362,24 @@ impl<H: InstanceHost> InstanceManager<H> {
             .filter(|row| row.plugin.eq_ignore_ascii_case(plugin))
         {
             self.load(row).await;
-            views.push(self.view_of(row).await?);
+            if row.owner.is_none() {
+                views.push(self.view_of(row).await?);
+            }
         }
         Ok(views)
     }
 
-    /// The managed instance `name`.
-    pub(super) async fn find(&self, name: &str) -> Result<Instance, InstanceError> {
-        self.store
-            .instance(self.kind(), name)
-            .await?
+    /// The managed instance `name` of `owner` (`None`: the global one).
+    pub(super) async fn find(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+    ) -> Result<Instance, InstanceError> {
+        let found = match owner {
+            None => self.store.instance(self.kind(), name).await?,
+            Some(owner) => self.store.instance_owned(self.kind(), owner, name).await?,
+        };
+        found
             .filter(|row| !row.plugin.is_empty())
             .ok_or(InstanceError::NotFound)
     }
@@ -355,8 +392,14 @@ impl<H: InstanceHost> InstanceManager<H> {
             Ok(()) => InstanceStatus::Running,
             Err(reason) => {
                 warn!(kind = %self.kind(), instance = %row.name, %reason, "instance disabled");
-                if let Ok(name) = InstanceName::new(row.name.clone()) {
-                    self.host.disabled(row.id, &name, &reason).await;
+                // A host that can't have a user's instances keeps its own by name: telling it
+                // about this one would reach the global instance that has the name.
+                if self.owner_refusal(row.owner.as_ref()).is_none()
+                    && let Ok(name) = InstanceName::new(row.name.clone())
+                {
+                    self.host
+                        .disabled(row.id, row.owner.as_ref(), &name, &reason)
+                        .await;
                 }
                 InstanceStatus::Disabled(reason)
             }
@@ -364,7 +407,17 @@ impl<H: InstanceHost> InstanceManager<H> {
         lock(&self.state).insert(row.id, status);
     }
 
+    /// Why an instance of `owner` can't be kept, if this kind of instance can't belong to a user.
+    fn owner_refusal(&self, owner: Option<&UserId>) -> Option<String> {
+        (owner.is_some() && !self.host.allows_user_instances())
+            .then(|| format!("a user can't have their own {} instances", self.kind()))
+    }
+
     pub(super) async fn try_load(&self, row: &Instance) -> Result<(), String> {
+        // Nothing adds such a row, but starting one would run it as a global instance.
+        if let Some(reason) = self.owner_refusal(row.owner.as_ref()) {
+            return Err(reason);
+        }
         let name = InstanceName::new(row.name.clone())?;
         // An instance whose settings aren't imported yet runs on the ones the host has outside the
         // database, whether or not its plugin can be asked now: the host imports them once the
@@ -380,11 +433,18 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.host.refresh(&row.plugin).await;
         let fields = self.host.fields(&row.plugin)?;
         let stored = self
-            .stored_secrets(row.id, &fields)
+            .stored_secrets(row, &fields)
             .await
             .map_err(|error| format!("cannot read its secrets: {error}"))?;
         let candidate = self
-            .prepare(&name, &row.plugin, &fields, &row.settings, &stored)
+            .prepare(
+                row.owner.as_ref(),
+                &name,
+                &row.plugin,
+                &fields,
+                &row.settings,
+                &stored,
+            )
             .map_err(|error| error.to_string())?;
         self.host.start(row.id, &candidate).await
     }
@@ -395,7 +455,9 @@ impl<H: InstanceHost> InstanceManager<H> {
             Ok(()) => InstanceStatus::Running,
             Err(reason) => {
                 warn!(kind = %self.kind(), instance = %row.name, %reason, "instance disabled");
-                self.host.disabled(row.id, &candidate.name, &reason).await;
+                self.host
+                    .disabled(row.id, row.owner.as_ref(), &candidate.name, &reason)
+                    .await;
                 InstanceStatus::Disabled(reason)
             }
         };
@@ -406,6 +468,7 @@ impl<H: InstanceHost> InstanceManager<H> {
     /// the host's own check. Returns what the instance is built from.
     fn prepare(
         &self,
+        owner: Option<&UserId>,
         name: &InstanceName,
         plugin: &str,
         fields: &[InstanceField],
@@ -428,6 +491,7 @@ impl<H: InstanceHost> InstanceManager<H> {
         }
         let candidate = Candidate {
             name: name.clone(),
+            owner: owner.cloned(),
             plugin: plugin.to_owned(),
             settings: without_blank(&whole),
             secret_paths,
@@ -444,15 +508,15 @@ impl<H: InstanceHost> InstanceManager<H> {
         Ok(candidate)
     }
 
-    /// The secrets stored for the instance `id`, by field key.
+    /// The secrets stored for the instance `row`, by field key.
     async fn stored_secrets(
         &self,
-        id: InstanceId,
+        row: &Instance,
         fields: &[InstanceField],
     ) -> Result<BTreeMap<String, Value>, SecretError> {
         let mut stored = BTreeMap::new();
         for field in fields.iter().filter(|field| field.secret) {
-            let Ok(path) = secret_path(id, &field.key) else {
+            let Ok(path) = secret_path(row.owner.as_ref(), row.id, &field.key) else {
                 continue;
             };
             if let Some(secret) = self.secrets.get(&path).await? {
@@ -465,7 +529,7 @@ impl<H: InstanceHost> InstanceManager<H> {
     /// Stores (`Some`) or deletes (`None`) the secrets of `changes`, by field key.
     async fn write_secrets(
         &self,
-        id: InstanceId,
+        row: &Instance,
         fields: &[InstanceField],
         changes: &BTreeMap<String, Option<Value>>,
     ) -> Result<(), InstanceError> {
@@ -473,7 +537,8 @@ impl<H: InstanceHost> InstanceManager<H> {
             if !fields.iter().any(|field| field.secret && &field.key == key) {
                 continue;
             }
-            let path = secret_path(id, key).map_err(InstanceError::whole)?;
+            let path =
+                secret_path(row.owner.as_ref(), row.id, key).map_err(InstanceError::whole)?;
             match value {
                 Some(value) => {
                     self.secrets.put(&path, &secret_text(value), None).await?;
@@ -490,7 +555,7 @@ impl<H: InstanceHost> InstanceManager<H> {
     /// the change that failed is the error the caller returns.
     async fn put_back(
         &self,
-        id: InstanceId,
+        row: &Instance,
         fields: &[InstanceField],
         stored: &BTreeMap<String, Value>,
         changes: &BTreeMap<String, Option<Value>>,
@@ -499,8 +564,8 @@ impl<H: InstanceHost> InstanceManager<H> {
             .keys()
             .map(|key| (key.clone(), stored.get(key).cloned()))
             .collect();
-        if let Err(error) = self.write_secrets(id, fields, &back).await {
-            warn!(instance = %id, %error, "cannot put an instance's secrets back");
+        if let Err(error) = self.write_secrets(row, fields, &back).await {
+            warn!(instance = %row.id, %error, "cannot put an instance's secrets back");
         }
     }
 
@@ -508,18 +573,25 @@ impl<H: InstanceHost> InstanceManager<H> {
     /// row that only named the instance (`before`), gives that row back as it was, so its history
     /// stays with the name.
     async fn discard(&self, row: &Instance, before: Option<&Instance>) {
-        let undone = match before {
-            Some(before) => self.store.instance_unmanage(before).await,
-            None => self
+        let undone = match (before, &row.owner) {
+            (Some(before), _) => self.store.instance_unmanage(before).await,
+            (None, None) => self
                 .store
                 .remove_instance(self.kind(), &row.name, Timestamp::now())
+                .await
+                .map(drop),
+            (None, Some(owner)) => self
+                .store
+                .remove_owned_instance(self.kind(), owner, &row.name, Timestamp::now())
                 .await
                 .map(drop),
         };
         if let Err(error) = undone {
             warn!(instance = %row.name, %error, "cannot take back an instance that failed to be added");
         }
-        if let Ok(secrets) = self.secrets.list(Some(&secrets_root(row.id))).await {
+        if let Some(root) = secrets_root(row.owner.as_ref(), row.id)
+            && let Ok(secrets) = self.secrets.list(Some(&root)).await
+        {
             for secret in secrets {
                 if let Err(error) = self.secrets.delete(&secret.path).await {
                     warn!(path = %secret.path, %error, "cannot delete the secret of an instance that failed to be added");
@@ -533,7 +605,7 @@ impl<H: InstanceHost> InstanceManager<H> {
         let fields = self.host.fields(&row.plugin).unwrap_or_default();
         let mut secrets_set = BTreeSet::new();
         for field in fields.iter().filter(|field| field.secret) {
-            let Ok(path) = secret_path(row.id, &field.key) else {
+            let Ok(path) = secret_path(row.owner.as_ref(), row.id, &field.key) else {
                 continue;
             };
             if self.secrets.metadata(&path).await?.is_some() {
@@ -547,6 +619,7 @@ impl<H: InstanceHost> InstanceManager<H> {
             .unwrap_or_else(|| InstanceStatus::Disabled("not started".to_owned()));
         Ok(InstanceView {
             id: row.id,
+            owner: row.owner.clone(),
             name: row.name.clone(),
             plugin: row.plugin.clone(),
             settings: row.settings.clone(),

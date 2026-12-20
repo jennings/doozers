@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
 use doozers_store::InstanceId;
-use doozers_types::{InstanceField, Kind};
+use doozers_types::{InstanceField, Kind, UserId};
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
@@ -419,13 +419,19 @@ impl InstanceHost for ToolsetInstanceHost {
         Ok(())
     }
 
-    async fn stop(&self, id: InstanceId, name: &InstanceName) {
+    async fn stop(&self, id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
         self.host.remove(name).await;
         self.registry.live_config().remove_toolset(name);
         lock(&self.disabled).remove(&id);
     }
 
-    async fn disabled(&self, id: InstanceId, name: &InstanceName, reason: &str) {
+    async fn disabled(
+        &self,
+        id: InstanceId,
+        _owner: Option<&UserId>,
+        name: &InstanceName,
+        reason: &str,
+    ) {
         self.host.remove(name).await;
         self.registry.live_config().remove_toolset(name);
         lock(&self.disabled).insert(

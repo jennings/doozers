@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use doozers_store::InstanceId;
-use doozers_types::{InstanceField, Kind};
+use doozers_types::{InstanceField, Kind, UserId};
 
 use super::{Candidate, InstanceHost, InstanceStatus, Rewrite};
 use crate::config::InstanceName;
@@ -19,6 +19,14 @@ struct State {
     refusing: BTreeSet<String>,
 }
 
+/// `name` as the recorded calls spell it: `<owner>/<name>` for a user's instance.
+fn label(owner: Option<&UserId>, name: &InstanceName) -> String {
+    match owner {
+        None => name.to_string(),
+        Some(owner) => format!("{owner}/{name}"),
+    }
+}
+
 /// A host of channel instances whose plugins are named by the test, which all declare the same
 /// fields.
 pub(crate) struct FakeHost {
@@ -27,6 +35,8 @@ pub(crate) struct FakeHost {
     /// Plugins that are part of the core: no fields, instances that can't be removed or renamed,
     /// and not offered for a new instance.
     builtin: BTreeSet<String>,
+    /// Whether a user may have instances of this kind.
+    user_instances: bool,
     state: Mutex<State>,
 }
 
@@ -37,6 +47,7 @@ impl FakeHost {
             plugins: plugins.iter().map(|plugin| (*plugin).to_owned()).collect(),
             fields,
             builtin: BTreeSet::new(),
+            user_instances: true,
             state: Mutex::new(State::default()),
         }
     }
@@ -44,6 +55,12 @@ impl FakeHost {
     /// Adds the built-in plugin `plugin`, whose one instance is locked.
     pub(crate) fn with_builtin(mut self, plugin: &str) -> Self {
         self.builtin.insert(plugin.to_owned());
+        self
+    }
+
+    /// Makes the host refuse instances that belong to a user.
+    pub(crate) fn without_user_instances(mut self) -> Self {
+        self.user_instances = false;
         self
     }
 
@@ -56,7 +73,8 @@ impl FakeHost {
     }
 
     /// What the manager asked, in order, as `hook:argument`: `refresh:<plugin>`,
-    /// `retry:<plugin>`, `start:<name>`, `stop:<name>`, `disabled:<name>`.
+    /// `retry:<plugin>`, `start:<name>`, `stop:<name>`, `disabled:<name>`. A user's instance is
+    /// named `<user>/<name>`.
     pub(crate) fn calls(&self) -> Vec<String> {
         self.state().calls.clone()
     }
@@ -116,7 +134,10 @@ impl InstanceHost for FakeHost {
     }
 
     async fn start(&self, _: InstanceId, candidate: &Candidate) -> Result<(), String> {
-        self.record(format!("start:{}", candidate.name));
+        self.record(format!(
+            "start:{}",
+            label(candidate.owner.as_ref(), &candidate.name)
+        ));
         if self.state().refusing.contains(candidate.name.as_str()) {
             Err("it cannot start".to_owned())
         } else {
@@ -124,12 +145,23 @@ impl InstanceHost for FakeHost {
         }
     }
 
-    async fn stop(&self, _: InstanceId, name: &InstanceName) {
-        self.record(format!("stop:{name}"));
+    async fn stop(&self, _: InstanceId, owner: Option<&UserId>, name: &InstanceName) {
+        self.record(format!("stop:{}", label(owner, name)));
     }
 
-    async fn disabled(&self, _: InstanceId, name: &InstanceName, _: &str) {
-        self.record(format!("disabled:{name}"));
+    async fn disabled(&self, _: InstanceId, owner: Option<&UserId>, name: &InstanceName, _: &str) {
+        self.record(format!("disabled:{}", label(owner, name)));
+    }
+
+    fn allows_user_instances(&self) -> bool {
+        self.user_instances
+    }
+
+    fn reference_name(&self, owner: Option<&UserId>, name: &str) -> String {
+        match owner {
+            None => name.to_owned(),
+            Some(_) => format!("my:{name}"),
+        }
     }
 
     fn status(&self, id: InstanceId) -> Option<InstanceStatus> {
@@ -252,6 +284,231 @@ mod tests {
         assert_eq!(
             host.calls(),
             ["retry:p", "refresh:p", "start:a", "refresh:p", "start:b"]
+        );
+    }
+
+    fn user(name: &str) -> doozers_types::UserId {
+        doozers_types::UserId::new(name).unwrap()
+    }
+
+    fn token(value: &str) -> Settings {
+        Settings {
+            values: serde_json::json!({ "token": value }),
+            ..Settings::default()
+        }
+    }
+
+    fn with_token() -> Arc<FakeHost> {
+        Arc::new(FakeHost::new(
+            &["p"],
+            vec![InstanceField::string("token").secret()],
+        ))
+    }
+
+    /// A user's instance and the global one of the same name are two instances: each list shows
+    /// its own, each is changed by its own name, and the host is told whose it starts.
+    #[tokio::test]
+    async fn a_users_instance_and_a_global_one_can_share_a_name() {
+        let host = with_token();
+        let (_dir, manager) = start(&host).await;
+        let (alice, bob) = (user("alice"), user("bob"));
+        manager.add("p", "ollama", token("g")).await.unwrap();
+        let mine = manager
+            .owned_by(&alice)
+            .add("p", "Ollama", token("a"))
+            .await
+            .unwrap();
+        manager
+            .owned_by(&bob)
+            .add("p", "ollama", token("b"))
+            .await
+            .unwrap();
+        assert_eq!(mine.owner, Some(alice.clone()));
+
+        let names = |views: Vec<crate::instances::InstanceView>| {
+            views
+                .into_iter()
+                .map(|v| (v.name, v.owner))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(manager.list().await.unwrap()),
+            [("ollama".to_owned(), None)]
+        );
+        assert_eq!(
+            names(manager.owned_by(&alice).list().await.unwrap()),
+            [("Ollama".to_owned(), Some(alice.clone()))]
+        );
+        assert_eq!(
+            host.calls(),
+            [
+                "refresh:p",
+                "start:ollama",
+                "refresh:p",
+                "start:alice/Ollama",
+                "refresh:p",
+                "start:bob/ollama"
+            ]
+        );
+
+        // Names are found among the owner's own, ignoring case, and nobody else's.
+        assert_eq!(
+            manager.owned_by(&alice).get("OLLAMA").await.unwrap().id,
+            mine.id
+        );
+        assert_ne!(manager.get("ollama").await.unwrap().id, mine.id);
+        let carol = user("carol");
+        let error = manager.owned_by(&carol).get("ollama").await.unwrap_err();
+        assert!(matches!(error, InstanceError::NotFound), "{error}");
+        // Two of one owner's can't share a name.
+        let error = manager
+            .owned_by(&alice)
+            .add("p", "ollama", token("x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InstanceError::Exists), "{error}");
+
+        // A change reaches the one it names.
+        host.clear_calls();
+        manager.owned_by(&bob).restart("ollama").await.unwrap();
+        assert_eq!(host.calls(), ["retry:p", "refresh:p", "start:bob/ollama"]);
+        manager.owned_by(&bob).remove("ollama").await.unwrap();
+        assert_eq!(manager.list().await.unwrap().len(), 1);
+        assert_eq!(manager.owned_by(&alice).list().await.unwrap().len(), 1);
+    }
+
+    /// A user's secrets are in the user's own space, and removing the instance deletes them
+    /// there and leaves the global instance's.
+    #[tokio::test]
+    async fn a_users_secrets_are_kept_in_their_space_and_deleted_with_the_instance() {
+        let host = with_token();
+        let (_dir, manager) = start(&host).await;
+        let alice = user("alice");
+        let global = manager.add("p", "ollama", token("g")).await.unwrap();
+        let mine = manager
+            .owned_by(&alice)
+            .add("p", "ollama", token("a"))
+            .await
+            .unwrap();
+        let path = |text: &str| crate::secrets::SecretPath::new(text).unwrap();
+        let secrets = &manager.secrets;
+        let own = path(&format!("users/alice/instances/{}/token", mine.id));
+        let shared = path(&format!("instances/{}/token", global.id));
+        assert_eq!(secrets.get(&own).await.unwrap().unwrap().expose(), "a");
+        assert_eq!(secrets.get(&shared).await.unwrap().unwrap().expose(), "g");
+        assert!(mine.secrets_set.contains("token"));
+
+        // An edit that leaves the box blank keeps it; a typed value replaces it.
+        manager
+            .owned_by(&alice)
+            .update("ollama", token(""), None)
+            .await
+            .unwrap();
+        assert_eq!(secrets.get(&own).await.unwrap().unwrap().expose(), "a");
+        manager
+            .owned_by(&alice)
+            .update("ollama", token("a2"), None)
+            .await
+            .unwrap();
+        assert_eq!(secrets.get(&own).await.unwrap().unwrap().expose(), "a2");
+
+        manager.owned_by(&alice).remove("ollama").await.unwrap();
+        assert!(secrets.get(&own).await.unwrap().is_none());
+        assert_eq!(secrets.get(&shared).await.unwrap().unwrap().expose(), "g");
+    }
+
+    /// A user's instance is renamed among the names of its owner only.
+    #[tokio::test]
+    async fn a_users_instance_is_renamed_among_the_names_of_its_owner() {
+        let host = with_token();
+        let (_dir, manager) = start(&host).await;
+        let alice = user("alice");
+        let mine = manager.owned_by(&alice);
+        manager.add("p", "taken", token("g")).await.unwrap();
+        mine.add("p", "one", token("a")).await.unwrap();
+        mine.add("p", "two", token("a")).await.unwrap();
+
+        let error = mine.rename("one", "TWO").await.unwrap_err();
+        assert!(matches!(error, InstanceError::Exists), "{error}");
+        // The global instance's name is no obstacle.
+        host.clear_calls();
+        let renamed = mine.rename("one", "taken").await.unwrap();
+        assert_eq!(renamed.view.name, "taken");
+        assert_eq!(renamed.from, "one");
+        assert_eq!(
+            host.calls(),
+            ["stop:alice/one", "refresh:p", "start:alice/taken"]
+        );
+        assert_eq!(mine.get("taken").await.unwrap().id, renamed.view.id);
+        assert_ne!(manager.get("taken").await.unwrap().id, renamed.view.id);
+        assert!(matches!(
+            mine.get("one").await.unwrap_err(),
+            InstanceError::NotFound
+        ));
+    }
+
+    /// Restarting a plugin restarts every instance of it, a user's included, and names only the
+    /// global ones.
+    #[tokio::test]
+    async fn restarting_a_plugin_restarts_users_instances_without_naming_them() {
+        let host = with_token();
+        let (_dir, manager) = start(&host).await;
+        manager.add("p", "g", token("g")).await.unwrap();
+        manager
+            .owned_by(&user("alice"))
+            .add("p", "mine", token("a"))
+            .await
+            .unwrap();
+        host.clear_calls();
+        let views = manager.restart_plugin("p").await.unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].name, "g");
+        assert!(host.calls().contains(&"start:alice/mine".to_owned()));
+    }
+
+    /// A kind whose instances a user's agents can't use refuses one for a user.
+    #[tokio::test]
+    async fn a_kind_that_cannot_belong_to_a_user_refuses_an_owner() {
+        let host = Arc::new(FakeHost::new(&["p"], Vec::new()).without_user_instances());
+        let (_dir, manager) = start(&host).await;
+        let error = manager
+            .owned_by(&user("alice"))
+            .add("p", "x", Settings::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InstanceError::Refused { .. }), "{error}");
+        assert!(manager.list().await.unwrap().is_empty());
+        assert!(manager.owned_rows(&user("alice")).await.unwrap().is_empty());
+    }
+
+    /// A stored row with an owner, for a kind that can't have them, is disabled without being
+    /// started, and its host isn't told about it: the host would take it for the global instance
+    /// of that name.
+    #[tokio::test]
+    async fn a_stored_row_with_an_owner_is_disabled_for_a_kind_without_user_instances() {
+        let host = Arc::new(FakeHost::new(&["p"], Vec::new()).without_user_instances());
+        let (_dir, manager) = start(&host).await;
+        let alice = user("alice");
+        manager
+            .store
+            .instance_create_owned(
+                Kind::Channel,
+                &alice,
+                "x",
+                "p",
+                &serde_json::json!({}),
+                doozers_types::Timestamp::now(),
+            )
+            .await
+            .unwrap();
+        host.clear_calls();
+        manager.restart_plugin("p").await.unwrap();
+        assert_eq!(host.calls(), ["retry:p"]);
+        let view = manager.owned_by(&alice).get("x").await.unwrap();
+        assert!(
+            matches!(view.status, InstanceStatus::Disabled(_)),
+            "{:?}",
+            view.status
         );
     }
 }

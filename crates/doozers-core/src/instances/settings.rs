@@ -2,7 +2,8 @@
 //!
 //! The settings are a JSON object that the plugin's [`InstanceField`]s describe. A field marked
 //! `secret` isn't kept in the instance's row: its value is in the secret store at
-//! `instances/<id>/<key>` (the key in lower case, since secret paths are), and the row's settings
+//! `instances/<id>/<key>` (the key in lower case, since secret paths are), or, for an instance a
+//! user owns, at `users/<user>/instances/<id>/<key>`, in the user's own space. The row's settings
 //! have no key for it. A string is stored as its text, and a table of strings (HTTP headers) as
 //! the JSON text of the table. These functions split typed values into the two, and put the
 //! secrets back in place when the instance is built.
@@ -10,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use doozers_store::InstanceId;
-use doozers_types::{FieldType, InstanceField};
+use doozers_types::{FieldType, InstanceField, UserId};
 use serde_json::{Map, Value};
 
 use crate::config::{KeyPath, Secret, Segment};
@@ -19,20 +20,55 @@ use crate::secrets::SecretPath;
 /// The first segment of an instance's secrets.
 const INSTANCES: &str = "instances";
 
-/// `instances/<id>/<key>`, where the instance's secret field `key` is kept.
+/// Where the secrets of an instance are: `instances/<id>`, or `users/<user>/instances/<id>` for
+/// an instance that `owner` owns.
+fn secrets_base(owner: Option<&UserId>, id: InstanceId) -> String {
+    match owner {
+        None => format!("{INSTANCES}/{id}"),
+        Some(owner) => format!("users/{owner}/{INSTANCES}/{id}"),
+    }
+}
+
+/// Whether `owner` has a space of their own in the secret store: their name is one segment of a
+/// path, so no other user's space can hold what they keep, and the removal of their space takes
+/// it all.
+fn has_space(owner: &UserId) -> bool {
+    SecretPath::new(format!("users/{owner}/x"))
+        .is_ok_and(|path| path.owner() == Some(owner.as_str()))
+}
+
+/// `instances/<id>/<key>` (`users/<user>/instances/<id>/<key>` for an owned instance), where the
+/// instance's secret field `key` is kept.
 ///
 /// # Errors
 ///
-/// The reason, if the key can't be a path segment (it starts with `_` or `-`).
-pub(crate) fn secret_path(id: InstanceId, key: &str) -> Result<SecretPath, String> {
-    SecretPath::new(format!("{INSTANCES}/{id}/{}", key.to_ascii_lowercase())).map_err(|_| {
+/// The reason, if the key can't be a path segment (it starts with `_` or `-`), or the owner can't
+/// have a space of their own in the secret store.
+pub(crate) fn secret_path(
+    owner: Option<&UserId>,
+    id: InstanceId,
+    key: &str,
+) -> Result<SecretPath, String> {
+    if let Some(owner) = owner
+        && !has_space(owner)
+    {
+        return Err(format!(
+            "the user `{owner}` can't keep secrets: their name can't be part of a secret path"
+        ));
+    }
+    let base = secrets_base(owner, id);
+    SecretPath::new(format!("{base}/{}", key.to_ascii_lowercase())).map_err(|_| {
         format!("the setting `{key}` can't be kept as a secret: its name can't be a secret path")
     })
 }
 
-/// `instances/<id>`, which holds every secret of the instance.
-pub(crate) fn secrets_root(id: InstanceId) -> SecretPath {
-    SecretPath::new(format!("{INSTANCES}/{id}")).expect("an instance's secret root is valid")
+/// The path that holds every secret of the instance, or `None` if no secret can be kept for it
+/// (the owner has no space in the secret store, so there are none to find).
+pub(crate) fn secrets_root(owner: Option<&UserId>, id: InstanceId) -> Option<SecretPath> {
+    if owner.is_some_and(|owner| !has_space(owner)) {
+        return None;
+    }
+    SecretPath::new(secrets_base(owner, id)).ok()
 }
 
 /// The value at the dotted `key`, if every group on the way is an object.
@@ -260,15 +296,35 @@ mod tests {
     fn secret_paths_are_per_instance_and_lower_case() {
         let id = InstanceId::new(7);
         assert_eq!(
-            secret_path(id, "api_key").unwrap().as_str(),
+            secret_path(None, id, "api_key").unwrap().as_str(),
             "instances/7/api_key"
         );
         assert_eq!(
-            secret_path(id, "Imap.Password").unwrap().as_str(),
+            secret_path(None, id, "Imap.Password").unwrap().as_str(),
             "instances/7/imap.password"
         );
-        assert!(secret_path(id, "_x").is_err());
-        assert_eq!(secrets_root(id).as_str(), "instances/7");
+        assert!(secret_path(None, id, "_x").is_err());
+        assert_eq!(secrets_root(None, id).unwrap().as_str(), "instances/7");
+    }
+
+    #[test]
+    fn a_users_secrets_are_in_the_users_own_space() {
+        let (id, alice) = (InstanceId::new(7), UserId::new("alice").unwrap());
+        let path = secret_path(Some(&alice), id, "API_key").unwrap();
+        assert_eq!(path.as_str(), "users/alice/instances/7/api_key");
+        assert_eq!(path.owner(), Some("alice"));
+        assert_eq!(
+            secrets_root(Some(&alice), id).unwrap().as_str(),
+            "users/alice/instances/7"
+        );
+        assert!(secret_path(Some(&alice), id, "_x").is_err());
+        // A user whose name can't be a segment of a path has no space, and no secrets to find.
+        for name in ["Alice Smith", "a/b"] {
+            let odd = UserId::new(name).unwrap();
+            let error = secret_path(Some(&odd), id, "api_key").unwrap_err();
+            assert!(error.contains("can't keep secrets"), "{name}: {error}");
+            assert_eq!(secrets_root(Some(&odd), id), None, "{name}");
+        }
     }
 
     #[test]

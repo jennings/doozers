@@ -55,17 +55,28 @@
 //! [`Failed`](InstanceStatus::Failed)). A change to an instance that is still launching is queued
 //! behind the launch by the host, not by the manager's lock.
 //!
+//! # Owners
+//!
+//! An instance is global (an admin's) or owned by a user. The manager's own methods change the
+//! global ones, and [`InstanceManager::owned_by`] gives the same operations over one user's, which
+//! only a host that [allows them](InstanceHost::allows_user_instances) accepts. A name is unique
+//! among the instances of its owner, so a user's `ollama` and the global `ollama` are two
+//! instances, and every host call says whose instance it is about. A user's secrets are kept in
+//! the user's own space of the secret store ([`settings`]), which removing the user empties.
+//!
 //! # Renaming
 //!
 //! [`InstanceManager::rename`] changes the name, and rewrites what refers to it in the agents'
 //! `agent.toml` files, the way the host's [`rewrite_references`](InstanceHost::rewrite_references)
 //! says (for a provider, the `<name>/<model>` of `models`, `compaction_model`, and a job's
-//! `model`). The steps and their undo are in [`rename`].
+//! `model`; a user's provider is `my:<name>/<model>`, in the user's agents only). The steps and
+//! their undo are in [`rename`].
 
 #[cfg(test)]
 pub(crate) mod fake;
 mod manager;
 mod rename;
+mod scope;
 pub(crate) mod settings;
 
 #[cfg(all(test, feature = "provider-anthropic", feature = "provider-openai"))]
@@ -75,7 +86,7 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use doozers_store::{Instance, InstanceId};
-use doozers_types::{InstanceField, Kind, Timestamp};
+use doozers_types::{InstanceField, Kind, Timestamp, UserId};
 use serde_json::Value;
 
 use crate::config::{InstanceName, KeyPath};
@@ -83,6 +94,7 @@ use crate::secrets::SecretError;
 
 pub use manager::{InstanceManager, InstanceManagerOptions};
 pub use rename::{AgentRewritten, RenamePreview, Renamed};
+pub use scope::OwnedInstances;
 
 /// The name the web form for a new instance has in its address, so no instance can use it.
 pub const RESERVED_NAME: &str = "new";
@@ -93,6 +105,8 @@ pub const RESERVED_NAME: &str = "new";
 pub struct Candidate {
     /// The instance's name.
     pub name: InstanceName,
+    /// The user who owns the instance, or `None` for a global one.
+    pub owner: Option<UserId>,
     /// The plugin it is of.
     pub plugin: String,
     /// The settings, a JSON object.
@@ -236,14 +250,15 @@ pub trait InstanceHost: Send + Sync + 'static {
         Err("the instance is awaiting an import this host doesn't do".to_owned())
     }
 
-    /// Stops the instance `id` called `name`, if it runs, and forgets why it was disabled.
-    async fn stop(&self, id: InstanceId, name: &InstanceName);
+    /// Stops the instance `id` called `name` that `owner` owns (`None`: a global instance), if it
+    /// runs, and forgets why it was disabled.
+    async fn stop(&self, id: InstanceId, owner: Option<&UserId>, name: &InstanceName);
 
     /// Stops the instance `id` called `name` because it was removed for good. A host that keeps
     /// state for an instance somewhere it can't delete itself (a remote plugin's) tells that place
     /// to forget it. Otherwise the same as [`stop`](Self::stop).
-    async fn stop_removed(&self, id: InstanceId, name: &InstanceName) {
-        self.stop(id, name).await;
+    async fn stop_removed(&self, id: InstanceId, owner: Option<&UserId>, name: &InstanceName) {
+        self.stop(id, owner, name).await;
     }
 
     /// Cleans up after the instance `id`, which was removed and stopped: what the host kept for it
@@ -254,7 +269,13 @@ pub trait InstanceHost: Send + Sync + 'static {
 
     /// Stops the instance `id` called `name`, if it runs, and tells the core why it doesn't run,
     /// so what refers to it can say so.
-    async fn disabled(&self, id: InstanceId, name: &InstanceName, reason: &str);
+    async fn disabled(
+        &self,
+        id: InstanceId,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+        reason: &str,
+    );
 
     /// What the host says the instance `id` is doing now, if it knows more than the manager
     /// does: the manager only knows whether the last start succeeded. A kind that runs something
@@ -264,7 +285,21 @@ pub trait InstanceHost: Send + Sync + 'static {
         None
     }
 
-    /// Rewrites what the text of an `agent.toml` refers to by the name `old`, for the new name.
+    /// Whether an instance of this kind can belong to a user. Only a host whose instances a user's
+    /// own agents can use says so; the others refuse an add for an owner.
+    fn allows_user_instances(&self) -> bool {
+        false
+    }
+
+    /// What an `agent.toml` calls the instance `name` that `owner` owns (`None`: a global
+    /// instance), in the references [`rewrite_references`](Self::rewrite_references) rewrites. For
+    /// a global instance, its name.
+    fn reference_name(&self, _owner: Option<&UserId>, name: &str) -> String {
+        name.to_owned()
+    }
+
+    /// Rewrites what the text of an `agent.toml` refers to by the name `old`
+    /// ([`reference_name`](Self::reference_name)), for the new name.
     ///
     /// # Errors
     ///
@@ -310,6 +345,8 @@ impl InstanceStatus {
 pub struct InstanceView {
     /// The row id.
     pub id: InstanceId,
+    /// The user who owns it, or `None` for a global instance.
+    pub owner: Option<UserId>,
     /// The name.
     pub name: String,
     /// The plugin.

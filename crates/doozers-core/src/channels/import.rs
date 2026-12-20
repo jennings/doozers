@@ -375,12 +375,15 @@ async fn write_secrets(
     id: InstanceId,
     values: &[(String, Value)],
 ) -> Result<(), ImportError> {
-    for stale in secrets.list(Some(&secrets_root(id))).await? {
-        secrets.delete(&stale.path).await?;
+    // An imported instance is global.
+    if let Some(root) = secrets_root(None, id) {
+        for stale in secrets.list(Some(&root)).await? {
+            secrets.delete(&stale.path).await?;
+        }
     }
     for (key, value) in values {
         let path =
-            secret_path(id, key).map_err(|reason| SecretError::Unavailable(reason.into()))?;
+            secret_path(None, id, key).map_err(|reason| SecretError::Unavailable(reason.into()))?;
         secrets.put(&path, &secret_text(value), None).await?;
     }
     Ok(())
