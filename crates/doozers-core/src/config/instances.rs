@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use doozers_plugin_sdk::config::{ByteSize, HumanDuration};
 use doozers_store::InstanceId;
-use doozers_types::{InstanceField, Kind, check_fields};
+use doozers_types::{InstanceField, Kind, UserId, check_fields};
 use serde::Deserialize;
 use serde::Serialize;
 use serde::ser::Serializer;
@@ -363,6 +363,7 @@ impl ToolsetPlugin {
             parallel: self.parallel,
             skills: self.skills.clone(),
             addresses,
+            owner: None,
             config_hash: settings_hash,
         }
     }
@@ -395,10 +396,40 @@ pub struct ToolsetInstance {
     /// [`AddressPolicy::unrestricted`] for a global instance, which an admin made, and the user
     /// policy for a user's own ([`CoreConfig::addresses_for`](super::CoreConfig::addresses_for)).
     pub addresses: AddressPolicy,
+    /// The user who owns the instance, or `None` for a global one. A user's instance is used by
+    /// that user's agents only, and its tools are named `my_<name>__<tool>`.
+    pub owner: Option<UserId>,
     /// The hash of the plugin's table and the instance's settings, secrets left out, for the
     /// tool-list cache (PLAN section 7.9).
     pub config_hash: ConfigHash,
 }
+
+impl ToolsetInstance {
+    /// The same instance, owned by `owner` (`None`: a global one).
+    #[must_use]
+    pub fn owned_by(mut self, owner: Option<UserId>) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    /// What an agent calls this instance's tools by: the instance's name for a global instance, and
+    /// `my_<name>` for a user's own. A tool is `<prefix>__<tool>`.
+    pub fn prefix(&self) -> String {
+        tool_prefix(self.owner.as_ref(), &self.name)
+    }
+}
+
+/// What a tool name starts with, before `__`: `<name>` for a global instance, `my_<name>` for an
+/// instance that `owner` owns. A `_` in it marks a user's instance, because names never have one.
+pub fn tool_prefix(owner: Option<&UserId>, name: &InstanceName) -> String {
+    match owner {
+        None => name.to_string(),
+        Some(_) => format!("{TOOL_USER_PREFIX}{name}"),
+    }
+}
+
+/// What a user's tool prefix starts with.
+pub const TOOL_USER_PREFIX: &str = "my_";
 
 /// How the core reaches a toolset.
 #[derive(Debug, Clone)]
@@ -1012,6 +1043,7 @@ impl Ctx<'_> {
             parallel: raw.parallel.unwrap_or(false),
             skills,
             addresses,
+            owner: None,
             config_hash,
         })
     }

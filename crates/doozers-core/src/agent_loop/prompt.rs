@@ -477,7 +477,7 @@ pub async fn assemble(
     } else {
         session.user.as_ref()
     };
-    let tools = SessionTools::for_agent(&*registry.tools_for(user).await, agent);
+    let tools = SessionTools::for_agent(&*registry.tools_for_agent(agent, user).await, agent);
     build(registry, memory_dbs, agent, session, Arc::new(tools)).await
 }
 

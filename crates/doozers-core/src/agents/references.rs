@@ -4,7 +4,7 @@
 //! | | Global agent | User agent |
 //! |---|---|---|
 //! | Providers | Global only | Global ones its owner may use, plus the owner's own `my:<name>/<model>` |
-//! | Toolsets | Global only | Global, plus `my_<name>__<tool>` once users have toolsets |
+//! | Toolsets | Global only | Global, plus its owner's own: `my_<name>__<tool>` |
 //! | Environments | All | All |
 //!
 //! A reference that fails is *flagged*: the agent's page lists it ([`problems`]), and a turn that

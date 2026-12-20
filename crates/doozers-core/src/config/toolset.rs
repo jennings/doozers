@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::path::Path;
 
-use doozers_types::Kind;
+use doozers_types::{Kind, UserId};
 
 use super::discovery::{discover_plugin, find_program};
 use super::error::{ConfigError, KeyPath};
@@ -113,18 +113,28 @@ pub fn remote_toolset(
         .map_err(|error| ToolsetError::from_config(error, &own))
 }
 
-/// The toolset of `config` whose name is `name` ignoring ASCII case, other than the toolset
-/// `replacing`. The one rule for the name of a running toolset, whether it is added or renamed in
-/// the running configuration: names key tool prefixes, and are unique among toolsets, ignoring
-/// case. A provider or channel of the same name is another instance with its own state.
+/// The toolset of `owner` (`None`: the global ones) in `config` whose name is `name` ignoring ASCII
+/// case, other than the toolset `replacing`. The one rule for the name of a running toolset,
+/// whether it is added or renamed in the running configuration: names key tool prefixes, and are
+/// unique among the global toolsets, or among one user's, ignoring case. A provider or channel of
+/// the same name is another instance with its own state.
 pub(super) fn toolset_named<'a>(
     config: &'a Config,
+    owner: Option<&'a UserId>,
     name: &str,
     replacing: Option<&InstanceName>,
 ) -> Option<&'a InstanceName> {
-    config
-        .toolsets
-        .keys()
+    let names: Box<dyn Iterator<Item = &'a InstanceName> + 'a> = match owner {
+        None => Box::new(config.toolsets.keys()),
+        Some(owner) => Box::new(
+            config
+                .user_toolsets
+                .keys()
+                .filter(move |(user, _)| user == owner)
+                .map(|(_, name)| name),
+        ),
+    };
+    names
         .filter(|other| Some(*other) != replacing)
         .find(|other| other.as_str().eq_ignore_ascii_case(name))
 }

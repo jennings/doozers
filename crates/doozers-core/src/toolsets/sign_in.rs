@@ -18,8 +18,7 @@ use super::credentials;
 use super::host::ToolsetHost;
 use super::instances::ToolsetInstanceHost;
 use super::oauth::{OAuthContext, SignIn};
-use crate::admin::PluginControl;
-use crate::config::{Auth, InstanceName, Kind, MCP_TOOLSET, ToolsetTransport};
+use crate::config::{Auth, InstanceName, MCP_TOOLSET, ToolsetTransport};
 use crate::instances::{InstanceError, InstanceManager, InstanceStatus};
 use crate::registry::Registry;
 use crate::secrets::{SecretError, SecretProvider};
@@ -63,6 +62,7 @@ impl From<InstanceError> for SignInError {
 
 /// A started sign-in.
 struct Pending {
+    owner: Option<UserId>,
     user: UserId,
     toolset: String,
     sign_in: Arc<SignIn>,
@@ -121,15 +121,72 @@ impl SignIns {
         })
     }
 
-    /// The toolset instances that sign each user in, ordered by name ignoring case, and whether
-    /// `user` is signed in to each.
+    /// The global toolset instances that sign each user in ([`sign_ins_of`](Self::sign_ins_of)).
     ///
     /// # Errors
     ///
     /// [`SignInError::Instances`] or [`SignInError::Secrets`].
     pub async fn sign_ins(&self, user: &UserId) -> Result<Vec<SignInView>, SignInError> {
+        self.sign_ins_of(None, user).await
+    }
+
+    /// [`begin_sign_in_of`](Self::begin_sign_in_of) for a global instance.
+    ///
+    /// # Errors
+    ///
+    /// As [`begin_sign_in_of`](Self::begin_sign_in_of).
+    pub async fn begin_sign_in(
+        &self,
+        name: &str,
+        user: &UserId,
+        redirect_uri: &(dyn Fn(&str) -> String + Sync),
+    ) -> Result<String, SignInError> {
+        self.begin_sign_in_of(None, name, user, redirect_uri).await
+    }
+
+    /// [`finish_sign_in_of`](Self::finish_sign_in_of) for a global instance.
+    ///
+    /// # Errors
+    ///
+    /// As [`finish_sign_in_of`](Self::finish_sign_in_of).
+    pub async fn finish_sign_in(
+        &self,
+        name: &str,
+        user: &UserId,
+        state: &str,
+        code: &str,
+        issuer: Option<&str>,
+    ) -> Result<String, SignInError> {
+        self.finish_sign_in_of(None, name, user, state, code, issuer)
+            .await
+    }
+
+    /// [`sign_out_of`](Self::sign_out_of) for a global instance.
+    ///
+    /// # Errors
+    ///
+    /// As [`sign_out_of`](Self::sign_out_of).
+    pub async fn sign_out(&self, name: &str, user: &UserId) -> Result<String, SignInError> {
+        self.sign_out_of(None, name, user).await
+    }
+
+    /// The toolset instances that `owner` owns (`None`: the global ones) that sign each user in,
+    /// ordered by name ignoring case, and whether `user` is signed in to each.
+    ///
+    /// # Errors
+    ///
+    /// [`SignInError::Instances`] or [`SignInError::Secrets`].
+    pub async fn sign_ins_of(
+        &self,
+        owner: Option<&UserId>,
+        user: &UserId,
+    ) -> Result<Vec<SignInView>, SignInError> {
         let mut views = Vec::new();
-        for view in self.manager.list().await? {
+        let listed = match owner {
+            None => self.manager.list().await?,
+            Some(owner) => self.manager.owned_by(owner).list().await?,
+        };
+        for view in listed {
             let oauth = view.plugin.eq_ignore_ascii_case(MCP_TOOLSET)
                 && view.settings.get("auth_method").and_then(|m| m.as_str()) == Some("oauth");
             if !oauth {
@@ -155,7 +212,8 @@ impl SignIns {
         Ok(views)
     }
 
-    /// Starts `user`'s sign-in to the running instance `name`, coming back to `redirect_uri` of
+    /// Starts `user`'s sign-in to the running instance `name` that `owner` owns (`None`: a global
+    /// one), coming back to `redirect_uri` of
     /// the instance's name. Each instance has a callback of its own, so a code from another
     /// instance's authorization server can't be finished as this one's (a mix-up). Returns the
     /// authorization server's URL to send the user's browser to.
@@ -164,8 +222,9 @@ impl SignIns {
     ///
     /// [`SignInError::NotFound`] if no running instance has the name; [`SignInError::SignIn`] if
     /// it doesn't sign users in, or the sign-in can't start.
-    pub async fn begin_sign_in(
+    pub async fn begin_sign_in_of(
         &self,
+        owner: Option<&UserId>,
         name: &str,
         user: &UserId,
         redirect_uri: &(dyn Fn(&str) -> String + Sync),
@@ -175,7 +234,11 @@ impl SignIns {
             let instance = config
                 .toolsets
                 .values()
-                .find(|instance| instance.name.as_str().eq_ignore_ascii_case(name))
+                .chain(config.user_toolsets.values())
+                .find(|instance| {
+                    instance.owner.as_ref() == owner
+                        && instance.name.as_str().eq_ignore_ascii_case(name)
+                })
                 .ok_or(SignInError::NotFound)?;
             let ToolsetTransport::Http(remote) = &instance.transport else {
                 return Err(not_signing_in(&instance.name));
@@ -230,6 +293,7 @@ impl SignIns {
         pending.insert(
             sign_in.state().to_owned(),
             Pending {
+                owner: owner.cloned(),
                 user: user.clone(),
                 toolset: instance.to_string(),
                 sign_in: Arc::new(sign_in),
@@ -249,8 +313,9 @@ impl SignIns {
     /// [`SignInError::SignIn`] if no sign-in of `user` to `name` waits under `state` (it expired,
     /// was finished, is another user's, or is another instance's), or the server refused the code.
     /// A sign-in that came back to another instance's callback is dropped.
-    pub async fn finish_sign_in(
+    pub async fn finish_sign_in_of(
         &self,
+        owner: Option<&UserId>,
         name: &str,
         user: &UserId,
         state: &str,
@@ -273,7 +338,7 @@ impl SignIns {
                 _ => return Err(expired()),
             }
         };
-        if !waiting.toolset.eq_ignore_ascii_case(name) {
+        if waiting.owner.as_ref() != owner || !waiting.toolset.eq_ignore_ascii_case(name) {
             return Err(SignInError::SignIn(format!(
                 "this sign-in was for `{}`, but came back to the callback of `{name}`; start it \
                  again",
@@ -286,24 +351,50 @@ impl SignIns {
             .await
             .map_err(SignInError::SignIn)?;
         info!(toolset = %waiting.toolset, %user, "signed in to a toolset");
-        self.host.restart(Kind::Toolset, &waiting.toolset);
+        self.restart(owner, &waiting.toolset);
         Ok(waiting.toolset)
     }
 
-    /// Signs `user` out of the instance `name`: deletes their tokens, and restarts the instance,
-    /// which drops their connection. Returns the instance's name.
+    /// Signs `user` out of the instance `name` that `owner` owns (`None`: a global one): deletes
+    /// their tokens, and restarts the instance, which drops their connection. Returns the
+    /// instance's name.
     ///
     /// # Errors
     ///
     /// [`SignInError::NotFound`] if no instance has the name; [`SignInError::Secrets`].
-    pub async fn sign_out(&self, name: &str, user: &UserId) -> Result<String, SignInError> {
-        let view = self.manager.get(name).await?;
+    pub async fn sign_out_of(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+        user: &UserId,
+    ) -> Result<String, SignInError> {
+        let view = self.get(owner, name).await?;
         let path = credentials::user_token_path(user, view.id).map_err(SignInError::SignIn)?;
         if self.secrets.delete(&path).await? {
             info!(toolset = %view.name, %user, "signed out of a toolset");
-            self.host.restart(Kind::Toolset, &view.name);
+            self.restart(owner, &view.name);
         }
         Ok(view.name)
+    }
+
+    /// The instance `name` that `owner` owns (`None`: a global one), as the manager has it.
+    async fn get(
+        &self,
+        owner: Option<&UserId>,
+        name: &str,
+    ) -> Result<crate::instances::InstanceView, InstanceError> {
+        match owner {
+            None => self.manager.get(name).await,
+            Some(owner) => self.manager.owned_by(owner).get(name).await,
+        }
+    }
+
+    /// Restarts the instance `name` that `owner` owns, so it lists its tools over the signed-in
+    /// users' connections.
+    fn restart(&self, owner: Option<&UserId>, name: &str) {
+        if let Ok(name) = InstanceName::new(name) {
+            self.host.restart_of(owner, &name);
+        }
     }
 }
 

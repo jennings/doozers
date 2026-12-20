@@ -512,6 +512,7 @@ async fn registered_toolsets_feed_the_tool_index() {
     assert_eq!(
         session.get("github__search").unwrap().target,
         ToolTarget::Toolset {
+            owner: None,
             instance: name("github"),
             tool: "search".into()
         }

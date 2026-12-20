@@ -10,7 +10,7 @@ use doozers_types::{Kind, UserId};
 use serde_json::{Value, json};
 
 use crate::admin::{PluginControl, PluginRunState};
-use crate::config::{Auth, Config, LoadOptions, Secret, ToolsetTransport};
+use crate::config::{Auth, Config, InstanceName, LoadOptions, Secret, ToolsetTransport};
 use crate::instances::{
     InstanceError, InstanceManager, InstanceManagerOptions, InstanceStatus, Settings,
 };
@@ -80,6 +80,10 @@ impl Fixture {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let registry = Arc::new(Registry::new(root.clone(), Arc::new(config)));
+        registry.users().set(vec![
+            crate::users::User::member("ann", &[]),
+            crate::users::User::member("bob", &[]),
+        ]);
         let connector = FakeConnector::with(
             scripts
                 .iter()
@@ -646,4 +650,396 @@ async fn the_users_tokens_of_an_oauth_server_are_per_instance() {
         [owner]
     );
     assert!(f.host.manager.get().is_some());
+}
+
+// A user's instances.
+
+fn user(name: &str) -> UserId {
+    UserId::new(name).unwrap()
+}
+
+/// A user's agent that offers every tool, and a global one.
+const AGENTS: [(&str, &str); 3] = [
+    (
+        "ann-helper",
+        "owner = \"ann\"\nmodels = [\"a/b\"]\ntools = [\"*\"]\n",
+    ),
+    (
+        "bob-helper",
+        "owner = \"bob\"\nmodels = [\"a/b\"]\ntools = [\"*\"]\n",
+    ),
+    ("jeeves", "models = [\"a/b\"]\ntools = [\"*\"]\n"),
+];
+
+impl Fixture {
+    /// The tools `agent`'s session of `who` is offered: each name, and the user who owns its
+    /// toolset.
+    async fn offered_to(&self, agent: &str, who: &str) -> Vec<(String, Option<UserId>)> {
+        settle().await;
+        let config = self.registry.config();
+        let agent = &config.agents[&doozers_types::AgentId::new(agent).unwrap()];
+        let snapshot = self.registry.tools_for_agent(agent, Some(&user(who))).await;
+        let mut tools: Vec<_> = snapshot
+            .tools()
+            .iter()
+            .filter_map(|tool| match &tool.target {
+                crate::registry::ToolTarget::Toolset { owner, .. } => {
+                    Some((tool.spec.name.clone(), owner.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        tools.sort();
+        tools
+    }
+}
+
+fn mcp(url: &str) -> Settings {
+    settings(json!({ "url": url }))
+}
+
+#[tokio::test]
+async fn a_users_mcp_server_is_offered_as_my_name_to_their_agents_only() {
+    let f = Fixture::start(FILES, &AGENTS, &["search", "notes", "Notes"]).await;
+    f.manager
+        .add("mcp", "search", mcp("https://search.example.com/mcp"))
+        .await
+        .unwrap();
+    // Two users each have a server called `notes`: the names are only unique per owner.
+    let (ann, bob) = (user("ann"), user("bob"));
+    f.manager
+        .owned_by(&ann)
+        .add("mcp", "notes", mcp("https://notes.example.com/mcp"))
+        .await
+        .unwrap();
+    f.manager
+        .owned_by(&bob)
+        .add("mcp", "Notes", mcp("https://bobs.example.com/mcp"))
+        .await
+        .unwrap();
+    let err = f
+        .manager
+        .owned_by(&ann)
+        .add("mcp", "NOTES", mcp("https://other.example.com/mcp"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, InstanceError::Exists), "{err:?}");
+
+    // The global index has the global server only.
+    assert_eq!(f.offered().await, ["search__read", "search__write"]);
+    // Each user's agent is offered the global tools and its owner's, as `my_<name>__<tool>`.
+    let mine = |name: &str, owner: &UserId| (name.to_owned(), Some(owner.clone()));
+    let global = |name: &str| (name.to_owned(), None);
+    assert_eq!(
+        f.offered_to("ann-helper", "ann").await,
+        [
+            mine("my_notes__read", &ann),
+            mine("my_notes__write", &ann),
+            global("search__read"),
+            global("search__write"),
+        ]
+    );
+    assert_eq!(
+        f.offered_to("bob-helper", "bob").await,
+        [
+            mine("my_Notes__read", &bob),
+            mine("my_Notes__write", &bob),
+            global("search__read"),
+            global("search__write"),
+        ]
+    );
+    // A global agent gets no user's server, whoever asks.
+    assert_eq!(
+        f.offered_to("jeeves", "ann").await,
+        [global("search__read"), global("search__write")]
+    );
+    // Each user lists their own only.
+    let names = |views: Vec<crate::instances::InstanceView>| {
+        views.into_iter().map(|view| view.name).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(f.manager.owned_by(&ann).list().await.unwrap()),
+        ["notes"]
+    );
+    assert_eq!(names(f.manager.list().await.unwrap()), ["search"]);
+
+    // Removing one user's server leaves the other's.
+    f.manager.owned_by(&ann).remove("notes").await.unwrap();
+    assert!(f.offered_to("ann-helper", "ann").await.len() == 2);
+    assert_eq!(f.offered_to("bob-helper", "bob").await.len(), 4);
+}
+
+#[tokio::test]
+async fn a_users_instance_of_a_stdio_plugin_runs_with_its_own_environment() {
+    let f = Fixture::start(FILES, &AGENTS, &["work"]).await;
+    let ann = user("ann");
+    let view = f
+        .manager
+        .owned_by(&ann)
+        .add(
+            "files",
+            "work",
+            settings(json!({ "TOKEN": "ann-token", "ORG": "acme" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.owner.as_ref(), Some(&ann));
+    assert_eq!(view.status, InstanceStatus::Running);
+    let config = f.registry.config();
+    assert!(config.toolsets.is_empty(), "it isn't a global toolset");
+    let running = &config.user_toolsets[&(ann.clone(), InstanceName::new("work").unwrap())];
+    let ToolsetTransport::Stdio(server) = &running.transport else {
+        panic!("not stdio");
+    };
+    let env: Vec<_> = server
+        .env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.expose()))
+        .collect();
+    assert_eq!(
+        env,
+        [("MODE", "fast"), ("ORG", "acme"), ("TOKEN", "ann-token")]
+    );
+    // The secret is in the user's own space of the secret store, not the global one.
+    assert_eq!(
+        f.secret(&format!("users/ann/instances/{}/token", view.id))
+            .await
+            .as_deref(),
+        Some("ann-token")
+    );
+    assert_eq!(
+        f.secret(&format!("instances/{}/token", view.id)).await,
+        None
+    );
+    assert_eq!(
+        f.offered_to("ann-helper", "ann").await,
+        [
+            ("my_work__read".to_owned(), Some(ann.clone())),
+            ("my_work__write".to_owned(), Some(ann.clone())),
+        ]
+    );
+    // The instance's own state is on its supervisor, not the admin's list.
+    assert!(PluginControl::plugins(&*f.host).is_empty());
+    f.manager.owned_by(&ann).remove("work").await.unwrap();
+    assert!(f.registry.config().user_toolsets.is_empty());
+    assert_eq!(
+        f.secret(&format!("users/ann/instances/{}/token", view.id))
+            .await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_users_instance_gets_the_tables_plain_env_but_never_a_reference_in_it() {
+    // The table's text `env` reaches every instance, a member's included, so docs say not to put
+    // a credential there. A `{ env }` or `{ secret }` reference is not passed on to any instance.
+    let toml = format!(
+        "{FILES}[toolset.files.env]\nPLAIN = \"visible\"\n\
+         ADMIN_TOKEN = {{ env = \"ADMIN_TOKEN\" }}\nVAULT = {{ secret = \"admin\" }}\n"
+    );
+    let f = Fixture::start(&toml, &AGENTS, &["work"]).await;
+    let ann = user("ann");
+    f.manager
+        .owned_by(&ann)
+        .add("files", "work", settings(json!({ "TOKEN": "ann-token" })))
+        .await
+        .unwrap();
+    let config = f.registry.config();
+    let running = &config.user_toolsets[&(ann, InstanceName::new("work").unwrap())];
+    let ToolsetTransport::Stdio(server) = &running.transport else {
+        panic!("not stdio");
+    };
+    let keys: Vec<_> = server.env.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["MODE", "PLAIN", "TOKEN"]);
+    assert_eq!(server.env["PLAIN"].expose(), "visible");
+}
+
+#[tokio::test]
+async fn a_users_mcp_server_follows_the_address_limits() {
+    let f = Fixture::start("", &AGENTS, &["a", "b", "c", "d"]).await;
+    let ann = user("ann");
+    for (url, why) in [
+        ("http://mcp.example.com/mcp", "https"),
+        ("https://127.0.0.1/mcp", "loopback"),
+        ("https://localhost/mcp", "loopback"),
+        ("https://10.0.0.5/mcp", "private"),
+        ("https://169.254.169.254/mcp", "link-local"),
+    ] {
+        let err = f
+            .manager
+            .owned_by(&ann)
+            .add("mcp", "a", mcp(url))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, InstanceError::Invalid { key, reason }
+                if key == "url" && reason.to_lowercase().contains(why)),
+            "{url}: {err:?}"
+        );
+    }
+    assert!(f.manager.owned_by(&ann).list().await.unwrap().is_empty());
+    // A user can't offer skill directories on the machine.
+    let err = f
+        .manager
+        .owned_by(&ann)
+        .add(
+            "mcp",
+            "b",
+            settings(json!({ "url": "https://mcp.example.com/mcp", "skills": ["/etc"] })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, InstanceError::Invalid { key, .. } if key == "skills"),
+        "{err:?}"
+    );
+    // An admin's server isn't limited, and a public address is fine for a user.
+    f.manager
+        .add("mcp", "c", mcp("http://127.0.0.1:8080/mcp"))
+        .await
+        .unwrap();
+    f.manager
+        .owned_by(&ann)
+        .add("mcp", "d", mcp("https://mcp.example.com/mcp"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_users_server_is_renamed_in_their_agents_only() {
+    let f = Fixture::start("", &AGENTS, &["notes", "memos"]).await;
+    let (ann, bob) = (user("ann"), user("bob"));
+    for who in [&ann, &bob] {
+        f.manager
+            .owned_by(who)
+            .add("mcp", "notes", mcp("https://notes.example.com/mcp"))
+            .await
+            .unwrap();
+    }
+    for agent in ["ann-helper", "bob-helper"] {
+        std::fs::write(
+            f.root.agents_dir().join(agent).join("agent.toml"),
+            format!(
+                "owner = \"{}\"\nmodels = [\"a/b\"]\ntools = [\"my_notes__*\"]\n",
+                &agent[..3]
+            ),
+        )
+        .unwrap();
+    }
+    let preview = f
+        .manager
+        .owned_by(&ann)
+        .rename_preview("notes", "memos")
+        .await
+        .unwrap();
+    assert_eq!(preview.agents.len(), 1);
+    assert_eq!(preview.agents[0].agent.as_str(), "ann-helper");
+    f.manager
+        .owned_by(&ann)
+        .rename("notes", "memos")
+        .await
+        .unwrap();
+    let read = |agent: &str| {
+        std::fs::read_to_string(f.root.agents_dir().join(agent).join("agent.toml")).unwrap()
+    };
+    assert!(read("ann-helper").contains("my_memos__*"));
+    assert!(read("bob-helper").contains("my_notes__*"));
+    let config = f.registry.config();
+    let key = |user: UserId, name: &str| (user, InstanceName::new(name).unwrap());
+    assert!(config.user_toolsets.contains_key(&key(ann, "memos")));
+    assert!(config.user_toolsets.contains_key(&key(bob, "notes")));
+}
+
+impl Fixture {
+    /// Sets the users to `bob` and, unless `ann` is `None`, `ann` in that state.
+    fn set_users(&self, ann: Option<doozers_store::UserState>) {
+        let mut users = vec![crate::users::User::member("bob", &[])];
+        if let Some(state) = ann {
+            let mut ann = crate::users::User::member("ann", &[]);
+            ann.state = state;
+            users.push(ann);
+        }
+        self.registry.users().set(users);
+    }
+
+    /// `ann`'s instance `notes` once it runs (`running`) or is disabled (`!running`): the host
+    /// follows the users in the background, and its store reads need real time, so this polls
+    /// every 10 ms for up to 5 seconds.
+    async fn notes_once(&self, running: bool) -> crate::instances::InstanceView {
+        let ann = user("ann");
+        for _ in 0..500 {
+            let view = self.manager.owned_by(&ann).get("notes").await.unwrap();
+            if matches!(view.status, InstanceStatus::Running) == running {
+                return view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "`notes` never {}",
+            if running { "ran" } else { "was disabled" }
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_users_instances_dont_run_until_the_user_is_active_again() {
+    use doozers_store::UserState::{Active, Disabled};
+    let f = Fixture::start("", &AGENTS, &["notes"]).await;
+    f.host.follow_users();
+    let ann = user("ann");
+    f.manager
+        .owned_by(&ann)
+        .add("mcp", "notes", mcp("https://notes.example.com/mcp"))
+        .await
+        .unwrap();
+    assert_eq!(f.offered_to("ann-helper", "ann").await.len(), 2);
+
+    f.set_users(Some(Disabled));
+    let view = f.notes_once(false).await;
+    let InstanceStatus::Disabled(reason) = &view.status else {
+        panic!("{view:?}");
+    };
+    assert!(reason.contains("`ann` is disabled"), "{reason}");
+    assert!(f.offered_to("ann-helper", "ann").await.is_empty());
+    // Nothing about the instance was lost.
+    assert_eq!(view.settings["url"], "https://notes.example.com/mcp");
+
+    f.set_users(Some(Active));
+    f.notes_once(true).await;
+    assert_eq!(f.offered_to("ann-helper", "ann").await.len(), 2);
+
+    // Restarting an instance while its user is disabled keeps it disabled.
+    f.set_users(Some(Disabled));
+    f.notes_once(false).await;
+    let again = f.manager.owned_by(&ann).restart("notes").await.unwrap();
+    assert!(matches!(again.status, InstanceStatus::Disabled(_)));
+}
+
+#[tokio::test]
+async fn a_user_whose_id_is_used_again_is_followed_as_the_user_they_are_now() {
+    use doozers_store::UserState::{Active, Disabled};
+    let f = Fixture::start("", &AGENTS, &["notes"]).await;
+    f.host.follow_users();
+    let ann = user("ann");
+    let add = || async {
+        f.manager
+            .owned_by(&ann)
+            .add("mcp", "notes", mcp("https://notes.example.com/mcp"))
+            .await
+            .unwrap();
+    };
+    add().await;
+
+    // The user is disabled, and then removed with their instances, as forgetting them does.
+    f.set_users(Some(Disabled));
+    f.notes_once(false).await;
+    f.set_users(None);
+    f.manager.owned_by(&ann).remove("notes").await.unwrap();
+
+    // Their id is used again, and the new user adds a server and is disabled: it must stop.
+    f.set_users(Some(Active));
+    add().await;
+    f.notes_once(true).await;
+    f.set_users(Some(Disabled));
+    f.notes_once(false).await;
 }

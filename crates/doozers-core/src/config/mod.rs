@@ -39,7 +39,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use serde::de::DeserializeOwned;
 
 use crate::paths::DataRoot;
@@ -60,7 +60,8 @@ pub use instances::{
     DEFAULT_MAX_BLOB, DEFAULT_SEND_CONCURRENCY, DEFAULT_SEND_DEADLINE, DEFAULT_STOP_AFTER,
     DEFAULT_TOOL_DEADLINE, EnvironmentInstance, EnvironmentRuntime, Launch, LegacyAuth,
     OAuthClientCredentials, ProviderInstance, Remote, RemoteAddress, Sandbox, StdioServer,
-    TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport, UserOAuth,
+    TOOL_USER_PREFIX, TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport,
+    UserOAuth, tool_prefix,
 };
 pub use legacy::{LegacyReference, LegacySecrets, Purpose, ReferenceName};
 pub use live::{
@@ -125,6 +126,10 @@ pub struct Config {
     /// toolset manager adds through [`LiveConfig`] as it starts them, by instance name. Loading
     /// `doozers.toml` leaves it empty.
     pub toolsets: BTreeMap<InstanceName, ToolsetInstance>,
+    /// The toolsets that users own, by owner and instance name: running instances of the toolset
+    /// kind whose row has an owner. Only the owner's agents use them. Loading `doozers.toml`
+    /// leaves it empty.
+    pub user_toolsets: BTreeMap<(UserId, InstanceName), ToolsetInstance>,
     /// The stdio `[toolset.<name>]` tables, which define the plugins that toolset instances are
     /// of, by plugin name.
     pub toolset_plugins: BTreeMap<InstanceName, ToolsetPlugin>,
@@ -338,6 +343,7 @@ impl Config {
             channel_instances,
             environments,
             toolsets: BTreeMap::new(),
+            user_toolsets: BTreeMap::new(),
             toolset_plugins,
             ignored_toolsets,
             unknown_keys,
@@ -373,6 +379,18 @@ impl Config {
             ));
         }
         warnings
+    }
+
+    /// The running toolset instance `name` that `owner` owns (`None`: the global one).
+    pub fn toolset_of(&self, owner: Option<&UserId>, name: &str) -> Option<&ToolsetInstance> {
+        match owner {
+            None => self.toolsets.get(name),
+            Some(owner) => self
+                .user_toolsets
+                .iter()
+                .find(|((user, instance), _)| user == owner && instance.as_str() == name)
+                .map(|(_, toolset)| toolset),
+        }
     }
 
     /// The `[toolset.<name>]` tables of `doozers.toml` with `url`, in file order. Loading ignores

@@ -12,13 +12,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use doozers_types::ToolSpec;
+use doozers_types::{ToolSpec, UserId};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
-use crate::config::InstanceName;
+use crate::config::{InstanceName, tool_prefix};
 
 /// The reserved names of the core tools (PLAN section 6.5), sorted. Only these may be added
 /// with [`ToolIndex::set_core_tool`].
@@ -77,9 +77,15 @@ pub fn is_environment_tool(name: &str) -> bool {
     ENVIRONMENT_TOOLS.contains(&name)
 }
 
-/// The name a toolset's tool is offered under: `<instance>__<tool>`.
+/// The name a global toolset's tool is offered under: `<instance>__<tool>`.
 pub fn prefixed_name(instance: &InstanceName, tool: &str) -> String {
-    format!("{instance}{PREFIX_SEPARATOR}{tool}")
+    prefixed_name_of(None, instance, tool)
+}
+
+/// The name a tool of the toolset `instance` that `owner` owns (`None`: a global one) is offered
+/// under: `<instance>__<tool>`, or `my_<instance>__<tool>` for a user's.
+pub fn prefixed_name_of(owner: Option<&UserId>, instance: &InstanceName, tool: &str) -> String {
+    format!("{}{PREFIX_SEPARATOR}{tool}", tool_prefix(owner, instance))
 }
 
 /// Why a tool was left out of the index.
@@ -132,8 +138,11 @@ fn check_chars(name: &str) -> Result<(), ToolNameError> {
 pub enum ToolTarget {
     /// A core tool; the offered name is its bare name.
     Core,
-    /// A toolset's tool: call `tool` on the toolset registered as `instance`.
+    /// A toolset's tool: call `tool` on the toolset registered as `instance`, which `owner` owns
+    /// if it is a user's.
     Toolset {
+        /// The user who owns the toolset, or `None` for a global one.
+        owner: Option<UserId>,
         /// The toolset instance.
         instance: InstanceName,
         /// The bare name the toolset reported.
@@ -204,6 +213,16 @@ pub fn prefix_tools(
     instance: &InstanceName,
     tools: Vec<ToolSpec>,
 ) -> (Vec<IndexedTool>, Vec<ToolNameError>) {
+    prefix_tools_of(None, instance, tools)
+}
+
+/// [`prefix_tools`] for the toolset `instance` that `owner` owns (`None`: a global one), whose
+/// tools are named `my_<instance>__<tool>`.
+pub fn prefix_tools_of(
+    owner: Option<&UserId>,
+    instance: &InstanceName,
+    tools: Vec<ToolSpec>,
+) -> (Vec<IndexedTool>, Vec<ToolNameError>) {
     let mut kept: Vec<IndexedTool> = Vec::with_capacity(tools.len());
     let mut rejected = Vec::new();
     for mut spec in tools {
@@ -211,7 +230,7 @@ pub fn prefix_tools(
             rejected.push(e);
             continue;
         }
-        let name = prefixed_name(instance, &spec.name);
+        let name = prefixed_name_of(owner, instance, &spec.name);
         let chars = name.chars().count();
         if chars > MAX_TOOL_NAME_CHARS {
             rejected.push(ToolNameError::TooLong { name, chars });
@@ -225,6 +244,7 @@ pub fn prefix_tools(
         kept.push(IndexedTool {
             spec,
             target: ToolTarget::Toolset {
+                owner: owner.cloned(),
                 instance: instance.clone(),
                 tool,
             },
@@ -233,8 +253,31 @@ pub fn prefix_tools(
     (kept, rejected)
 }
 
+/// Which toolset an entry of the index is: a global one, or one that a user owns.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    owner: Option<UserId>,
+    name: InstanceName,
+}
+
+impl Key {
+    fn new(owner: Option<&UserId>, name: &InstanceName) -> Self {
+        Self {
+            owner: owner.cloned(),
+            name: name.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tool_prefix(self.owner.as_ref(), &self.name))
+    }
+}
+
 /// The live tool index: core tools plus every registered toolset's current list. Cheap
-/// [`snapshot`](Self::snapshot)s are rebuilt on every change.
+/// [`snapshot`](Self::snapshot)s are rebuilt on every change. The snapshot has the core tools and
+/// the global toolsets' only; [`owned_snapshot`](Self::owned_snapshot) adds one user's.
 #[derive(Debug, Default)]
 pub struct ToolIndex {
     state: Arc<Mutex<State>>,
@@ -243,7 +286,7 @@ pub struct ToolIndex {
 #[derive(Debug, Default)]
 struct State {
     core: BTreeMap<String, ToolSpec>,
-    toolsets: BTreeMap<InstanceName, Entry>,
+    toolsets: BTreeMap<Key, Entry>,
     next_generation: u64,
     snapshot: Arc<ToolSnapshot>,
 }
@@ -270,29 +313,38 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl State {
-    fn rebuild(&mut self) {
-        let core = self.core.values().map(|spec| IndexedTool {
+    fn core_tools(&self) -> impl Iterator<Item = IndexedTool> + '_ {
+        self.core.values().map(|spec| IndexedTool {
             spec: spec.clone(),
             target: ToolTarget::Core,
-        });
-        let toolsets = self.toolsets.values().flat_map(|e| e.tools.iter().cloned());
-        self.snapshot = Arc::new(ToolSnapshot::new(core.chain(toolsets).collect()));
+        })
     }
 
-    /// Replaces `instance`'s tools if its generation is still `generation` (`None`: any).
+    fn rebuild(&mut self) {
+        let toolsets = self
+            .toolsets
+            .iter()
+            .filter(|(key, _)| key.owner.is_none())
+            .flat_map(|(_, entry)| entry.tools.iter().cloned());
+        self.snapshot = Arc::new(ToolSnapshot::new(
+            self.core_tools().chain(toolsets).collect(),
+        ));
+    }
+
+    /// Replaces the tools of `key` if its generation is still `generation` (`None`: any).
     /// Returns the rejected names, or `None` if the update was stale: the instance was
     /// registered again, or removed, since.
     fn apply(
         &mut self,
-        instance: &InstanceName,
+        key: &Key,
         generation: Option<u64>,
         tools: Vec<ToolSpec>,
     ) -> Option<Vec<ToolNameError>> {
-        if generation.is_some() && !self.toolsets.contains_key(instance) {
+        if generation.is_some() && !self.toolsets.contains_key(key) {
             return None;
         }
         let next = &mut self.next_generation;
-        let entry = self.toolsets.entry(instance.clone()).or_insert_with(|| {
+        let entry = self.toolsets.entry(key.clone()).or_insert_with(|| {
             *next += 1;
             Entry {
                 generation: *next,
@@ -303,11 +355,11 @@ impl State {
         if generation.is_some_and(|g| g != entry.generation) {
             return None;
         }
-        let (kept, rejected) = prefix_tools(instance, tools);
+        let (kept, rejected) = prefix_tools_of(key.owner.as_ref(), &key.name, tools);
         for error in &rejected {
-            warn!(toolset = %instance, %error, "tool skipped");
+            warn!(toolset = %key, %error, "tool skipped");
         }
-        debug!(toolset = %instance, tools = kept.len(), "tool list loaded");
+        debug!(toolset = %key, tools = kept.len(), "tool list loaded");
         entry.tools = kept;
         self.rebuild();
         Some(rejected)
@@ -320,9 +372,31 @@ impl ToolIndex {
         Self::default()
     }
 
-    /// The tools offered right now. Later changes don't affect a snapshot already taken.
+    /// The tools offered right now: the core tools and the global toolsets'. Later changes don't
+    /// affect a snapshot already taken.
     pub fn snapshot(&self) -> Arc<ToolSnapshot> {
         lock(&self.state).snapshot.clone()
+    }
+
+    /// [`snapshot`](Self::snapshot) and the tools of the toolsets `owner` owns, named
+    /// `my_<instance>__<tool>`. Another user's are never in it.
+    pub fn owned_snapshot(&self, owner: &UserId) -> Arc<ToolSnapshot> {
+        let own = self.owned_tools(owner);
+        let snapshot = self.snapshot();
+        if own.is_empty() {
+            return snapshot;
+        }
+        Arc::new(snapshot.with(own))
+    }
+
+    /// The tools of the toolsets `owner` owns, named `my_<instance>__<tool>`.
+    pub fn owned_tools(&self, owner: &UserId) -> Vec<IndexedTool> {
+        lock(&self.state)
+            .toolsets
+            .iter()
+            .filter(|(key, _)| key.owner.as_ref() == Some(owner))
+            .flat_map(|(_, entry)| entry.tools.iter().cloned())
+            .collect()
     }
 
     /// Adds (or replaces) a core tool. Its name must be one of [`CORE_TOOLS`].
@@ -349,14 +423,20 @@ impl ToolIndex {
         tools: Vec<ToolSpec>,
     ) -> Vec<ToolNameError> {
         lock(&self.state)
-            .apply(instance, None, tools)
+            .apply(&Key::new(None, instance), None, tools)
             .unwrap_or_default()
     }
 
     /// Removes `instance`'s tools and stops following its changes.
     pub fn remove_toolset(&self, instance: &InstanceName) {
+        self.remove_toolset_of(None, instance);
+    }
+
+    /// [`remove_toolset`](Self::remove_toolset) for the toolset `instance` that `owner` owns
+    /// (`None`: a global one).
+    pub fn remove_toolset_of(&self, owner: Option<&UserId>, instance: &InstanceName) {
         let mut state = lock(&self.state);
-        if state.toolsets.remove(instance).is_some() {
+        if state.toolsets.remove(&Key::new(owner, instance)).is_some() {
             state.rebuild();
         }
     }
@@ -365,13 +445,13 @@ impl ToolIndex {
     /// following the previous object's changes and returns the generation to pass to
     /// [`apply`](Self::apply) and [`watch`](Self::watch). Keeps its current tools until the new
     /// object's list arrives.
-    pub(crate) fn begin(&self, instance: &InstanceName) -> u64 {
+    pub(crate) fn begin(&self, owner: Option<&UserId>, instance: &InstanceName) -> u64 {
         let mut state = lock(&self.state);
         state.next_generation += 1;
         let generation = state.next_generation;
         let entry = state
             .toolsets
-            .entry(instance.clone())
+            .entry(Key::new(owner, instance))
             .or_insert_with(|| Entry {
                 generation,
                 tools: Vec::new(),
@@ -385,20 +465,28 @@ impl ToolIndex {
     }
 
     /// Replaces `instance`'s tools unless the instance was registered again since `generation`.
-    pub(crate) fn apply(&self, instance: &InstanceName, generation: u64, tools: Vec<ToolSpec>) {
-        lock(&self.state).apply(instance, Some(generation), tools);
+    pub(crate) fn apply(
+        &self,
+        owner: Option<&UserId>,
+        instance: &InstanceName,
+        generation: u64,
+        tools: Vec<ToolSpec>,
+    ) {
+        lock(&self.state).apply(&Key::new(owner, instance), Some(generation), tools);
     }
 
     /// Applies every list `changes` yields to `instance` until the stream ends, the instance is
     /// registered again, or the index is dropped. Must be called inside a Tokio runtime.
     pub(crate) fn watch(
         &self,
+        owner: Option<&UserId>,
         instance: &InstanceName,
         generation: u64,
         mut changes: BoxStream<'static, Vec<ToolSpec>>,
     ) {
         let weak: Weak<Mutex<State>> = Arc::downgrade(&self.state);
-        let name = instance.clone();
+        let key = Key::new(owner, instance);
+        let name = key.clone();
         let task = tokio::spawn(async move {
             while let Some(tools) = changes.next().await {
                 let Some(state) = weak.upgrade() else {
@@ -410,7 +498,7 @@ impl ToolIndex {
             }
         });
         let mut state = lock(&self.state);
-        match state.toolsets.get_mut(instance) {
+        match state.toolsets.get_mut(&key) {
             Some(entry) if entry.generation == generation => {
                 entry.watcher = Some(task.abort_handle());
             }
@@ -468,6 +556,7 @@ mod tests {
         assert_eq!(
             kept[0].target,
             ToolTarget::Toolset {
+                owner: None,
                 instance: instance("github"),
                 tool: "create_issue".into()
             }
@@ -558,6 +647,7 @@ mod tests {
         assert_eq!(
             snapshot.get("zed__b").unwrap().target,
             ToolTarget::Toolset {
+                owner: None,
                 instance: instance("zed"),
                 tool: "b".into()
             }
@@ -585,21 +675,21 @@ mod tests {
     async fn watched_changes_update_the_index_until_registered_again() {
         let index = ToolIndex::new();
         let fs = instance("fs");
-        let first = index.begin(&fs);
-        index.apply(&fs, first, vec![spec("read")]);
+        let first = index.begin(None, &fs);
+        index.apply(None, &fs, first, vec![spec("read")]);
         let (tx, rx) = mpsc::unbounded();
-        index.watch(&fs, first, rx.boxed());
+        index.watch(None, &fs, first, rx.boxed());
 
         tx.unbounded_send(vec![spec("read"), spec("write")])
             .unwrap();
         wait_for(&index, &["fs__read", "fs__write"]).await;
 
         // A new registration: the old object's updates no longer apply.
-        let second = index.begin(&fs);
+        let second = index.begin(None, &fs);
         assert_eq!(names(&index.snapshot()), ["fs__read", "fs__write"]);
-        index.apply(&fs, first, vec![spec("stale")]);
+        index.apply(None, &fs, first, vec![spec("stale")]);
         assert_eq!(names(&index.snapshot()), ["fs__read", "fs__write"]);
-        index.apply(&fs, second, vec![spec("list")]);
+        index.apply(None, &fs, second, vec![spec("list")]);
         assert_eq!(names(&index.snapshot()), ["fs__list"]);
         // The old watcher was aborted, dropping its receiver.
         for _ in 0..500 {
@@ -611,7 +701,12 @@ mod tests {
         assert!(tx.is_closed(), "the old watcher should stop");
 
         // A watcher for an already-replaced generation is never started.
-        index.watch(&fs, first, stream::iter([vec![spec("stale")]]).boxed());
+        index.watch(
+            None,
+            &fs,
+            first,
+            stream::iter([vec![spec("stale")]]).boxed(),
+        );
         tokio::task::yield_now().await;
         assert_eq!(names(&index.snapshot()), ["fs__list"]);
     }
@@ -620,17 +715,17 @@ mod tests {
     async fn a_removed_instance_stops_its_watcher_and_ignores_late_updates() {
         let index = ToolIndex::new();
         let fs = instance("fs");
-        let generation = index.begin(&fs);
-        index.apply(&fs, generation, vec![spec("read")]);
+        let generation = index.begin(None, &fs);
+        index.apply(None, &fs, generation, vec![spec("read")]);
         let (tx, rx) = mpsc::unbounded();
-        index.watch(&fs, generation, rx.boxed());
+        index.watch(None, &fs, generation, rx.boxed());
         assert_eq!(names(&index.snapshot()), ["fs__read"]);
 
         index.remove_toolset(&fs);
         assert!(index.snapshot().is_empty());
         // An update the old object still had in flight neither lists tools nor brings the
         // instance back.
-        index.apply(&fs, generation, vec![spec("late")]);
+        index.apply(None, &fs, generation, vec![spec("late")]);
         assert!(index.snapshot().is_empty());
         for _ in 0..500 {
             if tx.is_closed() {

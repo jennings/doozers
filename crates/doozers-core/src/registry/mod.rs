@@ -39,7 +39,7 @@ use crate::users::UserList;
 pub use tools::{
     CORE_TOOLS, ENVIRONMENT_TOOLS, IndexedTool, MAX_TOOL_NAME_CHARS, PREFIX_SEPARATOR, ToolIndex,
     ToolNameError, ToolSnapshot, ToolTarget, is_core_tool, is_environment_tool, prefix_tools,
-    prefixed_name,
+    prefix_tools_of, prefixed_name, prefixed_name_of,
 };
 
 /// A registry operation failed.
@@ -372,6 +372,8 @@ pub struct Registry {
     provider_generations: AtomicU64,
     channels: Map<dyn Channel>,
     toolsets: Map<dyn Toolset>,
+    /// The toolsets that users own, by owner and instance name.
+    user_toolsets: RwLock<BTreeMap<(UserId, InstanceName), Arc<dyn Toolset>>>,
     environments: RwLock<BTreeMap<InstanceName, EnvironmentState>>,
     /// Counts every change to `environments`: a registration or a withdrawal.
     environment_changes: watch::Sender<u64>,
@@ -428,6 +430,7 @@ impl Registry {
             provider_generations: AtomicU64::new(0),
             channels: RwLock::default(),
             toolsets: RwLock::default(),
+            user_toolsets: RwLock::default(),
             environments: RwLock::default(),
             environment_changes: watch::channel(0).0,
             tools: ToolIndex::new(),
@@ -558,6 +561,62 @@ impl Registry {
         }))
         .await;
         Arc::new(snapshot.with(lists.into_iter().flatten()))
+    }
+
+    /// The tools a session of `agent` is offered now: [`tools_for`](Self::tools_for) `user`, and,
+    /// for a user's own agent, the toolsets its owner owns ([`user_tools`](Self::user_tools)),
+    /// when `user` is the owner too (what a per-user toolset lists is the user's own). Another
+    /// user's toolsets are never offered, and neither are any to a global agent.
+    pub async fn tools_for_agent(
+        &self,
+        agent: &AgentConfig,
+        user: Option<&UserId>,
+    ) -> Arc<ToolSnapshot> {
+        let snapshot = self.tools_for(user).await;
+        let Some(owner) = &agent.owner else {
+            return snapshot;
+        };
+        let more = if user == Some(owner) {
+            self.user_tools(owner).await
+        } else {
+            self.tools.owned_tools(owner)
+        };
+        if more.is_empty() {
+            return snapshot;
+        }
+        Arc::new(snapshot.with(more))
+    }
+
+    /// The tools of the toolsets `owner` owns, named `my_<instance>__<tool>`: their index entries,
+    /// and what each of their [per-user](Toolset::per_user) toolsets lists for `owner`.
+    pub async fn user_tools(&self, owner: &UserId) -> Vec<IndexedTool> {
+        let mut tools = self.tools.owned_tools(owner);
+        let per_user: Vec<_> = self
+            .user_toolsets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|((user, _), toolset)| user == owner && toolset.per_user())
+            .map(|((_, name), toolset)| (name.clone(), toolset.clone()))
+            .collect();
+        let lists = join_all(per_user.iter().map(|(name, toolset)| async move {
+            match toolset.user_tools(owner).await {
+                Ok(tools) => {
+                    let (kept, rejected) = prefix_tools_of(Some(owner), name, tools);
+                    for error in &rejected {
+                        warn!(toolset = %name, user = %owner, %error, "tool skipped");
+                    }
+                    kept
+                }
+                Err(error) => {
+                    warn!(toolset = %name, user = %owner, %error, "cannot list the user's tools");
+                    Vec::new()
+                }
+            }
+        }))
+        .await;
+        tools.extend(lists.into_iter().flatten());
+        tools
     }
 
     /// Registers a core tool: its implementation, and its spec in the tool index (replacing any
@@ -775,26 +834,58 @@ impl Registry {
         name: &InstanceName,
         toolset: Arc<dyn Toolset>,
     ) -> Result<Option<Arc<dyn Toolset>>, RegistryError> {
-        self.check_configured(Kind::Toolset, name)?;
+        self.register_toolset_of(None, name, toolset).await
+    }
+
+    /// [`register_toolset`](Self::register_toolset) for the toolset `name` that `owner` owns
+    /// (`None`: a global one). A user's tools are in the index under `my_<name>__<tool>`, and only
+    /// [`tools_for_agent`](Self::tools_for_agent) offers them, to the owner's agents.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::NotConfigured`] if there is no such toolset in the live configuration.
+    pub async fn register_toolset_of(
+        &self,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+        toolset: Arc<dyn Toolset>,
+    ) -> Result<Option<Arc<dyn Toolset>>, RegistryError> {
+        self.check_toolset_configured(owner, name)?;
         if toolset.per_user() {
             // Each user's tools are listed for their sessions ([`Self::tools_for`]).
-            let old = insert(&self.toolsets, name, toolset);
-            let generation = self.tools.begin(name);
-            self.tools.apply(name, generation, Vec::new());
+            let old = self.insert_toolset(owner, name, toolset);
+            let generation = self.tools.begin(owner, name);
+            self.tools.apply(owner, name, generation, Vec::new());
             return Ok(old);
         }
         let changes = toolset.tool_changes();
         let listed = toolset.list_tools().await;
-        let old = insert(&self.toolsets, name, toolset);
-        let generation = self.tools.begin(name);
+        let old = self.insert_toolset(owner, name, toolset);
+        let generation = self.tools.begin(owner, name);
         match listed {
-            Ok(tools) => self.tools.apply(name, generation, tools),
+            Ok(tools) => self.tools.apply(owner, name, generation, tools),
             Err(error) => warn!(toolset = %name, %error, "cannot list the toolset's tools"),
         }
         if let Some(changes) = changes {
-            self.tools.watch(name, generation, changes);
+            self.tools.watch(owner, name, generation, changes);
         }
         Ok(old)
+    }
+
+    fn insert_toolset(
+        &self,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+        toolset: Arc<dyn Toolset>,
+    ) -> Option<Arc<dyn Toolset>> {
+        match owner {
+            None => insert(&self.toolsets, name, toolset),
+            Some(owner) => self
+                .user_toolsets
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((owner.clone(), name.clone()), toolset),
+        }
     }
 
     /// Removes the toolset registered for instance `name` and withdraws its tools from the
@@ -804,12 +895,29 @@ impl Registry {
     /// Returns the object, or `None` if none was registered. The instance's configuration is
     /// untouched; take it out of [`live_config`](Self::live_config) separately.
     pub fn unregister_toolset(&self, name: &InstanceName) -> Option<Arc<dyn Toolset>> {
-        let old = self
-            .toolsets
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name);
-        self.tools.remove_toolset(name);
+        self.unregister_toolset_of(None, name)
+    }
+
+    /// [`unregister_toolset`](Self::unregister_toolset) for the toolset `name` that `owner` owns
+    /// (`None`: a global one).
+    pub fn unregister_toolset_of(
+        &self,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+    ) -> Option<Arc<dyn Toolset>> {
+        let old = match owner {
+            None => self
+                .toolsets
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(name),
+            Some(owner) => self
+                .user_toolsets
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&(owner.clone(), name.clone())),
+        };
+        self.tools.remove_toolset_of(owner, name);
         old
     }
 
@@ -862,6 +970,21 @@ impl Registry {
                 .send_modify(|changes| *changes += 1);
         }
         old
+    }
+
+    fn check_toolset_configured(
+        &self,
+        owner: Option<&UserId>,
+        name: &InstanceName,
+    ) -> Result<(), RegistryError> {
+        if self.config().toolset_of(owner, name.as_str()).is_some() {
+            Ok(())
+        } else {
+            Err(RegistryError::NotConfigured {
+                kind: Kind::Toolset,
+                name: name.clone(),
+            })
+        }
     }
 
     fn check_configured(&self, kind: Kind, name: &InstanceName) -> Result<(), RegistryError> {
@@ -978,6 +1101,20 @@ impl Registry {
     /// The toolset registered for instance `name`.
     pub fn toolset(&self, name: &str) -> Option<Arc<dyn Toolset>> {
         get(&self.toolsets, name)
+    }
+
+    /// The toolset registered for the instance `name` that `owner` owns (`None`: the global one).
+    pub fn toolset_of(&self, owner: Option<&UserId>, name: &str) -> Option<Arc<dyn Toolset>> {
+        match owner {
+            None => self.toolset(name),
+            Some(owner) => self
+                .user_toolsets
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|((user, instance), _)| user == owner && instance.as_str() == name)
+                .map(|(_, toolset)| toolset.clone()),
+        }
     }
 
     /// The configured environment instance `name`, with its client if it is connected.

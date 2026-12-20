@@ -105,6 +105,8 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     .await
     .context("cannot read the stored toolsets")?;
     toolset_host.bind(&toolset_instances);
+    // A disabled user's MCP servers stop, and start again when the user is active.
+    toolset_host.follow_users();
     // Each user's OAuth sign-in to the toolsets that need one.
     let sign_ins = SignIns::new(
         toolset_instances.clone(),

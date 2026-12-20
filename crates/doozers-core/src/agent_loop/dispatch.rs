@@ -154,7 +154,9 @@ impl CallPolicy {
             },
             // A toolset removed since the session started has no configuration, so it gets the
             // default policy.
-            Some(ToolTarget::Toolset { instance, .. }) => config.toolsets.get(instance).map_or(
+            Some(ToolTarget::Toolset {
+                owner, instance, ..
+            }) => config.toolset_of(owner.as_ref(), instance.as_str()).map_or(
                 Self {
                     parallel: false,
                     deadline: DEFAULT_TOOL_DEADLINE,
@@ -414,15 +416,24 @@ fn resolve_call(
     };
     // The session keeps its list when a toolset drops a tool; calls to it fail here. A per-user
     // toolset's tools aren't in the index: the requester's own connection decides.
-    let served = registry.tools().snapshot();
-    let per_user = matches!(&tool.target, ToolTarget::Toolset { instance, .. }
-        if registry.toolset(instance.as_str()).is_some_and(|toolset| toolset.per_user()));
+    let served = match &tool.target {
+        ToolTarget::Toolset {
+            owner: Some(owner), ..
+        } => registry.tools().owned_snapshot(owner),
+        _ => registry.tools().snapshot(),
+    };
+    let per_user = matches!(&tool.target, ToolTarget::Toolset { owner, instance, .. }
+        if registry.toolset_of(owner.as_ref(), instance.as_str()).is_some_and(|toolset| toolset.per_user()));
     if !per_user && served.get(name).is_none_or(|now| now.target != tool.target) {
         debug!(tool = %name, "call to a tool that is no longer served");
         return Err(ToolOutput::error(TOOL_UNAVAILABLE));
     }
     match &tool.target {
-        ToolTarget::Toolset { instance, tool } => match registry.toolset(instance.as_str()) {
+        ToolTarget::Toolset {
+            owner,
+            instance,
+            tool,
+        } => match registry.toolset_of(owner.as_ref(), instance.as_str()) {
             Some(toolset) => Ok(Target::Toolset(toolset, tool.clone())),
             None => {
                 debug!(tool = %name, "the tool's toolset is not registered");
