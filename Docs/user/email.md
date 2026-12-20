@@ -8,31 +8,20 @@ new mail and answers by SMTP, in the same thread.
 Give Doozers a mailbox of its own. It reads every new message in the folder it watches.
 
 [Install the plugin](configuration.md#instances), with its table `[channel.mail]` and
-`component = "email"` in `doozers.toml`, and add the channel on the
-[Channels page](web.md#adding-a-channel): choose the plugin `email`, name it, and fill in the form.
-The form's fields are the settings in the table below, with the same names (`imap.host`,
-`smtp.user`, and so on). The first time Doozers starts, it also creates a channel from each table
-that has a `config`, such as this one, and then ignores `config`:
+`component = "email"` in `doozers.toml`:
 
 ```toml
 [channel.mail]
 component = "email"
-
-[channel.mail.config]
-address = "giles@example.com"
-name = "Giles"
-authserv_id = "mx.example.com"
-
-[channel.mail.config.imap]
-host = "imap.example.com"
-user = "giles@example.com"
-password = { secret = "mail" }
-
-[channel.mail.config.smtp]
-host = "smtp.example.com"
-user = "giles@example.com"
-password = { secret = "mail" }
 ```
+
+Then add the channel on the [Channels page](web.md#adding-a-channel): choose the plugin `email`,
+name it, and fill in the form. The form's fields are the settings in the table below, with the same
+names (`imap.host`, `smtp.user`, and so on). Doozers keeps the two passwords in its secret store.
+
+An install upgraded from a version that kept these settings in the table's `config` keeps working.
+The first time Doozers starts, it creates a channel from each table that has a `config`, and then
+ignores `config`. [Secrets](configuration.md#secrets) has the details.
 
 Email senders are identities of the form `email:<address>`. Every email instance shares this
 namespace, so your identity `email:me@example.com` covers all of them. The domain of an address
@@ -57,7 +46,7 @@ identities of [`[owner]`](configuration.md#owner), which Doozers imported once.
 | `imap.port`          | by `tls`     | 993 for `implicit`, 143 otherwise                                |
 | `imap.tls`           | `"implicit"` | `"implicit"` (TLS from the start), `"starttls"`, or `"none"`     |
 | `imap.user`          | (required)   | The IMAP user name                                               |
-| `imap.password`      | (required)   | The IMAP password; use a secret reference                        |
+| `imap.password`      | (required)   | The IMAP password, a secret                                      |
 | `imap.mailbox`       | `"INBOX"`    | The folder to watch                                              |
 | `imap.idle`          | `true`       | Wait for new mail with IMAP IDLE when the server offers it       |
 | `imap.idle_timeout`  | `"10m"`      | Restart IDLE this often (at most `"29m"`)                        |

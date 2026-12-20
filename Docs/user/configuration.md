@@ -311,7 +311,6 @@ starts without it.
 
 ```toml
 [provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
 
 [provider.ollama]
 component = "openai"
@@ -397,11 +396,11 @@ stops, or sandboxes it, and the plugin keeps its own state.
   token, and gets a new one before it expires.
 - Changing the credentials reconnects the plugin at once.
 - On the first start, Doozers imports the `auth` of each remote plugin's table: `{ bearer = ... }`,
-  or `{ oauth = { token_url, client_id, client_secret, scopes } }`, with credentials that are plain
-  strings or [references](#secrets). When you upgrade an install that ran before, a table with no
-  `auth` imports as no authentication, as it connected before. On a new install it has no
-  credentials until you set them. After the import Doozers ignores `auth` and logs a warning for
-  each one at every start. Remove it from `doozers.toml`.
+  or `{ oauth = { token_url, client_id, client_secret, scopes } }`, with credentials as plain
+  strings or [references](#secrets) that resolve once. When you upgrade an install that ran before,
+  a table with no `auth` imports as no authentication, as it connected before. On a new install it
+  has no credentials until you set them. After the import Doozers ignores `auth` and logs a warning
+  for each one at every start. Remove it from `doozers.toml`.
 - When Doozers stops, the plugin keeps running. Messages that arrive meanwhile wait in it until
   Doozers connects again.
 
@@ -413,7 +412,7 @@ An environment gives agents isolated workspaces to run commands and edit files i
 | Key            | Default        | Meaning                                                          |
 | -------------- | -------------- | ---------------------------------------------------------------- |
 | `component`    | the name       | The plugin to run                                                |
-| `config`       | `{}`           | Settings for the plugin, with secrets resolved as for channels   |
+| `config`       | `{}`           | Settings for the plugin. A password is a [reference](#secrets-in-environments) |
 | `description`  | empty          | What the model is told about the environment                     |
 | `stop_after`   | `"30m"`        | Stop a workspace after this long without use                     |
 | `delete_after` | `"30d"`        | Delete a workspace after its conversation and the workspace have been unused this long |
@@ -475,16 +474,15 @@ of only spaces counts as not set, and the server doesn't get the variable. A sec
 
 On the first start after upgrading, Doozers creates the instance `<name>` from each table, so the
 tool names agents use don't change. An `env` entry that a field declares becomes that instance's
-value. Doozers then ignores that entry and logs a warning at every start. A secret `env` entry that
-no field declares stays with every instance, and a warning at every start says to declare a field
-for it. For a table you add later, make its instances under **New MCP server** on the
-[MCP servers](web.md#mcp-servers) page.
+value, and Doozers then ignores that entry and logs a warning at every start. An `env` entry that no
+field declares and that refers to a secret is [ignored](#secrets), so declare a field for it. For a
+table you add later, make its instances under **New MCP server** on the
+[MCP servers](web.md#mcp-servers) page, where you enter each field's value.
 
 ```toml
 [toolset.github]
 command = "/opt/homebrew/bin/github-mcp-server"
 fields = { GITHUB_TOKEN = { label = "GitHub token", secret = true } }
-env = { GITHUB_TOKEN = { secret = "github" } }
 sandbox = { network = ["tcp:443"] }
 ```
 
@@ -594,40 +592,66 @@ Built-in components and remote plugins don't take these keys.
 
 ### Secrets
 
-Keep credentials out of `doozers.toml`. Put them in `secrets.toml` in the data root, a flat table of
-names to strings:
+Doozers keeps every credential in its secret store, encrypted in the database, and you set them in
+the web UI. A form's box for a secret is write-only. Doozers never shows the value again, and a
+blank box keeps it. A backup includes `doozers.toml` and leaves out `secrets.toml`, so don't write a
+credential as text in `doozers.toml`.
+
+Earlier versions read credentials from `secrets.toml` in the data root and from Doozers'
+environment, and `doozers.toml` named them with `{ secret = "<name>" }` and
+`{ env = "<VARIABLE>" }`. Doozers reads these references in two places only.
+
+#### Imports on the first start
+
+The first time Doozers starts, it copies each value that these tables refer to into the secret
+store:
+
+- the `config` of a `[provider.<name>]` table, which becomes the provider's settings and secrets
+- the `config` of a `[channel.<name>]` table, which becomes the channel's settings and secrets
+- the `env` of a `[toolset.<name>]` table for a variable that one of its `fields` declares
+- the `auth` of a remote plugin's table
+- the `proxy.secret` of the web channel's `config`
+
+If a reference can't be resolved, because `secrets.toml` lacks the secret or the variable isn't set,
+Doozers imports nothing from that table. The first start fails and the message names the key. Fix
+the reference and start again, and nothing is lost.
+
+A channel's settings are imported once its plugin has started. Until then the channel runs on its
+table, and Doozers still reads the table's references. If one can't be resolved by then, the channel
+keeps running on its table, and the log names the key.
+
+After the import, Doozers ignores the references. It logs a warning at every start for each one,
+naming its key and saying whether you can remove it. A reference in the table of a channel that
+still waits for its import is still in use. Keep it until a later start says it can go.
+
+Doozers never deletes `secrets.toml`. Its warning advises deleting the file only when nothing reads
+it any more, which is after every channel is imported and no environment refers to it. Check that
+everything works before you delete it.
+
+A reference in any other place is ignored, and the setting it sets is left out. That includes an
+`env` entry of a `[toolset.<name>]` table that no field declares. Declare a field with
+`secret = true` and enter the value on the [MCP servers](web.md#mcp-servers) page.
+
+#### Secrets in environments
+
+The `config` of an `[environment.<name>]` table has no place in the secret store yet, so it still
+takes references, and Doozers reads them at every start. Use a reference for each password, such as
+a registry login, so that `doozers.toml` doesn't hold it as text. `{ secret = "<name>" }` names a
+value in `secrets.toml`, a flat table of names to strings, and `{ env = "<VARIABLE>" }` names a
+variable of Doozers' environment.
 
 ```toml
-anthropic = "sk-ant-..."
-github = "ghp_..."
+[environment.docker.config.registries."docker.io"]
+username = "stephen"
+password = { secret = "dockerhub" }
 ```
 
-Doozers refuses to start if group or others have any access to `secrets.toml`. Make it private with
-`chmod 600 ~/.doozers/secrets.toml`. You don't need the file if nothing refers to it.
+Doozers doesn't start if one of these can't be resolved. It logs a warning at every start for each
+reference, because the setting will move to the secret store
+([issue #238](https://github.com/jennings/doozers/issues/238) tracks it). Keep `secrets.toml` until
+then.
 
-Refer to a secret with `{ secret = "<name>" }`. To take a value from Doozers' own environment
-instead, use `{ env = "<VARIABLE>" }`. A reference works in these places:
-
-- Anywhere in an instance's `config` table, at any depth. There, a table whose only key is `secret`
-  or `env` is always a reference. Doozers reads a provider's `config` only for the import on the
-  first start: a reference in `api_key` or `headers` becomes a secret of the provider, and a
-  reference anywhere else isn't imported, so you enter that setting on the Model providers page.
-- As a credential: the values of a toolset's `env`, and the `auth` that Doozers imports from a
-  remote plugin's table on the first start. A credential may also be a plain string.
-
-```toml
-[provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
-
-[toolset.github]
-command = "/opt/homebrew/bin/github-mcp-server"
-args = ["stdio"]
-env = { GITHUB_PERSONAL_ACCESS_TOKEN = { secret = "github" } }
-```
-
-Doozers refuses to start if a secret is missing or a variable is unset. Logs and error messages name
-the secret or variable, never the value. Where Doozers shows an instance's `config`, values from
-references read `<redacted>`. A provider's secrets are never shown.
+Logs and error messages name the secret or variable, never the value.
 
 ### Routes
 
@@ -778,7 +802,9 @@ also schedule, edit, disable, and delete jobs there, except the ones in `agent.t
 
 ## Full example
 
-The agent also uses `github`, a remote toolset added in the [web UI](web.md#adding-a-remote-server).
+The providers and the IRC channel are added in the [web UI](web.md#model-providers) with their
+settings and secrets, and the agent also uses `github`, a remote toolset added in the
+[web UI](web.md#adding-a-remote-server).
 
 ```toml
 # ~/.doozers/doozers.toml
@@ -793,7 +819,6 @@ default = "irc:libera.chat:account:stephen"
 timezone = "America/Los_Angeles"
 
 [provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
 
 [provider.ollama]
 component = "openai"
@@ -805,25 +830,12 @@ config = { base_url = "http://127.0.0.1:11434/v1" }
 component = "irc"
 sandbox = { network = ["tcp:6697"] }
 
-[channel.libera.config]
-server = "irc.libera.chat:6697"
-network = "libera.chat"
-nick = "jeeves"
-channels = ["#giles"]
-sasl = { password = { secret = "libera" } }
-
 [toolset.files]
 command = "/opt/homebrew/bin/mcp-server-filesystem"
 args = ["/Users/stephen/Documents"]
 sandbox = { read = ["/Users/stephen/Documents"], write = ["/Users/stephen/Documents/Inbox"] }
 idle_stop = "30m"
 parallel = true
-```
-
-```toml
-# ~/.doozers/secrets.toml (mode 0600)
-anthropic = "sk-ant-api03-..."
-libera = "correct horse battery staple"
 ```
 
 ```toml

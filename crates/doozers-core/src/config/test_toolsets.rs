@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use doozers_store::InstanceId;
 
-use super::{Config, RemoteContext, Secrets, ToolsetSpec, instance_hash, remote_toolset};
+use super::{Config, RemoteContext, ToolsetSpec, instance_hash, remote_toolset};
 use crate::net::AddressPolicy;
 use crate::paths::DataRoot;
 
@@ -17,8 +17,7 @@ fn next_id(config: &Config) -> InstanceId {
 
 /// Adds each `(name, spec)` to `config` as a running remote toolset, in order. `spec` is TOML text
 /// with the keys of a toolset (`url = "https://example.com/mcp"`), at the top level, as
-/// [`ToolsetSpec::from_toml`] reads it. Credentials that are references resolve against the
-/// `secrets.toml` of `root` as it is now, and no environment.
+/// [`ToolsetSpec::from_toml`] reads it. A credential is its value: a reference isn't resolved.
 ///
 /// # Panics
 ///
@@ -28,18 +27,12 @@ pub(crate) fn add_toolsets<N: AsRef<str>, S: AsRef<str>>(
     config: &mut Config,
     toolsets: impl IntoIterator<Item = (N, S)>,
 ) {
-    let secrets =
-        Secrets::load(&root.secrets_file()).unwrap_or_else(|error| panic!("secrets: {error}"));
     for (name, spec) in toolsets {
         let (name, spec) = (name.as_ref(), spec.as_ref());
         let parsed =
             ToolsetSpec::from_toml(spec).unwrap_or_else(|error| panic!("toolset {name}: {error}"));
         let instance = remote_toolset(
-            &RemoteContext {
-                root,
-                secrets: &secrets,
-                env: &|_| None,
-            },
+            &RemoteContext { root },
             next_id(config),
             name,
             &parsed,

@@ -7,7 +7,7 @@
 //! (`Config::unknown_keys`), which serde finds for the typed tables and `auth` finds by hand.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,12 +22,13 @@ use url::{Host, Url};
 
 use super::error::{ConfigError, KeyPath, Position};
 use super::hash::ConfigHash;
+use super::legacy::{Purpose, Reference, Resolver};
 use super::names::{
     Builtins, Component, InstanceName, MCP_TOOLSET, invalid_name_reason, is_valid_name,
 };
 use super::plugin_config::PluginConfig;
 use super::sandbox::{self, Grants, Protected, SandboxSpec};
-use super::secrets::{REDACTED, Resolver, Secret};
+use super::secrets::{REDACTED, Secret};
 use super::toolset::ToolsetError;
 use super::toolset_fields::ToolsetField;
 use crate::net::AddressPolicy;
@@ -309,10 +310,6 @@ pub struct ToolsetPlugin {
     /// What the table's `env` sets for a variable that a field declares, by name. The first start
     /// imports each as the first instance's value for the field, and ignores it after that.
     pub field_env: BTreeMap<String, TableEnv>,
-    /// The names of the `server.env` entries the table gave as references to a secret, which no
-    /// field declares. Every instance gets them until the table declares a field for each, so
-    /// that an instance has a value of its own.
-    pub secret_env: Vec<String>,
     /// The hash of the table as written, for the tool-list cache (PLAN section 7.9).
     pub config_hash: ConfigHash,
 }
@@ -321,8 +318,10 @@ pub struct ToolsetPlugin {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TableEnv {
-    /// The value, with a reference resolved.
-    pub value: Secret,
+    /// The value, with a reference of a declared field resolved for the import. The reason
+    /// there is none if the reference can't be resolved: it names the key and the secret or
+    /// variable, never a value.
+    pub value: Result<Secret, String>,
     /// Whether the table gave it as a reference (`{ secret = ".." }` or `{ env = ".." }`) rather
     /// than as text.
     pub reference: bool,
@@ -675,6 +674,11 @@ pub(crate) struct Ctx<'a> {
     pub secret_key_file: &'a Path,
     pub builtins: &'a Builtins,
     pub resolver: &'a Resolver<'a>,
+    /// What a credential that is a reference is for in the `auth` of a table or a spec:
+    /// [`Purpose::Import`] for the `auth` of a remote plugin's table, which the first start
+    /// imports, and [`Purpose::Ignored`] for the spec of a remote toolset, whose credentials are
+    /// values.
+    pub purpose: Purpose,
     /// The keys found in `auth` tables that nothing recognizes: ignored, and reported by the
     /// caller (the rest are found by serde, in `parse_toml_lenient`).
     pub unknown: RefCell<Vec<KeyPath>>,
@@ -725,8 +729,15 @@ impl Ctx<'_> {
         &self,
         path: &KeyPath,
         config: Option<toml::Value>,
+        purpose: Purpose,
     ) -> Result<PluginConfig, ConfigError> {
-        PluginConfig::from_toml(self.file, &path.key("config"), config, self.resolver)
+        PluginConfig::from_toml(
+            self.file,
+            &path.key("config"),
+            config,
+            self.resolver,
+            purpose,
+        )
     }
 
     pub fn provider(
@@ -751,7 +762,7 @@ impl Ctx<'_> {
             }
         };
         Ok(ProviderInstance {
-            config: self.config(&path, raw.config)?,
+            config: self.config(&path, raw.config, Purpose::Import)?,
             name,
             component,
             config_hash,
@@ -816,7 +827,7 @@ impl Ctx<'_> {
             return Err(self.err(path.key("concurrency"), "must be at least 1"));
         }
         Ok(ChannelInstance {
-            config: self.config(&path, raw.config)?,
+            config: self.config(&path, raw.config, Purpose::Import)?,
             component: component.name().to_owned(),
             name,
             runtime,
@@ -886,7 +897,9 @@ impl Ctx<'_> {
         Ok(EnvironmentInstance {
             stop_after: duration("stop_after", raw.stop_after, DEFAULT_STOP_AFTER)?,
             delete_after: duration("delete_after", raw.delete_after, DEFAULT_DELETE_AFTER)?,
-            config: self.config(&path, raw.config)?,
+            // An environment's settings have no place in the secret store yet (issue #238), so its
+            // references are resolved at every start.
+            config: self.config(&path, raw.config, Purpose::Environment)?,
             description: raw.description.unwrap_or_default(),
             component,
             name,
@@ -932,22 +945,20 @@ impl Ctx<'_> {
             return Err(self.err(path.key("idle_stop"), "must be longer than 0s"));
         }
         let fields = self.fields(&path.key("fields"), raw.fields)?;
-        let mut env = self.table_env(&path.key("env"), raw.env)?;
+        let declared: BTreeSet<&str> = fields.iter().map(|field| field.key.as_str()).collect();
+        let mut env = self.table_env(&path.key("env"), raw.env, &declared)?;
         let field_env: BTreeMap<String, TableEnv> = fields
             .iter()
             .filter_map(|field| Some((field.key.clone(), env.remove(&field.key)?)))
             .collect();
-        let secret_env = env
-            .iter()
-            .filter(|(_, entry)| entry.reference)
-            .map(|(name, _)| name.clone())
-            .collect();
+        // A reference that no field declares has nothing to be imported into, so nothing reads it.
         let server = StdioServer {
             command,
             args: raw.args.unwrap_or_default(),
             env: env
                 .into_iter()
-                .map(|(name, entry)| (name, entry.value))
+                .filter(|(_, entry)| !entry.reference)
+                .filter_map(|(name, entry)| Some((name, entry.value.ok()?)))
                 .collect(),
             idle_stop,
             sandbox: self.sandbox(Kind::Toolset, &path, &name, raw.sandbox, raw.unsandboxed)?,
@@ -961,13 +972,12 @@ impl Ctx<'_> {
             skills,
             fields,
             field_env,
-            secret_env,
             config_hash,
         })
     }
 
     /// A remote MCP server, an instance of the built-in `mcp` plugin, from the spec its settings
-    /// make: credentials are values, or references that resolve.
+    /// make: credentials are values.
     pub fn remote_toolset(
         &self,
         id: InstanceId,
@@ -1057,30 +1067,67 @@ impl Ctx<'_> {
     }
 
     /// A stdio toolset table's `env`, by variable name: each value with whether the table gave it
-    /// as a reference.
+    /// as a reference. A reference to a variable that a field declares (`declared`) is resolved
+    /// for the import. Any other is ignored, and so is one that can't be resolved: neither is an
+    /// error. A value that is neither a string nor a reference is one.
     fn table_env(
         &self,
         path: &KeyPath,
         env: Option<toml::Value>,
+        declared: &BTreeSet<&str>,
     ) -> Result<BTreeMap<String, TableEnv>, ConfigError> {
-        let references: BTreeMap<String, bool> = env
-            .as_ref()
-            .and_then(toml::Value::as_table)
-            .map(|table| {
-                table
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.is_table()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(self
-            .env(path, env)?
-            .into_iter()
-            .map(|(name, value)| {
-                let reference = references.get(&name).copied().unwrap_or(false);
-                (name, TableEnv { value, reference })
-            })
-            .collect())
+        let Some(env) = env else {
+            return Ok(BTreeMap::new());
+        };
+        let table = env.as_table().ok_or_else(|| {
+            self.err(
+                path.clone(),
+                format!("must be a table, not {}", env.type_str()),
+            )
+        })?;
+        let mut entries = BTreeMap::new();
+        for (name, value) in table {
+            let at = path.key(name);
+            if name.is_empty() || name.contains(['=', '\0']) {
+                return Err(self.err(at, "invalid environment variable name"));
+            }
+            if DERIVED_ENV.contains(&name.as_str()) {
+                return Err(self.err(
+                    at,
+                    format!("{name} is set by Doozers (the server's data directory or PATH)"),
+                ));
+            }
+            let entry = match Reference::of(value) {
+                Some(found) => {
+                    let purpose = if declared.contains(name.as_str()) {
+                        Purpose::Import
+                    } else {
+                        Purpose::Ignored
+                    };
+                    let resolved = match found {
+                        Ok(reference) => self.resolver.resolve(self.file, &at, reference, purpose),
+                        Err(reason) => Err(self.err(at.clone(), reason)),
+                    };
+                    TableEnv {
+                        value: resolved.map_err(|error| format!("{}: {}", error.key, error.reason)),
+                        reference: true,
+                    }
+                }
+                None => match value {
+                    toml::Value::String(text) => TableEnv {
+                        value: Ok(Secret::new(text.as_str())),
+                        reference: false,
+                    },
+                    other => {
+                        return Err(
+                            self.err(at, format!("must be a string, not {}", other.type_str()))
+                        );
+                    }
+                },
+            };
+            entries.insert(name.clone(), entry);
+        }
+        Ok(entries)
     }
 
     /// A toolset's `deadline` and `skills`.
@@ -1245,7 +1292,12 @@ impl Ctx<'_> {
         );
         let at = path.key(method);
         match method.as_str() {
-            "bearer" => Ok(Auth::Bearer(self.resolver.value(self.file, &at, value)?)),
+            "bearer" => Ok(Auth::Bearer(self.resolver.value(
+                self.file,
+                &at,
+                value,
+                self.purpose,
+            )?)),
             "basic" => self.basic(&at, value),
             _ if toolset => Ok(Auth::UserOAuth(Box::new(self.user_oauth(&at, value)?))),
             _ => Ok(Auth::OAuth(Box::new(self.oauth(&at, value)?))),
@@ -1278,9 +1330,9 @@ impl Ctx<'_> {
         let password = table
             .get("password")
             .ok_or_else(|| self.err(path.clone(), "missing field `password`"))?;
-        let password = self
-            .resolver
-            .value(self.file, &path.key("password"), password)?;
+        let password =
+            self.resolver
+                .value(self.file, &path.key("password"), password, self.purpose)?;
         Ok(Auth::Basic { username, password })
     }
 
@@ -1304,7 +1356,7 @@ impl Ctx<'_> {
             .get("client_secret")
             .map(|value| {
                 self.resolver
-                    .value(self.file, &path.key("client_secret"), value)
+                    .value(self.file, &path.key("client_secret"), value, self.purpose)
             })
             .transpose()?;
         if client_secret.is_some() && client_id.is_none() {
@@ -1370,9 +1422,10 @@ impl Ctx<'_> {
             .map_err(|reason| self.err(path.key("token_url"), reason))?;
         let client_id = string("client_id")?;
         let client_secret = match table.get("client_secret") {
-            Some(value) => self
-                .resolver
-                .value(self.file, &path.key("client_secret"), value)?,
+            Some(value) => {
+                self.resolver
+                    .value(self.file, &path.key("client_secret"), value, self.purpose)?
+            }
             None => return Err(self.err(path.clone(), "missing field `client_secret`")),
         };
         let scopes = self.scopes(path, table)?;
@@ -1382,39 +1435,6 @@ impl Ctx<'_> {
             client_secret,
             scopes,
         })
-    }
-
-    /// A stdio toolset's `env`: a table of variable names to credentials.
-    fn env(
-        &self,
-        path: &KeyPath,
-        env: Option<toml::Value>,
-    ) -> Result<BTreeMap<String, Secret>, ConfigError> {
-        let Some(env) = env else {
-            return Ok(BTreeMap::new());
-        };
-        let table = env.as_table().ok_or_else(|| {
-            self.err(
-                path.clone(),
-                format!("must be a table, not {}", env.type_str()),
-            )
-        })?;
-        table
-            .iter()
-            .map(|(name, value)| {
-                let at = path.key(name);
-                if name.is_empty() || name.contains(['=', '\0']) {
-                    return Err(self.err(at, "invalid environment variable name"));
-                }
-                if DERIVED_ENV.contains(&name.as_str()) {
-                    return Err(self.err(
-                        at,
-                        format!("{name} is set by Doozers (the server's data directory or PATH)"),
-                    ));
-                }
-                Ok((name.clone(), self.resolver.value(self.file, &at, value)?))
-            })
-            .collect()
     }
 }
 

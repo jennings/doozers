@@ -22,8 +22,10 @@ fn irc_configs(markdown: &str) -> Vec<serde_json::Value> {
             continue;
         };
         for instance in channels.values() {
-            if instance.get("component").and_then(toml::Value::as_str) == Some("irc") {
-                let mut config = serde_json::to_value(&instance["config"]).unwrap();
+            if instance.get("component").and_then(toml::Value::as_str) == Some("irc")
+                && let Some(config) = instance.get("config")
+            {
+                let mut config = serde_json::to_value(config).unwrap();
                 resolve(&mut config);
                 configs.push(config);
             }
@@ -63,6 +65,6 @@ fn the_irc_page_examples_are_valid() {
 #[test]
 fn the_configuration_page_examples_are_valid() {
     let configs = irc_configs(CONFIGURATION);
-    assert_eq!(configs.len(), 3);
+    assert_eq!(configs.len(), 2);
     check(configs);
 }

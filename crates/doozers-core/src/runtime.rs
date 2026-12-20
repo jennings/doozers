@@ -118,6 +118,9 @@ pub struct Channels {
     /// The `[channel.<name>] config` tables of `doozers.toml` that this start ignored, because the
     /// channels were imported on an earlier start. `serve` logs a warning for each.
     pub ignored_config: Vec<channels::IgnoredConfig>,
+    /// The channels whose `[channel.<name>]` tables still await the import of their settings: they
+    /// run on the table's `config`, references included, so `serve` doesn't advise removing them.
+    pub awaiting_import: Vec<InstanceName>,
 }
 
 /// How to get out of a journal mode SQLite refused, naming the config option.
@@ -516,6 +519,7 @@ impl Runtime {
             manager,
             host,
             ignored_config: imported.ignored,
+            awaiting_import: imported.awaiting,
         })
     }
 }
@@ -924,5 +928,99 @@ mod tests {
             err.to_string(),
             format!("the provider `anthropic` is disabled: {reason}")
         );
+    }
+
+    /// An upgrade from a `secrets.toml` install: the first start moves the secret into the store,
+    /// and the file and the secret it held aren't needed afterwards.
+    #[cfg(feature = "provider-anthropic")]
+    #[tokio::test]
+    async fn an_upgrade_imports_a_secret_once_and_later_starts_need_no_secrets_toml() {
+        use crate::config::Purpose;
+        use crate::secrets::SecretPath;
+
+        let (_dir, root) = data_root("");
+        std::fs::write(root.secrets_file(), "anthropic = \"sk-ant-1\"\n").unwrap();
+        std::fs::set_permissions(root.secrets_file(), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        write_provider_tables(
+            &root,
+            "[provider.anthropic]\nconfig = { api_key = { secret = \"anthropic\" } }\n",
+        );
+        let stored = async |runtime: &Runtime| {
+            let id = runtime.providers.get("anthropic").await.unwrap().id;
+            let path = SecretPath::new(format!("instances/{id}/api_key")).unwrap();
+            runtime
+                .secrets
+                .get(&path)
+                .await
+                .unwrap()
+                .map(|secret| secret.expose().to_owned())
+        };
+
+        let runtime = start(&root).await.unwrap();
+        assert_eq!(stored(&runtime).await.as_deref(), Some("sk-ant-1"));
+        drop(runtime);
+
+        // The file goes, and the reference stays: the table is imported, so nothing reads it.
+        std::fs::remove_file(root.secrets_file()).unwrap();
+        let config = Config::load(&root).unwrap();
+        assert_eq!(config.legacy_secrets_file, None);
+        assert_eq!(config.legacy_references.len(), 1);
+        assert_eq!(config.legacy_references[0].purpose, Purpose::Import);
+        let runtime = Runtime::start(root.clone(), Arc::new(config))
+            .await
+            .unwrap();
+        assert_eq!(stored(&runtime).await.as_deref(), Some("sk-ant-1"));
+        let view = runtime.providers.get("anthropic").await.unwrap();
+        assert!(view.settings.as_object().unwrap().is_empty());
+        // Nothing of the table is read any more, so only the reference's own warning is left.
+        assert!(runtime.ignored_provider_config.is_empty());
+    }
+
+    /// A reference with no value would drop the secret, so the first start fails, says which
+    /// secret is missing, and records nothing: restoring the secret lets the next start import it.
+    #[cfg(feature = "provider-anthropic")]
+    #[tokio::test]
+    async fn a_first_start_with_the_secret_missing_fails_and_records_nothing() {
+        use crate::secrets::SecretPath;
+
+        let (_dir, root) = data_root("");
+        write_provider_tables(
+            &root,
+            "[provider.anthropic]\nconfig = { api_key = { secret = \"anthropic\" } }\n",
+        );
+        let err = start(&root).await.unwrap_err();
+        assert!(matches!(err, StartError::ProviderImport(_)), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("provider.anthropic.config.api_key"),
+            "{message}"
+        );
+        assert!(message.contains("anthropic"), "{message}");
+
+        // No provider is recorded, and no secret.
+        let store = Store::open(root.database_file()).await.unwrap();
+        assert!(!store.instances_imported(Kind::Provider).await.unwrap());
+        assert!(
+            store
+                .managed_instances(Kind::Provider)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let secrets: i64 = rusqlite::Connection::open(root.database_file())
+            .unwrap()
+            .query_row("SELECT count(*) FROM secrets", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(secrets, 0);
+        drop(store);
+
+        // With the secret back, the same start imports it.
+        std::fs::write(root.secrets_file(), "anthropic = \"sk-ant-1\"\n").unwrap();
+        let runtime = start(&root).await.unwrap();
+        let id = runtime.providers.get("anthropic").await.unwrap().id;
+        let path = SecretPath::new(format!("instances/{id}/api_key")).unwrap();
+        let found = runtime.secrets.get(&path).await.unwrap().unwrap();
+        assert_eq!(found.expose(), "sk-ant-1");
     }
 }

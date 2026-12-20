@@ -19,9 +19,9 @@ use super::instances::{
     ChannelInstance, ChannelRuntime, Ctx, EnvironmentInstance, EnvironmentRuntime, Sandbox,
     ToolsetInstance, ToolsetPlugin, ToolsetSpec,
 };
+use super::legacy::{LegacySecrets, Purpose, Resolver};
 use super::names::InstanceName;
 use super::sandbox::{self, BinaryDirs};
-use super::secrets::{Resolver, Secrets};
 use super::{Builtins, Config, LoadOptions};
 use crate::net::AddressPolicy;
 use crate::paths::DataRoot;
@@ -69,24 +69,18 @@ impl fmt::Display for ToolsetError {
 
 impl std::error::Error for ToolsetError {}
 
-/// What [`remote_toolset`] needs to resolve a credential that is a reference. The toolset
-/// instances hold their credentials as values in the secret store, so the instance host passes no
-/// secrets and no environment. They stay for a caller that reads a spec with references from
-/// `secrets.toml` or the environment, as the tests' helpers do.
+/// What [`remote_toolset`] needs besides the spec. The toolset instances hold their credentials as
+/// values in the secret store, so a credential in a spec is its value: a `{ secret }` or
+/// `{ env }` reference is an error.
 pub struct RemoteContext<'a> {
     /// The data root: the toolset's skill directories must not overlap its plugins' data.
     pub root: &'a DataRoot,
-    /// The secrets that `{ secret = "name" }` references resolve against.
-    pub secrets: &'a Secrets,
-    /// Looks up an environment variable, for `{ env = "NAME" }` references.
-    pub env: &'a dyn Fn(&str) -> Option<std::ffi::OsString>,
 }
 
 /// The remote MCP server `spec` describes, as the running instance `id` called `name`, with its
 /// connections limited by `addresses` and its tool-list cache keyed by `config_hash`: the keys and
 /// values (`url`, `auth`, durations, skill directories) are checked as in a `[toolset.<name>]`
-/// table, and each credential is resolved now (a string is the value; a reference is looked up in
-/// the context's secrets or the environment).
+/// table, and each credential is a string, its value.
 ///
 /// # Errors
 ///
@@ -100,10 +94,9 @@ pub fn remote_toolset(
     config_hash: ConfigHash,
 ) -> Result<ToolsetInstance, ToolsetError> {
     let own = KeyPath::root().key(Kind::Toolset.as_str()).key(name);
-    let resolver = Resolver {
-        secrets: ctx.secrets,
-        env: ctx.env,
-    };
+    // Never read: a reference in a spec isn't resolved.
+    let secrets = LegacySecrets::new("");
+    let resolver = Resolver::new(&secrets, &|_| None);
     let validation = Ctx {
         // A spec isn't in a file; errors lose the file name anyway.
         file: Path::new(""),
@@ -111,6 +104,7 @@ pub fn remote_toolset(
         secret_key_file: Path::new(""),
         builtins: &Builtins::V1,
         resolver: &resolver,
+        purpose: Purpose::Ignored,
         unknown: RefCell::default(),
         legacy_auth: RefCell::default(),
     };
@@ -251,7 +245,6 @@ pub(super) fn check_binary_dirs<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
     use std::time::Duration;
 
     use doozers_store::InstanceId;
@@ -260,34 +253,12 @@ mod tests {
     use super::*;
     use crate::config::{Auth, ToolsetTransport};
 
-    fn test_env(name: &str) -> Option<OsString> {
-        (name == "GITHUB_TOKEN").then(|| "env-github-token".into())
-    }
-
-    fn secrets(text: &str) -> (tempfile::TempDir, DataRoot, Secrets) {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn remote(name: &str, spec: serde_json::Value) -> Result<ToolsetInstance, ToolsetError> {
         let dir = tempfile::tempdir().unwrap();
         let root = DataRoot::new(dir.path(), Path::new("/tmp")).unwrap();
-        std::fs::write(root.secrets_file(), text).unwrap();
-        std::fs::set_permissions(root.secrets_file(), std::fs::Permissions::from_mode(0o600))
-            .unwrap();
-        let secrets = Secrets::load(&root.secrets_file()).unwrap();
-        (dir, root, secrets)
-    }
-
-    fn remote(
-        text: &str,
-        name: &str,
-        spec: serde_json::Value,
-    ) -> Result<ToolsetInstance, ToolsetError> {
-        let (_dir, root, secrets) = secrets(text);
         let spec = ToolsetSpec::from_json(&spec.to_string()).unwrap_or_else(|e| panic!("{e}"));
         remote_toolset(
-            &RemoteContext {
-                root: &root,
-                secrets: &secrets,
-                env: &test_env,
-            },
+            &RemoteContext { root: &root },
             InstanceId::new(7),
             name,
             &spec,
@@ -299,7 +270,6 @@ mod tests {
     #[test]
     fn a_remote_spec_becomes_an_instance_of_the_mcp_plugin() {
         let instance = remote(
-            "",
             "github",
             json!({ "url": "https://api.githubcopilot.com/mcp/", "parallel": true,
                     "deadline": "90s", "skills": ["/srv/skills"] }),
@@ -319,54 +289,58 @@ mod tests {
 
     #[test]
     fn a_remote_spec_is_not_a_stdio_server() {
-        let err = remote("", "files", json!({ "command": "/bin/files" })).unwrap_err();
+        let err = remote("files", json!({ "command": "/bin/files" })).unwrap_err();
         assert_eq!(err.key.to_string(), "command", "{err}");
-        let err = remote(
-            "",
-            "files",
-            json!({ "url": "https://x", "env": { "A": "b" } }),
-        )
-        .unwrap_err();
+        let err = remote("files", json!({ "url": "https://x", "env": { "A": "b" } })).unwrap_err();
         assert_eq!(err.key.to_string(), "env", "{err}");
-        let err = remote("", "files", json!({ "parallel": true })).unwrap_err();
+        let err = remote("files", json!({ "parallel": true })).unwrap_err();
         assert_eq!(err.key.to_string(), "url", "{err}");
     }
 
     #[test]
-    fn credentials_are_values_or_references_that_resolve() {
-        for (bearer, expected) in [
-            (json!("literal"), "literal"),
-            (json!({ "secret": "files" }), "s3cret"),
-            (json!({ "env": "GITHUB_TOKEN" }), "env-github-token"),
-        ] {
-            let instance = remote(
-                "files = \"s3cret\"\n",
-                "github",
-                json!({ "url": "https://x", "auth": { "bearer": bearer } }),
-            )
-            .unwrap();
-            let ToolsetTransport::Http(remote) = &instance.transport else {
-                panic!("{instance:?}");
-            };
-            let Some(Auth::Bearer(token)) = &remote.auth else {
-                panic!("{remote:?}");
-            };
-            assert_eq!(token.expose(), expected);
-        }
+    fn credentials_are_values() {
         let instance = remote(
-            "",
+            "github",
+            json!({ "url": "https://x", "auth": { "bearer": "literal" } }),
+        )
+        .unwrap();
+        let ToolsetTransport::Http(http) = &instance.transport else {
+            panic!("{instance:?}");
+        };
+        let Some(Auth::Bearer(token)) = &http.auth else {
+            panic!("{http:?}");
+        };
+        assert_eq!(token.expose(), "literal");
+        let instance = remote(
             "files",
             json!({ "url": "https://x",
                     "auth": { "basic": { "username": "alice", "password": "pw" } } }),
         )
         .unwrap();
-        let ToolsetTransport::Http(remote) = &instance.transport else {
+        let ToolsetTransport::Http(http) = &instance.transport else {
             panic!("{instance:?}");
         };
-        let Some(Auth::Basic { username, password }) = &remote.auth else {
-            panic!("{remote:?}");
+        let Some(Auth::Basic { username, password }) = &http.auth else {
+            panic!("{http:?}");
         };
         assert_eq!((username.as_str(), password.expose()), ("alice", "pw"));
+    }
+
+    #[test]
+    fn a_reference_is_not_a_credential() {
+        // A `{ secret }` or `{ env }` reference isn't read: the credential is the value itself.
+        for bearer in [
+            json!({ "secret": "files" }),
+            json!({ "env": "GITHUB_TOKEN" }),
+        ] {
+            let err = remote(
+                "github",
+                json!({ "url": "https://x", "auth": { "bearer": bearer } }),
+            )
+            .unwrap_err();
+            assert_eq!(err.key.to_string(), "auth.bearer", "{err}");
+            assert!(err.reason.contains("no longer read"), "{err}");
+        }
     }
 
     #[test]
@@ -383,7 +357,7 @@ mod tests {
                 "auth.oauth.client_secret",
             ),
         ] {
-            let err = remote("", "files", json!({ "url": "https://x", "auth": auth })).unwrap_err();
+            let err = remote("files", json!({ "url": "https://x", "auth": auth })).unwrap_err();
             assert_eq!(err.key.to_string(), key, "{err}");
             assert!(!err.to_string().contains("secret\""), "{err}");
             assert!(!err.to_string().contains("pw-secret"), "{err}");
@@ -392,15 +366,9 @@ mod tests {
 
     #[test]
     fn a_plain_http_server_needs_insecure() {
-        let err = remote(
-            "",
-            "files",
-            json!({ "url": "http://files.example.com/mcp" }),
-        )
-        .unwrap_err();
+        let err = remote("files", json!({ "url": "http://files.example.com/mcp" })).unwrap_err();
         assert_eq!(err.key.to_string(), "url", "{err}");
         remote(
-            "",
             "files",
             json!({ "url": "http://files.example.com/mcp", "insecure": true }),
         )

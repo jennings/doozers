@@ -15,7 +15,7 @@ directory, `<DOOZERS_HOME>/data/channel/<id>/`, named by the instance's id (show
 channel's page in the web UI), so a rename moves nothing.
 
 Doozers sends the plugin the instance's `config` table with secrets already filled in. A plugin
-never reads `doozers.toml` or `secrets.toml`, and never listens on a socket.
+never reads `doozers.toml`, and never listens on a socket.
 
 The SDK handles the connection to Doozers. You write a type that implements the `Channel` trait from
 `doozers-types`. It says what the channel can do, produces inbound events, takes acks, and sends

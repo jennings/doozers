@@ -81,9 +81,9 @@ many tools from one process.
 
 ### 3.1 Users and roles
 
-- The operator writes the startup settings and the programs Doozers runs in `doozers.toml`, and the
-  credentials in `secrets.toml`. Users, agents, routes, and the rest are managed by Doozers and
-  changed by admins in the web UI (section 11.2).
+- The operator writes the startup settings and the programs Doozers runs in `doozers.toml`.
+  Credentials are in the secret store, set in the web UI (section 7.7). Users, agents, routes, and
+  the rest are managed by Doozers and changed by admins in the web UI (section 11.2).
 - Every person who talks to an agent is a user, with exactly one role. An admin adds users in the
   web UI. A user is a row of the `users` table (section 11.4).
 - There are two roles. All admins are equal; a role is changed by an admin, and no role is
@@ -1033,16 +1033,24 @@ write-only: a page says whether one is set and never shows it, and a blank field
   `Configure`. The plugin validates it and returns an error naming the bad key; the core logs it and
   doesn't start the instance. Built-ins validate their own config types the same way. Before that,
   the core checks the config against the fields the plugin declares in `Describe` (section 8.2).
-- Secrets live in `<root>/secrets.toml` and are referenced from config as `{ secret = "name" }`, or
-  come from the environment with `{ env = "NAME" }`. The core resolves references before
-  `Configure`; plugins receive plain values and never read either source.
-- The core refuses to start if `secrets.toml` is readable by group or others.
-- The local secret store (`doozers_core::secrets`) replaces `secrets.toml` in steps: values sealed
-  with AES-256-GCM in `doozers.db`, under a data key wrapped by the key in `<root>/secret.key`,
-  behind a `SecretProvider` trait that Vault and `doozers-secret-*` plugins will also implement
-  (#29).
+- Credentials live in the secret store and are set in the web UI. `secrets.toml` and the
+  `{ secret = "name" }` and `{ env = "NAME" }` references of `doozers.toml` are retired. They are
+  resolved for the one-time import of the tables that have them (providers, channels, stdio toolset
+  fields, remote plugins' `auth`, the web channel's proxy secret), and at every start for the
+  `config` of environments, which have no place in the store yet (#238). Everywhere else, and after
+  an import, they are ignored with a warning naming the key. A channel's table is imported once its
+  plugin has answered `Describe`, so its references stay in use until then, and no warning advises
+  removing them or `secrets.toml` while any channel awaits. A reference that can't be resolved fails
+  the import that needs it before it records anything (a channel that awaits keeps running on its
+  table), and one in an environment's `config` fails loading, so no secret is lost. `secrets.toml`
+  is read only when a reference needs it, is not checked for its mode, and is never deleted. Plugins
+  receive plain values.
+- The local secret store (`doozers_core::secrets`): values sealed with AES-256-GCM in `doozers.db`,
+  under a data key wrapped by the key in `<root>/secret.key`, behind a `SecretProvider` trait that
+  Vault and `doozers-secret-*` plugins will also implement (#29).
 - A remote plugin's connection credentials (section 7.6) are secrets at `plugins/<kind>/<name>/…`,
-  set in the web UI, not in `secrets.toml`.
+  set in the web UI. The shared secret of the web channel's trusted-proxy TCP listener is the secret
+  at `web/proxy-secret`, set on the Trusted proxy page.
 - A secret setting of an instance stored in the database (an API key, a header value) is a secret at
   `instances/<id>/<field>`, set in the web UI. Its value is write-only: a form says only that one is
   stored, a blank field keeps it, and removing the instance deletes it.
@@ -1559,7 +1567,7 @@ Everything lives under `DOOZERS_HOME`, default `~/.doozers`.
 ```text
 ~/.doozers/
   doozers.toml                  # startup settings (operator-written; section 11.2)
-  secrets.toml                  # mode 0600 (human-written)
+  secrets.toml                  # retired: read only for imports and environments' references (7.7)
   secret.key                    # mode 0600: the local secret store's key file (section 7.7)
   agents/<agent>/               # section 11.3
   users/<user>/                 # section 11.3
@@ -1623,9 +1631,8 @@ Doozers creates and edits them:
   credentials): set on the plugin's page in the web UI and kept in the secret store (section 7.6).
 
 Where each kind of data is stored, in SQLite or in Markdown, JSONL, or other text files under
-`DOOZERS_HOME`, is decided as each is built. `secrets.toml` stays operator-written; the secrets of a
-toolset instance made in the web UI are in the secret store, at `instances/<id>/<key>`, and where
-secrets for other settings managed in the web UI live is open.
+`DOOZERS_HOME`, is decided as each is built. The secrets of a stored instance are in the secret
+store, at `instances/<id>/<key>`, and set in the web UI.
 
 Transition: the current implementation still reads the environment instances from `doozers.toml`.
 Each moves to storage Doozers manages as its web UI lands; the migration isn't designed, except for
@@ -1666,11 +1673,10 @@ timezone = "America/Los_Angeles"   # for users who set none; default: the system
 # name. The core uses a built-in component with that name if there is one, else the plugin
 # doozers-<kind>-<component>. A provider's `config` is imported on the first start, then ignored.
 [provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
 
 [provider.openrouter]
 component = "openai"
-config = { base_url = "https://openrouter.ai/api/v1", api_key = { env = "OPENROUTER_API_KEY" } }
+config = { base_url = "https://openrouter.ai/api/v1" }
 
 [channel.web]
 
@@ -1738,8 +1744,8 @@ prompt_file = "morning.md"
 deliver_to = "stephen"
 ```
 
-Reload (reopened: _Deferred, D28_): the core watches these files and `secrets.toml`. After changes
-settle (500 ms), it parses and validates the whole config.
+Reload (reopened: _Deferred, D28_): the core watches these files. After changes settle (500 ms), it
+parses and validates the whole config.
 
 - Invalid: keep running the previous config, log the error, and report it in `doozers status`.
 - Valid: apply the difference. Agents apply to the next turn (routes already change at runtime in

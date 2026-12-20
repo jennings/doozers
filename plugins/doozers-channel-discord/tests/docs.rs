@@ -1,67 +1,8 @@
-//! The examples in the user guide are valid for the plugin.
+//! The settings and identities in the user guide match the plugin.
 
 use doozers_channel_discord::config::{Config, Settings};
 
 const DISCORD: &str = include_str!("../../../Docs/user/discord.md");
-
-/// The TOML documents in the ```` ```toml ```` blocks of `markdown` that parse.
-fn documents(markdown: &str) -> Vec<toml::Table> {
-    let mut documents = Vec::new();
-    let mut lines = markdown.lines();
-    while let Some(line) = lines.next() {
-        if line != "```toml" {
-            continue;
-        }
-        let block: Vec<&str> = lines.by_ref().take_while(|l| *l != "```").collect();
-        if let Ok(document) = block.join("\n").parse::<toml::Table>() {
-            documents.push(document);
-        }
-    }
-    documents
-}
-
-/// Replaces `{ secret = ... }` and `{ env = ... }` with a plain value, as Doozers does.
-fn resolve(value: &mut serde_json::Value) {
-    if let Some(table) = value.as_object_mut() {
-        if table.len() == 1 && (table.contains_key("secret") || table.contains_key("env")) {
-            *value = "resolved-token".into();
-            return;
-        }
-        table.values_mut().for_each(resolve);
-    }
-}
-
-#[test]
-fn the_instances_in_the_guide_are_valid() {
-    let mut configs = Vec::new();
-    for document in documents(DISCORD) {
-        let Some(channels) = document.get("channel").and_then(toml::Value::as_table) else {
-            continue;
-        };
-        for (name, instance) in channels {
-            let component = instance
-                .get("component")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(name);
-            if component == "discord" {
-                let mut config = instance.get("config").map_or_else(
-                    || serde_json::json!({}),
-                    |c| serde_json::to_value(c).unwrap(),
-                );
-                resolve(&mut config);
-                configs.push(config);
-            }
-        }
-    }
-    assert_eq!(configs.len(), 2);
-    for config in configs {
-        let parsed: Config =
-            serde_json::from_value(config.clone()).unwrap_or_else(|e| panic!("{config}: {e}"));
-        if let Err(e) = Settings::new(parsed) {
-            panic!("{config}: {e}");
-        }
-    }
-}
 
 #[test]
 fn the_guide_shows_the_documented_defaults_and_limits() {

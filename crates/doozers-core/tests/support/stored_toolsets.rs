@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use doozers_core::config::{Config, RemoteContext, Secrets, ToolsetSpec, remote_toolset};
+use doozers_core::config::{Config, RemoteContext, ToolsetSpec, remote_toolset};
 use doozers_core::net::AddressPolicy;
 use doozers_core::paths::DataRoot;
 use doozers_store::InstanceId;
@@ -17,25 +17,18 @@ fn next_id(config: &Config) -> InstanceId {
 }
 
 /// Adds each `(name, spec)` to `config` as a running remote toolset, in order. `spec` is TOML text
-/// with the keys of a toolset (`url = "https://example.com/mcp"`), at the top level. Credentials
-/// that are references resolve against the `secrets.toml` of `root` as it is now, and no
-/// environment.
+/// with the keys of a toolset (`url = "https://example.com/mcp"`), at the top level. A credential
+/// is its value: a reference isn't resolved.
 ///
 /// # Panics
 ///
 /// If a spec doesn't parse or validate.
 pub fn add_toolsets(root: &DataRoot, config: &mut Config, toolsets: &[(&str, &str)]) {
-    let secrets =
-        Secrets::load(&root.secrets_file()).unwrap_or_else(|error| panic!("secrets: {error}"));
     for (name, spec) in toolsets {
         let parsed =
             ToolsetSpec::from_toml(spec).unwrap_or_else(|error| panic!("toolset {name}: {error}"));
         let instance = remote_toolset(
-            &RemoteContext {
-                root,
-                secrets: &secrets,
-                env: &|_| None,
-            },
+            &RemoteContext { root },
             next_id(config),
             name,
             &parsed,

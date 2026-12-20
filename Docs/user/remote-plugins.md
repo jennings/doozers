@@ -70,17 +70,16 @@ Run `doozers-channel-discord --help` for the full list of options.
 
 ## Point Doozers at it
 
-Add `address` to the instance in `doozers.toml`. The plugin's settings stay in `config`, the same as
-for a plugin Doozers launches:
+Add `address` to the plugin's table in `doozers.toml`:
 
 ```toml
 [channel.discord]
 component = "discord"
 address = "https://discord.example.com:7443"
-
-[channel.discord.config]
-token = { secret = "discord" }
 ```
+
+Then add the channel on the [Channels page](web.md#adding-a-channel) with its settings, the same as
+for a plugin Doozers launches.
 
 The certificate must be valid for the host in `address` and issued by a public certificate
 authority. See [Configuration](configuration.md#remote-plugins) for the keys of a remote instance.

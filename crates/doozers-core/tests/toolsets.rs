@@ -509,15 +509,9 @@ async fn remote_server_with_a_bearer_token(_log: &Log) {
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await });
 
-    // Remote toolsets are stored ones, with their tokens in `secrets.toml`.
+    // A remote toolset's credential is its value, as the toolset host builds it from the secret
+    // store.
     let home = Home::new("");
-    let secrets = home.root.secrets_file();
-    fs::write(
-        &secrets,
-        format!("remote = \"{BEARER}\"\nwrong = \"not-the-token\"\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o600)).unwrap();
     let mut config = home.config();
     add_toolsets(
         &home.root,
@@ -525,11 +519,11 @@ async fn remote_server_with_a_bearer_token(_log: &Log) {
         &[
             (
                 "remote",
-                &format!("url = \"{url}\"\nauth = {{ bearer = {{ secret = \"remote\" }} }}\n"),
+                &format!("url = \"{url}\"\nauth = {{ bearer = \"{BEARER}\" }}\n"),
             ),
             (
                 "wrong",
-                &format!("url = \"{url}\"\nauth = {{ bearer = {{ secret = \"wrong\" }} }}\n"),
+                &format!("url = \"{url}\"\nauth = {{ bearer = \"not-the-token\" }}\n"),
             ),
         ],
     );

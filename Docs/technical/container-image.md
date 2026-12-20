@@ -146,8 +146,7 @@ Each service names its published image and the Dockerfile that builds it, so `do
 pulls the images and `--build` builds them from the checkout, tagged with the published names.
 
 - **Token.** `DOOZERS_ENVIRONMENT_DOCKER_TOKEN` from `.env` goes into both containers. The plugin
-  reads it as its token, and `doozers.toml` refers to it with `{ env = ... }` as the bearer
-  credential, so the token needs no `secrets.toml` entry.
+  reads it as its token. Doozers gets it as the bearer token on the plugin's page in the web UI.
 - **Socket.** `CONTAINER_ENGINE_SOCKET` has no default. Compose refuses to start without it, so the
   file never mounts the rootful `/var/run/docker.sock` of the Doozers host by accident.
 - **SELinux.** The plugin's service sets `label=disable`, which the socket needs on SELinux hosts
