@@ -62,12 +62,13 @@ with history), gives that row back as it was (`Store::instance_unmanage`), so th
 the name. `remove` writes the tombstone, stops the instance, deletes every secret under
 `instances/<id>`, and calls the host's `removed`, which deletes what the host kept elsewhere (a
 toolset's data directory, its sandbox spec, and its users' tokens). `restart` validates and starts
-the stored instance again.
+the stored instance again, and `restart_plugin` does that for every instance of a plugin.
 
 The lock is held across the host's `start`, which keeps what runs the same as what is stored. A
 provider starts in the time it takes to build an HTTP client. A kind whose instances take longer to
 start returns from `start` once the instance is launched and reports what follows through
-`InstanceHost::status`.
+`InstanceHost::status` (`Starting`, then `Running`, `BackingOff`, or `Failed`), and queues a change
+to an instance that is still launching behind the launch, so the lock is never held for a launch.
 
 The names are valid instance names, and `new` is reserved because it is the address of the form for
 a new instance. They are unique among the live instances of a kind ignoring case, which the store
@@ -113,13 +114,22 @@ its plugin is missing, because there are no fields to build the form from.
 | `start(id, candidate)`      | Registers it in the registry with the settings it was built from  |
 | `stop(id, name)`, `disabled(id, name, reason)` | Unregisters it; `disabled` also records the reason, in the same step |
 | `status(id)`                | Nothing: the manager's record of the last start is the status     |
+| `refresh(plugin)`           | Nothing: a provider's fields are compiled in                      |
+| `retry(plugin)`             | Nothing: there is nothing to ask                                  |
+| `locked(plugin)`            | Nothing: any provider can be removed or renamed                   |
+| `removed(id)`               | Nothing: a provider keeps no files                                |
 
 A provider is a client of an HTTP API, so starting one launches nothing. A toolset's host
 (`toolsets::instances::ToolsetInstanceHost`) adds the instance to the live configuration and to the
 `ToolsetHost`, which launches a stdio server or connects to a remote one and reports its state
 through `status` ([Toolsets](toolsets.md#toolset-instances)). It uses the two hooks that a provider
 doesn't: `adjust` and `changed`. A channel puts its process or remote connection here too. What runs
-keeps changing, so `status` lets the host report it, and `InstanceStatus` can gain variants.
+keeps changing, so `status` lets the host report it. `InstanceStatus` is `Running`, `Starting`,
+`BackingOff { until, error }`, `Failed(error)`, or `Disabled(reason)`. A kind whose plugins say what
+their settings are by being asked (a launched plugin's `Describe`) asks in `refresh`, which the
+manager calls before it reads the fields to add or start an instance, and which a form for a new
+instance calls first (`InstanceManager::refresh`). A host that remembers a failed ask for a moment
+forgets it in `retry`, which a restart of one instance or of a plugin's instances calls first.
 
 ## Importing doozers.toml
 

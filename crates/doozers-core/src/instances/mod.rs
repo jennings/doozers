@@ -39,10 +39,12 @@
 //! One async lock per manager, so per kind, spans each change, `host.start` included. That keeps
 //! what runs the same as what is stored: no change begins while another's start is unfinished, and
 //! two starts of one instance never overlap. A provider starts in the time it takes to build an
-//! HTTP client, so the lock is never held long. A kind whose instances take a while to start
-//! (a channel launching a program) should have the host return from `start` as soon as the
-//! instance is launched and report what happens after that through [`InstanceHost::status`]; a
-//! per-instance lock is the next step if that isn't enough.
+//! HTTP client, so the lock is never held long. A kind whose instances take a while to start (a
+//! channel launching a program) has the host return from `start` as soon as the instance is
+//! launched, and report what happens after that through [`InstanceHost::status`]
+//! ([`InstanceStatus::Starting`], [`BackingOff`](InstanceStatus::BackingOff),
+//! [`Failed`](InstanceStatus::Failed)). A change to an instance that is still launching is queued
+//! behind the launch by the host, not by the manager's lock.
 //!
 //! # Renaming
 //!
@@ -51,6 +53,8 @@
 //! says (for a provider, the `<name>/<model>` of `models`, `compaction_model`, and a job's
 //! `model`). The steps and their undo are in [`rename`].
 
+#[cfg(test)]
+pub(crate) mod fake;
 mod manager;
 mod rename;
 pub(crate) mod settings;
@@ -126,6 +130,25 @@ pub trait InstanceHost: Send + Sync + 'static {
     /// The names of the plugins an instance can be of now, sorted.
     fn plugins(&self) -> Vec<String>;
 
+    /// Why the instances of `plugin` can't be removed or renamed, if they can't: a kind has an
+    /// instance that is part of the core (the web channel). Such an instance can still be
+    /// restarted.
+    fn locked(&self, _plugin: &str) -> Option<String> {
+        None
+    }
+
+    /// Brings what the host knows about `plugin` up to date, before the manager reads its
+    /// [`fields`](Self::fields): a kind whose plugins say what their settings are by being asked
+    /// (a launched channel plugin's `Describe`) asks here. Called before each start of an
+    /// instance and when a form for a new one is built; it should be cheap when nothing changed.
+    async fn refresh(&self, _plugin: &str) {}
+
+    /// Forgets that asking about `plugin` failed, so the next [`refresh`](Self::refresh) asks
+    /// again: a host that remembers a failure for a moment (so the instances of one broken plugin
+    /// that start together don't each wait for it) is told when an admin restarts an instance or
+    /// a plugin's instances.
+    fn retry(&self, _plugin: &str) {}
+
     /// The settings an instance of `plugin` has.
     ///
     /// # Errors
@@ -181,6 +204,10 @@ pub trait InstanceHost: Send + Sync + 'static {
 
     /// Starts the instance `id`, or replaces it if one of that name runs.
     ///
+    /// A kind whose instances are slow to start returns once the instance is launched, and says
+    /// what follows through [`status`](Self::status): the manager holds its lock across this call.
+    /// An error here is for what is wrong before anything launches.
+    ///
     /// # Errors
     ///
     /// The reason it didn't start, which disables the instance.
@@ -217,15 +244,34 @@ pub trait InstanceHost: Send + Sync + 'static {
 }
 
 /// Whether an instance runs. A kind whose instances change state while they run reports it through
-/// [`InstanceHost::status`], so more variants (starting, backing off after a failure) can be
-/// added without breaking a match outside the core.
+/// [`InstanceHost::status`], so more variants can be added without breaking a match outside the
+/// core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InstanceStatus {
-    /// It was started and hasn't been stopped.
+    /// It was started and hasn't been stopped. For a kind that reports its own status, it is up.
     Running,
+    /// It was started and isn't up yet: a launched program is starting.
+    Starting,
+    /// It went down, or didn't come up, and will be started again at `until`.
+    BackingOff {
+        /// When the next attempt starts.
+        until: Timestamp,
+        /// Why it went down.
+        error: String,
+    },
+    /// It went down, or didn't come up, for a reason starting again won't fix (the plugin refused
+    /// the settings, say). It starts again when it is restarted, or its binary changes.
+    Failed(String),
     /// It isn't started, and why: its plugin is missing, or its settings no longer validate.
     Disabled(String),
+}
+
+impl InstanceStatus {
+    /// Whether it is up, or on its way to it: not disabled, not down.
+    pub fn is_started(&self) -> bool {
+        matches!(self, Self::Running | Self::Starting)
+    }
 }
 
 /// One instance, as a page shows it. Holds no secret value.

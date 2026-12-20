@@ -111,6 +111,12 @@ impl<H: InstanceHost> InstanceManager<H> {
         self.host.extra_keys(plugin)
     }
 
+    /// Brings what the host knows about `plugin` up to date, so [`fields`](Self::fields) is
+    /// current: the form that adds an instance calls it first (see [`InstanceHost::refresh`]).
+    pub async fn refresh(&self, plugin: &str) {
+        self.host.refresh(plugin).await;
+    }
+
     /// Every instance, by name.
     ///
     /// # Errors
@@ -152,6 +158,7 @@ impl<H: InstanceHost> InstanceManager<H> {
     ) -> Result<InstanceView, InstanceError> {
         let _changing = self.changing.lock().await;
         let instance_name = check_name(name)?;
+        self.host.refresh(plugin).await;
         let fields = self.host.fields(plugin).map_err(InstanceError::whole)?;
         self.host.adjust(plugin, None, &mut input)?;
         let (settings, secrets) = split(&fields, &input.values);
@@ -258,6 +265,9 @@ impl<H: InstanceHost> InstanceManager<H> {
     pub async fn remove(&self, name: &str) -> Result<(), InstanceError> {
         let _changing = self.changing.lock().await;
         let row = self.find(name).await?;
+        if let Some(reason) = self.host.locked(&row.plugin) {
+            return Err(InstanceError::Refused { reason });
+        }
         self.store
             .remove_instance(self.kind(), &row.name, Timestamp::now())
             .await?;
@@ -284,8 +294,31 @@ impl<H: InstanceHost> InstanceManager<H> {
     pub async fn restart(&self, name: &str) -> Result<InstanceView, InstanceError> {
         let _changing = self.changing.lock().await;
         let row = self.find(name).await?;
+        self.host.retry(&row.plugin);
         self.load(&row).await;
         self.view_of(&row).await
+    }
+
+    /// [`restart`](Self::restart) for every instance of `plugin` (ignoring ASCII case), in name
+    /// order, under one lock: what changing a plugin's connection credentials does, and the page's
+    /// button that restarts them all.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`] or [`InstanceError::Secrets`].
+    pub async fn restart_plugin(&self, plugin: &str) -> Result<Vec<InstanceView>, InstanceError> {
+        let _changing = self.changing.lock().await;
+        self.host.retry(plugin);
+        let rows = self.store.managed_instances(self.kind()).await?;
+        let mut views = Vec::new();
+        for row in rows
+            .iter()
+            .filter(|row| row.plugin.eq_ignore_ascii_case(plugin))
+        {
+            self.load(row).await;
+            views.push(self.view_of(row).await?);
+        }
+        Ok(views)
     }
 
     /// The managed instance `name`.
@@ -316,6 +349,7 @@ impl<H: InstanceHost> InstanceManager<H> {
 
     pub(super) async fn try_load(&self, row: &Instance) -> Result<(), String> {
         let name = InstanceName::new(row.name.clone())?;
+        self.host.refresh(&row.plugin).await;
         let fields = self.host.fields(&row.plugin)?;
         let stored = self
             .stored_secrets(row.id, &fields)

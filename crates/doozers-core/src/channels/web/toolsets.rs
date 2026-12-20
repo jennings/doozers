@@ -338,7 +338,7 @@ async fn detail_page(
         updated: times.show(view.updated_at),
         disabled: match &view.status {
             InstanceStatus::Disabled(reason) => Some(reason.clone()),
-            InstanceStatus::Running => None,
+            _ => None,
         },
         tools,
         name: view.name,
@@ -626,7 +626,7 @@ async fn edit_page(
         InstanceStatus::Disabled(reason) => Some(format!(
             "This MCP server is disabled: {reason}. Saving starts it if the settings are valid."
         )),
-        InstanceStatus::Running => None,
+        _ => None,
     };
     render_form(
         &user,
