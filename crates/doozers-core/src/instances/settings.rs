@@ -13,7 +13,7 @@ use doozers_store::InstanceId;
 use doozers_types::{FieldType, InstanceField};
 use serde_json::{Map, Value};
 
-use crate::config::{KeyPath, Secret};
+use crate::config::{KeyPath, Secret, Segment};
 use crate::secrets::SecretPath;
 
 /// The first segment of an instance's secrets.
@@ -153,6 +153,27 @@ pub(crate) fn without_keys(settings: &Value, except: &[&str]) -> Value {
         object.retain(|key, _| !except.contains(&key.as_str()));
     }
     declared
+}
+
+/// The dotted settings key of `path`, which stops before an array index, so a secret in an array
+/// takes the whole array with it.
+pub(crate) fn dotted_key(path: &KeyPath) -> String {
+    path.segments()
+        .iter()
+        .map_while(|segment| match segment {
+            Segment::Key(key) => Some(key.as_str()),
+            Segment::Index(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Whether the settings key `key` is the field `field` or inside it.
+pub(crate) fn covers(field: &str, key: &str) -> bool {
+    key == field
+        || key
+            .strip_prefix(field)
+            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 #[cfg(test)]

@@ -24,9 +24,9 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::{extra_setting_keys, instance_fields, unknown_keys};
-use crate::config::{Config, InstanceName, KeyPath, Segment, UnknownKey};
+use crate::config::{Config, InstanceName, KeyPath, UnknownKey};
 use crate::instances::settings::{
-    remove, secret_path, secret_text, secrets_root, split, without_keys,
+    covers, dotted_key, remove, secret_path, secret_text, secrets_root, split, without_keys,
 };
 use crate::secrets::{SecretError, SecretProvider};
 
@@ -186,27 +186,6 @@ pub async fn import_tables(
         imported,
         ignored: Vec::new(),
     })
-}
-
-/// The dotted settings key of `path`, which stops before an array index, so a secret in an array
-/// takes the whole array with it.
-fn dotted_key(path: &KeyPath) -> String {
-    path.segments()
-        .iter()
-        .map_while(|segment| match segment {
-            Segment::Key(key) => Some(key.as_str()),
-            Segment::Index(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-/// Whether the settings key `key` is the field `field` or inside it.
-fn covers(field: &str, key: &str) -> bool {
-    key == field
-        || key
-            .strip_prefix(field)
-            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 #[cfg(all(test, feature = "provider-anthropic", feature = "provider-openai"))]
