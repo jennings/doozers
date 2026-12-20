@@ -22,7 +22,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use doozers_store::{Instance, InstanceId, Store};
@@ -39,7 +38,8 @@ use crate::config::{
 };
 use crate::instances::{Candidate, InstanceHost, InstanceManager, InstanceStatus, Rewrite};
 use crate::plugin_host::{
-    ChannelLimits, DescribeInfo, DescribedHook, Launcher, PluginHost, PluginState,
+    ChannelLimits, DescribeInfo, DescribedHook, Descriptions, Launcher, PluginHost, PluginState,
+    Stamp,
 };
 use crate::registry::Registry;
 use crate::routes::Routes;
@@ -48,10 +48,6 @@ use crate::users::Users;
 
 /// The group of the settings the core applies itself.
 pub const CORE: &str = "core";
-
-/// How long a failed `Describe` of a plugin is remembered, so the instances of one broken plugin
-/// that start together don't each wait for the same failure.
-const FAILURE_MEMORY: Duration = Duration::from_secs(5);
 
 /// The settings the core applies to every instance of a launched or remote channel plugin.
 pub fn core_fields() -> Vec<InstanceField> {
@@ -85,43 +81,13 @@ pub fn core_fields() -> Vec<InstanceField> {
     ]
 }
 
-/// What the host knows about one plugin's settings.
-#[derive(Clone)]
-struct Described {
-    /// What the plugin's program (or address) was when it was asked.
-    stamp: Stamp,
-    /// The settings it declares, or why they aren't known.
-    fields: Result<Vec<InstanceField>, String>,
-    /// When it was asked.
-    at: Instant,
-}
-
-/// What identifies the program or address a plugin was asked about: another one has to be asked
-/// again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Stamp {
-    Binary(Option<(PathBuf, u64, Option<SystemTime>)>),
-    Remote(String),
-}
-
 /// What identifies the program or address of the plugin the table `table` defines now.
 async fn stamp_of(launcher: &Launcher, table: &ChannelInstance) -> Stamp {
-    match &table.runtime {
-        ChannelRuntime::Remote(remote) => Stamp::Remote(remote.url.to_string()),
-        _ => {
-            let launcher = launcher.clone();
-            let component = table.component.clone();
-            let found = tokio::task::spawn_blocking(move || {
-                let path = launcher.find_binary(Kind::Channel, &component)?;
-                let meta = std::fs::metadata(&path).ok()?;
-                Some((path, meta.len(), meta.modified().ok()))
-            })
-            .await
-            .ok()
-            .flatten();
-            Stamp::Binary(found)
-        }
-    }
+    let remote = match &table.runtime {
+        ChannelRuntime::Remote(remote) => Some(remote),
+        _ => None,
+    };
+    Stamp::of(launcher, Kind::Channel, &table.component, remote).await
 }
 
 /// The channel plugins of this core, their instances, and the plugin host that runs them.
@@ -136,8 +102,8 @@ pub struct ChannelHost {
     /// The users, whose identities linked through a user's channel name the channel by its
     /// current name.
     users: Arc<Users>,
-    /// What each plugin declares, by plugin name in lower case.
-    described: Arc<Mutex<BTreeMap<String, Described>>>,
+    /// What each plugin declares.
+    described: Arc<Descriptions>,
     /// Why each instance that isn't started isn't.
     disabled: Mutex<BTreeMap<InstanceId, String>>,
     /// The instances that are built into the core, not supervised.
@@ -298,15 +264,11 @@ impl ChannelHost {
                              doozers.toml",
                         );
                         let stamp = stamp_of(plugins.launcher(), &table).await;
-                        lock(&described).insert(
-                            table.name.as_str().to_ascii_lowercase(),
-                            Described {
-                                stamp,
-                                fields: info
-                                    .instance_fields
-                                    .ok_or_else(|| "the plugin declares no settings".to_owned()),
-                                at: Instant::now(),
-                            },
+                        described.record(
+                            table.name.as_str(),
+                            stamp,
+                            info.instance_fields
+                                .ok_or_else(|| "the plugin declares no settings".to_owned()),
                         );
                     }
                     Ok(None) => {}
@@ -493,19 +455,15 @@ impl InstanceHost for ChannelHost {
     }
 
     async fn refresh(&self, plugin: &str) {
-        let key = plugin.to_ascii_lowercase();
         let Some(table) = self.table(plugin) else {
-            lock(&self.described).remove(&key);
+            self.described.forget(plugin);
             return;
         };
         if matches!(table.runtime, ChannelRuntime::BuiltIn) {
             return;
         }
         let stamp = self.stamp(&table).await;
-        if let Some(known) = lock(&self.described).get(&key)
-            && known.stamp == stamp
-            && (known.fields.is_ok() || known.at.elapsed() < FAILURE_MEMORY)
-        {
+        if self.described.is_current(plugin, &stamp) {
             return;
         }
         let fields = match self.plugins.describe_channel_plugin(&table).await {
@@ -526,25 +484,11 @@ impl InstanceHost for ChannelHost {
                 )),
             },
         };
-        lock(&self.described).insert(
-            key,
-            Described {
-                stamp,
-                fields,
-                at: Instant::now(),
-            },
-        );
+        self.described.record(plugin, stamp, fields);
     }
 
     fn retry(&self, plugin: &str) {
-        let mut described = lock(&self.described);
-        let key = plugin.to_ascii_lowercase();
-        if described
-            .get(&key)
-            .is_some_and(|known| known.fields.is_err())
-        {
-            described.remove(&key);
-        }
+        self.described.retry(plugin);
     }
 
     fn fields(&self, plugin: &str) -> Result<Vec<InstanceField>, String> {
@@ -553,9 +497,9 @@ impl InstanceHost for ChannelHost {
             // The web channel's settings are in doozers.toml and apply at startup.
             return Ok(Vec::new());
         }
-        let declared = lock(&self.described)
-            .get(&defined.name.as_str().to_ascii_lowercase())
-            .map(|described| described.fields.clone())
+        let declared = self
+            .described
+            .fields(defined.name.as_str())
             .unwrap_or_else(|| {
                 Err("the plugin hasn't been asked what its settings are".to_owned())
             })?;

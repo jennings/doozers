@@ -22,6 +22,7 @@
 //! disconnects) at shutdown. See `Docs/technical/plugin-host.md`.
 
 mod describe_cache;
+mod descriptions;
 mod grpc;
 mod instance;
 mod oauth;
@@ -62,6 +63,7 @@ use tonic_health::pb::health_check_response::ServingStatus;
 use tracing::{Instrument as _, info, warn};
 
 pub use self::describe_cache::{DescribeCache, DescribeInfo, RequestedGrants};
+pub(crate) use self::descriptions::{Descriptions, Stamp};
 pub use self::grpc::{CallMetadata, PluginConnection, PluginTransport};
 use self::instance::{InstanceRuntime, PluginInstance, check_describe, declared_fields};
 pub use self::process::{PluginProcess, STDERR_TARGET};
