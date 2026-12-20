@@ -43,8 +43,16 @@
 //! (a channel launching a program) should have the host return from `start` as soon as the
 //! instance is launched and report what happens after that through [`InstanceHost::status`]; a
 //! per-instance lock is the next step if that isn't enough.
+//!
+//! # Renaming
+//!
+//! [`InstanceManager::rename`] changes the name, and rewrites what refers to it in the agents'
+//! `agent.toml` files, the way the host's [`rewrite_references`](InstanceHost::rewrite_references)
+//! says (for a provider, the `<name>/<model>` of `models`, `compaction_model`, and a job's
+//! `model`). The steps and their undo are in [`rename`].
 
 mod manager;
+mod rename;
 pub(crate) mod settings;
 
 #[cfg(all(test, feature = "provider-anthropic", feature = "provider-openai"))]
@@ -61,6 +69,7 @@ use crate::config::{InstanceName, KeyPath};
 use crate::secrets::SecretError;
 
 pub use manager::{InstanceManager, InstanceManagerOptions};
+pub use rename::{AgentRewritten, RenamePreview, Renamed};
 
 /// The name the web form for a new instance has in its address, so no instance can use it.
 pub const RESERVED_NAME: &str = "new";
@@ -77,6 +86,20 @@ pub struct Candidate {
     pub settings: Value,
     /// The paths in `settings` whose values are secrets, to keep out of anything shown or logged.
     pub secret_paths: BTreeSet<KeyPath>,
+}
+
+/// What a host did with the references to a renamed instance in an `agent.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rewrite {
+    /// The file refers to nothing that the name changes.
+    Unchanged,
+    /// The file with its references rewritten, and how many.
+    Rewritten {
+        /// The new text.
+        text: String,
+        /// How many references changed.
+        changes: usize,
+    },
 }
 
 /// What a kind of instance needs from the core around the manager: which plugins exist, what
@@ -138,6 +161,14 @@ pub trait InstanceHost: Send + Sync + 'static {
     fn status(&self, _id: InstanceId) -> Option<InstanceStatus> {
         None
     }
+
+    /// Rewrites what the text of an `agent.toml` refers to by the name `old`, for the new name.
+    ///
+    /// # Errors
+    ///
+    /// Why the references can't be rewritten safely, which refuses the rename.
+    fn rewrite_references(&self, agent_toml: &str, old: &str, new: &str)
+    -> Result<Rewrite, String>;
 }
 
 /// Whether an instance runs. A kind whose instances change state while they run reports it through
@@ -212,12 +243,42 @@ pub enum InstanceError {
     /// The instance was changed since the caller read it.
     #[error("the instance was changed since it was loaded")]
     Stale,
+    /// A rename was refused although the new name is fine: something stands in its way, and the
+    /// reason says what. Nothing changed.
+    #[error("{reason}")]
+    Refused {
+        /// What stands in the way.
+        reason: String,
+    },
+    /// A step of a rename failed. The steps before it were undone, except what `undo_errors`
+    /// lists.
+    #[error("{}", failed_message(.step, .error, .undo_errors))]
+    Failed {
+        /// The step that failed.
+        step: String,
+        /// Why.
+        error: String,
+        /// Changes that couldn't be undone, which the admin puts right by hand.
+        undo_errors: Vec<String>,
+    },
     /// The database failed.
     #[error("cannot store the instances: {0}")]
     Store(doozers_store::Error),
     /// The secret store failed. The change may be half done.
     #[error("cannot keep the instance's secrets: {0}")]
     Secrets(SecretError),
+}
+
+fn failed_message(step: &str, error: &str, undo_errors: &[String]) -> String {
+    if undo_errors.is_empty() {
+        format!("{step}: {error}. Nothing was changed.")
+    } else {
+        format!(
+            "{step}: {error}. Undoing the earlier steps failed too, so the rename is partly \
+             done; put these right by hand: {}",
+            undo_errors.join("; ")
+        )
+    }
 }
 
 fn key_prefix(key: &str) -> String {

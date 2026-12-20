@@ -11,8 +11,9 @@ use doozers_types::{InstanceField, Kind};
 
 use super::{MediaSource, ProviderSettings, build, extra_setting_keys, instance_fields};
 use crate::config::{InstanceName, PluginConfig};
-use crate::instances::{Candidate, InstanceHost};
+use crate::instances::{Candidate, InstanceHost, Rewrite};
 use crate::registry::Registry;
+use crate::rename::rename_model_references;
 
 /// The provider plugins of this core and the registry their instances run in.
 pub struct ProviderHost {
@@ -121,5 +122,14 @@ impl InstanceHost for ProviderHost {
         // One step, so a turn never finds the name with neither a provider nor the reason.
         self.registry
             .set_provider_disabled(name, Some(reason.to_owned()));
+    }
+
+    fn rewrite_references(
+        &self,
+        agent_toml: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<Rewrite, String> {
+        rename_model_references(agent_toml, old, new)
     }
 }

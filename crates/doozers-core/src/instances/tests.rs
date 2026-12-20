@@ -12,7 +12,10 @@ use doozers_store::Store;
 use doozers_types::{Kind, MediaRef, Timestamp};
 use serde_json::{Value, json};
 
-use super::{InstanceError, InstanceManager, InstanceManagerOptions, InstanceStatus, Settings};
+use super::{
+    AgentRewritten, InstanceError, InstanceManager, InstanceManagerOptions, InstanceStatus,
+    Settings,
+};
 use crate::config::{Config, InstanceName, LoadOptions};
 use crate::paths::DataRoot;
 use crate::providers::{MediaSource, ProviderHost};
@@ -46,6 +49,11 @@ const OLLAMA_PLUGIN: &str = "[provider.ollama]\ncomponent = \"openai\"\n";
 
 impl Fixture {
     async fn start(extra: &str) -> Self {
+        Self::start_with_agents(extra, &[]).await
+    }
+
+    /// [`start`](Self::start) with the agents `(id, agent.toml)`, loaded with the configuration.
+    async fn start_with_agents(extra: &str, agents: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = DataRoot::new(dir.path(), Path::new("/tmp")).unwrap();
         root.create_layout().unwrap();
@@ -59,6 +67,11 @@ impl Fixture {
             .await
             .unwrap(),
         );
+        for (id, toml) in agents {
+            let agent = root.agents_dir().join(id);
+            std::fs::create_dir_all(&agent).unwrap();
+            std::fs::write(agent.join("agent.toml"), toml).unwrap();
+        }
         let (registry, manager) = over(&root, &store, &secrets, extra).await;
         Self {
             _dir: dir,
@@ -114,8 +127,11 @@ async fn over(
     let registry = Arc::new(Registry::new(root.clone(), Arc::new(config)));
     let manager = InstanceManager::start(InstanceManagerOptions {
         store: store.clone(),
+        root: root.clone(),
         secrets: secrets.clone(),
+        config: registry.live_config().clone(),
         host: Arc::new(ProviderHost::new(registry.clone(), Arc::new(NoMedia))),
+        agent_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
     .await
     .unwrap();
@@ -738,4 +754,262 @@ async fn a_failed_add_gives_back_the_history_of_the_name_it_adopted() {
         .await
         .unwrap();
     assert_eq!(added.id, before.id);
+}
+
+const AGENTS: [(&str, &str); 3] = [
+    (
+        "jeeves",
+        "models = [\"claude/claude-opus-5-5\", \"local/qwen3:8b\"]\n\
+         compaction_model = \"claude/claude-haiku-5-5\"\n\
+         # Tea at four.\n\
+         [[jobs]]\nid = \"tea\"\ncron = \"0 16 * * *\"\nprompt = \"tea\"\nmodel = \"claude/m\"\n",
+    ),
+    ("bunter", "models = [\"local/qwen3:8b\"]\n"),
+    ("wooster", "models = [\"claude/m\"]\n"),
+];
+
+async fn with_claude(extra: &str) -> Fixture {
+    let fixture = Fixture::start_with_agents(extra, &AGENTS).await;
+    fixture
+        .manager
+        .add(
+            "anthropic",
+            "claude",
+            settings(json!({ "api_key": "sk-1" })),
+        )
+        .await
+        .unwrap();
+    fixture
+}
+
+fn agent_toml(fixture: &Fixture, id: &str) -> String {
+    std::fs::read_to_string(fixture.root.agents_dir().join(id).join("agent.toml")).unwrap()
+}
+
+fn rewritten(fixture: &Fixture, id: &str) -> Vec<String> {
+    let config = fixture.registry.config();
+    let agent = &config.agents[&doozers_types::AgentId::new(id).unwrap()];
+    agent
+        .models
+        .iter()
+        .chain(agent.compaction_model.iter())
+        .chain(agent.jobs.iter().filter_map(|job| job.model.as_ref()))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rename_rewrites_the_models_of_the_agents_and_moves_the_running_provider() {
+    let fixture = with_claude("").await;
+    let before = fixture.manager.get("claude").await.unwrap();
+    fixture.store.record_usage(usage("claude")).await.unwrap();
+
+    let preview = fixture
+        .manager
+        .rename_preview("claude", "haiku")
+        .await
+        .unwrap();
+    assert_eq!(
+        preview.agents,
+        [
+            AgentRewritten {
+                agent: "jeeves".parse().unwrap(),
+                changes: 3
+            },
+            AgentRewritten {
+                agent: "wooster".parse().unwrap(),
+                changes: 1
+            },
+        ]
+    );
+    // The preview changed nothing.
+    assert_eq!(fixture.manager.get("claude").await.unwrap(), before);
+
+    let renamed = fixture.manager.rename("claude", "haiku").await.unwrap();
+    assert_eq!(renamed.from, "claude");
+    assert_eq!(renamed.agents, preview.agents);
+    assert_eq!(renamed.view.name, "haiku");
+    assert_eq!(renamed.view.id, before.id);
+    assert_eq!(renamed.view.status, InstanceStatus::Running);
+    assert!(renamed.view.updated_at > before.updated_at);
+
+    // The files say the new name and nothing else changed (the comment stays).
+    let jeeves = agent_toml(&fixture, "jeeves");
+    assert!(
+        jeeves.contains("models = [\"haiku/claude-opus-5-5\", \"local/qwen3:8b\"]"),
+        "{jeeves}"
+    );
+    assert!(
+        jeeves.contains("compaction_model = \"haiku/claude-haiku-5-5\""),
+        "{jeeves}"
+    );
+    assert!(
+        jeeves.contains("model = \"haiku/m\"") && jeeves.contains("# Tea at four."),
+        "{jeeves}"
+    );
+    assert_eq!(agent_toml(&fixture, "bunter"), AGENTS[1].1);
+    // The running configuration has them too, and the provider runs under the new name only.
+    assert_eq!(
+        rewritten(&fixture, "jeeves"),
+        [
+            "haiku/claude-opus-5-5",
+            "local/qwen3:8b",
+            "haiku/claude-haiku-5-5",
+            "haiku/m"
+        ]
+    );
+    assert!(matches!(
+        fixture.resolve("claude/m").unwrap_err(),
+        RegistryError::UnknownProvider(_)
+    ));
+    let model = fixture.resolve("haiku/m").unwrap();
+    assert_eq!(model.settings.unwrap().name.as_str(), "haiku");
+    // Its secret and its usage history are the instance's, under its id.
+    assert_eq!(
+        fixture
+            .secret(&format!("instances/{}/api_key", before.id))
+            .await,
+        Some("sk-1".to_owned())
+    );
+    let rows = fixture.store.instance_rows(Kind::Provider).await.unwrap();
+    assert_eq!(rows["haiku"].usage, 1);
+    assert!(!rows.contains_key("claude"));
+}
+
+fn usage(provider: &str) -> doozers_store::UsageRecord {
+    doozers_store::UsageRecord {
+        at: Timestamp::from_second(1_800_000_000).unwrap(),
+        provider: provider.into(),
+        model: "m".into(),
+        agent: doozers_types::AgentId::new("jeeves").unwrap(),
+        user: None,
+        session: None,
+        usage: Default::default(),
+        fallback: false,
+    }
+}
+
+#[tokio::test]
+async fn a_rename_that_is_not_allowed_changes_nothing() {
+    let fixture = with_claude("").await;
+    fixture
+        .manager
+        .add("openai", "local", settings(json!({})))
+        .await
+        .unwrap();
+    let err = |result: Result<_, InstanceError>| result.map(|_: super::Renamed| ()).unwrap_err();
+    for (old, new) in [
+        ("claude", "claude"),
+        ("claude", "bad name"),
+        ("claude", "new"),
+    ] {
+        let error = err(fixture.manager.rename(old, new).await);
+        assert_eq!(invalid(error).0, "", "{old} -> {new}");
+    }
+    assert!(matches!(
+        err(fixture.manager.rename("claude", "LOCAL").await),
+        InstanceError::Exists
+    ));
+    assert!(matches!(
+        err(fixture.manager.rename("nonesuch", "other").await),
+        InstanceError::NotFound
+    ));
+    assert_eq!(agent_toml(&fixture, "wooster"), AGENTS[2].1);
+    assert!(fixture.resolve("claude/m").is_ok());
+}
+
+/// A name that has history of its own can't be taken, and the plan says so before anything
+/// changes: a refusal, not a failed step.
+#[tokio::test]
+async fn a_rename_to_a_name_with_history_is_refused_before_anything_changes() {
+    let fixture = with_claude("").await;
+    fixture.store.record_usage(usage("taken")).await.unwrap();
+    let before = fixture.manager.get("claude").await.unwrap();
+
+    for error in [
+        fixture.manager.rename("claude", "taken").await.unwrap_err(),
+        fixture
+            .manager
+            .rename_preview("claude", "Taken")
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, InstanceError::Refused { .. }), "{error}");
+    }
+    for (id, toml) in AGENTS {
+        assert_eq!(agent_toml(&fixture, id), toml);
+    }
+    assert_eq!(fixture.manager.get("claude").await.unwrap(), before);
+    assert!(fixture.resolve("claude/m").is_ok());
+}
+
+#[tokio::test]
+async fn a_rename_that_fails_part_way_is_undone() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = with_claude("").await;
+    // `jeeves` is rewritten, and then `wooster`, in a directory that can't be written to, fails.
+    let wooster = fixture.root.agents_dir().join("wooster");
+    std::fs::set_permissions(&wooster, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::File::create(wooster.join("probe")).is_ok() {
+        // Running as root: permissions don't stop us, so this failure can't be provoked.
+        std::fs::set_permissions(&wooster, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let before = fixture.manager.get("claude").await.unwrap();
+
+    let error = fixture.manager.rename("claude", "haiku").await.unwrap_err();
+    std::fs::set_permissions(&wooster, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let InstanceError::Failed {
+        step, undo_errors, ..
+    } = &error
+    else {
+        panic!("{error}");
+    };
+    assert!(step.contains("wooster"), "{step}");
+    assert!(undo_errors.is_empty(), "{undo_errors:?}");
+
+    for (id, toml) in AGENTS {
+        assert_eq!(agent_toml(&fixture, id), toml);
+    }
+    assert_eq!(fixture.manager.get("claude").await.unwrap(), before);
+    assert!(
+        fixture.resolve("claude/m").is_ok(),
+        "runs under its old name again"
+    );
+    assert!(fixture.resolve("haiku/m").is_err());
+}
+
+#[tokio::test]
+async fn a_disabled_instance_is_renamed_and_stays_disabled_under_the_new_name() {
+    let mut fixture = Fixture::start_with_agents(OLLAMA_PLUGIN, &AGENTS).await;
+    fixture
+        .manager
+        .add("ollama", "local", settings(json!({})))
+        .await
+        .unwrap();
+    fixture.restart("").await;
+    let renamed = fixture.manager.rename("local", "Gateway").await.unwrap();
+    let InstanceStatus::Disabled(reason) = &renamed.view.status else {
+        panic!("{:?}", renamed.view.status);
+    };
+    assert!(agent_toml(&fixture, "bunter").contains("Gateway/qwen3:8b"));
+    assert_eq!(
+        fixture.resolve("Gateway/m").unwrap_err().to_string(),
+        format!("the provider `Gateway` is disabled: {reason}")
+    );
+    // The old name has no reason left over.
+    assert!(matches!(
+        fixture.resolve("local/m").unwrap_err(),
+        RegistryError::UnknownProvider(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_name_can_change_case_only() {
+    let fixture = with_claude("").await;
+    let renamed = fixture.manager.rename("claude", "Claude").await.unwrap();
+    assert_eq!(renamed.view.name, "Claude");
+    assert!(agent_toml(&fixture, "wooster").contains("Claude/m"));
+    assert!(fixture.resolve("Claude/m").is_ok());
 }

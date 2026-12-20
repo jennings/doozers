@@ -274,6 +274,42 @@ A core killed in the middle can leave some agents' globs rewritten and the row u
 Renaming the toolset to the new name again finishes it: the globs that already say `<new>__` are
 left as they are.
 
+## Renaming a stored instance
+
+`InstanceManager::rename` renames a provider instance stored in the database, in the running core,
+for the web UI ([Instances in the database](instances.md#renaming)). Providers are renamed only this
+way: they aren't renamed with Doozers stopped, because their name is the row's, and the
+`[provider.<name>]` table defines a plugin, not the instance. The steps are those of a stored
+toolset above, with the checks and rewrites that a provider needs:
+
+1. The checks, with nothing changed. The new name must be valid and free among the instances of the
+   kind ignoring case (another instance is `InstanceError::Exists`), and not `new`. A name that only
+   has history of its own, such as a removed provider's usage rows, is refused
+   (`InstanceError::Refused`), since a rename never merges two instances' history. The old name is
+   exempt, so the case of a name can change. Then every agent's `agent.toml` is read and
+   `rename::rename_model_references` rewrites the `<old>/` prefix of `models`, `compaction_model`,
+   and each job's `model`. The prefix is matched whole: `claude/` doesn't match `claude-2/`. A file
+   that can't be parsed refuses the rename (`InstanceError::Refused`), and so does an edited agent
+   that wouldn't load.
+2. The provider is withdrawn from the registry. A turn that names the old name fails until the
+   provider runs under the new one.
+3. Each agent's `agent.toml` is rewritten with the agent edit machinery.
+4. The row is renamed (`Store::rename_instance`).
+5. Each rewritten agent replaces the old one in the running configuration, and the provider is
+   validated again and registered under the new name. One that doesn't start is disabled, with the
+   reason, and keeps its new name.
+
+A failed step undoes the earlier ones, newest first: the files are put back if they still read what
+the rename wrote, the row is restored exactly (`Store::instance_restore`, so a form opened before is
+not stale), and the provider is started again under the old name. The error
+(`InstanceError::Failed`) names the step and lists what couldn't be undone. The rewrite takes the
+agent manager's lock, the one shared as `Runtime::agent_lock`.
+
+The usage rows and messages of the provider refer to its id, so its history follows the new name.
+The agents' references and a job's `model` are the only places a provider's name is written. A turn
+reads its agent when it starts, so only a turn that starts during the rename fails. Every later one
+uses the new name, a conversation in progress included.
+
 ## Crashes
 
 A failure the process can see is undone. If the process is killed (power loss, `kill -9`) during

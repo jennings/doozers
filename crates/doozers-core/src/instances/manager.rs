@@ -15,27 +15,38 @@ use super::settings::{
 use super::{
     Candidate, InstanceError, InstanceHost, InstanceStatus, InstanceView, RESERVED_NAME, Settings,
 };
-use crate::config::InstanceName;
+use crate::config::{InstanceName, LiveConfig};
+use crate::paths::DataRoot;
 use crate::secrets::{SecretError, SecretProvider};
 
 /// What [`InstanceManager::start`] needs.
 pub struct InstanceManagerOptions<H> {
     /// The database that holds the instances.
     pub store: Store,
+    /// The data root, for the agents' files that a rename rewrites.
+    pub root: DataRoot,
     /// Where the instances' secrets are.
     pub secrets: Arc<dyn SecretProvider>,
+    /// The running configuration, which a rename changes the agents of.
+    pub config: LiveConfig,
     /// What runs the instances.
     pub host: Arc<H>,
+    /// The lock the agent manager holds for a change to an agent: a rename rewrites the agents'
+    /// files, so it takes the same lock.
+    pub agent_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The stored instances of the kind `H` runs. One per core and kind; see the module docs of
 /// [`super`].
 pub struct InstanceManager<H: InstanceHost> {
-    store: Store,
-    secrets: Arc<dyn SecretProvider>,
-    host: Arc<H>,
+    pub(super) store: Store,
+    pub(super) root: DataRoot,
+    pub(super) secrets: Arc<dyn SecretProvider>,
+    pub(super) config: LiveConfig,
+    pub(super) host: Arc<H>,
+    pub(super) agent_lock: Arc<tokio::sync::Mutex<()>>,
     /// Held for the whole of each change.
-    changing: tokio::sync::Mutex<()>,
+    pub(super) changing: tokio::sync::Mutex<()>,
     state: Mutex<BTreeMap<InstanceId, InstanceStatus>>,
 }
 
@@ -61,8 +72,11 @@ impl<H: InstanceHost> InstanceManager<H> {
     pub async fn start(options: InstanceManagerOptions<H>) -> Result<Arc<Self>, InstanceError> {
         let manager = Arc::new(Self {
             store: options.store,
+            root: options.root,
             secrets: options.secrets,
+            config: options.config,
             host: options.host,
+            agent_lock: options.agent_lock,
             changing: tokio::sync::Mutex::new(()),
             state: Mutex::new(BTreeMap::new()),
         });
@@ -268,7 +282,7 @@ impl<H: InstanceHost> InstanceManager<H> {
     }
 
     /// The managed instance `name`.
-    async fn find(&self, name: &str) -> Result<Instance, InstanceError> {
+    pub(super) async fn find(&self, name: &str) -> Result<Instance, InstanceError> {
         self.store
             .instance(self.kind(), name)
             .await?
@@ -278,7 +292,7 @@ impl<H: InstanceHost> InstanceManager<H> {
 
     /// Validates and starts a stored instance, and records the outcome. Never fails: an instance
     /// that can't run is disabled.
-    async fn load(&self, row: &Instance) {
+    pub(super) async fn load(&self, row: &Instance) {
         let outcome = self.try_load(row).await;
         let status = match outcome {
             Ok(()) => InstanceStatus::Running,
@@ -293,7 +307,7 @@ impl<H: InstanceHost> InstanceManager<H> {
         lock(&self.state).insert(row.id, status);
     }
 
-    async fn try_load(&self, row: &Instance) -> Result<(), String> {
+    pub(super) async fn try_load(&self, row: &Instance) -> Result<(), String> {
         let name = InstanceName::new(row.name.clone())?;
         let fields = self.host.fields(&row.plugin)?;
         let stored = self
@@ -443,7 +457,7 @@ impl<H: InstanceHost> InstanceManager<H> {
     }
 
     /// `row` as a page shows it.
-    async fn view_of(&self, row: &Instance) -> Result<InstanceView, InstanceError> {
+    pub(super) async fn view_of(&self, row: &Instance) -> Result<InstanceView, InstanceError> {
         let fields = self.host.fields(&row.plugin).unwrap_or_default();
         let mut secrets_set = BTreeSet::new();
         for field in fields.iter().filter(|field| field.secret) {
@@ -474,7 +488,7 @@ impl<H: InstanceHost> InstanceManager<H> {
 }
 
 /// The valid, unreserved name `name`.
-fn check_name(name: &str) -> Result<InstanceName, InstanceError> {
+pub(super) fn check_name(name: &str) -> Result<InstanceName, InstanceError> {
     let instance_name = InstanceName::new(name).map_err(InstanceError::whole)?;
     if name.eq_ignore_ascii_case(RESERVED_NAME) {
         return Err(InstanceError::whole(format!(

@@ -28,7 +28,7 @@ use crate::toolsets::RESERVED_TOOLSET_NAME;
 use crate::toolsets::credentials;
 
 pub use edit::GlobChange;
-pub(crate) use edit::{ToolsetGlobs, rewrite_toolset_globs};
+pub(crate) use edit::{ToolsetGlobs, rename_model_references, rewrite_toolset_globs};
 
 /// What [`rename_instance`] changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
