@@ -722,6 +722,8 @@ about them, at once, and **can't be undone**:
 - Their own [model providers](#your-model-providers), with their settings and API keys. The page
   lists them, and the usage records of their providers stay without the user. Doozers also takes
   them off the list of who may use any global provider, and the page lists those providers.
+- Their own [channels](#your-channels), with their settings, tokens, and routes. The page lists
+  them.
 - Their workspaces, with everything in them. The page lists each one and the environment that holds
   it.
 - Approvals waiting for their answer, which are denied.
