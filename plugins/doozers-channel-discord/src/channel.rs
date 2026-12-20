@@ -110,30 +110,41 @@ impl SessionHandle {
             tracing::warn!("the Discord session didn't stop within {wait:?}");
         }
     }
+
+    /// Whether the session has ended already, so there is nothing left to stop.
+    fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
-/// Where `configure` leaves the [`SessionHandle`] for `main`. Cheap to clone.
+/// Where `configure` leaves the [`SessionHandle`]s for `main`. Cheap to clone.
+///
+/// A remote plugin configures one channel for each instance a core connects, so it holds one
+/// session for each channel that is still running.
 #[derive(Clone, Default)]
-pub struct SessionSlot(Arc<std::sync::Mutex<Option<SessionHandle>>>);
+pub struct SessionSlot(Arc<std::sync::Mutex<Vec<SessionHandle>>>);
 
 impl SessionSlot {
+    /// Keeps `handle`, and lets go of the sessions that have ended (a channel whose connection
+    /// closed).
     fn set(&self, handle: SessionHandle) {
-        *self
+        let mut sessions = self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|session| !session.is_finished());
+        sessions.push(handle);
     }
 
-    /// Stops the session `configure` started, if any, and waits for it up to `wait`.
+    /// Stops every session `configure` started, and waits for each up to `wait`.
     pub async fn shutdown(&self, wait: Duration) {
-        let handle = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(handle) = handle {
-            handle.shutdown(wait).await;
-        }
+        let sessions = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        futures::future::join_all(sessions.into_iter().map(|session| session.shutdown(wait))).await;
     }
 }
 
@@ -286,5 +297,53 @@ impl Channel for DiscordChannel {
 
     async fn send(&self, msg: OutboundMessage) -> Result<MessageId> {
         self.outbound.send(msg).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A session that ends when its token is cancelled, counting it in `closed`.
+    fn session(closed: &Arc<AtomicUsize>) -> SessionHandle {
+        let stop = CancellationToken::new();
+        let (token, closed) = (stop.clone(), Arc::clone(closed));
+        let task = tokio::spawn(async move {
+            token.cancelled().await;
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        SessionHandle {
+            stop,
+            task: Some(task),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_slot_stops_every_session_it_was_given() {
+        let (slot, closed) = (SessionSlot::default(), Arc::new(AtomicUsize::new(0)));
+        for _ in 0..3 {
+            slot.set(session(&closed));
+        }
+        slot.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(closed.load(Ordering::SeqCst), 3);
+        // Nothing is left to stop twice.
+        slot.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(closed.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn the_slot_lets_go_of_sessions_that_ended() {
+        let (slot, closed) = (SessionSlot::default(), Arc::new(AtomicUsize::new(0)));
+        let ended = session(&closed);
+        ended.stop.cancel();
+        while !ended.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        slot.set(ended);
+        slot.set(session(&closed));
+        slot.set(session(&closed));
+        assert_eq!(slot.0.lock().unwrap().len(), 2);
     }
 }

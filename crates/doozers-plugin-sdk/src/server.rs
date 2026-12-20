@@ -32,6 +32,8 @@ use crate::startup::{
     watch_stdin, write_handshake,
 };
 
+mod connections;
+
 /// How long in-flight calls get to finish once the plugin stops. Long-lived streams (a health
 /// `Watch`, a channel's `Events`) would otherwise hold a graceful shutdown open indefinitely.
 pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,6 +51,19 @@ pub(crate) struct Context {
 /// Builds a kind and its service once the plugin's state is open.
 pub(crate) type Build<'a> =
     Box<dyn FnOnce(&Context) -> io::Result<(Arc<dyn Kind>, Routes)> + Send + 'a>;
+
+/// Builds the kind and service of one connection of a remote plugin, once its state is open.
+pub(crate) type BuildPerConnection =
+    Arc<dyn Fn(&Context) -> io::Result<(Arc<dyn Kind>, Routes)> + Send + Sync>;
+
+/// How a remote plugin's services are built.
+pub(crate) enum Remote<'a> {
+    /// Once, for every connection to share: what the plugin has is the plugin's, and a core that
+    /// connects again finds it as the last one left it.
+    Shared(Build<'a>),
+    /// For each connection, from that connection's `Configure`, and destroyed when it closes.
+    PerConnection(BuildPerConnection),
+}
 
 /// Runs a launched plugin process to the end and returns its exit status. `display_name` is the
 /// binary's name, for messages; `build` makes the kind and its service once the startup checks
@@ -81,7 +96,8 @@ async fn serve(build: Build<'_>) -> Result<(), StartupError> {
         .await
         .map_err(|_| StartupError::Token("the stdin thread ended".into()))??;
 
-    let services = Services::open(data_dir, OnShutdown::Exit, build).await?;
+    let services =
+        Services::open(data_dir, OnShutdown::Exit, CancellationToken::new(), build).await?;
     let io = tokio::net::UnixStream::from_std(socket).map_err(StartupError::PluginFd)?;
     // One connection, then a stream that stays open: the end of `incoming` would end the server.
     let incoming = stream::iter([Ok::<_, io::Error>(io)]).chain(stream::pending());
@@ -99,15 +115,33 @@ async fn serve(build: Build<'_>) -> Result<(), StartupError> {
 }
 
 /// Runs a remote plugin until its shutdown signal, then drains.
-pub(crate) async fn run_remote(server: RemoteServer, build: Build<'_>) -> io::Result<()> {
+pub(crate) async fn run_remote(server: RemoteServer, remote: Remote<'_>) -> io::Result<()> {
     let parts = server.into_parts();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&parts.data_dir)?;
-    let services = Services::open(parts.data_dir, OnShutdown::Detach, build)
-        .await
-        .map_err(io::Error::other)?;
+    let build = match remote {
+        Remote::PerConnection(build) => {
+            return connections::serve(
+                parts.data_dir,
+                build,
+                parts.check,
+                parts.incoming,
+                parts.shutdown,
+            )
+            .await;
+        }
+        Remote::Shared(build) => build,
+    };
+    let services = Services::open(
+        parts.data_dir,
+        OnShutdown::Detach,
+        CancellationToken::new(),
+        build,
+    )
+    .await
+    .map_err(io::Error::other)?;
     let shutdown = parts.shutdown;
     services
         .serve(parts.check, parts.incoming, || Ok(()), shutdown)
@@ -123,11 +157,13 @@ struct Services {
 
 impl Services {
     /// Opens the SDK's state in `data_dir`, builds the kind, and adds `PluginService` and health
-    /// (`PluginService` serving, the kind's service not yet).
+    /// (`PluginService` serving, the kind's service not yet). `shutdown` is the token the
+    /// services stop their long-lived work on.
     async fn open(
         data_dir: PathBuf,
         on_shutdown: OnShutdown,
-        build: Build<'_>,
+        shutdown: CancellationToken,
+        build: impl FnOnce(&Context) -> io::Result<(Arc<dyn Kind>, Routes)>,
     ) -> Result<Self, StartupError> {
         let dirs = Arc::new(SdkDirs::open(&data_dir).map_err(StartupError::State)?);
         let (health, health_service) = tonic_health::server::health_reporter();
@@ -136,7 +172,7 @@ impl Services {
             blobs: Blobs::new(Arc::clone(&dirs)),
             dirs,
             health: health.clone(),
-            shutdown: CancellationToken::new(),
+            shutdown,
         };
         let (kind, routes) = build(&context).map_err(StartupError::State)?;
         health

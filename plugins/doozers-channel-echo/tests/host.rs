@@ -160,7 +160,14 @@ async fn the_plugin_declares_its_settings_in_describe() {
         .collect();
     assert_eq!(
         keys,
-        ["namespace", "echo", "echo_sender", "unavailable", "token"]
+        [
+            "namespace",
+            "echo",
+            "echo_sender",
+            "unavailable",
+            "token",
+            "files"
+        ]
     );
     let status = plugin.stop(STOP_GRACE).await.unwrap();
     assert!(status.success(), "{status}");

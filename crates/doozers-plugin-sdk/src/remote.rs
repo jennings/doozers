@@ -120,9 +120,11 @@ impl fmt::Debug for RemoteServer {
 }
 
 impl RemoteServer {
-    /// Serves on `listener`, keeping the plugin's state in `data_dir` (created if missing; the
-    /// SDK's own state goes in its `doozers-sdk/` subdirectory, as with a launched plugin's
-    /// `DOOZERS_PLUGIN_DATA`), and accepting the calls `auth` allows. Plain TCP until
+    /// Serves on `listener`, keeping the plugin's state in `data_dir` (created if missing). A
+    /// channel plugin's state belongs to one connection each, in `connections/<n>/` there, deleted
+    /// when the connection closes; an environment plugin's is the directory itself, with the SDK's
+    /// own state in its `doozers-sdk/` subdirectory as with a launched plugin's
+    /// `DOOZERS_PLUGIN_DATA`. It accepts the calls `auth` allows. Plain TCP until
     /// [`tls`](Self::tls); the core refuses plain TCP to a host other than its own unless the
     /// instance sets `insecure = true`. Runs until `SIGINT` or `SIGTERM` unless
     /// [`shutdown_on`](Self::shutdown_on) says otherwise.

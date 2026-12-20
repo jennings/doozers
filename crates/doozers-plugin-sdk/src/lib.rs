@@ -14,7 +14,8 @@
 //!   `grpc.health.v1.Health`, and the kind's service (`doozers.channel.v1.ChannelService` or
 //!   `doozers.environment.v1.EnvironmentService`), all with 16 MiB message limits;
 //! - at-least-once event delivery: every event from [`Channel::events`] is written to the data
-//!   directory before it's sent, and sent again until the core acks it, across restarts;
+//!   directory before it's sent, and sent again until the core acks it, across restarts (a remote
+//!   plugin's connection starts clean, with a channel and data directory of its own);
 //! - blobs: attachments in both directions through [`Blobs`];
 //! - exiting when the core goes away (stdin closes) or asks it to (`Shutdown`).
 //!
