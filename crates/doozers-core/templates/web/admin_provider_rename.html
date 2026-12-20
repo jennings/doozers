@@ -3,7 +3,7 @@
 {% block title %}Rename {{ name }} - Model providers - Doozers{% endblock %}
 
 {% block content %}
-<a class="back" href="/admin/providers/{{ name }}">{{ name }}</a>
+<a class="back" href="{{ base }}/{{ name }}">{{ name }}</a>
 <h1>Rename {{ name }}</h1>
 {%- if let Some(error) = error %}
 <p class="banner banner-error" role="alert">{{ error }}</p>
@@ -23,8 +23,8 @@
 {%- endif %}
 </div>
 {%- endif %}
-<p class="lede">The name is how agents name the provider's models (<code>{{ name }}/&lt;model id&gt;</code>). Renaming rewrites those models in every agent's settings and in its jobs. The provider's usage history and stored settings stay with it. Conversations that are already going keep the old name, and their next turn fails until you start a new conversation.</p>
-<form class="card form" method="get" action="/admin/providers/{{ name }}/rename">
+<p class="lede">The name is how agents name the provider's models (<code>{% if mine %}my:{% endif %}{{ name }}/&lt;model id&gt;</code>). Renaming rewrites those models in {% if mine %}your{% else %}every{% endif %} agent's settings and in its jobs. The provider's usage history and stored settings stay with it. Conversations that are already going keep the old name, and their next turn fails until you start a new conversation.</p>
+<form class="card form" method="get" action="{{ base }}/{{ name }}/rename">
 <div class="field">
 <label for="new">New name</label>
 <input id="new" name="new" value="{{ new }}" required class="mono">
@@ -32,24 +32,24 @@
 </div>
 <div class="form-actions">
 <button type="submit">Show the changes</button>
-<a class="button button-quiet" href="/admin/providers/{{ name }}">Cancel</a>
+<a class="button button-quiet" href="{{ base }}/{{ name }}">Cancel</a>
 </div>
 </form>
 {%- if let Some(agents) = preview %}
 <section class="card form">
 <h2>What changes</h2>
 {%- if agents.is_empty() %}
-<p>No agent's models name <code>{{ name }}</code>, so no agent changes.</p>
+<p>{% if mine %}None of your agents' models name <code>my:{{ name }}</code>{% else %}No agent's models name <code>{{ name }}</code>{% endif %}, so no agent changes.</p>
 {%- else %}
 <p>{% if agents.len() == 1 %}This agent's models change{% else %}These agents' models change{% endif %}:</p>
 <ul>
 {%- for agent in agents %}
-<li><a href="/admin/agents/{{ agent.id }}/edit">{{ agent.label }}</a>: {{ agent.changes }} {% if agent.changes == 1 %}model{% else %}models{% endif %}</li>
+<li><a href="{{ agents_base }}/{{ agent.id }}/edit">{{ agent.label }}</a>: {{ agent.changes }} {% if agent.changes == 1 %}model{% else %}models{% endif %}</li>
 {%- endfor %}
 </ul>
 {%- endif %}
 <div class="form-actions">
-<form method="post" action="/admin/providers/{{ name }}/rename">
+<form method="post" action="{{ base }}/{{ name }}/rename">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="new" value="{{ new }}">
 <button type="submit" class="button-primary">Rename to {{ new }}</button>

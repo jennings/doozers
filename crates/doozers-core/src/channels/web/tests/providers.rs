@@ -7,6 +7,7 @@ use bytes::Bytes;
 use doozers_types::MediaRef;
 
 use super::agents::guest;
+use super::user_agents::{new_agent, user, with_users};
 use super::*;
 use crate::instances::{InstanceManager, InstanceManagerOptions, InstanceStatus};
 use crate::providers::{MediaSource, ProviderHost};
@@ -749,4 +750,223 @@ async fn a_disabled_provider_says_why_and_a_restart_tries_it_again() {
     assert_eq!(location.as_deref(), Some("/admin/providers/gone"));
     let (status, _, _) = t.post("/admin/providers/gone/remove", &[]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
+}
+
+/// A signed-in member.
+fn member(id: &str) -> WebUser {
+    WebUser {
+        user: user(id),
+        role: doozers_store::Role::Member,
+        sender: NativeId::new(id).unwrap(),
+        csrf: CSRF.into(),
+        display_name: id.into(),
+        login: auth::Login::Test,
+    }
+}
+
+async fn user_secret(
+    env: &Env,
+    owner: &str,
+    id: doozers_store::InstanceId,
+    key: &str,
+) -> Option<String> {
+    let path = SecretPath::new(format!("users/{owner}/instances/{id}/{key}")).unwrap();
+    env.secrets
+        .get(&path)
+        .await
+        .unwrap()
+        .map(|secret| secret.expose().to_owned())
+}
+
+#[tokio::test]
+async fn a_member_adds_a_provider_that_only_they_have_and_no_one_else_reaches_it() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.providers().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+
+    let (status, html, _) = t.send(ann.clone(), Method::GET, "/providers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("You have no providers yet."), "{html}");
+    // The admin's pages stay the admin's.
+    for path in ["/admin/providers", "/admin/providers/new"] {
+        let (status, _, _) = t.send(ann.clone(), Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let (status, _, location) = t
+        .send(ann.clone(), Method::POST, "/providers", Some(ANTHROPIC))
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/providers/claude"));
+
+    // It is Ann's instance, registered as hers and not as a global provider.
+    let view = t.manager.owned_by(&ann.user).get("claude").await.unwrap();
+    assert_eq!(view.owner, Some(ann.user.clone()));
+    assert!(t.manager.list().await.unwrap().is_empty());
+    assert!(env.registry.provider("claude").is_none());
+    let references = |who: &WebUser| -> Vec<String> {
+        env.registry
+            .providers_for(Some(&who.user))
+            .into_iter()
+            .map(|listed| listed.reference)
+            .collect()
+    };
+    assert!(references(&ann).contains(&"my:claude".to_owned()));
+    assert!(!references(&bob).contains(&"my:claude".to_owned()));
+    assert_eq!(
+        user_secret(&env, "ann", view.id, "api_key")
+            .await
+            .as_deref(),
+        Some("sk-ant-secret")
+    );
+
+    // Her pages show it without its secret, and say how an agent names a model on it.
+    for path in ["/providers", "/providers/claude", "/providers/claude/edit"] {
+        let (status, html, _) = t.send(ann.clone(), Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(!html.contains("sk-ant-secret"), "{path}\n{html}");
+        assert!(html.contains("/providers/claude"), "{path}\n{html}");
+    }
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/providers/claude", None)
+        .await;
+    assert!(
+        html.contains(r#"value="my:claude/""#)
+            && html.contains(r#"data-copy-from="reference-prefix""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(crate::http::assets::copy_script_path()),
+        "{html}"
+    );
+
+    // Another member and the admin don't see it, and a change of it is a 404 for them.
+    let (_, html, _) = t.send(bob.clone(), Method::GET, "/providers", None).await;
+    assert!(!html.contains(r#"id="provider-claude""#), "{html}");
+    let (_, html) = t.get("/admin/providers").await;
+    assert!(!html.contains(r#"id="provider-claude""#), "{html}");
+    for (method, path, pairs) in [
+        (Method::GET, "/providers/claude", None),
+        (Method::GET, "/providers/claude/edit", None),
+        (Method::GET, "/providers/claude/rename", None),
+        (Method::GET, "/providers/claude/remove", None),
+        (
+            Method::POST,
+            "/providers/claude/edit",
+            Some(&[("plugin", "anthropic"), ("f.max_tokens", "1")][..]),
+        ),
+        (
+            Method::POST,
+            "/providers/claude/rename",
+            Some(&[("new", "x")][..]),
+        ),
+        (Method::POST, "/providers/claude/restart", Some(&[][..])),
+        (Method::POST, "/providers/claude/remove", Some(&[][..])),
+    ] {
+        let (status, _, _) = t.send(bob.clone(), method, path, pairs).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, _, _) = t
+        .send(owner(), Method::GET, "/admin/providers/claude", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        t.manager.owned_by(&ann.user).get("claude").await.unwrap(),
+        view
+    );
+
+    // Bob may call his own provider the same, and the global provider of that name is a third.
+    let (status, _, _) = t
+        .send(bob.clone(), Method::POST, "/providers", Some(ANTHROPIC))
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (status, _, _) = t.post("/admin/providers", ANTHROPIC).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(env.registry.provider("claude").is_some());
+    assert_eq!(t.manager.owned_by(&ann.user).list().await.unwrap().len(), 1);
+
+    // Removing it is hers to do, and takes its secret.
+    let (status, _, location) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/providers/claude/remove",
+            Some(&[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/providers"));
+    assert!(
+        t.manager
+            .owned_by(&ann.user)
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(user_secret(&env, "ann", view.id, "api_key").await, None);
+    assert!(!references(&ann).contains(&"my:claude".to_owned()));
+    assert!(references(&bob).contains(&"my:claude".to_owned()));
+}
+
+#[tokio::test]
+async fn a_members_pages_list_their_agents_that_use_the_provider_and_a_rename_rewrites_them() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.providers().await;
+    let agents = env.manager().await;
+    let ann = member("ann");
+    // Ann has a provider, and a global one has the same name.
+    t.send(ann.clone(), Method::POST, "/providers", Some(ANTHROPIC))
+        .await;
+    t.post("/admin/providers", ANTHROPIC).await;
+    let mut mine = new_agent("ann-helper", Some("ann"), &[]);
+    mine.models = vec!["my:claude/sonnet".into()];
+    agents.create(&mine).await.unwrap();
+    let mut global = new_agent("shared", None, &[]);
+    global.models = vec!["claude/haiku".into()];
+    agents.create(&global).await.unwrap();
+
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/providers/claude", None)
+        .await;
+    assert!(html.contains("/agents/ann-helper/edit"), "{html}");
+    assert!(html.contains("my:claude/sonnet"), "{html}");
+    assert!(!html.contains("shared"), "{html}");
+    let (_, html) = t.get("/admin/providers/claude").await;
+    assert!(html.contains("/admin/agents/shared/edit"), "{html}");
+    assert!(!html.contains("ann-helper"), "{html}");
+
+    // The rename shows what it changes, and rewrites her agent and not the global one.
+    let (status, html, _) = t
+        .send(
+            ann.clone(),
+            Method::GET,
+            "/providers/claude/rename?new=local",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("/agents/ann-helper/edit"), "{html}");
+    assert!(!html.contains("shared"), "{html}");
+    let (status, _, location) = t
+        .send(
+            ann,
+            Method::POST,
+            "/providers/claude/rename",
+            Some(&[("new", "local")]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/providers/local"));
+    let models = |id: &str| {
+        env.registry.config().agents[&AgentId::new(id).unwrap()]
+            .models
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(models("ann-helper"), ["my:local/sonnet"]);
+    assert_eq!(models("shared"), ["claude/haiku"]);
 }
