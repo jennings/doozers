@@ -53,11 +53,11 @@ fn from_row(row: &Row<'_>) -> Result<StoredPlugin> {
     })
 }
 
-/// Only remote channels and environments have connection settings.
+/// Remote channels, environments, and providers have connection settings. A toolset has its own.
 fn check_kind(kind: Kind) -> Result<()> {
     match kind {
-        Kind::Channel | Kind::Environment => Ok(()),
-        Kind::Provider | Kind::Toolset => Err(Error::InvalidRequest(format!(
+        Kind::Channel | Kind::Environment | Kind::Provider => Ok(()),
+        Kind::Toolset => Err(Error::InvalidRequest(format!(
             "a {kind} plugin has no stored connection"
         ))),
     }
@@ -318,18 +318,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_channels_and_environments_have_settings() {
+    async fn a_toolset_has_no_settings_and_a_provider_has() {
         let (_dir, store) = store().await;
-        for kind in [Kind::Provider, Kind::Toolset] {
-            let err = store.plugin_set(kind, "x", "{}", at(0)).await.unwrap_err();
-            assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
-            let err = store
-                .plugins_import(vec![new(kind, "x", "{}")], at(0))
-                .await
-                .unwrap_err();
-            assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
-        }
+        let toolset = Kind::Toolset;
+        let err = store
+            .plugin_set(toolset, "x", "{}", at(0))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        let err = store
+            .plugins_import(vec![new(toolset, "x", "{}")], at(0))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
         assert!(!store.plugins_imported().await.unwrap());
+        store
+            .plugin_set(Kind::Provider, "x", "{}", at(0))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

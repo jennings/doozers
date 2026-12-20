@@ -24,7 +24,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::{extra_setting_keys, instance_fields, unknown_keys};
-use crate::config::{Config, InstanceName, KeyPath, UnknownKey};
+use crate::config::{Config, InstanceName, KeyPath, ProviderRuntime, UnknownKey};
 use crate::instances::settings::{
     covers, dotted_key, remove, secret_path, secret_text, secrets_root, split, without_keys,
 };
@@ -117,6 +117,11 @@ pub async fn import_tables(
     let source = || std::fs::read_to_string(file).unwrap_or_default();
     let mut rows = Vec::new();
     for table in config.providers.values() {
+        // A provider plugin is new: it has no earlier settings to keep, and its instances are
+        // added on the Model providers page.
+        if !matches!(table.runtime, ProviderRuntime::BuiltIn) {
+            continue;
+        }
         let name = table.name.as_str();
         let Some(fields) = instance_fields(&table.component) else {
             warn!(

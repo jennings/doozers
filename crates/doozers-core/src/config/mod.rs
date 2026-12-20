@@ -56,12 +56,12 @@ pub use error::{ConfigError, IgnoredToolsetTable, KeyPath, Position, Segment, Un
 pub use hash::ConfigHash;
 pub(crate) use instances::parse_remote_url;
 pub use instances::{
-    Auth, ChannelInstance, ChannelInstanceRecord, ChannelRuntime, DEFAULT_DELETE_AFTER,
-    DEFAULT_MAX_BLOB, DEFAULT_SEND_CONCURRENCY, DEFAULT_SEND_DEADLINE, DEFAULT_STOP_AFTER,
-    DEFAULT_TOOL_DEADLINE, EnvironmentInstance, EnvironmentRuntime, Launch, LegacyAuth,
-    OAuthClientCredentials, ProviderInstance, Remote, RemoteAddress, Sandbox, StdioServer,
-    TOOL_USER_PREFIX, TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport,
-    UserOAuth, tool_prefix,
+    Auth, ChannelInstance, ChannelInstanceRecord, ChannelRuntime, DEFAULT_COMPLETE_CONCURRENCY,
+    DEFAULT_COMPLETE_DEADLINE, DEFAULT_DELETE_AFTER, DEFAULT_MAX_BLOB, DEFAULT_SEND_CONCURRENCY,
+    DEFAULT_SEND_DEADLINE, DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance,
+    EnvironmentRuntime, Launch, LegacyAuth, OAuthClientCredentials, ProviderInstance,
+    ProviderRuntime, Remote, RemoteAddress, Sandbox, StdioServer, TOOL_USER_PREFIX, TableEnv,
+    ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport, UserOAuth, tool_prefix,
 };
 pub use legacy::{LegacyReference, LegacySecrets, Purpose, ReferenceName};
 pub use live::{

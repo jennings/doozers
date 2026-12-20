@@ -347,6 +347,30 @@ async fn an_auth_that_cant_be_imported_fails_the_first_start_and_imports_nothing
 }
 
 #[tokio::test]
+async fn a_remote_provider_plugin_has_credentials_too() {
+    let home = Home::new(&format!(
+        "{MINIMAL}[provider.far]\ncomponent = \"echo\"\naddress = \"https://far.example.com:7443\"\n"
+    ))
+    .await;
+    let plugins = home.open().await;
+    let host = Arc::new(Restarts::default());
+    plugins.reconnect_through(Arc::downgrade(&host) as Weak<dyn PluginControl>);
+
+    // It has no credentials until an admin sets them.
+    assert!(plugins.connection(Kind::Provider, "far").await.is_err());
+    plugins
+        .set(Kind::Provider, "far", bearer("tok"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        plugins.connection(Kind::Provider, "far").await,
+        Ok(Some(Auth::Bearer(Secret::new("tok"))))
+    );
+    assert_eq!(home.value("plugins/provider/far/bearer-token").await, "tok");
+    assert_eq!(*host.0.lock().unwrap(), ["provider/far"]);
+}
+
+#[tokio::test]
 async fn a_credential_change_stores_the_secret_and_reconnects_the_plugin() {
     let home = Home::new(&format!("{MINIMAL}{REMOTE}")).await;
     let plugins = home.open().await;
@@ -509,7 +533,7 @@ async fn values_that_are_not_valid_change_nothing() {
 }
 
 #[tokio::test]
-async fn only_remote_channels_and_environments_have_credentials() {
+async fn only_remote_plugins_have_credentials() {
     let home = Home::new(&format!(
         "{MINIMAL}{REMOTE}[channel.libera]\ncomponent = \"irc\"\n[provider.anthropic]\n\
          [toolset.files]\ncommand = \"/x\"\n"

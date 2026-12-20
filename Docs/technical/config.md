@@ -186,7 +186,7 @@ Each instance kind has a raw struct with every core-owned key as an `Option`, so
 
 | Type                | Shapes (enum)                                                    |
 | ------------------- | ---------------------------------------------------------------- |
-| `ProviderInstance`  | Built-in only (provider plugins are deferred); `config` is imported once |
+| `ProviderInstance`  | `ProviderRuntime::{BuiltIn, Plugin(Launch), Remote(RemoteAddress)}`; a built-in's `config` is imported once, and a plugin has none, plus its `deadline` and `concurrency` |
 | `ChannelInstance`   | `ChannelRuntime::{BuiltIn, Plugin(Launch), Remote(RemoteAddress)}` |
 | `EnvironmentInstance` | `EnvironmentRuntime::{Plugin(Launch), Remote(RemoteAddress)}`  |
 | `ToolsetInstance`   | `ToolsetTransport::{Stdio(StdioServer), Http(Remote)}`           |
@@ -222,9 +222,10 @@ A toolset has no component. `component` in a `[toolset.<name>]` table without `u
 no such key). Such a table used to run a first-party plugin binary named after the component, so the
 reason names that binary as the program to set in `command`.
 
-A remote channel or environment is a `RemoteAddress { url, insecure }`: where the plugin is and
-nothing about how to authenticate. A remote toolset is a `Remote { url, auth, insecure }`, because
-its credentials are in its spec ([Validating one toolset](#validating-one-toolset)).
+A remote channel, environment, or provider plugin is a `RemoteAddress { url, insecure }`: where the
+plugin is and nothing about how to authenticate. A remote toolset is a
+`Remote { url, auth, insecure }`, because its credentials are in its spec
+([Validating one toolset](#validating-one-toolset)).
 
 Remote URLs (`address`, `url`) are parsed with `url`, must be `http` or `https` with a host and no
 credentials, and plain `http` needs `insecure = true` unless the host is `localhost`, `127.0.0.0/8`,
