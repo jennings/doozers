@@ -21,6 +21,7 @@ mod conversations;
 mod db;
 mod error;
 mod inbox;
+mod instance_settings;
 mod instances;
 mod jobs;
 mod journal_mode;
@@ -59,6 +60,7 @@ pub use conversations::{
 pub use db::{OpenOptions, Store};
 pub use error::{BoxError, Error, Result};
 pub use inbox::{InboxEntry, InboxId, InboxState, NewInboxEvent};
+pub use instance_settings::NewInstance;
 pub use instances::{Instance, InstanceId, InstanceRows, RenamedRows};
 pub use jobs::{JobKey, RuntimeJob, RuntimeJobId};
 pub use journal_mode::{JournalMode, ParseJournalModeError};

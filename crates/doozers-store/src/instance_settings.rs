@@ -1,0 +1,681 @@
+//! The instances the web UI manages: their plugin and settings, in the `instances` rows that give
+//! every instance its id ([`crate::instances`]).
+//!
+//! A row with a `plugin` is a managed instance. The store keeps its `settings` as the JSON object
+//! it was given and checks nothing about it: parsing and validating settings is the core's
+//! business (`doozers_core::instances`), and secrets never get here, they are in the secret store
+//! under the instance's id. Rows with no plugin only name an instance, for the data that refers to
+//! it ([`Store::managed_instances`] leaves them out).
+//!
+//! Names are unique per kind ignoring case among the live instances, managed or not. A name that
+//! only a row without a plugin has is adopted by the instance created with it, so the history of
+//! that name stays with the new instance, as it does for an instance a configuration names.
+//!
+//! `updated_at` is the stale-update token: [`Store::instance_update`] can name the value the
+//! caller loaded and fails with [`Error::StaleInstance`] if it has moved. An update or rename
+//! stamps it with the caller's `now`, but never earlier than a millisecond past the stored value,
+//! so two writes in the same millisecond, or after the clock stepped back, still differ.
+//!
+//! Importing the `[<kind>.<name>]` tables of `doozers.toml` as instances happens once per kind: a
+//! row in `instances_imported` says it did ([`Store::instances_import`]), the way the routes and
+//! the remote plugins' `auth` are imported.
+
+use doozers_types::{Kind, Timestamp};
+use rusqlite::{Connection, params};
+use serde_json::Value;
+
+use crate::instances::{Instance, InstanceId, SELECT_INSTANCE, ensure_live, find_live};
+use crate::time::to_millis;
+use crate::toolsets::next_stamp;
+use crate::{Error, Result, Store, query_all, query_opt};
+
+/// An instance to import: a table of `doozers.toml`, as the instance it becomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInstance {
+    /// The instance's name.
+    pub name: String,
+    /// The plugin it is of.
+    pub plugin: String,
+    /// The settings that aren't secrets, a JSON object.
+    pub settings: Value,
+}
+
+/// `settings` as the text stored.
+fn settings_text(settings: &Value) -> Result<String> {
+    if settings.is_object() {
+        Ok(settings.to_string())
+    } else {
+        Err(Error::invalid("an instance's settings are a JSON object"))
+    }
+}
+
+/// The live instance with `id`.
+fn find_id(conn: &Connection, id: InstanceId) -> Result<Option<Instance>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{SELECT_INSTANCE} WHERE id = ?1 AND deleted_at IS NULL"
+    ))?;
+    query_opt(&mut stmt, [id], crate::instances::instance_from_row)
+}
+
+fn require(conn: &Connection, id: InstanceId) -> Result<Instance> {
+    find_id(conn, id)?.ok_or(Error::NoSuchInstance)
+}
+
+/// Makes the live instance `name` of `kind` an instance of `plugin` with `settings`, if it isn't
+/// managed yet: adopts the row that only names it, or adds one. Returns `None` if a managed
+/// instance has the name. The name is stored as given.
+fn adopt(
+    conn: &Connection,
+    kind: Kind,
+    name: &str,
+    plugin: &str,
+    settings: &str,
+    now: i64,
+) -> Result<Option<InstanceId>> {
+    if name.is_empty() || plugin.is_empty() {
+        return Err(Error::invalid("an instance needs a name and a plugin"));
+    }
+    let row = ensure_live(conn, kind, name)?;
+    if !row.plugin.is_empty() {
+        return Ok(None);
+    }
+    conn.prepare_cached(
+        "UPDATE instances
+         SET name = ?2, plugin = ?3, owner = NULL, settings = ?4, created_at = ?5, updated_at = ?5
+         WHERE id = ?1",
+    )?
+    .execute(params![row.id, name, plugin, settings, now])?;
+    Ok(Some(row.id))
+}
+
+impl Store {
+    /// The live instances of `kind` that have a plugin, ordered by lower-cased name, then name.
+    pub async fn managed_instances(&self, kind: Kind) -> Result<Vec<Instance>> {
+        self.read(move |conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "{SELECT_INSTANCE}
+                 WHERE kind = ?1 AND deleted_at IS NULL AND plugin <> ''
+                 ORDER BY lower(name), name"
+            ))?;
+            query_all(
+                &mut stmt,
+                [kind.as_str()],
+                crate::instances::instance_from_row,
+            )
+        })
+        .await
+    }
+
+    /// The live instance with `id`, if there is one.
+    pub async fn instance_by_id(&self, id: InstanceId) -> Result<Option<Instance>> {
+        self.read(move |conn| find_id(conn, id)).await
+    }
+
+    /// Adds the instance `name` of `kind`, global, of `plugin` with `settings`, stamped `now`, and
+    /// returns it. A row that only names an instance called `name` (ignoring case) is adopted: the
+    /// new instance keeps its id, and so the history that refers to it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InstanceExists`] if a managed instance of `kind` has the name, ignoring ASCII case;
+    /// [`Error::InvalidRequest`] if `name` or `plugin` is empty or `settings` isn't an object.
+    /// Nothing changes in either case.
+    pub async fn instance_create(
+        &self,
+        kind: Kind,
+        name: &str,
+        plugin: &str,
+        settings: &Value,
+        now: Timestamp,
+    ) -> Result<Instance> {
+        let (name, plugin, settings) =
+            (name.to_owned(), plugin.to_owned(), settings_text(settings)?);
+        self.write(move |conn| {
+            let id = adopt(conn, kind, &name, &plugin, &settings, to_millis(now))?
+                .ok_or(Error::InstanceExists)?;
+            require(conn, id)
+        })
+        .await
+    }
+
+    /// Replaces the settings of the live instance `id`, stamps it `now` (or just past the stored
+    /// `updated_at`, whichever is later), and returns it. When `expected_updated_at` is set, it
+    /// must equal the stored `updated_at`; the compare and the write are one transaction, so a
+    /// concurrent change can't slip between.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchInstance`] if there is no live instance with the id (checked first);
+    /// [`Error::StaleInstance`] if `expected_updated_at` is set and differs from the stored
+    /// value; [`Error::InvalidRequest`] if `settings` isn't an object. Nothing changes in any
+    /// case.
+    pub async fn instance_update(
+        &self,
+        id: InstanceId,
+        settings: &Value,
+        expected_updated_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<Instance> {
+        let settings = settings_text(settings)?;
+        self.write(move |conn| {
+            let current = require(conn, id)?;
+            if expected_updated_at
+                .is_some_and(|expected| to_millis(expected) != to_millis(current.updated_at))
+            {
+                return Err(Error::StaleInstance);
+            }
+            let stamp = next_stamp(now, current.updated_at)?;
+            conn.prepare_cached(
+                "UPDATE instances SET settings = ?2, updated_at = ?3 WHERE id = ?1",
+            )?
+            .execute(params![id, settings, stamp])?;
+            require(conn, id)
+        })
+        .await
+    }
+
+    /// Writes `row` over the live instance with its id: its name, settings, and both times,
+    /// exactly as `row` has them. A caller that changed an instance and then has to take the
+    /// change back uses this to leave it as it was, `updated_at` included (an update or rename
+    /// moves that on, and a form opened before would then be stale).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchInstance`] if no live instance has the id (checked first);
+    /// [`Error::InstanceExists`] if `row.name` belongs to another live instance of the kind.
+    /// Nothing changes in either case.
+    pub async fn instance_restore(&self, row: &Instance) -> Result<()> {
+        let row = row.clone();
+        let settings = settings_text(&row.settings)?;
+        self.write(move |conn| {
+            let current = require(conn, row.id)?;
+            if find_live(conn, current.kind, &row.name)?.is_some_and(|other| other.id != row.id) {
+                return Err(Error::InstanceExists);
+            }
+            conn.prepare_cached(
+                "UPDATE instances
+                 SET name = ?2, settings = ?3, created_at = ?4, updated_at = ?5
+                 WHERE id = ?1",
+            )?
+            .execute(params![
+                row.id,
+                row.name,
+                settings,
+                to_millis(row.created_at),
+                to_millis(row.updated_at),
+            ])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Takes the plugin and settings off the live instance `before.id`, leaving the row as
+    /// `before` had it: a row that only names an instance. What a caller uses to take back an
+    /// [`instance_create`](Self::instance_create) that adopted such a row, so its history stays
+    /// with the name instead of ending in a tombstone.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchInstance`] if no live instance has the id. Nothing changes.
+    pub async fn instance_unmanage(&self, before: &Instance) -> Result<()> {
+        let before = before.clone();
+        self.write(move |conn| {
+            require(conn, before.id)?;
+            conn.prepare_cached(
+                "UPDATE instances
+                 SET name = ?2, plugin = '', owner = NULL, settings = '{}', state = NULL,
+                     created_at = ?3, updated_at = ?4
+                 WHERE id = ?1",
+            )?
+            .execute(params![
+                before.id,
+                before.name,
+                to_millis(before.created_at),
+                to_millis(before.updated_at),
+            ])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Whether the tables of `doozers.toml` were imported as instances of `kind`.
+    pub async fn instances_imported(&self, kind: Kind) -> Result<bool> {
+        self.read(move |conn| {
+            Ok(conn
+                .prepare_cached("SELECT count(*) FROM instances_imported WHERE kind = ?1")?
+                .query_row([kind.as_str()], |row| row.get::<_, i64>(0))?
+                == 1)
+        })
+        .await
+    }
+
+    /// The one-time import of the `[<kind>.<name>]` tables of `doozers.toml`: if no import of
+    /// `kind` has run, records that one did and makes every instance in `instances` that no
+    /// managed instance has the name of (ignoring case) an instance of its plugin, stamped `now`.
+    /// The marker and the rows are one transaction. Returns how many instances it stored, or
+    /// `None` when the import had run before, whatever it was given.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] if a name or plugin is empty or settings aren't an object; then
+    /// nothing is recorded.
+    pub async fn instances_import(
+        &self,
+        kind: Kind,
+        instances: Vec<NewInstance>,
+        now: Timestamp,
+    ) -> Result<Option<usize>> {
+        let rows = instances
+            .into_iter()
+            .map(|row| Ok((row.name, row.plugin, settings_text(&row.settings)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.write(move |conn| {
+            let now = to_millis(now);
+            let recorded = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO instances_imported (kind, at) VALUES (?1, ?2)",
+                )?
+                .execute(params![kind.as_str(), now])?;
+            if recorded == 0 {
+                return Ok(None);
+            }
+            let mut stored = 0;
+            for (name, plugin, settings) in &rows {
+                stored += usize::from(adopt(conn, kind, name, plugin, settings, now)?.is_some());
+            }
+            Ok(Some(stored))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::UsageRecord;
+    use crate::sessions::tests::{at, store};
+
+    async fn usage(store: &Store, provider: &str) {
+        store
+            .record_usage(UsageRecord {
+                at: at(2),
+                provider: provider.into(),
+                model: "m".into(),
+                agent: doozers_types::AgentId::new("jeeves").unwrap(),
+                user: None,
+                session: None,
+                usage: Default::default(),
+                fallback: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_instance_is_created_with_its_plugin_and_settings() {
+        let (_dir, store) = store().await;
+        let settings = json!({"base_url": "http://localhost:11434/v1"});
+        let created = store
+            .instance_create(Kind::Provider, "Ollama", "openai", &settings, at(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            (created.name.as_str(), created.plugin.as_str()),
+            ("Ollama", "openai")
+        );
+        assert_eq!(created.settings, settings);
+        assert_eq!((created.created_at, created.updated_at), (at(1), at(1)));
+        assert_eq!((&created.owner, created.deleted_at), (&None, None));
+        assert_eq!(
+            store.managed_instances(Kind::Provider).await.unwrap(),
+            std::slice::from_ref(&created)
+        );
+        assert_eq!(
+            store.instance_by_id(created.id).await.unwrap(),
+            Some(created.clone())
+        );
+        // The other kinds have none, and `instance` finds it by name in any case.
+        assert!(
+            store
+                .managed_instances(Kind::Channel)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.instance(Kind::Provider, "ollama").await.unwrap(),
+            Some(created)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_is_unique_among_the_instances_of_a_kind_ignoring_case() {
+        let (_dir, store) = store().await;
+        let first = store
+            .instance_create(Kind::Provider, "ollama", "openai", &json!({}), at(0))
+            .await
+            .unwrap();
+        let err = store
+            .instance_create(Kind::Provider, "OLLAMA", "openai", &json!({}), at(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InstanceExists), "{err:?}");
+        // A channel of that name is another instance, with its own row.
+        let channel = store
+            .instance_create(Kind::Channel, "ollama", "irc", &json!({}), at(1))
+            .await
+            .unwrap();
+        assert_ne!(channel.id, first.id);
+        // A removed instance frees its name; the new one is a new row, with no settings left over
+        // in the tombstone.
+        assert!(
+            store
+                .remove_instance(Kind::Provider, "ollama", at(2))
+                .await
+                .unwrap()
+        );
+        let tombstone = store
+            .instances()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == first.id)
+            .unwrap();
+        assert_eq!(tombstone.deleted_at, Some(at(2)));
+        assert_eq!(tombstone.plugin, "openai");
+        assert_eq!(tombstone.settings, json!({}));
+        let again = store
+            .instance_create(Kind::Provider, "ollama", "anthropic", &json!({}), at(3))
+            .await
+            .unwrap();
+        assert_ne!(again.id, first.id);
+        assert_eq!(store.instance_by_id(first.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn creating_an_instance_adopts_the_history_of_its_name() {
+        let (_dir, store) = store().await;
+        usage(&store, "Ollama").await;
+        let named = store
+            .instance(Kind::Provider, "ollama")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(named.plugin, "");
+        assert!(
+            store
+                .managed_instances(Kind::Provider)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let created = store
+            .instance_create(Kind::Provider, "ollama", "openai", &json!({"a": 1}), at(5))
+            .await
+            .unwrap();
+        // The same row, so the usage it has stays with it, under the name as given now.
+        assert_eq!(created.id, named.id);
+        assert_eq!(created.name, "ollama");
+        assert_eq!(
+            store.instance_rows(Kind::Provider).await.unwrap()["ollama"].usage,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_adopted_row_can_be_given_back_as_it_was() {
+        let (_dir, store) = store().await;
+        usage(&store, "Ollama").await;
+        let before = store
+            .instance(Kind::Provider, "ollama")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .instance_create(Kind::Provider, "ollama", "openai", &json!({"a": 1}), at(5))
+            .await
+            .unwrap();
+
+        store.instance_unmanage(&before).await.unwrap();
+
+        assert_eq!(
+            store.instance(Kind::Provider, "ollama").await.unwrap(),
+            Some(before)
+        );
+        assert!(
+            store
+                .managed_instances(Kind::Provider)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.instance_rows(Kind::Provider).await.unwrap()["Ollama"].usage,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_object_is_settings_and_a_plugin_is_needed() {
+        let (_dir, store) = store().await;
+        for (name, plugin, settings) in [
+            ("", "openai", json!({})),
+            ("x", "", json!({})),
+            ("x", "openai", json!([])),
+            ("x", "openai", json!("text")),
+        ] {
+            let err = store
+                .instance_create(Kind::Provider, name, plugin, &settings, at(0))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        }
+        assert!(store.instances().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_update_names_the_version_it_is_based_on() {
+        let (_dir, store) = store().await;
+        let first = store
+            .instance_create(Kind::Provider, "a", "openai", &json!({"n": 1}), at(1))
+            .await
+            .unwrap();
+        let second = store
+            .instance_update(first.id, &json!({"n": 2}), Some(first.updated_at), at(2))
+            .await
+            .unwrap();
+        assert_eq!(second.settings, json!({"n": 2}));
+        assert_eq!((second.created_at, second.updated_at), (at(1), at(2)));
+        // The form of the first version is stale now, and nothing changed.
+        let err = store
+            .instance_update(first.id, &json!({"n": 3}), Some(first.updated_at), at(3))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::StaleInstance), "{err:?}");
+        assert_eq!(
+            store.instance_by_id(first.id).await.unwrap(),
+            Some(second.clone())
+        );
+        // Without a version it always applies, and the stamp moves on even if the clock stepped
+        // back.
+        let third = store
+            .instance_update(first.id, &json!({"n": 4}), None, at(0))
+            .await
+            .unwrap();
+        assert!(third.updated_at > second.updated_at);
+        // No such instance.
+        let err = store
+            .instance_update(InstanceId::new(9999), &json!({}), None, at(4))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NoSuchInstance), "{err:?}");
+        let err = store
+            .instance_update(first.id, &json!(3), None, at(4))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rename_keeps_the_settings_and_moves_the_stamp_on() {
+        let (_dir, store) = store().await;
+        let a = store
+            .instance_create(Kind::Provider, "a", "openai", &json!({"n": 1}), at(1))
+            .await
+            .unwrap();
+        store
+            .rename_instance(Kind::Provider, "a", "b", at(5), |_| Ok(()))
+            .await
+            .unwrap();
+        let renamed = store.instance_by_id(a.id).await.unwrap().unwrap();
+        assert_eq!(renamed.name, "b");
+        assert_eq!(renamed.settings, json!({"n": 1}));
+        assert_eq!((renamed.created_at, renamed.updated_at), (at(1), at(5)));
+        // A managed instance is never replaced by a rename, even one with no data.
+        store
+            .instance_create(Kind::Provider, "c", "openai", &json!({}), at(6))
+            .await
+            .unwrap();
+        let err = store
+            .rename_instance(Kind::Provider, "b", "c", at(7), |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InstanceExists), "{err:?}");
+        assert_eq!(store.instance_by_id(a.id).await.unwrap(), Some(renamed));
+    }
+
+    #[tokio::test]
+    async fn a_row_is_restored_as_it_was() {
+        let (_dir, store) = store().await;
+        let before = store
+            .instance_create(Kind::Provider, "a", "openai", &json!({"n": 1}), at(1))
+            .await
+            .unwrap();
+        store
+            .rename_instance(Kind::Provider, "a", "b", at(2), |_| Ok(()))
+            .await
+            .unwrap();
+        store
+            .instance_update(before.id, &json!({"n": 2}), None, at(3))
+            .await
+            .unwrap();
+        store.instance_restore(&before).await.unwrap();
+        assert_eq!(
+            store.instance_by_id(before.id).await.unwrap(),
+            Some(before.clone())
+        );
+        // Not onto the name of another instance, and not for one that is gone.
+        let other = store
+            .instance_create(Kind::Provider, "z", "openai", &json!({}), at(4))
+            .await
+            .unwrap();
+        let mut taken = before.clone();
+        taken.name = "Z".into();
+        let err = store.instance_restore(&taken).await.unwrap_err();
+        assert!(matches!(err, Error::InstanceExists), "{err:?}");
+        store
+            .remove_instance(Kind::Provider, "z", at(5))
+            .await
+            .unwrap();
+        let err = store.instance_restore(&other).await.unwrap_err();
+        assert!(matches!(err, Error::NoSuchInstance), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_import_runs_once_per_kind() {
+        let (_dir, store) = store().await;
+        let row = |name: &str, plugin: &str, settings: Value| NewInstance {
+            name: name.to_owned(),
+            plugin: plugin.to_owned(),
+            settings,
+        };
+        assert!(!store.instances_imported(Kind::Provider).await.unwrap());
+        // A name only a row without a plugin has (here, with usage) is adopted; one a managed
+        // instance has is left as it is.
+        usage(&store, "ollama").await;
+        store
+            .instance_create(
+                Kind::Provider,
+                "keep",
+                "openai",
+                &json!({"mine": true}),
+                at(0),
+            )
+            .await
+            .unwrap();
+        let stored = store
+            .instances_import(
+                Kind::Provider,
+                vec![
+                    row("ollama", "openai", json!({"base_url": "http://x/v1"})),
+                    row("anthropic", "anthropic", json!({})),
+                    row("KEEP", "openai", json!({"mine": false})),
+                ],
+                at(9),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(2));
+        assert!(store.instances_imported(Kind::Provider).await.unwrap());
+        assert!(!store.instances_imported(Kind::Channel).await.unwrap());
+        let managed: Vec<_> = store
+            .managed_instances(Kind::Provider)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.name, row.plugin, row.settings, row.created_at))
+            .collect();
+        assert_eq!(
+            managed,
+            [
+                ("anthropic".into(), "anthropic".into(), json!({}), at(9)),
+                ("keep".into(), "openai".into(), json!({"mine": true}), at(0)),
+                (
+                    "ollama".into(),
+                    "openai".into(),
+                    json!({"base_url": "http://x/v1"}),
+                    at(9)
+                ),
+            ]
+        );
+        assert_eq!(
+            store.instance_rows(Kind::Provider).await.unwrap()["ollama"].usage,
+            1
+        );
+        // Never again, whatever it is given.
+        let again = store
+            .instances_import(
+                Kind::Provider,
+                vec![row("late", "openai", json!({}))],
+                at(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, None);
+        assert_eq!(
+            store.managed_instances(Kind::Provider).await.unwrap().len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_row_records_nothing_of_the_import() {
+        let (_dir, store) = store().await;
+        let err = store
+            .instances_import(
+                Kind::Provider,
+                vec![NewInstance {
+                    name: "x".into(),
+                    plugin: "openai".into(),
+                    settings: json!(1),
+                }],
+                at(0),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        assert!(!store.instances_imported(Kind::Provider).await.unwrap());
+    }
+}
