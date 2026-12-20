@@ -25,9 +25,9 @@
 //! ([`crate::MemoryStore`]). No other column or JSON payload holds an instance
 //! (Docs/technical/instance-rename.md has the audit).
 //!
-//! Routes refer to a channel instance but aren't data: [`Store::instance_rows`] doesn't count them,
-//! so a route to a removed instance (kept on purpose) doesn't count as data to merge in a rename.
-//! A rename keeps them with the instance ([`RenamedRows::routes`], [`Store::instance_routes`]).
+//! Routes refer to a channel instance by its id, but aren't data: [`Store::instance_rows`] doesn't
+//! count them, so a route to a removed instance (kept on purpose) doesn't count as data to merge in
+//! a rename, and a rename keeps them with the instance.
 
 use std::collections::BTreeMap;
 
@@ -85,9 +85,6 @@ pub struct RenamedRows {
     pub archived_conversations: u64,
     /// `conversation_titles` rows of conversations on the channel instance.
     pub titles: u64,
-    /// `routes` rows whose channel was the instance. Never counted in the conflict check: a route
-    /// that already names the new name is a name, not data to merge.
-    pub routes: u64,
 }
 
 impl RenamedRows {
@@ -103,7 +100,6 @@ impl RenamedRows {
             + self.jobs
             + self.archived_conversations
             + self.titles
-            + self.routes
     }
 }
 
@@ -290,8 +286,7 @@ fn count(conn: &Connection, sql: &str, id: InstanceId) -> Result<u64> {
 }
 
 /// The number of rows that refer to instance `id` of `kind`, by table. Provider messages, a
-/// channel's runtime jobs, archived chats, chat titles, and routes are counted by their own
-/// tables.
+/// channel's runtime jobs, archived chats, and chat titles are counted by their own tables.
 fn rows_using(conn: &Connection, kind: Kind, id: InstanceId) -> Result<RenamedRows> {
     let mut counts = InstanceRows::default();
     for InstanceColumn {
@@ -329,11 +324,6 @@ fn rows_using(conn: &Connection, kind: Kind, id: InstanceId) -> Result<RenamedRo
             rows.titles = count(
                 conn,
                 "SELECT count(*) FROM conversation_titles WHERE channel_instance_id = ?1",
-                id,
-            )?;
-            rows.routes = count(
-                conn,
-                "SELECT count(*) FROM routes WHERE channel_instance_id = ?1",
                 id,
             )?;
         }
@@ -433,28 +423,6 @@ impl Store {
         .await
     }
 
-    /// How many routes name each live channel instance, by name, sorted. Routes with no channel
-    /// (any) aren't counted. This is separate from [`instance_rows`](Self::instance_rows) on
-    /// purpose.
-    pub async fn instance_routes(&self) -> Result<BTreeMap<String, u64>> {
-        self.read(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT i.name, count(*) FROM routes r
-                 JOIN instances i ON i.id = r.channel_instance_id
-                 WHERE i.deleted_at IS NULL GROUP BY i.id",
-            )?;
-            query_all(&mut stmt, [], |row| {
-                let n: i64 = row.get(1)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    u64::try_from(n).map_err(|_| Error::corrupt("a negative count"))?,
-                ))
-            })
-            .map(|rows| rows.into_iter().collect())
-        })
-        .await
-    }
-
     /// Renames the instance `old` of `kind` to `new`, and runs `hook` in the same transaction
     /// before committing. Every row that refers to the instance refers to its id, so the rename is
     /// one update of its `instances` row. If `hook` fails, or the commit does, nothing changes.
@@ -495,8 +463,7 @@ impl Store {
             let taken = live_id(conn, kind, &new)?.filter(|taken| Some(*taken) != old_id);
             if let Some(taken) = taken {
                 let existing = rows_using(conn, kind, taken)?;
-                // Routes are settings, not data.
-                if existing.total() > existing.routes {
+                if existing.total() > 0 {
                     return Err(Error::conflict(format!(
                         "{new:?} already has data in the database ({} sessions, {} inbox rows, {} \
                          outbox rows, {} workspaces, {} usage rows, {} known SSH hosts, {} \
@@ -938,7 +905,12 @@ mod tests {
     async fn held_by(store: &Store, name: &str) -> (InstanceRows, u64, InstanceRows, u64) {
         let channels = store.instance_rows(Kind::Channel).await.unwrap();
         let providers = store.instance_rows(Kind::Provider).await.unwrap();
-        let routes = store.instance_routes().await.unwrap();
+        let routes = route_channels(store)
+            .await
+            .into_iter()
+            .flatten()
+            .filter(|channel| channel == name)
+            .count() as u64;
         let messages = provider_of_messages(store)
             .await
             .into_iter()
@@ -946,7 +918,7 @@ mod tests {
             .count() as u64;
         (
             channels.get(name).copied().unwrap_or_default(),
-            routes.get(name).copied().unwrap_or_default(),
+            routes,
             providers.get(name).copied().unwrap_or_default(),
             messages,
         )
@@ -967,7 +939,6 @@ mod tests {
                 sessions: 1,
                 inbox: 1,
                 outbox: 1,
-                routes: 1,
                 ..Default::default()
             }
         );
@@ -1392,21 +1363,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routes_are_counted_apart_from_the_rows() {
-        let (_dir, store) = store().await;
-        route(&store, Some("libera"), "a").await;
-        route(&store, Some("libera"), "b").await;
-        route(&store, Some("oftc"), "a").await;
-        route(&store, None, "c").await;
-        assert_eq!(
-            store.instance_routes().await.unwrap(),
-            BTreeMap::from([("libera".to_owned(), 2), ("oftc".to_owned(), 1)])
-        );
-        // Not data: they don't count as rows of the name.
-        assert!(store.instance_rows(Kind::Channel).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn rename_moves_the_routes_with_the_rows() {
         let (_dir, store) = store().await;
         session(&store, "libera", "c1").await;
@@ -1419,7 +1375,7 @@ mod tests {
             .rename_instance(Kind::Channel, "libera", "libera-chat", at(0), |_| Ok(()))
             .await
             .unwrap();
-        assert_eq!((moved.sessions, moved.routes), (1, 2));
+        assert_eq!(moved.sessions, 1);
         // Order and the other routes are untouched.
         assert_eq!(
             route_channels(&store).await,
@@ -1436,11 +1392,10 @@ mod tests {
     async fn a_route_to_a_name_that_only_has_routes_can_be_renamed() {
         let (_dir, store) = store().await;
         route(&store, Some("libera"), "a").await;
-        let moved = store
+        store
             .rename_instance(Kind::Channel, "libera", "oftc", at(0), |_| Ok(()))
             .await
             .unwrap();
-        assert_eq!(moved.routes, 1);
         assert_eq!(route_channels(&store).await, [Some("oftc".to_owned())]);
     }
 
@@ -1467,8 +1422,7 @@ mod tests {
         route(&store, Some("libera"), "a").await;
         let before = store.routes().await.unwrap();
         let err = store
-            .rename_instance(Kind::Channel, "libera", "oftc", at(0), |moved| {
-                assert_eq!(moved.routes, 1, "the hook runs after the updates");
+            .rename_instance(Kind::Channel, "libera", "oftc", at(0), |_| {
                 Err("disk on fire".into())
             })
             .await

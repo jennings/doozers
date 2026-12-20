@@ -1,4 +1,4 @@
-//! The directories an instance name keys: `data/<kind>/<name>` and `agents/*/groups/<name>`.
+//! The directories an instance name keys: `data/<kind>/<name>`.
 //! `doozers <kind> rename` moves them.
 
 use std::collections::BTreeMap;
@@ -13,8 +13,7 @@ use crate::paths::DataRoot;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DataDir {
     pub path: PathBuf,
-    /// The kind of instance that keys it: a plugin's data directory is its kind's, and a group's
-    /// directory under an agent is a channel's.
+    /// The kind of instance that keys it: a plugin's data directory is its kind's.
     pub kind: Kind,
 }
 
@@ -41,8 +40,8 @@ pub(super) fn list_dirs(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     Ok(dirs)
 }
 
-/// Every directory an instance name keys, by name: `data/<kind>/<name>` for each kind and
-/// `agents/*/groups/<name>`. The error names the directory that couldn't be read.
+/// Every directory an instance name keys, by name: `data/<kind>/<name>` for each kind. The error
+/// names the directory that couldn't be read.
 pub(super) fn scan_dirs(
     root: &DataRoot,
 ) -> Result<BTreeMap<String, Vec<DataDir>>, (PathBuf, io::Error)> {
@@ -51,17 +50,6 @@ pub(super) fn scan_dirs(
         let plugins = root.plugin_data_root(kind);
         for (name, path) in list_dirs(&plugins).map_err(|e| (plugins.clone(), e))? {
             let dir = DataDir { path, kind };
-            found.entry(name).or_default().push(dir);
-        }
-    }
-    let agents = root.agents_dir();
-    for (_, agent) in list_dirs(&agents).map_err(|e| (agents.clone(), e))? {
-        let groups = agent.join("groups");
-        for (name, path) in list_dirs(&groups).map_err(|e| (groups.clone(), e))? {
-            let dir = DataDir {
-                path,
-                kind: Kind::Channel,
-            };
             found.entry(name).or_default().push(dir);
         }
     }

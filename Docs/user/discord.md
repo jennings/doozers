@@ -67,7 +67,7 @@ token = { secret = "discord" }
 ```
 
 The instance name (`discord` here) is up to you. It's how you refer to this channel in routes and
-commands. To change it later, use [`doozers channel rename`](cli.md#doozers-channel-rename-old-new).
+commands. To change it later, use the Channels page of the web UI.
 
 Start Doozers. `doozers status` should show the channel as `connected`, and the bot shows as online
 in Discord.

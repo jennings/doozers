@@ -7,10 +7,10 @@ Run them as the user Doozers runs as. They take the same `--home <DIR>` option a
 variable as `doozers serve`.
 
 Most of them need Doozers to be running. If it isn't, they fail with
-`doozers is not running (nothing listens on <data root>/run/admin.sock)`. The commands that rename a
-channel or an environment work differently: `doozers channel rename` and
-`doozers environment rename` need Doozers stopped. You rename a provider on the
-[Model providers](web.md#renaming-a-provider) page of the web UI.
+`doozers is not running (nothing listens on <data root>/run/admin.sock)`. The command that renames
+an environment works differently: `doozers environment rename` needs Doozers stopped. You rename a
+provider on the [Model providers](web.md#renaming-a-provider) page of the web UI, and a channel on
+the [Channels page](web.md#renaming-a-channel).
 
 ## `doozers status`
 
@@ -246,76 +246,18 @@ database (`doozers-<time>.db`) and a tar of the configuration, Markdown files, a
 (`doozers-<time>.tar`), then prints the two paths. See [Backups](backups.md) for what's included and
 how to restore.
 
-## `doozers channel rename <old> <new>`
-
-Renames a channel, such as `libera` in `[channel.libera]`, with Doozers stopped. Sessions, history,
-memory, and the plugin's data are stored under the channel's name. Renaming the table in
-`doozers.toml` alone would leave them behind, so use this command instead.
-
-Stop Doozers first. Otherwise the command fails with `doozers is already running ... stop it first`.
-
-```console
-$ doozers channel rename libera libera-chat
-Renamed channel instance "libera" to "libera-chat".
-  database: 3 sessions, 10 inbox rows, 0 outbox rows, 1 workspaces, 0 usage rows, 0 messages, 2 routes
-  doozers.toml: [channel.libera] -> [channel.libera-chat]
-  doozers.toml: 1 [[routes]] rule(s) updated (Doozers no longer reads them once they are imported)
-  agents/jeeves/memory.db: 2 group memories moved to "libera-chat"
-  moved data/channel/libera -> data/channel/libera-chat
-Start doozers again to use the new name.
-```
-
-The command renames:
-
-- the channel's database rows, the workspaces its conversations own, and stored
-  [routes](configuration.md#routes)
-- the group memories in each agent's `memory.db`
-- the channel's directories, including the per-group `MEMORY.md` files
-- the `[channel.<old>]` table in `doozers.toml`, keeping its comments and formatting
-
-If the table has no `component` key, the command adds `component = "<old>"`, so the channel keeps
-running the same component. Identities are named after the network, not the channel, so they stay as
-they are. [Instance rename](../technical/instance-rename.md) lists everything the command touches.
-
-The command renames a channel and nothing else. A provider or toolset with the same name keeps its
-own table and data.
-
-For a remote channel, the command also moves its
-[connection credentials](web.md#connection-credentials), so the renamed channel connects as before.
-It does the same for a remote environment.
-
-If you rename a table in `doozers.toml` without this command, `doozers serve` starts the renamed
-channel with no sessions, inbox, or directories of its own, and leaves the old name's data where it
-is. To move the data to the renamed table, run the command before you start Doozers again. It
-accepts the table already being renamed.
-
-Once Doozers has run the renamed channel, the command refuses, because `<new>` already has data. If
-the channel has no sessions or other data of its own yet, remove `data/channel/<new>` and run the
-command. Otherwise you have to merge the two by hand.
-
-Names use only letters, digits, and `-`. `<new>` must not differ from another channel's name only in
-case. The command changes nothing and refuses if:
-
-- `<old>` isn't a channel, and has no channel data.
-- `<new>` is also configured or already has data. Renaming never merges two instances.
-- `doozers.toml` or an `agent.toml` can't be read or isn't valid TOML.
-
-If a step fails, the command undoes the earlier ones and says what failed. If it's interrupted, for
-example by a power loss, run the same command again to finish. If undoing a failed rename also
-fails, the error lists what to fix by hand.
-
 ## `doozers environment rename <old> <new>`
 
 Renames an environment, such as `docker` in `[environment.docker]`, with Doozers stopped. It moves
 the environment's directories and renames its table in `doozers.toml`, keeping its comments and
 formatting, and changes the name in each agent's `environments` list. The workspaces the environment
 holds stay attached to it, so agents keep their files, and so do the SSH host keys it trusts. If the
-table has no `component` key, the command adds `component = "<old>"`. It works as
-[`doozers channel rename`](#doozers-channel-rename-old-new) does:
+table has no `component` key, the command adds `component = "<old>"`. It renames an environment and
+nothing else. A provider, channel, or toolset with the same name keeps its own table and data.
 
-- Stop Doozers first.
-- `<new>` must have no data.
-- A failed step is undone.
+Stop Doozers first. Otherwise the command fails with `doozers is already running ... stop it first`.
+`<new>` must have no data, because renaming never merges two instances. If a step fails, the command
+undoes the earlier ones and says what failed.
 
 ```console
 $ doozers environment rename docker sandbox

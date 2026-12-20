@@ -570,12 +570,11 @@ instance name, and identities use the namespace the channel reports, not the ins
 sessions, inbox, and outbox rows, and workspaces for a channel, usage rows for a provider,
 workspaces and known SSH hosts for an environment, and nothing for a toolset, which the database
 doesn't key by name. Workspace rows count in every state, so a `deleted` row the sweep hasn't pruned
-yet still holds its environment. It's what the rename commands read to see which names have data. It
+yet still holds its environment. It's what the rename command reads to see which names have data. It
 leaves routes out on purpose: routes are settings, not data, and a route to a removed instance is
 kept (the routes page flags it), so counting it would keep that name from being given to another
-instance. `instance_routes` returns, per channel instance, how many routes name it;
-`doozers channel rename` reads it to see that a name is used. The rows of a tombstone count in
-neither.
+instance. The rename of a channel instance is the instance manager's, and routes refer to the id.
+The rows of a tombstone don't count.
 
 `rename_instance(kind, old, new, hook)` is one update of the instance's `instances` row, in one
 `IMMEDIATE` transaction that runs `hook` after the update and before the commit. No other row
