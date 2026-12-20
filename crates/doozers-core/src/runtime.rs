@@ -74,6 +74,9 @@ pub enum StartError {
     /// The stored provider instances couldn't be read.
     #[error("cannot read the stored providers: {0}")]
     Providers(#[from] InstanceError),
+    /// The stdio toolset tables and the stored MCP servers couldn't be imported as instances.
+    #[error(transparent)]
+    ToolsetImport(#[from] crate::toolsets::ImportError),
     /// The routes couldn't be imported from `doozers.toml` or loaded.
     #[error(transparent)]
     Routes(#[from] RoutesError),
@@ -157,6 +160,11 @@ pub struct Runtime {
     /// The `[provider.<name>] config` tables of `doozers.toml` that this start ignored, because
     /// the providers were imported on an earlier start. `serve` logs a warning for each.
     pub ignored_provider_config: Vec<IgnoredConfig>,
+    /// What `doozers.toml` still says about toolsets that their instances replaced: `serve` logs a
+    /// warning for each.
+    pub toolset_warnings: Vec<String>,
+    /// The stored MCP servers that aren't instances yet, for the MCP servers page.
+    pub toolsets_not_imported: Vec<crate::toolsets::NotImported>,
 }
 
 impl Runtime {
@@ -233,6 +241,9 @@ impl Runtime {
             agent_lock: agent_lock.clone(),
         })
         .await?;
+        // The stdio toolset tables and the MCP servers stored by earlier versions become instances
+        // once. The toolset manager starts them in `serve`, which has what launching needs.
+        let toolsets = crate::toolsets::import(&store, secrets.as_ref(), &config, &root).await?;
         // Before the users: an install that ran before has imported `[owner]` already, which is how
         // the plugins tell it from a fresh one ([`Plugins::open`]).
         let plugins = Plugins::open(
@@ -289,6 +300,8 @@ impl Runtime {
             providers,
             agent_lock,
             ignored_provider_config: imported.ignored,
+            toolset_warnings: toolsets.warnings,
+            toolsets_not_imported: toolsets.not_imported,
         };
         core_tools::register(&runtime)?;
         Ok(runtime)

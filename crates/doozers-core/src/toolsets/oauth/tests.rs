@@ -158,7 +158,7 @@ async fn a_sign_in_to_a_user_server_at_a_private_address_fails_naming_it() {
     for url in ["https://10.0.0.5/mcp", "https://169.254.169.254/mcp"] {
         let error = context
             .begin_sign_in(
-                "files",
+                InstanceId::new(1),
                 &url.parse().unwrap(),
                 &user(&[]),
                 &oauth,

@@ -1,7 +1,7 @@
 //! The Connections page: the MCP servers that sign each user in (`auth.oauth`), whether the user
 //! looking is signed in to each, and the sign-in and sign-out that change it. Any logged-in user
 //! sees their own; a sign-in is that user's, and its tokens go to their own space of the secret
-//! store ([`ToolsetManager::begin_sign_in`]).
+//! store ([`SignIns::begin_sign_in`]).
 //!
 //! Signing in leaves Doozers: `/connections/{name}/sign-in` sends the browser to the server's
 //! authorization page, which sends it back to `/connections/{name}/callback` with a code. Each
@@ -31,7 +31,7 @@ use super::pages::{WebApp, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::{TimeView, Times};
 use crate::http::{self, RouterBuilder};
-use crate::toolsets::{SignInView, ToolsetManager, ToolsetManagerError};
+use crate::toolsets::{SignInError, SignInView, SignIns};
 
 /// The path the authorization server sends the browser back to, for the toolset `name` (as
 /// stored).
@@ -42,7 +42,7 @@ pub(super) fn callback_path(name: &str) -> String {
 #[derive(Clone)]
 struct ConnectionPages {
     app: WebApp,
-    manager: Arc<ToolsetManager>,
+    sign_ins: Arc<SignIns>,
     channel: Arc<WebChannel>,
 }
 
@@ -56,17 +56,17 @@ impl ConnectionPages {
 
 impl WebApp {
     /// Adds the Connections page and the sign-in routes to `builder`, signing users in with
-    /// `manager`, behind the same authentication middleware as the chat pages. Every answer is
+    /// `sign_ins`, behind the same authentication middleware as the chat pages. Every answer is
     /// `no-store`.
     pub fn install_connections(
         &self,
         builder: RouterBuilder,
-        manager: Arc<ToolsetManager>,
+        sign_ins: Arc<SignIns>,
     ) -> RouterBuilder {
         let auth = from_fn_with_state(self.clone(), super::login::authenticate);
         let pages = ConnectionPages {
             app: self.clone(),
-            manager,
+            sign_ins,
             channel: self.inner.channel.clone(),
         };
         builder.merge(
@@ -121,7 +121,7 @@ async fn list_page(
     user: WebUser,
     Query(notice): Query<Notice>,
 ) -> Response {
-    let servers = match pages.manager.sign_ins(&user.user).await {
+    let servers = match pages.sign_ins.sign_ins(&user.user).await {
         Ok(servers) => {
             let times = pages.app.times(&user.user);
             servers
@@ -162,7 +162,7 @@ async fn sign_in(
         return rejected.into_response();
     }
     match pages
-        .manager
+        .sign_ins
         .begin_sign_in(&name, &user.user, &|name| pages.redirect_uri(name))
         .await
     {
@@ -208,7 +208,7 @@ async fn callback(
         );
     };
     match pages
-        .manager
+        .sign_ins
         .finish_sign_in(&name, &user.user, &state, &code, callback.iss.as_deref())
         .await
     {
@@ -227,23 +227,21 @@ async fn sign_out(
     if let Err(rejected) = check_csrf(&user, &headers, fields.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    match pages.manager.sign_out(&name, &user.user).await {
+    match pages.sign_ins.sign_out(&name, &user.user).await {
         Ok(name) => Redirect::to(&format!("/connections?signed_out={name}")).into_response(),
         Err(err) => failed(&err),
     }
 }
 
 /// The page for a sign-in that couldn't start or finish, or a server that is gone.
-fn failed(err: &ToolsetManagerError) -> Response {
+fn failed(err: &SignInError) -> Response {
     match err {
-        ToolsetManagerError::NotFound => error_page(
+        SignInError::NotFound => error_page(
             StatusCode::NOT_FOUND,
             "No such MCP server",
             "That MCP server doesn't exist, or isn't running. Go back to Connections.",
         ),
-        ToolsetManagerError::SignIn(reason) => {
-            error_page(StatusCode::BAD_GATEWAY, "Not signed in", reason)
-        }
+        SignInError::SignIn(reason) => error_page(StatusCode::BAD_GATEWAY, "Not signed in", reason),
         err => {
             warn!(error = %err, "a connection change failed");
             error_page(

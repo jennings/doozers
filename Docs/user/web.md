@@ -787,17 +787,25 @@ later turn, in a conversation that is already going too, uses the new name.
 ## MCP servers
 
 **MCP servers** in the sidebar lists the MCP servers that give your agents more tools. Each row
-shows how the server runs, its state, how many tools it offers, and its last error. A server's page
-shows its settings and the name and description of each tool, and has a **Restart** button.
+shows the plugin the server is an instance of, its state, how many tools it offers, and its last
+error. A server's page shows its settings and the name and description of each tool, and has a
+**Restart** button.
 
-Here you add, edit, rename, and remove remote servers, and the change applies at once, without a
-restart. A conversation that is already going keeps the tools it started with. New conversations get
-the new list.
+Here you add, edit, rename, and remove servers, and the change applies at once, without a restart. A
+conversation that is already going keeps the tools it started with. New conversations get the new
+list.
 
-A server that Doozers runs on this machine, a stdio server, is a `[toolset.<name>]` table in
-`doozers.toml`, which [Configuration](configuration.md#toolsets) describes. It shows in the list
-too, but you can only change it in the file. Doozers ignores a `[toolset.<name>]` table with `url`
-and logs a warning at every start. Add that server here instead.
+A server is an instance of a plugin. A remote server is an instance of the built-in `mcp` plugin. A
+server that Doozers runs on this machine, a stdio server, is an instance of a plugin that you define
+as a `[toolset.<name>]` table in `doozers.toml`, which [Configuration](configuration.md#toolsets)
+describes. Choose that plugin under **New MCP server**, and fill in the settings the table declares.
+You can add several instances of one plugin, such as one per account, and each runs with its own
+values. Doozers ignores a `[toolset.<name>]` table with `url` and logs a warning at every start. Add
+that server here as an `mcp` instance instead.
+
+If an earlier version stored a remote server that Doozers couldn't turn into an instance at startup,
+the list shows it under **Not imported**, with the reason. This happens when an instance already has
+the server's name. Rename or remove that instance here, and restart Doozers to import the server.
 
 The remote servers you add here can be at any address, including `localhost` and your LAN. A server
 that a user creates can reach only public addresses, over `https`.
@@ -810,8 +818,8 @@ A remote server is one you reach over the network. Doozers doesn't run or sandbo
 1. Open **New MCP server** and enter a **Name**, such as `github`. Its tools are named
    `github__<tool>`.
 2. Enter the **URL**, such as `https://api.githubcopilot.com/mcp/`.
-3. For **Authentication**, choose **Bearer token**, then paste the token. The token field shows once
-   you choose it. If the server uses HTTP basic authentication instead, choose
+3. For **Authentication**, choose **Bearer token**, then paste the token. The form shows only the
+   fields of the method you choose. If the server uses HTTP basic authentication instead, choose
    **Basic: user name and password**, then enter the **User name** and the **Password**. The user
    name can't contain `:`.
 4. Select **Add**.
@@ -822,7 +830,8 @@ why.
 Doozers keeps the token or password encrypted and never shows it again. When you edit the server,
 leave the token or password field blank to keep the stored one, or type a new one to replace it. If
 you change the URL to another server, type the token or password again. Doozers never sends a stored
-credential to a server it wasn't given for.
+credential to a server it wasn't given for. Choosing another authentication method deletes the
+credentials of the old one.
 
 ### Adding a server that each user signs in to
 
@@ -839,7 +848,7 @@ the sign-in of the person who asked.
 3. For **Authentication**, choose **OAuth: each user signs in**.
 4. Enter the app's **OAuth client ID** and **OAuth client secret**, which show once you choose
    OAuth. Leave both blank if the server registers clients itself.
-5. Optionally, enter **OAuth scopes**, separated by spaces.
+5. Optionally, enter **OAuth scopes**, one per line.
 6. Select **Add**, then sign in on **Connections**.
 
 The server shows as failed until someone signs in. Once you sign in, your conversations get the
@@ -848,12 +857,12 @@ tools your own account offers. If you reach Doozers through a domain name or a r
 
 The form has more settings, all optional:
 
-- **Allow insecure connections** lets Doozers reach another machine over plain `http://`. It shows
-  when the URL starts with `http:`. Doozers accepts plain `http://` to this machine without it. Tick
-  it only on a network you trust.
-- **Deadline** limits how long one tool call may run. It defaults to `5m`.
-- **Tools may run in parallel** lets an agent's calls to the server run at the same time.
-- **Skills** lists directories of skills the server offers.
+- **Allow insecure connections** lets Doozers reach another machine over plain `http://`. Leave it
+  at the default, which is no, unless the URL starts with `http:`. Doozers accepts plain `http://`
+  to this machine without it. Choose **Yes** only on a network you trust.
+- **Tool call deadline** limits how long one tool call may run. It defaults to `5m`.
+- **Parallel tools** lets an agent's calls to the server run at the same time.
+- **Skill directories** lists directories of skills the server offers, one per line.
 
 If something is wrong, the form shows the setting and the reason, keeps what you typed, and stores
 nothing.
@@ -905,8 +914,7 @@ Doozers refuses the rename, and changes nothing, if the new name is taken, or if
 that matches the server's tools without starting with `<old name>__`, such as `github*`. The page
 lists those globs. Rewrite them, for example to `github__*`, and try again.
 
-You can't rename a server that you configure in `doozers.toml` here. Stop Doozers and run
-[`doozers toolset rename`](cli.md#rename-a-toolset) for that.
+You can rename any server here, including an instance of a stdio plugin. Its data stays with it.
 
 ## SSH keys
 

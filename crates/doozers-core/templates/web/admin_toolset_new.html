@@ -1,0 +1,27 @@
+{% extends "web/app.html" %}
+
+{% block title %}New MCP server - MCP servers - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="/admin/mcp-servers">MCP servers</a>
+<h1>New MCP server</h1>
+<p class="lede">Choose the plugin. <code>mcp</code> reaches a remote MCP server by its URL. Any other plugin runs a server on this machine from a <code>[toolset.&lt;name&gt;]</code> table in doozers.toml. You can add one MCP server for each set of settings, such as one per account.</p>
+<form class="card form" method="get" action="/admin/mcp-servers/new">
+<div class="field">
+<label for="plugin">Plugin</label>
+<select id="plugin" name="plugin">
+{%- for plugin in plugins %}
+{%- if let Some(reason) = plugin.unavailable %}
+<option value="{{ plugin.name }}" disabled>{{ plugin.name }} (can't be used: {{ reason }})</option>
+{%- else %}
+<option value="{{ plugin.name }}"{% if plugin.selected %} selected{% endif %}>{{ plugin.name }}</option>
+{%- endif %}
+{%- endfor %}
+</select>
+</div>
+<div class="form-actions">
+<button type="submit" class="button-primary">Continue</button>
+<a class="button button-quiet" href="/admin/mcp-servers">Cancel</a>
+</div>
+</form>
+{% endblock %}

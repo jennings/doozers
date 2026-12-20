@@ -2,71 +2,67 @@
 
 {% block title %}{{ name }} - MCP servers - Doozers{% endblock %}
 
+{% block head %}
+<script src="{{ crate::http::assets::copy_script_path() }}" defer></script>
+{% endblock %}
+
 {% block content %}
 <a class="back" href="/admin/mcp-servers">MCP servers</a>
 <div class="page-head">
 <h1>{{ name }}</h1>
 <div class="actions">
-{%- if stored %}
 <a class="button button-primary" href="/admin/mcp-servers/{{ name }}/edit">Edit</a>
-{%- endif %}
-{%- if restartable %}
 <form method="post" action="/admin/mcp-servers/{{ name }}/restart">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <button type="submit">Restart</button>
 </form>
-{%- endif %}
-{%- if stored %}
 <a class="button" href="/admin/mcp-servers/{{ name }}/rename">Rename</a>
 <a class="button button-danger" href="/admin/mcp-servers/{{ name }}/remove">Remove</a>
-{%- endif %}
 </div>
 </div>
-{%- if !stored %}
-<p class="banner banner-warn">This MCP server is configured in doozers.toml, so it can only be changed there.</p>
+{%- if let Some(reason) = disabled %}
+<p class="banner banner-warn" role="status">This MCP server isn't running: {{ reason }}. Its settings are kept. It offers no tools until it runs.</p>
 {%- endif %}
 <dl class="card facts">
-<dt>Runs as</dt>
-<dd>{{ transport }}</dd>
-{%- if let Some(plugin) = plugin %}
+<dt>Plugin</dt>
+<dd><code>{{ plugin }}</code></dd>
 <dt>State</dt>
-<dd><span class="pill pill-{{ plugin.class }}">{{ plugin.state_word }}</span>{% if !plugin.detail.is_empty() %} <span class="muted">({{ plugin.detail }})</span>{% endif %}</dd>
-{%- endif %}
+<dd><span class="pill pill-{{ class }}">{{ state }}</span>{% if let Some(running) = running %}{% if !running.detail.is_empty() %} <span class="muted">({{ running.detail }})</span>{% endif %}{% endif %}</dd>
+{%- if disabled.is_none() %}
 {%- if let Some(error) = error %}
 <dt>Last error</dt>
 <dd class="warn-text">{{ error }}</dd>
 {%- endif %}
-{%- if let Some(plugin) = plugin %}
-{%- if !plugin.location.is_empty() %}
-<dt>Location</dt>
-<dd><code>{{ plugin.location }}</code></dd>
 {%- endif %}
-{%- if let Some(version) = plugin.version %}
+{%- if let Some(running) = running %}
+{%- if !running.location.is_empty() %}
+<dt>Location</dt>
+<dd><code>{{ running.location }}</code></dd>
+{%- endif %}
+{%- if let Some(version) = running.version %}
 <dt>Version</dt>
 <dd>{{ version }}</dd>
 {%- endif %}
 <dt>Sandbox</dt>
-<dd>{{ plugin.sandbox }}</dd>
+<dd>{{ running.sandbox }}</dd>
 {%- endif %}
-{%- if let Some(created) = created %}
 <dt>Added</dt>
 <dd>{{ created }}</dd>
-{%- endif %}
-{%- if let Some(updated) = updated %}
 <dt>Changed</dt>
 <dd>{{ updated }}</dd>
-{%- endif %}
 {%- for setting in settings %}
 <dt>{{ setting.label }}</dt>
-<dd>
-{%- for value in setting.values %}
-<div><code>{{ value }}</code></div>
-{%- endfor %}
-</dd>
+<dd><code>{{ setting.value }}</code></dd>
 {%- endfor %}
 {%- if let Some(callback) = callback %}
 <dt>Sign-in callback</dt>
-<dd><code>{{ callback }}</code><div class="help">Register this redirect URI with the server's OAuth app. Each user signs in on <a href="/connections">Connections</a>.</div></dd>
+<dd>
+<div class="input-group">
+<input id="callback" class="mono" readonly value="{{ callback }}">
+<button type="button" class="input-group-button" data-copy-from="callback" aria-label="Copy sign-in callback URL" title="Copy sign-in callback URL" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+<div class="help">Register this redirect URI with the server's OAuth app. Each user signs in on <a href="/connections">Connections</a>.</div>
+</dd>
 {%- endif %}
 </dl>
 <section class="section">

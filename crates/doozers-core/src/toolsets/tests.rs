@@ -25,7 +25,7 @@ use super::cache::{CacheKey, ToolCache};
 use super::host::ToolsetHost;
 use super::lifecycle::{Connection, Connector};
 use crate::admin::{PluginControl, PluginRunState, PluginRuntime};
-use crate::config::test_toolsets::add_toolsets;
+use crate::config::test_toolsets::{add_toolsets, run_plugins};
 use crate::config::{Config, InstanceName, Kind, LoadOptions, ToolsetInstance};
 use crate::paths::DataRoot;
 use crate::registry::Registry;
@@ -254,6 +254,7 @@ impl Setup {
             },
         )
         .unwrap_or_else(|e| panic!("{e}"));
+        run_plugins(&mut config);
         if let Some(more) = remote {
             add_toolsets(
                 &root,
@@ -366,8 +367,7 @@ async fn boot_starts_and_registers_every_toolset() {
     // Each start stored its list with the full key.
     let files = s.instance("files");
     assert_eq!(
-        s.cache()
-            .lookup(&name("files"), "sha256:v1", &files.config_hash),
+        s.cache().lookup(files.id, "sha256:v1", &files.config_hash),
         Some(vec![tool("read"), tool("write")])
     );
     host.stop().await;
@@ -384,7 +384,7 @@ async fn cached_tools_are_offered_until_the_server_answers() {
         config_hash: files.config_hash.to_string(),
         server_version: Some("0.9".to_owned()),
     };
-    s.cache().store(&name("files"), &key, &[tool("old")]);
+    s.cache().store(files.id, &key, &[tool("old")]);
     let gate = Arc::new(Semaphore::new(0));
     let mut script = Script::new(&["new"]);
     script.gate = Some(gate.clone());
@@ -397,7 +397,12 @@ async fn cached_tools_are_offered_until_the_server_answers() {
     // The start refreshed the list and the cache, with the version the server reported.
     assert_eq!(s.offered().await, ["files__new"]);
     let stored: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(s.root.cache_dir().join("toolsets/files.json")).unwrap(),
+        &std::fs::read(
+            s.root
+                .cache_dir()
+                .join(format!("toolsets/{}.json", files.id)),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(stored["key"]["server_version"], "1.0");
@@ -416,7 +421,7 @@ async fn a_changed_binary_or_config_misses_the_cache() {
             config_hash,
             server_version: Some("1.0".to_owned()),
         };
-        s.cache().store(&name("files"), &key, &[tool("old")]);
+        s.cache().store(files.id, &key, &[tool("old")]);
         let gate = Arc::new(Semaphore::new(0));
         let mut script = Script::new(&["new"]);
         script.gate = Some(gate.clone());
@@ -582,7 +587,7 @@ async fn a_stdio_server_that_fails_for_good_withdraws_its_cached_tools() {
         config_hash: files.config_hash.to_string(),
         server_version: Some("1.0".to_owned()),
     };
-    s.cache().store(&name("files"), &key, &[tool("read")]);
+    s.cache().store(files.id, &key, &[tool("read")]);
     let mut script = Script::new(&["read"]);
     script.gate = Some(Arc::new(Semaphore::new(0)));
     let gate = script.gate.clone().unwrap();
@@ -681,8 +686,7 @@ async fn list_changed_reaches_new_sessions_and_the_cache() {
     assert_eq!(session.len(), 1, "a running session keeps its snapshot");
     let files = s.instance("files");
     assert_eq!(
-        s.cache()
-            .lookup(&name("files"), "sha256:v1", &files.config_hash),
+        s.cache().lookup(files.id, "sha256:v1", &files.config_hash),
         Some(vec![tool("read"), tool("search")])
     );
     host.stop().await;
@@ -941,7 +945,7 @@ async fn adding_a_toolset_registers_and_starts_it_and_new_snapshots_get_its_tool
         config_hash: extra.config_hash.to_string(),
         server_version: Some("0.9".to_owned()),
     };
-    s.cache().store(&name("extra"), &key, &[tool("cached")]);
+    s.cache().store(extra.id, &key, &[tool("cached")]);
 
     // The toolset has to be in the live configuration first.
     assert!(matches!(
@@ -1044,7 +1048,7 @@ async fn replacing_a_toolset_drops_the_old_connection_and_offers_the_new_list() 
     );
     assert_eq!(
         s.cache()
-            .lookup(&name("files"), "sha256:v1", &edited.config_hash),
+            .lookup(edited.id, "sha256:v1", &edited.config_hash),
         Some(vec![tool("search")])
     );
     // A running session keeps its snapshot.

@@ -23,10 +23,10 @@ use doozers_types::Timestamp;
 
 use crate::admin::InstanceLock;
 use crate::config::{Kind, ToolsetSpec, is_valid_name, resolve_secret_key_file};
+use crate::instances::RESERVED_NAME as RESERVED_TOOLSET_NAME;
 use crate::paths::DataRoot;
 use crate::secrets::{KeyFile, LocalSecrets, SecretPath, SecretProvider};
 use crate::sessions::SystemClock;
-use crate::toolsets::RESERVED_TOOLSET_NAME;
 use crate::toolsets::credentials;
 
 pub use edit::GlobChange;
@@ -788,10 +788,10 @@ impl StoredSecrets {
                 continue;
             };
             // `moved` to the same name finds the paths the toolset owns.
-            if credentials::moved(&path, old, old).is_none() {
+            if credentials::legacy::moved(&path, old, old).is_none() {
                 continue;
             }
-            let Some(to) = credentials::moved(&path, old, new) else {
+            let Some(to) = credentials::legacy::moved(&path, old, new) else {
                 return Err(RenameError::StoredToolsetName {
                     new: new.to_owned(),
                     reason: format!(
@@ -806,7 +806,7 @@ impl StoredSecrets {
         }
         let spec = ToolsetSpec::from_json(&row.spec)
             .ok()
-            .map(|spec| (credentials::retarget(&spec, old, new), spec))
+            .map(|spec| (credentials::legacy::retarget(&spec, old, new), spec))
             .filter(|(moved, spec)| moved != spec)
             .map(|(moved, _)| serde_json::to_string(&moved))
             .transpose()

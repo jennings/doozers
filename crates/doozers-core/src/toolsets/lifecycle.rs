@@ -526,7 +526,7 @@ impl Supervisor {
                     server_version = key.server_version.as_deref(),
                     "toolset started",
                 );
-                self.cache.store(self.name(), &key, &tools);
+                self.cache.store(self.instance.id, &key, &tools);
                 self.offer(tools);
             }
             Err(error) => {
@@ -614,7 +614,7 @@ impl Supervisor {
                 }
                 tools = next_change(&mut running.changes) => {
                     info!(tools = tools.len(), "toolset's tools changed");
-                    self.cache.store(self.name(), &running.key, &tools);
+                    self.cache.store(self.instance.id, &running.key, &tools);
                     self.offer(tools);
                 }
                 Some(reply) = self.requests.recv() => {

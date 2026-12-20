@@ -208,6 +208,7 @@ pub fn compose(config: &Config, picked: &BTreeSet<String>, other: &[String]) -> 
 mod tests {
     use super::*;
     use crate::config::LoadOptions;
+    use crate::config::test_toolsets::run_plugins;
     use crate::paths::DataRoot;
     use crate::registry::CORE_TOOLS;
     use std::path::Path;
@@ -222,7 +223,7 @@ mod tests {
             text.push_str(&format!("[toolset.{name}]\ncommand = \"/x\"\n"));
         }
         std::fs::write(root.config_file(), text).unwrap();
-        Config::load_with(
+        let mut config = Config::load_with(
             &root,
             &LoadOptions {
                 env: &|_| None,
@@ -230,7 +231,9 @@ mod tests {
                 ..LoadOptions::default()
             },
         )
-        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|e| panic!("{e}"));
+        run_plugins(&mut config);
+        config
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

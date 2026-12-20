@@ -58,7 +58,8 @@ pub use instances::{
     Auth, ChannelInstance, ChannelRuntime, DEFAULT_DELETE_AFTER, DEFAULT_MAX_BLOB,
     DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance, EnvironmentRuntime, Launch,
     LegacyAuth, OAuthClientCredentials, ProviderInstance, Remote, RemoteAddress, Sandbox,
-    StdioServer, ToolsetInstance, ToolsetSpec, ToolsetTransport, UserOAuth,
+    StdioServer, TableEnv, ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport,
+    UserOAuth,
 };
 pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,
@@ -69,7 +70,8 @@ pub use plugin_config::PluginConfig;
 pub use plugins::{Plugin, PluginLocation, PluginSource};
 pub use sandbox::{Grants, NetworkGrant, SandboxSpec, check_grant};
 pub use secrets::{MIN_SCRUB_LEN, REDACTED, Secret, Secrets, scrub};
-pub use toolset::{ToolsetContext, ToolsetError, validate_toolset};
+pub(crate) use toolset::instance_hash;
+pub use toolset::{RemoteContext, ToolsetError, remote_toolset};
 
 /// What [`Config::load_with`] needs besides the data root.
 #[derive(Clone)]
@@ -112,10 +114,13 @@ pub struct Config {
     pub channels: BTreeMap<InstanceName, ChannelInstance>,
     /// `[environment.<instance>]`, by instance name.
     pub environments: BTreeMap<InstanceName, EnvironmentInstance>,
-    /// The toolsets: `[toolset.<instance>]` tables without `url` after [`load`](Self::load), and
-    /// the toolsets stored in the database, which the toolset manager adds through
-    /// [`LiveConfig`], by instance name.
+    /// The toolsets that run: the instances of the toolset kind stored in the database, which the
+    /// toolset manager adds through [`LiveConfig`] as it starts them, by instance name. Loading
+    /// `doozers.toml` leaves it empty.
     pub toolsets: BTreeMap<InstanceName, ToolsetInstance>,
+    /// The stdio `[toolset.<name>]` tables, which define the plugins that toolset instances are
+    /// of, by plugin name.
+    pub toolset_plugins: BTreeMap<InstanceName, ToolsetPlugin>,
     /// Every `[toolset.<name>]` table of `doozers.toml` with `url`, in file order.
     ignored_toolsets: Vec<IgnoredToolsetTable>,
     /// Every key of `doozers.toml` and the agents' `agent.toml` files that Doozers doesn't
@@ -269,22 +274,21 @@ impl Config {
             let instance = ctx.environment(&name, instance, hash(Kind::Environment, &name))?;
             environments.insert(instance.name.clone(), instance);
         }
-        let mut toolsets = BTreeMap::new();
-        for (name, instance) in toolset_specs {
-            let instance = ctx.toolset(&name, instance, hash(Kind::Toolset, &name))?;
-            toolsets.insert(instance.name.clone(), instance);
+        let mut toolset_plugins = BTreeMap::new();
+        for (name, spec) in toolset_specs {
+            let plugin = ctx.toolset_plugin(&name, spec, hash(Kind::Toolset, &name))?;
+            toolset_plugins.insert(plugin.name.clone(), plugin);
         }
 
         // Directories holding binaries Doozers runs may be read but not written by any plugin.
-        let toolset_refs: Vec<&ToolsetInstance> = toolsets.values().collect();
+        let plugin_refs: Vec<&ToolsetPlugin> = toolset_plugins.values().collect();
         toolset::check_binary_dirs(
             file,
             root,
             options,
             channels.values(),
             environments.values(),
-            &toolset_refs,
-            None,
+            &plugin_refs,
         )?;
 
         let environment_names: BTreeSet<&str> =
@@ -306,7 +310,8 @@ impl Config {
             providers,
             channels,
             environments,
-            toolsets,
+            toolsets: BTreeMap::new(),
+            toolset_plugins,
             ignored_toolsets,
             unknown_keys,
             legacy_routes: std::mem::take(&mut raw.routes),

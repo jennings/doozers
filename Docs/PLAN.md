@@ -818,9 +818,10 @@ the plugin's `address` and `insecure` when it is remote, its `sandbox` grants, a
 built-ins are available under their own names with no table: the providers `anthropic` and `openai`
 (OpenAI-compatible), the channel `web`, and the toolset `mcp` (a remote MCP server). The admin
 Plugins page lists every plugin with its kind, its component or address, and its connection state.
-Until the other kinds are stored in the database too, a channel's or stdio toolset's table still
-carries the settings of its one instance (`config`, `env`). A provider's table only defines the
-plugin: its instances are rows of the database (section 11.2), and its `config` is imported once.
+Until channels are stored in the database too, a channel's table still carries the settings of its
+one instance (`config`). A provider's or toolset's table only defines the plugin: its instances are
+rows of the database (section 11.2), and a provider's `config` and a stdio toolset's `env` are
+imported once.
 
 For gRPC plugins, the core checks that the kind in `Describe` matches the `<type>` in the binary
 name, and refuses the plugin otherwise.
@@ -1040,23 +1041,38 @@ Toolsets are MCP servers, and the core contains the MCP client (`rmcp`). There i
 Doozers-specific toolset protocol: any MCP server works as a toolset unchanged, and a first-party
 toolset is a stdio MCP server written with `rmcp` and configured with `command` like any other.
 
-Each toolset instance is one MCP server. Where it is configured depends on whether Doozers runs it:
+Each toolset instance is one MCP server: a row of the `instances` table (section 7.2) of a toolset
+plugin. Admins make, edit, rename, and remove them in the web UI (Admin → MCP servers) and the admin
+RPCs while Doozers runs. There are two toolset plugins:
 
-- Stdio: a `[toolset.<instance>]` table of `doozers.toml`, written by the operator: a required
-  `command` (an absolute path or a name on the operator's `PATH`) with `args` and `env`, launched by
-  the core through the sandbox trampoline (section 12), one sandbox per server.
-- Remote: a streamable HTTP `url`, with `auth = { bearer = { secret = ... } }`, stored in the
-  database and managed in the web UI (Admin → MCP servers), the admin RPCs, and `doozers toolset`
-  (section 8.7), while Doozers runs. The deprecated HTTP+SSE transport is not supported, and `rmcp`
-  no longer ships a client for it. Remote servers run elsewhere and aren't sandboxed by the core.
+- A stdio plugin: a `[toolset.<name>]` table of `doozers.toml`, written by the operator: a required
+  `command` (an absolute path or a name on the operator's `PATH`) with `args` and `env`, the sandbox
+  grants and limits, and `fields`, the settings an instance fills in (each becomes an environment
+  variable of the server). The table creates no instance. Each instance of the plugin launches its
+  own process through the sandbox trampoline (section 12), one sandbox per instance, with the
+  table's `env` and the instance's values of the fields.
+- `mcp`, built in: a remote server, a streamable HTTP `url` with no authentication, a bearer token,
+  basic authentication, or OAuth, where each user signs in with their own account. The deprecated
+  HTTP+SSE transport is not supported, and `rmcp` no longer ships a client for it. Remote servers
+  run elsewhere and aren't sandboxed by the core.
 
 A web login must not be able to choose a program for Doozers to run on the host, its arguments, its
 environment, or its sandbox grants: installing and running code on the host is an operator act, and
-connecting to a remote server is not. So a stored toolset can only be remote, and a
-`[toolset.<instance>]` table with `url` in `doozers.toml` is ignored, with a warning at every start;
-nothing is migrated from it, and a stored toolset may use its name.
+connecting to a remote server is not. So an instance sets only the fields its plugin declares, and
+the program is the table's. A `[toolset.<name>]` table with `url` in `doozers.toml` is ignored, with
+a warning at every start.
+
+The first start imports each stdio table as the global instance `<name>` of the plugin `<name>`, so
+the tool names don't change, and gives it the secret `env` entries that a field of the same name
+declares. The remote servers that earlier versions stored in the database become instances of `mcp`
+with the same names and ids, and their credentials and users' OAuth tokens move to the instance's
+id. A stored server whose name an instance already has stays where it was and is listed on the MCP
+servers page until its name is free.
 
 The instance name is the tool prefix: a toolset named `github` gives `github__create_issue`.
+Everything an instance keeps (its data directory, its tool-list cache, its secrets, and each user's
+OAuth tokens) is keyed by its id, so a rename changes the prefix, rewrites the agents' `tools` and
+`ask` globs, and moves nothing.
 
 How MCP maps onto Doozers:
 
@@ -1544,11 +1560,12 @@ Doozers creates and edits them:
 - Routes from channel identities to users and agents: identity links (section 3.2) and routing rules
   (section 6.1). Routing rules are the first of these built: they're stored in SQLite and edited in
   the web UI.
-- Remote MCP servers (toolsets with `url`): stored in SQLite and managed in the web UI, the admin
-  RPCs, and `doozers toolset` (section 7.10). A `[toolset.<instance>]` table with `url` in
-  `doozers.toml` is ignored with a warning at every start, and nothing is migrated from it.
+- Toolset instances: rows of the `instances` table of a toolset plugin, a stdio `[toolset.<name>]`
+  table or the built-in `mcp` (a remote MCP server), managed in the web UI and the admin RPCs by the
+  instance manager (section 7.10). A stdio table only defines the plugin `<name>`. A
+  `[toolset.<name>]` table with `url` in `doozers.toml` is ignored with a warning at every start.
 - Provider instances: rows of the `instances` table, with their plugin and settings, managed in the
-  web UI by the instance manager, which channels and toolsets will reuse. A `[provider.<name>]`
+  web UI by the instance manager, which toolsets reuse and channels will. A `[provider.<name>]`
   table of `doozers.toml` only defines the plugin `<name>`. An instance whose plugin isn't in
   `doozers.toml` or in the build, or whose settings stop validating, is disabled and shows why; its
   values are kept. The OpenAI-compatible provider's `models` table of per-model settings stays in
@@ -1559,13 +1576,13 @@ Doozers creates and edits them:
   credentials): set on the plugin's page in the web UI and kept in the secret store (section 7.6).
 
 Where each kind of data is stored, in SQLite or in Markdown, JSONL, or other text files under
-`DOOZERS_HOME`, is decided as each is built. `secrets.toml` stays operator-written; a stored toolset
-names its bearer token's secret there (`{ secret = "<name>" }`), and where secrets for other
-settings managed in the web UI live is open.
+`DOOZERS_HOME`, is decided as each is built. `secrets.toml` stays operator-written; the secrets of a
+toolset instance made in the web UI are in the secret store, at `instances/<id>/<key>`, and where
+secrets for other settings managed in the web UI live is open.
 
 Transition: the current implementation still reads the channel instances from `doozers.toml`. Each
 moves to storage Doozers manages as its web UI lands; the migration isn't designed, except for
-providers, routes, and the owner, which already moved. The first start imports each
+providers, toolsets, routes, and the owner, which already moved. The first start imports each
 `[provider.<name>]` table's `config` as the instance `<name>` of the plugin `<name>`, with its
 secrets in the secret store, and records that it did (`instances_imported`). A reference in the
 `config` outside the plugin's secret settings isn't imported. Every later start ignores `config` and
@@ -1576,10 +1593,10 @@ records that it did (`users_imported`), and every later start ignores `[owner]` 
 while the file still has it. An `[owner]` that is invalid stops the first start, and nothing is
 imported. A fresh install has no `[owner]` and records the import anyway, so an `[owner]` added
 later is ignored too. The first login (section 3.4) creates the first admin, so no bootstrap
-identity stays in `doozers.toml`. Remote toolsets moved with no migration (above). The `auth` of the
-remote plugin tables moved too, with an import: the first start puts each table's credentials in the
-secret store and a `plugins` row (when upgrading an existing install, a table without `auth` imports
-as "no authentication"; on a fresh one it has no credentials yet) and records that it did
+identity stays in `doozers.toml`. Toolsets moved with an import (section 7.10), and so did the
+`auth` of the remote plugin tables: the first start puts each table's credentials in the secret
+store and a `plugins` row (when upgrading an existing install, a table without `auth` imports as "no
+authentication"; on a fresh one it has no credentials yet) and records that it did
 (`plugins_imported`), and every later start ignores `auth` and logs a warning for each one still in
 the file. An `auth` that can't be read stops the first start, and nothing is imported.
 
@@ -1625,7 +1642,7 @@ delete_after = "30d"                   # default
 sandbox = { unix = ["/run/user/1000/podman/podman.sock"] }   # network is off by default for environments
 config = { socket = "/run/user/1000/podman/podman.sock", network = "bridge" }
 
-# Stdio toolsets only: remote MCP servers are stored in the database (section 7.10).
+# A stdio toolset defines a plugin; its instances are made in the web UI (section 7.10).
 [toolset.files]                        # stdio MCP server, launched under its own sandbox
 command = "/opt/homebrew/bin/mcp-server-filesystem"
 args = ["/Users/stephen/Documents"]

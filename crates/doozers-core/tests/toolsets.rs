@@ -46,7 +46,7 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::json;
 
 use self::mcp_server::{TOOLS, TestServer};
-use self::stored_toolsets::add_toolsets;
+use self::stored_toolsets::{add_toolsets, run_plugins};
 
 /// Set (to the port to probe) in the server's configured `env`.
 const SERVER_ENV: &str = "DOOZERS_TOOLSET_TEST_SERVER";
@@ -177,7 +177,7 @@ impl Home {
     fn config(&self) -> Config {
         let path = self.path();
         let env = move |name: &str| (name == "PATH").then(|| path.clone());
-        Config::load_with(
+        let mut config = Config::load_with(
             &self.root,
             &LoadOptions {
                 builtins: Builtins::V1,
@@ -185,7 +185,9 @@ impl Home {
                 doozers_exe: None,
             },
         )
-        .unwrap()
+        .unwrap();
+        run_plugins(&mut config);
+        config
     }
 
     /// The data root's blob store.
@@ -363,10 +365,7 @@ async fn sandboxed_stdio_server(log: &Log) {
 
     if let Err(reason) = host {
         // No sandbox on this host (a Linux kernel without Landlock): nothing runs.
-        match launcher
-            .connect(&config.toolsets["probe"], &AddressPolicy::unrestricted())
-            .await
-        {
+        match launcher.connect(&config.toolsets["probe"]).await {
             Err(Error::InvalidRequest(message)) => {
                 assert!(message.contains("this host can't sandbox it"), "{message}");
                 assert!(message.contains(&reason), "{message}");
@@ -378,11 +377,12 @@ async fn sandboxed_stdio_server(log: &Log) {
     }
 
     let toolset = launcher
-        .connect(&config.toolsets["probe"], &AddressPolicy::unrestricted())
+        .connect(&config.toolsets["probe"])
         .await
         .unwrap_or_else(|e| panic!("{e}\nlog:\n{}", log.contents()));
     assert_eq!(tool_names(&toolset).await, TOOLS);
-    media_reaches_the_server(&home, "probe", &toolset, &blobs).await;
+    let probe = config.toolsets["probe"].id.to_string();
+    media_reaches_the_server(&home, &probe, &toolset, &blobs).await;
     assert_eq!(log.report("probe", "env").await, SERVER_ENV_NAMES);
     assert_eq!(log.report("probe", "token").await, "passed");
     assert_eq!(log.report("probe", "cwd").await, "data dir");
@@ -396,7 +396,7 @@ async fn sandboxed_stdio_server(log: &Log) {
 
     // The spec: private, the instance's data directory, the server's directories granted, and
     // the credential's name but not its value.
-    let spec_file = home.root.sandbox_spec_file(Kind::Toolset, "probe").unwrap();
+    let spec_file = home.root.sandbox_spec_file(Kind::Toolset, &probe).unwrap();
     let mode = fs::metadata(&spec_file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     let json = fs::read_to_string(&spec_file).unwrap();
@@ -404,7 +404,7 @@ async fn sandboxed_stdio_server(log: &Log) {
     let spec = Spec::parse(&json).unwrap();
     assert_eq!(
         spec.data_dir,
-        home.root.plugin_data_dir(Kind::Toolset, "probe").unwrap()
+        home.root.plugin_data_dir(Kind::Toolset, &probe).unwrap()
     );
     assert!(!spec.unsandboxed);
     assert!(spec.inherit_env.contains(TOKEN_ENV));
@@ -428,7 +428,7 @@ async fn sandboxed_stdio_server(log: &Log) {
 
     // A port grant lets it connect.
     let toolset = launcher
-        .connect(&config.toolsets["netprobe"], &AddressPolicy::unrestricted())
+        .connect(&config.toolsets["netprobe"])
         .await
         .unwrap_or_else(|e| panic!("{e}\nlog:\n{}", log.contents()));
     assert_eq!(log.report("netprobe", "network").await, "connected");
@@ -446,12 +446,10 @@ async fn unsandboxed_stdio_server(log: &Log) {
     let launcher = home
         .launcher(Err("no sandbox here".to_owned()), blobs.clone())
         .await;
-    let toolset = launcher
-        .connect(&config.toolsets["loose"], &AddressPolicy::unrestricted())
-        .await
-        .unwrap();
+    let toolset = launcher.connect(&config.toolsets["loose"]).await.unwrap();
     assert_eq!(tool_names(&toolset).await, TOOLS);
-    media_reaches_the_server(&home, "loose", &toolset, &blobs).await;
+    let loose = config.toolsets["loose"].id.to_string();
+    media_reaches_the_server(&home, &loose, &toolset, &blobs).await;
     // The same scrubbed environment and working directory, without the sandbox.
     assert_eq!(log.report("loose", "env").await, SERVER_ENV_NAMES);
     assert_eq!(log.report("loose", "token").await, "passed");
@@ -462,7 +460,7 @@ async fn unsandboxed_stdio_server(log: &Log) {
     assert!(
         !home
             .root
-            .sandbox_spec_file(Kind::Toolset, "loose")
+            .sandbox_spec_file(Kind::Toolset, &loose)
             .unwrap()
             .exists()
     );
@@ -471,15 +469,12 @@ async fn unsandboxed_stdio_server(log: &Log) {
     // A copy a crash left behind is removed at the next start; the server's own files stay.
     let tmp = home
         .root
-        .plugin_data_dir(Kind::Toolset, "loose")
+        .plugin_data_dir(Kind::Toolset, &loose)
         .unwrap()
         .join("tmp");
     fs::write(tmp.join("doozers-media-0123-left.txt"), "left").unwrap();
     fs::write(tmp.join("server.txt"), "mine").unwrap();
-    let toolset = launcher
-        .connect(&config.toolsets["loose"], &AddressPolicy::unrestricted())
-        .await
-        .unwrap();
+    let toolset = launcher.connect(&config.toolsets["loose"]).await.unwrap();
     let mut left: Vec<_> = fs::read_dir(&tmp)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -540,24 +535,17 @@ async fn remote_server_with_a_bearer_token(_log: &Log) {
     );
     let no_sandbox = Err("remote servers need no sandbox".to_owned());
     let launcher = home.launcher(no_sandbox, home.blobs().await).await;
-    let toolset = launcher
-        .connect(&config.toolsets["remote"], &AddressPolicy::unrestricted())
-        .await
-        .unwrap();
+    let toolset = launcher.connect(&config.toolsets["remote"]).await.unwrap();
     assert_eq!(tool_names(&toolset).await, TOOLS);
-    match launcher
-        .connect(&config.toolsets["wrong"], &AddressPolicy::unrestricted())
-        .await
-    {
+    match launcher.connect(&config.toolsets["wrong"]).await {
         Err(error @ Error::InvalidRequest(_)) => assert!(!error.is_retryable()),
         other => panic!("expected rejected credentials, got {other:?}"),
     }
     // The same remote server under the user policy is refused before any connection: it's http,
     // and on loopback.
-    match launcher
-        .connect(&config.toolsets["remote"], &AddressPolicy::user([]))
-        .await
-    {
+    let mut user = config.toolsets["remote"].clone();
+    user.addresses = AddressPolicy::user([]);
+    match launcher.connect(&user).await {
         Err(error @ Error::InvalidRequest(_)) => {
             assert!(!error.is_retryable());
             assert!(error.to_string().contains("must use `https://`"), "{error}");

@@ -156,6 +156,29 @@ pub trait InstanceHost: Send + Sync + 'static {
         String::new()
     }
 
+    /// Adjusts what an add or an edit gives before it is checked or stored, for a plugin whose
+    /// settings depend on each other: it can drop the settings that another one leaves unused, and
+    /// put their secrets in [`Settings::clear`] so they are deleted. `previous` is the stored
+    /// settings of the instance being edited, `None` for an add, so a change that needs the
+    /// secret typed again can be refused.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Invalid`], which names the setting the form shows the reason next to.
+    fn adjust(
+        &self,
+        _plugin: &str,
+        _previous: Option<&Value>,
+        _input: &mut Settings,
+    ) -> Result<(), InstanceError> {
+        Ok(())
+    }
+
+    /// Called when an edit of the instance `id` of `plugin` was stored, before it is restarted
+    /// with the new settings, with the settings it had and has. For what the host kept for the old
+    /// settings and the new ones don't need (users' tokens for another server).
+    async fn changed(&self, _id: InstanceId, _plugin: &str, _previous: &Value, _current: &Value) {}
+
     /// Starts the instance `id`, or replaces it if one of that name runs.
     ///
     /// # Errors

@@ -161,12 +161,15 @@ is one, and every other table:
 | Environment | `Binary(doozers-environment-<component>)`, or `Remote(address)`           |
 | Toolset     | `Command(command)` for each `[toolset.<name>]`, and `BuiltIn` for `mcp`   |
 
-A stored toolset is an instance of the `mcp` plugin, so it adds no plugin. `Config` keeps the
-`Builtins` it was loaded with for this. Names are compared ignoring ASCII case, as the instance
-names already are, so a table named like a built-in replaces its entry.
+A toolset instance of the `mcp` plugin adds no plugin. `Config` keeps the `Builtins` it was loaded
+with for this. Names are compared ignoring ASCII case, as the instance names already are. A table
+named like a built-in replaces its entry, except a stdio `[toolset.mcp]` table, which is refused:
+`mcp` is the plugin of every remote server.
 
-Until instances are stored in the database, a table also carries the settings of its one instance,
-so the maps of instances below are still how the rest of the core finds a plugin's settings.
+A provider's or a toolset's table only defines a plugin, and its instances are rows of the database.
+Until channels and environments are stored in the database too, their table also carries the
+settings of its one instance, so the maps of instances below are still how the rest of the core
+finds those plugins' settings.
 
 ## Instances
 
@@ -259,9 +262,9 @@ file, not the position):
 doozers.toml: [toolset.github] is ignored: remote toolsets are managed in the web UI (Admin → MCP servers) or with doozers toolset set
 ```
 
-An ignored table's name isn't part of the unique-name check, and the `Config` doesn't have it, so a
-stored toolset may use the name. Nothing is migrated: the owner adds each remote server again in the
-web UI or with `doozers toolset set`.
+An ignored table's name isn't part of the unique-name check, and the `Config` doesn't have it, so an
+instance of the `mcp` plugin may use the name. Nothing is imported from it: the owner adds each
+remote server again on the MCP servers page or with `doozers toolset set`.
 
 ## Validating one toolset
 
@@ -319,13 +322,11 @@ instances that were already there (a binary that appeared in a granted directory
 not blamed on the toolset being validated, while loading `doozers.toml` still rejects them. `skills`
 overlapping a plugin data root (`data/<kind>/`) is checked for the toolset being validated only.
 
-`ToolsetManager` ([Toolsets](toolsets.md#stored-toolsets)) is the caller for toolsets stored in the
-database. It reads `secrets.toml` for every validation and adds its own rules. A name that a
-`[toolset.<name>]` table of `doozers.toml` uses is refused, and so is `new`, the address of the web
-form for a new toolset. A name only an [ignored table](#ignored-toolset-tables) has is free. A
-stored toolset is a remote server: a spec without `url` is refused as an `Invalid` at `url`, and an
-`auth.bearer` that isn't `{ secret = "<name>" }` at `auth.bearer` (likewise `auth.basic.password`).
-Stdio toolsets of `doozers.toml` keep accepting every credential form in `env`.
+The toolset `InstanceManager` ([Toolsets](toolsets.md#toolset-instances)) is the caller for remote
+toolsets, which are instances of the `mcp` plugin. It builds each with `remote_toolset`, which takes
+the credentials as values, and adds its own rules: a spec without `url` is refused as an `Invalid`
+at `url`. A stdio `[toolset.<name>]` table is only a plugin (`ToolsetPlugin`): its instances are
+built by `ToolsetPlugin::instance`, and `Config::toolsets` holds the running instances.
 
 ## Secrets
 

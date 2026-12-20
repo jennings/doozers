@@ -4,8 +4,8 @@ An instance is one configured copy of a plugin: the provider `ollama` that runs 
 against a local server, for example. Instances are rows of `instances` that admins add, edit, and
 remove in the web UI while Doozers runs (PLAN sections 7.2 and 11.2). `doozers_core::instances`
 holds the one object that changes them, `InstanceManager<H>`, generic over the kind of instance by
-its `InstanceHost`. Providers are the first kind (`providers::ProviderHost`), and channels and
-toolsets reuse it.
+its `InstanceHost`. Providers (`providers::ProviderHost`) and toolsets
+(`toolsets::instances::ToolsetInstanceHost`) are kinds of it, and channels reuse it.
 
 ## The row
 
@@ -42,11 +42,14 @@ the secrets back as they were.
 
 ## Changes
 
-One async lock spans each change, as it does for the toolset manager:
+One async lock spans each change:
 
-1. Validate the settings: the fields' types and requirements, then the host's check, which for a
-   provider builds the provider from the settings and drops it. A refusal is an
-   `InstanceError::Invalid` with the key, and nothing is written.
+1. Let the host adjust the settings (`InstanceHost::adjust`), for a plugin whose settings depend on
+   each other: a toolset of the `mcp` plugin drops the credentials of the authentication methods it
+   doesn't use and puts their secrets in `Settings::clear`. Then validate the settings: the fields'
+   types and requirements, then the host's check, which for a provider builds the provider from the
+   settings and drops it. A refusal is an `InstanceError::Invalid` with the key, and nothing is
+   written.
 2. Write the secrets that changed.
 3. Write the row. `instance_update` takes the `updated_at` the form was loaded with, and fails with
    `Stale` if it has moved. A failure puts the secrets back.
@@ -56,8 +59,10 @@ One async lock spans each change, as it does for the toolset manager:
 `add` creates the row first, because the secret paths hold its id, and takes it back if storing a
 secret fails: it removes the row, or, if the add adopted a row that only named the instance (one
 with history), gives that row back as it was (`Store::instance_unmanage`), so the history stays with
-the name. `remove` writes the tombstone, stops the instance, and deletes every secret under
-`instances/<id>`. `restart` validates and starts the stored instance again.
+the name. `remove` writes the tombstone, stops the instance, deletes every secret under
+`instances/<id>`, and calls the host's `removed`, which deletes what the host kept elsewhere (a
+toolset's data directory, its sandbox spec, and its users' tokens). `restart` validates and starts
+the stored instance again.
 
 The lock is held across the host's `start`, which keeps what runs the same as what is stored. A
 provider starts in the time it takes to build an HTTP client. A kind whose instances take longer to
@@ -74,8 +79,10 @@ enforces.
 the steps of [Instance rename](instance-rename.md#renaming-a-stored-instance). The row is renamed,
 and the rows that refer to its id (usage history, messages) and its secrets stay with it.
 `InstanceHost::rewrite_references` rewrites the agents' files: for a provider, the
-`<name>/<model id>` of `models`, `compaction_model`, and each job's `model`. `rename_preview` runs
-the checks and lists the agents that would change, for the page that asks the admin to confirm.
+`<name>/<model id>` of `models`, `compaction_model`, and each job's `model`, and for a toolset, the
+leading `<name>__` of the globs in `tools` and `ask`, which it refuses to do for a glob that matches
+the tools without starting with `<name>__`. `rename_preview` runs the checks and lists the agents
+that would change, for the page that asks the admin to confirm.
 
 ## Disabled instances
 
@@ -107,9 +114,12 @@ its plugin is missing, because there are no fields to build the form from.
 | `stop(id, name)`, `disabled(id, name, reason)` | Unregisters it; `disabled` also records the reason, in the same step |
 | `status(id)`                | Nothing: the manager's record of the last start is the status     |
 
-A provider is a client of an HTTP API, so starting one launches nothing. The next kinds put their
-connections here: a channel's process or remote connection, and a toolset's server. Their status
-changes while they run, so `status` lets the host report it, and `InstanceStatus` can gain variants.
+A provider is a client of an HTTP API, so starting one launches nothing. A toolset's host
+(`toolsets::instances::ToolsetInstanceHost`) adds the instance to the live configuration and to the
+`ToolsetHost`, which launches a stdio server or connects to a remote one and reports its state
+through `status` ([Toolsets](toolsets.md#toolset-instances)). It uses the two hooks that a provider
+doesn't: `adjust` and `changed`. A channel puts its process or remote connection here too. What runs
+keeps changing, so `status` lets the host report it, and `InstanceStatus` can gain variants.
 
 ## Importing doozers.toml
 
@@ -137,3 +147,8 @@ the tables that still have a `config`, and `serve` logs a warning for each. The 
 stay, because a `[provider.<name>]` table defines the plugin `<name>`. A `{ secret }` or `{ env }`
 reference in an ignored `config` that can't be resolved still fails loading the configuration, until
 the references are removed ([#229](https://github.com/jennings/doozers/issues/229)).
+
+Each stdio `[toolset.<name>]` table is imported the same way, as the instance `<name>` of the plugin
+`<name>`, and the remote MCP servers stored in the `toolsets` table become instances of the built-in
+`mcp` plugin on every start until none is left. What an import moves, and the stored servers that
+stay because an instance has their name, is in [Toolsets](toolsets.md#import).

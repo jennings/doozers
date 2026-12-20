@@ -181,7 +181,7 @@ and `updated_at`, and `instances_imported`). This is their outline.
 | `blobs`        | `id` (hex SHA-256), `size`, `media_type`, `name`, `created_at`, `stored_at` (latest put). |
 | `routes`       | The ordered routing rules: `position` (dense, 0 first), `channel_instance_id`, `kind` (`direct`, `group`), `conversation` (each null for any), `agent`. Ids are `AUTOINCREMENT`, never reused. |
 | `routes_imported` | One row, once the `[[routes]]` of `doozers.toml` were imported: `at`.                |
-| `toolsets`     | The MCP toolsets the web UI manages: `name` (primary key, `NOCASE`), `spec` (JSON text), `created_at`, `updated_at`. |
+| `toolsets`     | The remote MCP servers stored before toolsets were instances, until they are imported: `name` (primary key, `NOCASE`), `spec` (JSON text), `created_at`, `updated_at`. |
 | `plugins`      | How the core connects to a remote plugin: `kind` (`channel`, `environment`) and `name` (together the primary key, `name` is `NOCASE`), `connection` (JSON text), `created_at`, `updated_at`. See [Plugin connections](#plugin-connections). |
 | `plugins_imported` | One row, once the `auth` of the `doozers.toml` tables was imported: `at`.         |
 | `workspaces`   | The environment workspaces: `id` (core-assigned, primary key), `environment_instance_id`, the owner (`agent`, `channel_instance_id`, `conversation`, or `job_session`; exactly one form), `options` (JSON), the plugin's `description`, `working_directory`, `persistence`, `state` (`creating`, `active`, `deleting`, `deleted`), `created_at`, `last_used_at`, `deleted_at`, `delete_reason`, `user_id` (the user of a direct conversation's owner, or null), `key_user` (the user whose SSH keys it gets, or null). Partial unique indexes allow one `creating` or `active` row per owner. See [Workspaces](#workspaces). |
@@ -518,12 +518,12 @@ Migration 0031 adds the columns of a managed instance; every existing row starts
 ### Managed instances
 
 A row with a `plugin` is a managed instance: one the web UI creates, edits, and removes while
-Doozers runs (providers now, channels and toolsets in their own steps). A row with none only names
-an instance, for the data that refers to it. `settings` is the JSON object of the settings that
-aren't secrets, keyed the way the plugin's fields name them (a dotted key such as `imap.host` is a
-nested object). The store keeps it as given and checks nothing: parsing and validating it is the
-core's business (`doozers_core::instances`). Secrets never reach the store, they are in the secret
-store at `instances/<id>/<field>`. `owner` is null for every row for now.
+Doozers runs (providers and toolsets now, channels in their own step). A row with none only names an
+instance, for the data that refers to it. `settings` is the JSON object of the settings that aren't
+secrets, keyed the way the plugin's fields name them (a dotted key such as `imap.host` is a nested
+object). The store keeps it as given and checks nothing: parsing and validating it is the core's
+business (`doozers_core::instances`). Secrets never reach the store, they are in the secret store at
+`instances/<id>/<field>`. `owner` is null for every row for now.
 
 | Method                                          | Contract                                       |
 | ----------------------------------------------- | ---------------------------------------------- |
@@ -559,7 +559,7 @@ and return names, and look the id up (or create the row) inside the transaction.
   the stored messages the store returns, and isn't in the `meta` column.
 - An environment is referred to by `workspaces.environment_instance_id` and
   `ssh_known_hosts.environment_instance_id`.
-- A toolset is referred to by none of these. A stored toolset is a row of its own in `toolsets`.
+- A toolset is referred to by none of these.
 
 Nothing else holds one: `inbox.payload` and `outbox.payload` carry conversations and text but no
 instance name, and identities use the namespace the channel reports, not the instance name.
@@ -930,13 +930,16 @@ is gone keeps none.
 
 ## Toolsets
 
-`toolsets` holds the MCP toolsets that the web UI creates and edits: one row per toolset, `spec`
-being the JSON of its definition. The store keeps the spec as the text it was given and checks
-nothing about it; parsing it and validating it (the command, the sandbox, the secrets) is the core's
-business (`doozers_core::config`), done before it writes. `name` is the primary key with
-`COLLATE NOCASE`, so `Files` and `files` can't both exist and every lookup by name ignores ASCII
-case; the row keeps the spelling it was written with. Because the table is in `doozers.db`, a
-[backup](backups.md) covers the toolsets with no extra step, and a restore brings them back.
+`toolsets` holds the remote MCP servers that earlier versions stored, one row per server, `spec`
+being the JSON of its definition. Toolsets are instances now, rows of [`instances`](#instances), and
+Doozers imports each stored server as an instance of the built-in `mcp` plugin every time it starts
+(`toolset_import`), which deletes the row. A row stays when an instance already has its name or its
+spec can't be read, and the MCP servers page lists it until it is imported. The store keeps the spec
+as the text it was given and checks nothing about it; parsing it is the core's business
+(`doozers_core::config`). `name` is the primary key with `COLLATE NOCASE`, so `Files` and `files`
+can't both exist and every lookup by name ignores ASCII case; the row keeps the spelling it was
+written with. Because the table is in `doozers.db`, a [backup](backups.md) covers the rows that are
+left with no extra step, and a restore brings them back.
 
 | Method                                         | Contract                                                      |
 | ---------------------------------------------- | ------------------------------------------------------------- |
@@ -944,6 +947,7 @@ case; the row keeps the spelling it was written with. Because the table is in `d
 | `toolset_insert(name, spec, now)`              | Adds a toolset; `Error::ToolsetExists` if the name is taken in any case. |
 | `toolset_update(name, spec, expected_updated_at, now)` | Replaces the spec and sets `updated_at`; `Error::NoSuchToolset` if absent, `Error::StaleToolset` on a stale expectation. |
 | `toolset_remove(name)`                         | Deletes a toolset; `false` if there is none.                  |
+| `toolset_import(name, plugin, settings, now)`  | Makes the stored toolset `name` an instance of `plugin` with `settings`, and deletes its row, in one transaction. The instance keeps the id the name had, and adopts the row that only names a live instance of that name, so its history stays with it. `Error::NoSuchToolset` if `name` has no row, `Error::InstanceExists` if a managed toolset instance has the name. |
 | `toolset_rename(old, new, now)`                | Renames a row, keeping `created_at`; `Error::NoSuchToolset` if `old` is absent, `Error::ToolsetExists` if `new` is another toolset's name. A change of case alone is allowed. |
 | `toolset_restore(name, row)`                   | Writes a row it read before over the toolset called `name`: its name, spec, and both times, exactly. `Error::NoSuchToolset` if `name` is absent, `Error::ToolsetExists` if `row.name` is another toolset's name. |
 

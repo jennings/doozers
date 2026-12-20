@@ -157,7 +157,8 @@ ChannelPlugin::new("example", env!("CARGO_PKG_VERSION"))
 
 The types are:
 
-- `string`, `integer`, `boolean`, and `choice` (an enum, with its values)
+- `string`, `integer`, `boolean`, and `choice` (an enum, with its values, and optionally a label for
+  each value that a form shows in place of it)
 - `string_list`, a list of strings
 - `byte_size`, a whole number of bytes or text such as `"50 MiB"`, the way `ByteSize` reads it
 - `duration`, text such as `"30s"` or `"1h30m"`, the way `HumanDuration` reads it

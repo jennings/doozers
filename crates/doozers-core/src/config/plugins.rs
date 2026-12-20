@@ -17,7 +17,7 @@ use doozers_types::Kind;
 use url::Url;
 
 use super::Config;
-use super::instances::{ChannelRuntime, EnvironmentRuntime, ToolsetTransport};
+use super::instances::{ChannelRuntime, EnvironmentRuntime};
 use super::names::InstanceName;
 
 /// A plugin: a built-in, or one a `[<kind>.<name>]` table defines.
@@ -131,15 +131,13 @@ impl Config {
                 location,
             ));
         }
-        for toolset in self.toolsets.values() {
-            if let ToolsetTransport::Stdio(server) = &toolset.transport {
-                add(table(
-                    Kind::Toolset,
-                    &toolset.name,
-                    &server.command,
-                    PluginLocation::Command(server.command.clone()),
-                ));
-            }
+        for plugin in self.toolset_plugins.values() {
+            add(table(
+                Kind::Toolset,
+                &plugin.name,
+                &plugin.server.command,
+                PluginLocation::Command(plugin.server.command.clone()),
+            ));
         }
         plugins.into_values().collect()
     }

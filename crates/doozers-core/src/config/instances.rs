@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use doozers_plugin_sdk::config::{ByteSize, HumanDuration};
-use doozers_types::{InstanceField, Kind, check_fields, validate_settings};
+use doozers_store::InstanceId;
+use doozers_types::{InstanceField, Kind, check_fields};
 use serde::Deserialize;
 use serde::Serialize;
 use serde::ser::Serializer;
@@ -21,12 +22,15 @@ use url::{Host, Url};
 
 use super::error::{ConfigError, KeyPath, Position};
 use super::hash::ConfigHash;
-use super::names::{Builtins, Component, InstanceName, invalid_name_reason, is_valid_name};
+use super::names::{
+    Builtins, Component, InstanceName, MCP_TOOLSET, invalid_name_reason, is_valid_name,
+};
 use super::plugin_config::PluginConfig;
 use super::sandbox::{self, Grants, Protected, SandboxSpec};
 use super::secrets::{REDACTED, Resolver, Secret};
 use super::toolset::ToolsetError;
 use super::toolset_fields::ToolsetField;
+use crate::net::AddressPolicy;
 use crate::paths::DataRoot;
 use crate::sandbox::DERIVED_ENV;
 
@@ -238,12 +242,105 @@ pub struct OAuthClientCredentials {
     pub scopes: Vec<String>,
 }
 
-/// A `[toolset.<instance>]`: one MCP server (PLAN section 7.10).
+/// A stdio `[toolset.<name>]` table: the plugin `<name>`, which instances of the toolset kind are
+/// of (PLAN sections 7.1 and 7.10). It holds what every instance's server shares: the program, its
+/// arguments, the environment variables that aren't an instance's to set, the sandbox, and the
+/// limits. The settings an instance fills in are its `fields`, each an environment variable.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ToolsetPlugin {
+    /// The plugin's name, which is also the name of the instance the first start imports from the
+    /// table.
+    pub name: InstanceName,
+    /// The server every instance runs. Its `env` is what the table sets for no field.
+    pub server: StdioServer,
+    /// How long one tool call may run. [`DEFAULT_TOOL_DEADLINE`] unless set.
+    pub deadline: Duration,
+    /// `parallel = true`: every tool of the plugin's instances is parallel-safe (PLAN section 6.3).
+    pub parallel: bool,
+    /// Skill directories the instances offer (absolute paths).
+    pub skills: Vec<PathBuf>,
+    /// The settings an instance fills in, from `fields`: each an environment variable the server
+    /// gets, or its default.
+    pub fields: Vec<InstanceField>,
+    /// What the table's `env` sets for a variable that a field declares, by name. The first start
+    /// imports each as the first instance's value for the field, and ignores it after that.
+    pub field_env: BTreeMap<String, TableEnv>,
+    /// The names of the `server.env` entries the table gave as references to a secret, which no
+    /// field declares. Every instance gets them until the table declares a field for each, so
+    /// that an instance has a value of its own.
+    pub secret_env: Vec<String>,
+    /// The hash of the table as written, for the tool-list cache (PLAN section 7.9).
+    pub config_hash: ConfigHash,
+}
+
+/// One value of a stdio toolset table's `env`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct TableEnv {
+    /// The value, with a reference resolved.
+    pub value: Secret,
+    /// Whether the table gave it as a reference (`{ secret = ".." }` or `{ env = ".." }`) rather
+    /// than as text.
+    pub reference: bool,
+}
+
+impl ToolsetPlugin {
+    /// The instance `id` called `name` of this plugin, with `values` for its fields, by variable
+    /// name: a field with no value gets its default. `addresses` limits what a remote server's
+    /// connections may reach (a stdio server has its sandbox instead). `config_hash` is the hash
+    /// of the plugin's table and the instance's settings.
+    pub fn instance(
+        &self,
+        id: InstanceId,
+        name: InstanceName,
+        values: &BTreeMap<String, String>,
+        addresses: AddressPolicy,
+        settings_hash: ConfigHash,
+    ) -> ToolsetInstance {
+        let mut server = self.server.clone();
+        for field in &self.fields {
+            let value = values
+                .get(&field.key)
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+                .or_else(|| match &field.default {
+                    Some(serde_json::Value::String(default)) => Some(default.clone()),
+                    _ => None,
+                });
+            if let Some(value) = value {
+                server.env.insert(field.key.clone(), Secret::new(value));
+            }
+        }
+        ToolsetInstance {
+            id,
+            name,
+            plugin: self.name.to_string(),
+            transport: ToolsetTransport::Stdio(server),
+            deadline: self.deadline,
+            parallel: self.parallel,
+            skills: self.skills.clone(),
+            addresses,
+            config_hash: settings_hash,
+        }
+    }
+}
+
+/// A toolset instance as it runs (PLAN section 7.10): a stdio server of a plugin with the
+/// environment its instance's settings make, or a remote MCP server of the built-in `mcp` plugin.
+/// Built from an instance's row and secrets by the toolset host; nothing in `doozers.toml` makes
+/// one.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ToolsetInstance {
-    /// The instance name, also the tool prefix: `[toolset.github]` gives `github__create_issue`.
+    /// The row id. The instance's data directory, tool-list cache, sandbox spec, and users'
+    /// tokens are keyed by it, so a rename moves nothing.
+    pub id: InstanceId,
+    /// The instance name, also the tool prefix: the instance `github` gives
+    /// `github__create_issue`.
     pub name: InstanceName,
+    /// The plugin it is of: `mcp`, or the name of a `[toolset.<name>]` table.
+    pub plugin: String,
     /// How the core reaches the server.
     pub transport: ToolsetTransport,
     /// How long one tool call may run. [`DEFAULT_TOOL_DEADLINE`] unless set.
@@ -252,11 +349,12 @@ pub struct ToolsetInstance {
     pub parallel: bool,
     /// Skill directories the toolset offers (absolute paths).
     pub skills: Vec<PathBuf>,
-    /// The settings an instance of a stdio server fills in, from `fields`: each an environment
-    /// variable the server gets, set in `env` or by the field's default. Empty for a remote
-    /// toolset and for a server that declares none.
-    pub fields: Vec<InstanceField>,
-    /// The hash of the instance's table as written, for the tool-list cache (PLAN section 7.9).
+    /// The addresses a remote server's connections and OAuth requests may reach:
+    /// [`AddressPolicy::unrestricted`] for a global instance, which an admin made, and the user
+    /// policy for a user's own ([`CoreConfig::addresses_for`](super::CoreConfig::addresses_for)).
+    pub addresses: AddressPolicy,
+    /// The hash of the plugin's table and the instance's settings, secrets left out, for the
+    /// tool-list cache (PLAN section 7.9).
     pub config_hash: ConfigHash,
 }
 
@@ -740,68 +838,113 @@ impl Ctx<'_> {
         })
     }
 
-    pub fn toolset(
+    /// A stdio `[toolset.<name>]` table as the plugin `<name>`.
+    pub fn toolset_plugin(
         &self,
         name: &str,
         raw: ToolsetSpec,
         config_hash: ConfigHash,
-    ) -> Result<ToolsetInstance, ConfigError> {
+    ) -> Result<ToolsetPlugin, ConfigError> {
         let (name, path) = self.name(Kind::Toolset, name)?;
-        let mut fields = Vec::new();
-        let transport = if let Some(url) = raw.url {
-            let why = "on a remote toolset (one with `url`)";
-            self.forbid(&path, "command", raw.command.is_some(), why)?;
-            self.forbid(&path, "args", raw.args.is_some(), why)?;
-            self.forbid(&path, "env", raw.env.is_some(), why)?;
-            self.forbid(&path, "fields", raw.fields.is_some(), why)?;
-            self.forbid(&path, "idle_stop", raw.idle_stop.is_some(), why)?;
-            self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
-            self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
-            ToolsetTransport::Http(self.remote(&path, "url", &url, raw.auth, raw.insecure)?)
-        } else {
-            let why = "without `url`";
-            self.forbid(&path, "auth", raw.auth.is_some(), why)?;
-            self.forbid(&path, "insecure", raw.insecure.is_some(), why)?;
-            let Some(command) = raw.command else {
-                return Err(self.err(
-                    path,
-                    "missing `command`: set it to the MCP server's program, an absolute path or a \
-                     name to look up on $PATH",
-                ));
-            };
-            let command = self.command(&path, command)?;
-            let idle_stop = raw.idle_stop.map(|d| d.0);
-            if idle_stop == Some(Duration::ZERO) {
-                return Err(self.err(path.key("idle_stop"), "must be longer than 0s"));
-            }
-            fields = self.fields(&path.key("fields"), raw.fields)?;
-            let mut env = self.env(&path.key("env"), raw.env)?;
-            self.fill_fields(&path.key("env"), &fields, &mut env)?;
-            ToolsetTransport::Stdio(StdioServer {
-                command,
-                args: raw.args.unwrap_or_default(),
-                env,
-                idle_stop,
-                sandbox: self.sandbox(Kind::Toolset, &path, &name, raw.sandbox, raw.unsandboxed)?,
-            })
+        if name.as_str().eq_ignore_ascii_case(MCP_TOOLSET) {
+            return Err(self.err(
+                path,
+                "`mcp` is the built-in plugin for remote MCP servers, so a stdio server can't \
+                 have that name: rename the table, for example to `[toolset.mcp-server]`",
+            ));
+        }
+        let why = "without `url`";
+        self.forbid(
+            &path,
+            "url",
+            raw.url.is_some(),
+            "on a stdio toolset: a remote MCP server is an instance of the `mcp` plugin",
+        )?;
+        self.forbid(&path, "auth", raw.auth.is_some(), why)?;
+        self.forbid(&path, "insecure", raw.insecure.is_some(), why)?;
+        let Some(command) = raw.command else {
+            return Err(self.err(
+                path,
+                "missing `command`: set it to the MCP server's program, an absolute path or a \
+                 name to look up on $PATH",
+            ));
         };
-        let deadline = raw.deadline.map_or(DEFAULT_TOOL_DEADLINE, |d| d.0);
-        if deadline.is_zero() {
-            return Err(self.err(path.key("deadline"), "must be longer than 0s"));
+        let command = self.command(&path, command)?;
+        let idle_stop = raw.idle_stop.map(|d| d.0);
+        if idle_stop == Some(Duration::ZERO) {
+            return Err(self.err(path.key("idle_stop"), "must be longer than 0s"));
         }
-        let skills = raw.skills.unwrap_or_default();
-        for (i, dir) in skills.iter().enumerate() {
-            if !dir.is_absolute() {
-                return Err(self.err(path.key("skills").index(i), "must be an absolute path"));
-            }
-        }
-        Ok(ToolsetInstance {
+        let fields = self.fields(&path.key("fields"), raw.fields)?;
+        let mut env = self.table_env(&path.key("env"), raw.env)?;
+        let field_env: BTreeMap<String, TableEnv> = fields
+            .iter()
+            .filter_map(|field| Some((field.key.clone(), env.remove(&field.key)?)))
+            .collect();
+        let secret_env = env
+            .iter()
+            .filter(|(_, entry)| entry.reference)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let server = StdioServer {
+            command,
+            args: raw.args.unwrap_or_default(),
+            env: env
+                .into_iter()
+                .map(|(name, entry)| (name, entry.value))
+                .collect(),
+            idle_stop,
+            sandbox: self.sandbox(Kind::Toolset, &path, &name, raw.sandbox, raw.unsandboxed)?,
+        };
+        let (deadline, skills) = self.limits(&path, raw.deadline, raw.skills)?;
+        Ok(ToolsetPlugin {
             name,
-            transport,
+            server,
             deadline,
             parallel: raw.parallel.unwrap_or(false),
             skills,
             fields,
+            field_env,
+            secret_env,
+            config_hash,
+        })
+    }
+
+    /// A remote MCP server, an instance of the built-in `mcp` plugin, from the spec its settings
+    /// make: credentials are values, or references that resolve.
+    pub fn remote_toolset(
+        &self,
+        id: InstanceId,
+        name: &str,
+        raw: ToolsetSpec,
+        addresses: AddressPolicy,
+        config_hash: ConfigHash,
+    ) -> Result<ToolsetInstance, ConfigError> {
+        let (name, path) = self.name(Kind::Toolset, name)?;
+        let why = "on a remote toolset (one with `url`)";
+        self.forbid(&path, "command", raw.command.is_some(), why)?;
+        self.forbid(&path, "args", raw.args.is_some(), why)?;
+        self.forbid(&path, "env", raw.env.is_some(), why)?;
+        self.forbid(&path, "fields", raw.fields.is_some(), why)?;
+        self.forbid(&path, "idle_stop", raw.idle_stop.is_some(), why)?;
+        self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
+        self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
+        let Some(url) = raw.url else {
+            return Err(self.err(
+                path.key("url"),
+                "missing `url`: the address of the MCP server",
+            ));
+        };
+        let remote = self.remote(&path, "url", &url, raw.auth, raw.insecure)?;
+        let (deadline, skills) = self.limits(&path, raw.deadline, raw.skills)?;
+        Ok(ToolsetInstance {
+            id,
+            name,
+            plugin: MCP_TOOLSET.to_owned(),
+            transport: ToolsetTransport::Http(remote),
+            deadline,
+            parallel: raw.parallel.unwrap_or(false),
+            skills,
+            addresses,
             config_hash,
         })
     }
@@ -856,49 +999,51 @@ impl Ctx<'_> {
         Ok(fields)
     }
 
-    /// Fills the declared `fields` into the server's `env` and checks them. A blank value (empty,
-    /// or only whitespace) is no value, the rule of [`validate_settings`]: the variable is left
-    /// out of the server's environment, so a field left blank gets its default, and a required
-    /// one is an error at the variable's key in `env`.
-    fn fill_fields(
+    /// A stdio toolset table's `env`, by variable name: each value with whether the table gave it
+    /// as a reference.
+    fn table_env(
         &self,
-        env_path: &KeyPath,
-        fields: &[InstanceField],
-        env: &mut BTreeMap<String, Secret>,
-    ) -> Result<(), ConfigError> {
-        for field in fields {
-            if env
-                .get(&field.key)
-                .is_some_and(|value| value.expose().trim().is_empty())
-            {
-                env.remove(&field.key);
-            }
-            if let Some(serde_json::Value::String(default)) = &field.default {
-                env.entry(field.key.clone())
-                    .or_insert_with(|| Secret::new(default.clone()));
+        path: &KeyPath,
+        env: Option<toml::Value>,
+    ) -> Result<BTreeMap<String, TableEnv>, ConfigError> {
+        let references: BTreeMap<String, bool> = env
+            .as_ref()
+            .and_then(toml::Value::as_table)
+            .map(|table| {
+                table
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.is_table()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(self
+            .env(path, env)?
+            .into_iter()
+            .map(|(name, value)| {
+                let reference = references.get(&name).copied().unwrap_or(false);
+                (name, TableEnv { value, reference })
+            })
+            .collect())
+    }
+
+    /// A toolset's `deadline` and `skills`.
+    fn limits(
+        &self,
+        path: &KeyPath,
+        deadline: Option<HumanDuration>,
+        skills: Option<Vec<PathBuf>>,
+    ) -> Result<(Duration, Vec<PathBuf>), ConfigError> {
+        let deadline = deadline.map_or(DEFAULT_TOOL_DEADLINE, |d| d.0);
+        if deadline.is_zero() {
+            return Err(self.err(path.key("deadline"), "must be longer than 0s"));
+        }
+        let skills = skills.unwrap_or_default();
+        for (i, dir) in skills.iter().enumerate() {
+            if !dir.is_absolute() {
+                return Err(self.err(path.key("skills").index(i), "must be an absolute path"));
             }
         }
-        let settings = serde_json::Value::Object(
-            fields
-                .iter()
-                .filter_map(|field| {
-                    let value = env.get(&field.key)?.expose();
-                    Some((field.key.clone(), serde_json::Value::from(value)))
-                })
-                .collect(),
-        );
-        match validate_settings(fields, &settings) {
-            Ok(()) => Ok(()),
-            Err(errors) => {
-                // The settings hold only declared keys, so each error is a field's, and none has a
-                // value in it.
-                let error = &errors[0];
-                Err(self.err(
-                    env_path.key(&error.key),
-                    format!("{} (declared in `fields`): set it in `env`", error.problem),
-                ))
-            }
-        }
+        Ok((deadline, skills))
     }
 
     /// A launched instance's `sandbox` and `unsandboxed`. Grants may not overlap the data root

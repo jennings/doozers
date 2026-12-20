@@ -70,6 +70,14 @@ impl Home {
     fn load_ok(&self) -> Config {
         self.load().unwrap_or_else(|e| panic!("{e}"))
     }
+
+    /// [`load_ok`](Self::load_ok), with each stdio `[toolset.<name>]` table running as the
+    /// instance of the same name, as the toolset host makes it run.
+    fn load_running(&self) -> Config {
+        let mut config = self.load_ok();
+        test_toolsets::run_plugins(&mut config);
+        config
+    }
 }
 
 /// The environment tests load with: only `GITHUB_TOKEN` is set.
@@ -426,7 +434,7 @@ channel = "x"
 bogus = true
 "#,
     );
-    let config = home.load_ok();
+    let config = home.load_running();
     // Each unknown key once, at its full path; nothing inside an unknown table, nothing inside an
     // ignored toolset table (one with `url`), and nothing for the keys of `[owner]` or a
     // `[[routes]]` rule, which the one-time imports handle.
@@ -716,7 +724,7 @@ fn a_provider_a_channel_and_a_toolset_may_share_a_name_and_keep_their_own_state(
         "doozers.toml",
         &toml(&format!("{channel_dir:?}"), &format!("{toolset_dir:?}")),
     );
-    let config = home.load_ok();
+    let config = home.load_running();
     assert_eq!(config.providers["aperture"].component, "openai");
     assert_eq!(config.channels["aperture"].component, "irc");
     assert_eq!(config.toolsets["aperture"].name.as_str(), "aperture");
@@ -978,7 +986,7 @@ fn toolsets() {
          args = [\"/Users/me/Documents\"]\nidle_stop = \"30m\"\nskills = [\"/opt/skills\"]\n\
          [toolset.fetch]\ncommand = \"uvx\"\ndeadline = \"2m\"\nparallel = true\n"
     ))
-    .load_ok();
+    .load_running();
 
     let files = &config.toolsets["files"];
     assert_eq!(files.deadline, DEFAULT_TOOL_DEADLINE);
@@ -1031,6 +1039,23 @@ fn a_toolset_with_component_is_refused_with_the_program_to_set_instead() {
 }
 
 #[test]
+fn a_stdio_toolset_table_can_not_take_the_name_of_the_built_in_mcp_plugin() {
+    // `mcp` is the plugin of every remote server, so a table of that name would run its program
+    // for each of them.
+    for name in ["mcp", "MCP"] {
+        let home = Home::new(&format!(
+            "{MINIMAL}[toolset.{name}]\ncommand = \"/bin/sh\"\n"
+        ));
+        assert_error(
+            &home,
+            "doozers.toml",
+            &format!("toolset.{name}"),
+            "rename the table",
+        );
+    }
+}
+
+#[test]
 fn a_toolset_table_with_url_is_ignored_whatever_it_holds_and_reported() {
     // Remote toolsets are stored in the database. A table with `url` configures nothing: not
     // even a wrong type, an unknown key, a stdio key, or a name another toolset has stops
@@ -1042,7 +1067,7 @@ fn a_toolset_table_with_url_is_ignored_whatever_it_holds_and_reported() {
          [toolset.files]\ncommand = \"/x\"\n\
          [toolset.Files]\nurl = 5\ncommand = \"relative/x\"\n"
     ));
-    let mut config = home.load_ok();
+    let mut config = home.load_running();
     assert_eq!(
         config
             .toolsets
@@ -1296,7 +1321,7 @@ fn with_toolsets() -> Config {
         "{MINIMAL}[provider.anthropic]\n[channel.web]\n\
          [toolset.files]\ncommand = \"/opt/homebrew/bin/mcp-server-filesystem\"\n"
     ));
-    let mut config = home.load_ok();
+    let mut config = home.load_running();
     test_toolsets::add_toolsets(
         &home.root,
         &mut config,
@@ -1853,7 +1878,7 @@ const SECRETS: &str =
 fn secret_references_resolve() {
     let home = Home::new(&format!("{MINIMAL}{WITH_SECRETS}"));
     home.secrets(SECRETS, 0o600);
-    let config = home.load_ok();
+    let config = home.load_running();
 
     let anthropic = &config.providers["anthropic"].config;
     assert_eq!(anthropic.to_json()["api_key"], "sk-ant-1");
@@ -2113,7 +2138,7 @@ fn sandbox_grants() {
             own = own.display()
         ),
     );
-    let config = home.load_ok();
+    let config = home.load_running();
     let launch = |name: &str| match &config.channels[name].runtime {
         ChannelRuntime::Plugin(launch) => launch.sandbox.clone(),
         other => panic!("{other:?}"),
@@ -2459,7 +2484,7 @@ fn config_hashes_follow_the_instance_table_as_written() {
     let hashes = |doozers_toml: &str, secrets: &str| {
         let home = Home::new(&format!("{MINIMAL}{doozers_toml}"));
         home.secrets(secrets, 0o600);
-        let config = home.load_ok();
+        let config = home.load_running();
         (
             config.providers["anthropic"].config_hash,
             config.channels["libera"].config_hash,

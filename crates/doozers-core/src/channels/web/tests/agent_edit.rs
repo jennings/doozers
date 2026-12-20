@@ -214,6 +214,7 @@ async fn the_form_shows_the_agent_as_its_files_have_it_and_says_the_id_is_fixed(
 #[tokio::test]
 async fn tools_the_boxes_cant_show_stay_in_the_text_and_a_covering_entry_disables_its_boxes() {
     let env = env().await;
+    env.run_stdio_toolsets();
     env.hand_write_jeeves();
     let path = env.jeeves_dir().join("agent.toml");
     let toml = JEEVES.replace(

@@ -148,11 +148,12 @@ impl<H: InstanceHost> InstanceManager<H> {
         &self,
         plugin: &str,
         name: &str,
-        input: Settings,
+        mut input: Settings,
     ) -> Result<InstanceView, InstanceError> {
         let _changing = self.changing.lock().await;
         let instance_name = check_name(name)?;
         let fields = self.host.fields(plugin).map_err(InstanceError::whole)?;
+        self.host.adjust(plugin, None, &mut input)?;
         let (settings, secrets) = split(&fields, &input.values);
         let candidate = self.prepare(&instance_name, plugin, &fields, &settings, &secrets)?;
         // A row that only names the instance, with history, is adopted by the add. A failed add
@@ -190,7 +191,7 @@ impl<H: InstanceHost> InstanceManager<H> {
     pub async fn update(
         &self,
         name: &str,
-        input: Settings,
+        mut input: Settings,
         expected: Option<Timestamp>,
     ) -> Result<InstanceView, InstanceError> {
         let _changing = self.changing.lock().await;
@@ -203,6 +204,8 @@ impl<H: InstanceHost> InstanceManager<H> {
             .fields(&row.plugin)
             .map_err(InstanceError::whole)?;
         let instance_name = InstanceName::new(row.name.clone()).map_err(InstanceError::whole)?;
+        self.host
+            .adjust(&row.plugin, Some(&row.settings), &mut input)?;
         let (settings, typed) = split(&fields, &input.values);
         let stored = self.stored_secrets(row.id, &fields).await?;
         // What each changed secret becomes: the typed value, or nothing for a cleared one.
@@ -237,6 +240,9 @@ impl<H: InstanceHost> InstanceManager<H> {
                 return Err(error.into());
             }
         };
+        self.host
+            .changed(row.id, &row.plugin, &row.settings, &updated.settings)
+            .await;
         self.run(&updated, &candidate).await;
         info!(kind = %self.kind(), instance = %updated.name, "instance changed");
         self.view_of(&updated).await
