@@ -71,7 +71,9 @@ name the key, e.g. `invalid config: phone_number: starts with 0`.
 ## Linking
 
 While no device is linked, the web chat's [admin page](web.md#linking-a-channel) shows a code to
-link with. `doozers status` shows the same code as text.
+link with. `doozers status` shows the same code as text. For a channel you added yourself, the code
+is on the channel's page under **Channels** in the **You** group, which reloads itself while it
+waits.
 
 ### With a QR code
 
@@ -138,6 +140,20 @@ A message from an identity that no user has is dropped, except `/link` and a cod
 
 WhatsApp messages are end-to-end encrypted, so a sender can't be forged and every message counts as
 verified.
+
+## Use your own number as a member
+
+You don't need an admin to link a number of your own. Once an admin has defined the `whatsapp`
+plugin, add the channel on **Channels** in the **You** group of the sidebar, as
+[Your channels](web.md#your-channels) describes, and [link the account](#linking) from the channel's
+page. Only you can use it. It answers your identity and drops messages from every other number.
+
+The linked session lives on the machine that runs Doozers, as for any channel, so whoever runs
+Doozers can use the number. Use a number you can afford to lose, as the warning at the top says.
+
+Make a code on the **Identities** page for `whatsapp`, and send `/link` and the code to the number
+from your phone. Only your own code works there, and the number you link counts on this channel
+only. Then open the channel, choose **Routes**, and add a route that names your agent.
 
 ## Conversations
 

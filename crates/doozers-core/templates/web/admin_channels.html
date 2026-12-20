@@ -5,11 +5,15 @@
 {% block content %}
 <div class="page-head">
 <h1>Channels</h1>
-<a class="button button-primary" href="/admin/channels/new">New channel</a>
+<a class="button button-primary" href="{{ base }}/new">New channel</a>
 </div>
+{%- if mine %}
+<p class="lede">A channel connects Doozers to a chat service, such as Discord or IRC, through a channel plugin. Only you can use the channels you add here: a channel takes messages from your own identities and drops everyone else's. You choose which of your agents answer on each one. A change here applies at once, without a restart. The state is what Doozers sees when the page loads.</p>
+{%- else %}
 <p class="lede">A channel connects Doozers to a chat service, such as Discord or IRC, through a channel plugin. You can add one channel for each account or network. A change here applies at once, without a restart. The state is what Doozers sees when the page loads.</p>
+{%- endif %}
 {%- if channels.is_empty() %}
-<p>No channels yet. Add one with <a href="/admin/channels/new">New channel</a>.</p>
+<p>{% if mine %}You have no channels yet.{% else %}No channels yet.{% endif %} Add one with <a href="{{ base }}/new">New channel</a>.</p>
 {%- else %}
 <div class="table-wrap">
 <table class="table table-wide">
@@ -17,18 +21,18 @@
 <tbody>
 {%- for channel in channels %}
 <tr id="channel-{{ channel.name }}">
-<td data-label="Name" class="m-title"><strong><a href="/admin/channels/{{ channel.name }}">{{ channel.name }}</a></strong></td>
+<td data-label="Name" class="m-title"><strong><a href="{{ base }}/{{ channel.name }}">{{ channel.name }}</a></strong></td>
 <td data-label="Plugin" class="secondary m-meta"><code>{{ channel.plugin }}</code></td>
 <td data-label="State" class="m-aside"><span class="pill pill-{{ channel.state.class }}">{{ channel.state.label }}</span></td>
 <td data-label="Why it isn't running" class="long m-body m-label">{% if let Some(reason) = channel.state.reason %}<span class="warn-text">{{ reason }}</span>{% endif %}{% if let Some(at) = channel.state.next_attempt %} Next attempt {{ at }}.{% endif %}</td>
 <td class="row-actions">
-<form method="post" action="/admin/channels/{{ channel.name }}/restart">
+<form method="post" action="{{ base }}/{{ channel.name }}/restart">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <button type="submit" class="button-small" aria-label="Restart {{ channel.name }}">Restart</button>
 </form>
 {%- if !channel.locked %}
-<a class="button button-small" href="/admin/channels/{{ channel.name }}/edit" aria-label="Edit {{ channel.name }}">Edit</a>
-<a class="button button-small button-danger" href="/admin/channels/{{ channel.name }}/remove" aria-label="Remove {{ channel.name }}">Remove</a>
+<a class="button button-small" href="{{ base }}/{{ channel.name }}/edit" aria-label="Edit {{ channel.name }}">Edit</a>
+<a class="button button-small button-danger" href="{{ base }}/{{ channel.name }}/remove" aria-label="Remove {{ channel.name }}">Remove</a>
 {%- endif %}
 </td>
 </tr>
@@ -36,6 +40,7 @@
 </tbody>
 </table>
 </div>
+{%- if !plugins.is_empty() %}
 <section class="section">
 <h2>Restart every channel of a plugin</h2>
 <p>This restarts each channel of the plugin one after the other, as Doozers does when you change how it connects to the plugin.</p>
@@ -50,5 +55,6 @@
 {%- endfor %}
 </ul>
 </section>
+{%- endif %}
 {%- endif %}
 {% endblock %}

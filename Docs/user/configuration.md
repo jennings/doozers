@@ -348,6 +348,13 @@ After the import, Doozers ignores `config` and logs a warning at every start.
 disabled with the reason, and Doozers starts without it. A remote plugin serves every channel of its
 plugin, [one connection each](remote-plugins.md#run-several-channels-on-one-plugin).
 
+Every member can add channels of their own with a plugin you define here, as
+[Your channels](web.md#your-channels) describes. **A member's channel can connect to any address
+this machine can reach, including loopback, LAN, and cloud-metadata addresses, and can read what it
+finds there in the channel's status.** Doozers doesn't restrict this yet
+([#243](https://github.com/jennings/doozers/issues/243)). Define a channel plugin only if you trust
+every member with that.
+
 | Key           | Applies to        | Default    | Meaning                                                  |
 | ------------- | ----------------- | ---------- | -------------------------------------------------------- |
 | `component`   | all               | name       | The component                                            |

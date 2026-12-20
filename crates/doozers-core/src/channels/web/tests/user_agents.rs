@@ -1130,3 +1130,196 @@ async fn the_owner_of_a_user_agent_writes_shared_memories_and_no_one_else_does()
 fn user_agent(id: &str) -> AgentId {
     AgentId::new(id).unwrap()
 }
+
+/// Ann's channel `mine`, with a route of hers that names her agent `ann-helper`.
+async fn route_on_anns_channel(env: &Env, manager: &AgentManager) {
+    manager
+        .create(&new_agent("ann-helper", Some("ann"), &[]))
+        .await
+        .unwrap();
+    env.store
+        .instance_create_owned(
+            doozers_types::Kind::Channel,
+            &user("ann"),
+            "mine",
+            "irc",
+            &serde_json::json!({}),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    let name = InstanceName::owned(&user("ann"), &InstanceName::new("mine").unwrap());
+    env.registry
+        .live_config()
+        .set_channel_instance(crate::config::ChannelInstanceRecord::new(
+            name.clone(),
+            InstanceName::new("mine").unwrap(),
+            "irc",
+        ));
+    env.shared_routes()
+        .await
+        .of(&name)
+        .add(
+            &crate::routes::RouteSpec {
+                channel: String::new(),
+                kind: String::new(),
+                conversation: "#giles".into(),
+                agent: "ann-helper".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_member_removing_their_agent_sees_their_channel_routes_and_never_the_admin_routes() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    route_on_anns_channel(&env, &manager).await;
+    let ann = member("ann");
+
+    let (status, html, _) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::GET,
+            "/agents/ann-helper/remove",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    // The route is listed, with a link to the page of the channel it is on, and it doesn't stop
+    // the removal.
+    for expected in [
+        "Leaves 1 route of your channels pointing at the agent",
+        r##"<a href="/channels/mine/routes">Route 1</a>"##,
+        "<code>mine</code>",
+        "Remove agent",
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(!html.contains("/admin/routes"), "{html}");
+
+    // Removing leaves the route where it is.
+    let (status, html, _) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/agents/ann-helper/remove",
+            Some(&format!("csrf={CSRF}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(!env.agent_dirs().contains(&"ann-helper".to_owned()));
+}
+
+#[tokio::test]
+async fn an_admin_removing_a_users_agent_sees_whose_channel_routes_are_left_without_an_agent() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    route_on_anns_channel(&env, &manager).await;
+
+    let (status, html, _) = env
+        .agents_call(
+            &manager,
+            Method::GET,
+            "/admin/agents/ann-helper/remove",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    for expected in [
+        "Leaves 1 route of users' channels pointing at the agent",
+        "an admin has no page for it",
+        "Route 1 of the channel <code>mine</code> of Ann Example (ann): ",
+        "Remove agent",
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    // An admin has no page for it, so there is no link to one, and nothing in the list links to
+    // the admin's routes either (the sidebar has its own link).
+    assert!(!html.contains("/channels/mine/routes"), "{html}");
+    assert!(!html.contains("/admin/routes#route-"), "{html}");
+}
+
+#[tokio::test]
+async fn a_member_removing_their_agent_is_only_told_how_many_routes_are_on_other_users_channels() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    // Bob's channel routes to a global agent, which an admin then gives to Ann.
+    manager
+        .create(&new_agent("shared", None, &[]))
+        .await
+        .unwrap();
+    env.store
+        .instance_create_owned(
+            doozers_types::Kind::Channel,
+            &user("bob"),
+            "secret-name",
+            "irc",
+            &serde_json::json!({}),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    let name = InstanceName::owned(&user("bob"), &InstanceName::new("secret-name").unwrap());
+    env.registry
+        .live_config()
+        .set_channel_instance(crate::config::ChannelInstanceRecord::new(
+            name.clone(),
+            InstanceName::new("secret-name").unwrap(),
+            "irc",
+        ));
+    env.shared_routes()
+        .await
+        .of(&name)
+        .add(
+            &crate::routes::RouteSpec {
+                channel: String::new(),
+                kind: String::new(),
+                conversation: "#bobs-private-room".into(),
+                agent: "shared".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let mut edit = edit_of(&manager, "shared").await;
+    edit.owner = Some(user("ann"));
+    manager.edit(&edit).await.unwrap();
+
+    let (status, html, _) = env
+        .agents_as(
+            &manager,
+            &member("ann"),
+            Method::GET,
+            "/agents/shared/remove",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains("Leaves 1 route on other users' channels pointing at the agent"),
+        "{html}"
+    );
+    // Nothing of Bob's channel is shown to her: not its name, its rule, or a link to its page.
+    for secret in ["secret-name", "bobs-private-room", "Bob", "/channels/"] {
+        assert!(!html.contains(secret), "{secret}\n{html}");
+    }
+    assert!(!html.contains("of your channels"), "{html}");
+    // An admin sees every route, with its channel and owner.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/shared/remove", None)
+        .await;
+    assert!(
+        html.contains("<code>secret-name</code> of BOB (bob)")
+            || html.contains("<code>secret-name</code> of bob"),
+        "{html}"
+    );
+    assert!(!html.contains("on other users' channels"), "{html}");
+}

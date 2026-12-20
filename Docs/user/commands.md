@@ -23,7 +23,8 @@ Commands work only from [a known user](web.md#identities), in conversations a
 [route](configuration.md#routes) sends to an agent. `/link` is the exception: it works from an
 account that is nobody's yet, in a direct conversation, and no route is needed. Doozers answers it
 on the channel and the agent never sees the code. From an account that is a user's already, `/link`
-is refused.
+is refused. Sent through a channel you added yourself, `/link` links the account for that channel
+only, as [Using a channel](web.md#using-a-channel) says.
 
 ## Starting over and stopping
 

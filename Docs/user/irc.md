@@ -141,6 +141,19 @@ an alias. Either one can be your identity.
 Use them only with a host nobody else can have, such as a network cloak tied to your account, on a
 network you trust to report hosts honestly.
 
+## Add the network as a member
+
+You don't need an admin to use your own IRC connection. Once an admin has defined the `irc` plugin,
+add the channel on **Channels** in the **You** group of the sidebar, as
+[Your channels](web.md#your-channels) describes. Only you can use it. It accepts private messages
+from your own identities and drops every other nick, including one that is logged in to an account
+that belongs to another user.
+
+Link your identity with a code from the **Identities** page, as [Identities](#identities) says, and
+send it in a private message to your channel's nick. An identity you link there counts on this
+channel only, so it can be a nick on a network only you use. Then open the channel, choose
+**Routes**, and add a route that names your agent.
+
 ## Conversations
 
 - A private message to the agent's nick is a direct conversation with that nick. Each nick has its

@@ -2,15 +2,22 @@
 //! [`InstanceManager`] over a recording host (`instances::fake`), and the secret store of the test
 //! root. The host has the plugins `irc` and `discord`, which declare a server and a secret token
 //! and get the `core.*` settings, and the built-in `web`, whose one channel is locked.
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::admin::ChannelStatuses;
+use crate::config::{ChannelInstanceRecord, InstanceName};
 use crate::instances::InstanceView;
 use doozers_types::InstanceField;
 
 use super::agents::guest;
+use super::user_agents::{new_agent, user, with_users};
 use super::*;
 use crate::channels::core_fields;
 use crate::instances::fake::FakeHost;
 use crate::instances::{InstanceManager, InstanceManagerOptions, InstanceStatus, Settings};
 use crate::secrets::SecretPath;
+use crate::sessions::ChannelStatusRecord;
 
 type Manager = InstanceManager<FakeHost>;
 
@@ -22,11 +29,24 @@ fn encode(pairs: &[(&str, &str)]) -> String {
         .finish()
 }
 
+/// What the channels report, which a test sets.
+#[derive(Default)]
+struct Statuses(Mutex<BTreeMap<InstanceName, ChannelStatusRecord>>);
+
+impl ChannelStatuses for Statuses {
+    fn channel_statuses(&self) -> BTreeMap<InstanceName, ChannelStatusRecord> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 /// The channel pages over this environment's store and secret store.
 struct Channels {
     app: WebApp,
     manager: Arc<Manager>,
     host: Arc<FakeHost>,
+    routes: Arc<crate::routes::Routes>,
+    users: Arc<crate::users::Users>,
+    statuses: Arc<Statuses>,
 }
 
 impl Env {
@@ -64,6 +84,18 @@ impl Env {
             app: self.app.clone(),
             manager,
             host,
+            routes: self.shared_routes().await,
+            users: Arc::new(
+                crate::users::Users::open(
+                    self.store.clone(),
+                    crate::users::UserList::default(),
+                    &self.registry.config(),
+                    &self.root().config_file(),
+                )
+                .await
+                .unwrap(),
+            ),
+            statuses: Arc::default(),
         }
     }
 }
@@ -72,7 +104,13 @@ impl Channels {
     fn router(&self, user: Option<WebUser>) -> axum::Router {
         let app = self
             .app
-            .install_channels(RouterBuilder::new(), self.manager.clone())
+            .install_channels(
+                RouterBuilder::new(),
+                self.manager.clone(),
+                self.routes.clone(),
+                self.users.clone(),
+                self.statuses.clone(),
+            )
             .build();
         match user {
             Some(user) => app.layer(Extension(user)),
@@ -749,4 +787,721 @@ async fn a_channel_that_does_not_start_is_listed_with_why_and_can_be_restarted()
         t.manager.get("libera").await.unwrap().status,
         InstanceStatus::Disabled(_)
     ));
+}
+
+/// A signed-in member.
+fn member(id: &str) -> WebUser {
+    WebUser {
+        user: user(id),
+        role: doozers_store::Role::Member,
+        sender: NativeId::new(id).unwrap(),
+        csrf: CSRF.into(),
+        display_name: id.into(),
+        login: auth::Login::Test,
+    }
+}
+
+/// What the form of a member's channel posts, with the admin-only setting a member's form doesn't
+/// have.
+const MINE: &[(&str, &str)] = &[
+    ("plugin", "irc"),
+    ("name", "libera"),
+    ("f.server", "irc.libera.chat"),
+    ("f.token", "tok-secret"),
+    ("f.core.unknown_senders", "disabled"),
+];
+
+impl Channels {
+    /// As [`send`](Self::send) with a CSRF token that is wrong.
+    async fn send_forged(&self, user: &WebUser, path: &str, pairs: &[(&str, &str)]) -> StatusCode {
+        let mut all = vec![("csrf", "wrong")];
+        all.extend_from_slice(pairs);
+        call(
+            self.router(Some(user.clone())),
+            Method::POST,
+            path,
+            &[],
+            Some(&encode(&all)),
+        )
+        .await
+        .status()
+    }
+
+    /// Tells the running configuration about the channel `name` that `owner` owns, as the
+    /// channel host does when it starts one: routes can only name channels that are in it.
+    fn register(&self, env: &Env, owner: &WebUser, name: &str) -> InstanceName {
+        let own = InstanceName::new(name).unwrap();
+        let key = InstanceName::owned(&owner.user, &own);
+        env.registry
+            .live_config()
+            .set_channel_instance(ChannelInstanceRecord::new(
+                key.clone(),
+                InstanceName::new("irc").unwrap(),
+                "irc",
+            ));
+        key
+    }
+}
+
+async fn user_secret(
+    env: &Env,
+    owner: &str,
+    id: doozers_store::InstanceId,
+    key: &str,
+) -> Option<String> {
+    let path = SecretPath::new(format!("users/{owner}/instances/{id}/{key}")).unwrap();
+    env.secrets
+        .get(&path)
+        .await
+        .unwrap()
+        .map(|secret| secret.expose().to_owned())
+}
+
+#[tokio::test]
+async fn a_member_adds_a_channel_that_only_they_have_and_no_one_else_reaches_it() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.channels().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+
+    let (status, html, _) = t.send(ann.clone(), Method::GET, "/channels", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("You have no channels yet."), "{html}");
+    // The nav has the page in the You group, and the admin's pages stay the admin's.
+    assert!(html.contains(r#"href="/channels""#), "{html}");
+    for path in [
+        "/admin/channels",
+        "/admin/channels/new",
+        "/admin/channels/web",
+        "/admin/channels/web/edit",
+    ] {
+        let (status, _, _) = t.send(ann.clone(), Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    for path in ["/admin/channels", "/admin/channel-plugins/irc/restart"] {
+        let (status, _, _) = t.send(ann.clone(), Method::POST, path, Some(MINE)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // The plugins on offer are the same, and the form has no unknown-senders setting.
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/new", None)
+        .await;
+    assert!(html.contains("/channels/new?plugin=irc"), "{html}");
+    assert!(!html.contains("new?plugin=web"), "{html}");
+    let (status, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/new?plugin=irc", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [r#"name="f.server""#, r#"name="f.core.max_blob""#] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(!html.contains("unknown_senders"), "{html}");
+
+    // A posted unknown-senders setting is ignored.
+    let (status, _, location) = t
+        .send(ann.clone(), Method::POST, "/channels", Some(MINE))
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/channels/libera"));
+    let view = t.manager.owned_by(&ann.user).get("libera").await.unwrap();
+    assert_eq!(view.owner, Some(ann.user.clone()));
+    assert_eq!(
+        view.settings,
+        serde_json::json!({ "server": "irc.libera.chat" })
+    );
+    assert_eq!(
+        user_secret(&env, "ann", view.id, "token").await.as_deref(),
+        Some("tok-secret")
+    );
+    assert!(t.host.calls().contains(&"start:ann/libera".to_owned()));
+    // It isn't a global channel.
+    assert_eq!(t.manager.list().await.unwrap().len(), 1);
+
+    // Her pages show it without its secret.
+    for path in ["/channels", "/channels/libera", "/channels/libera/edit"] {
+        let (status, html, _) = t.send(ann.clone(), Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(!html.contains("tok-secret"), "{path}\n{html}");
+        assert!(html.contains("/channels/libera"), "{path}\n{html}");
+        assert!(!html.contains("unknown_senders"), "{path}\n{html}");
+    }
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    for shown in [
+        "irc.libera.chat",
+        "stored",
+        "/channels/libera/routes",
+        "/account/identities",
+    ] {
+        assert!(html.contains(shown), "{shown}\n{html}");
+    }
+
+    // An edit that posts the setting a member's form doesn't have, with a value that would be
+    // refused if it counted, saves the rest.
+    let (status, _, location) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/channels/libera/edit",
+            Some(&[
+                ("plugin", "irc"),
+                ("f.server", "irc.other.example"),
+                ("f.core.unknown_senders", "pairing"),
+            ]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/channels/libera"));
+    let view = t.manager.owned_by(&ann.user).get("libera").await.unwrap();
+    assert_eq!(
+        view.settings,
+        serde_json::json!({ "server": "irc.other.example" })
+    );
+
+    // Another member and the admin don't see it, and any page or change of it is a 404 for them.
+    let (_, html, _) = t.send(bob.clone(), Method::GET, "/channels", None).await;
+    assert!(!html.contains(r#"id="channel-libera""#), "{html}");
+    let (_, html) = t.get("/admin/channels").await;
+    assert!(!html.contains(r#"id="channel-libera""#), "{html}");
+    let edit = [("plugin", "irc"), ("f.server", "x")];
+    for (method, path, pairs) in [
+        (Method::GET, "/channels/libera", None),
+        (Method::GET, "/channels/libera/edit", None),
+        (Method::GET, "/channels/libera/rename", None),
+        (Method::GET, "/channels/libera/remove", None),
+        (Method::GET, "/channels/libera/routes", None),
+        (Method::GET, "/channels/libera/routes/new", None),
+        (Method::POST, "/channels/libera/edit", Some(&edit[..])),
+        (
+            Method::POST,
+            "/channels/libera/rename",
+            Some(&[("new", "x")][..]),
+        ),
+        (Method::POST, "/channels/libera/restart", Some(&[][..])),
+        (Method::POST, "/channels/libera/remove", Some(&[][..])),
+        (
+            Method::POST,
+            "/channels/libera/routes",
+            Some(&[("agent", "jeeves")][..]),
+        ),
+    ] {
+        let (status, _, _) = t.send(bob.clone(), method, path, pairs).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, _, _) = t
+        .send(owner(), Method::GET, "/admin/channels/libera", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        t.manager.owned_by(&ann.user).get("libera").await.unwrap(),
+        view
+    );
+
+    // Bob may call his own channel the same, and so may the admin's global channel.
+    for user in [&bob, &owner()] {
+        let (status, _, _) = t
+            .send(user.clone(), Method::POST, "/channels", Some(MINE))
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+    t.add("irc", "libera").await;
+    assert_eq!(t.manager.owned_by(&ann.user).list().await.unwrap().len(), 1);
+    assert_eq!(t.manager.owned_by(&bob.user).list().await.unwrap().len(), 1);
+    assert_eq!(t.manager.list().await.unwrap().len(), 2);
+
+    // She restarts, renames, and removes it herself, and removing takes its secret.
+    let (status, _, location) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/channels/libera/restart",
+            Some(&[]),
+        )
+        .await;
+    assert_eq!(
+        (status, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/channels/libera"))
+    );
+    let (status, _, location) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/channels/libera/rename",
+            Some(&[("new", "home")]),
+        )
+        .await;
+    assert_eq!(
+        (status, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/channels/home"))
+    );
+    let (status, _, location) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/channels/home/remove",
+            Some(&[]),
+        )
+        .await;
+    assert_eq!(
+        (status, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/channels"))
+    );
+    assert!(
+        t.manager
+            .owned_by(&ann.user)
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(user_secret(&env, "ann", view.id, "token").await, None);
+    assert_eq!(t.manager.owned_by(&bob.user).list().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn every_change_to_a_members_channel_and_its_routes_needs_the_csrf_token() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.channels().await;
+    let ann = member("ann");
+    t.send(ann.clone(), Method::POST, "/channels", Some(MINE))
+        .await;
+    t.register(&env, &ann, "libera");
+    let before = t.manager.owned_by(&ann.user).get("libera").await.unwrap();
+    t.host.clear_calls();
+
+    let posts: [(&str, Vec<(&str, &str)>); 11] = [
+        ("/channels", MINE.to_vec()),
+        (
+            "/channels/libera/edit",
+            vec![("plugin", "irc"), ("f.server", "x")],
+        ),
+        ("/channels/libera/rename", vec![("new", "home")]),
+        ("/channels/libera/remove", vec![]),
+        ("/channels/libera/restart", vec![]),
+        ("/channels/libera/routes", vec![("agent", "jeeves")]),
+        ("/channels/libera/routes/1", vec![("agent", "jeeves")]),
+        ("/channels/libera/routes/1/remove", vec![]),
+        ("/channels/libera/routes/1/move", vec![("direction", "up")]),
+        ("/channels/libera/routes/2", vec![("agent", "jeeves")]),
+        (
+            "/channels/libera/links/remove",
+            vec![("identity", "irc:libera.chat:boss")],
+        ),
+    ];
+    for (path, pairs) in &posts {
+        assert_eq!(
+            t.send_forged(&ann, path, pairs).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        t.manager.owned_by(&ann.user).get("libera").await.unwrap(),
+        before
+    );
+    assert_eq!(t.manager.owned_by(&ann.user).list().await.unwrap().len(), 1);
+    assert_eq!(t.host.calls(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_members_routes_name_a_global_agent_or_their_own_and_never_another_users() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.channels().await;
+    let agents = env.manager().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+    for (id, owner) in [
+        ("shared", None),
+        ("ann-helper", Some("ann")),
+        ("bob-helper", Some("bob")),
+    ] {
+        agents.create(&new_agent(id, owner, &[])).await.unwrap();
+    }
+    for who in [&ann, &bob] {
+        t.send(who.clone(), Method::POST, "/channels", Some(MINE))
+            .await;
+        t.register(&env, who, "libera");
+    }
+    let key = InstanceName::owned(&ann.user, &InstanceName::new("libera").unwrap());
+    let hers = || t.routes.of(&key);
+
+    let (status, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera/routes", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("No routes"), "{html}");
+
+    // The form offers the global agents and hers, not Bob's.
+    let (status, html, _) = t
+        .send(
+            ann.clone(),
+            Method::GET,
+            "/channels/libera/routes/new",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains("shared") && html.contains("ann-helper (yours)"),
+        "{html}"
+    );
+    assert!(!html.contains("bob-helper"), "{html}");
+    assert!(!html.contains(r#"name="channel""#), "{html}");
+
+    let add = |pairs: &'static [(&'static str, &'static str)]| {
+        t.send(
+            ann.clone(),
+            Method::POST,
+            "/channels/libera/routes",
+            Some(pairs),
+        )
+    };
+    // Another user's agent is refused with the reason and the form again; nothing is stored.
+    let (status, html, _) = add(&[("agent", "bob-helper")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("belongs to another user"), "{html}");
+    assert!(hers().view().await.unwrap().is_empty());
+    // A global agent for one conversation, then her own for the rest.
+    let (status, _, location) = add(&[("agent", "shared"), ("conversation", "#a")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let first = hers().view().await.unwrap()[0].id;
+    assert_eq!(
+        location.as_deref(),
+        Some(format!("/channels/libera/routes#route-{first}").as_str())
+    );
+    let (status, _, _) = add(&[("agent", "ann-helper")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let agents_in_order = async || {
+        hers()
+            .view()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|view| view.route.agent.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(agents_in_order().await, ["shared", "ann-helper"]);
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera/routes", None)
+        .await;
+    assert!(html.contains("/agents/ann-helper"), "{html}");
+    assert!(html.contains("<code>#a</code>"), "{html}");
+
+    // The routes are hers alone: not the admin's list, not Bob's channel of the same name.
+    assert!(t.routes.view().await.unwrap().is_empty());
+    let (_, html, _) = t
+        .send(bob.clone(), Method::GET, "/channels/libera/routes", None)
+        .await;
+    assert!(html.contains("No routes"), "{html}");
+    let second = hers().view().await.unwrap()[1].id;
+    for path in [
+        format!("/channels/libera/routes/{first}/remove"),
+        format!("/channels/libera/routes/{first}/move"),
+        format!("/channels/libera/routes/{first}"),
+    ] {
+        let (status, _, _) = t
+            .send(
+                bob.clone(),
+                Method::POST,
+                &path,
+                Some(&[("agent", "shared"), ("direction", "up")]),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (status, _, _) = t
+        .send(
+            bob.clone(),
+            Method::GET,
+            &format!("/channels/libera/routes/{first}/edit"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(agents_in_order().await, ["shared", "ann-helper"]);
+
+    // She moves one, edits one, and removes one.
+    let (status, _, _) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            &format!("/channels/libera/routes/{second}/move"),
+            Some(&[("direction", "up")]),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the catch-all would hide the other route"
+    );
+    let (status, html, _) = t
+        .send(
+            ann.clone(),
+            Method::GET,
+            &format!("/channels/libera/routes/{first}/edit"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r##"value="#a""##), "{html}");
+    let (status, _, _) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            &format!("/channels/libera/routes/{first}"),
+            Some(&[("agent", "ann-helper"), ("conversation", "#b")]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(agents_in_order().await, ["ann-helper", "ann-helper"]);
+    let (status, _, location) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            &format!("/channels/libera/routes/{first}/remove"),
+            Some(&[]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/channels/libera/routes"));
+    assert_eq!(hers().view().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_owner_sees_how_to_link_their_channel_and_can_copy_what_it_shows() {
+    let env = env().await;
+    with_users(&env);
+    let t = env.channels().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+    for who in [&ann, &bob] {
+        t.send(who.clone(), Method::POST, "/channels", Some(MINE))
+            .await;
+    }
+    let key = |who: &WebUser| InstanceName::owned(&who.user, &InstanceName::new("libera").unwrap());
+    let set = |name: InstanceName, challenge| {
+        t.statuses.0.lock().unwrap().insert(
+            name,
+            ChannelStatusRecord {
+                status: ChannelStatus::NeedsAuth {
+                    challenge,
+                    expires_at: None,
+                },
+                at: Timestamp::now(),
+            },
+        );
+    };
+
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    assert!(!html.contains("Link this channel"), "{html}");
+
+    set(
+        key(&ann),
+        doozers_types::AuthChallenge::PairCode {
+            code: "ABCD-EFGH".to_owned(),
+        },
+    );
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    for expected in [
+        "Link this channel",
+        r#"id="pair-code" class="mono" readonly value="ABCD-EFGH""#,
+        r#"data-copy-from="pair-code""#,
+        r#"http-equiv="refresh""#,
+        crate::http::assets::copy_script_path(),
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    // It is hers: Bob's channel of the same name and the admin's don't show it.
+    let (_, html, _) = t
+        .send(bob.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    assert!(!html.contains("ABCD-EFGH"), "{html}");
+
+    set(
+        key(&ann),
+        doozers_types::AuthChallenge::Url {
+            url: "https://example.com/login?code=1".to_owned(),
+        },
+    );
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    for expected in [
+        r#"id="login-url" class="mono" readonly value="https://example.com/login?code=1""#,
+        r#"data-copy-from="login-url""#,
+        r#"href="https://example.com/login?code=1""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+
+    set(
+        key(&ann),
+        doozers_types::AuthChallenge::QrCode {
+            payload: "2@abc,def".to_owned(),
+        },
+    );
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    assert!(
+        html.contains("<svg") && html.contains("Linked devices"),
+        "{html}"
+    );
+}
+
+/// Makes `user` in the store, as `Users` reads them.
+async fn stored_user(env: &Env, user: &str) {
+    env.store
+        .user_create(
+            doozers_store::NewUser {
+                id: doozers_types::UserId::new(user).unwrap(),
+                username: user.to_owned(),
+                display_name: user.to_uppercase(),
+                role: doozers_store::Role::Member,
+                timezone: None,
+                default_identity: None,
+            },
+            vec![],
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_owner_sees_and_revokes_the_accounts_linked_through_their_channel() {
+    let env = env().await;
+    with_users(&env);
+    stored_user(&env, "ann").await;
+    stored_user(&env, "bob").await;
+    let t = env.channels().await;
+    let (ann, bob) = (member("ann"), member("bob"));
+    for who in [&ann, &bob] {
+        t.send(who.clone(), Method::POST, "/channels", Some(MINE))
+            .await;
+        t.register(&env, who, "libera");
+    }
+    // Ann links two accounts through her channel; Bob links one through his.
+    let now = Timestamp::now();
+    for (who, sender) in [("ann", "boss"), ("ann", "pal"), ("bob", "boss")] {
+        let user = doozers_types::UserId::new(who).unwrap();
+        env.store
+            .user_link_code_create(
+                &user,
+                "irc:libera.chat",
+                "AAAA2222",
+                [3; doozers_store::LINK_CODE_SALT_LEN],
+                now,
+                Timestamp::from_second(now.as_second() + 600).unwrap(),
+            )
+            .await
+            .unwrap();
+        let channel = format!("{who}:libera");
+        env.store
+            .user_link_code_redeem(
+                "irc:libera.chat",
+                sender,
+                "AAAA2222",
+                now,
+                5,
+                Some(&channel),
+            )
+            .await
+            .unwrap();
+    }
+
+    // The page lists hers, with a button for each, and not his.
+    let (status, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    for expected in [
+        "Accounts linked through this channel",
+        "<code>irc:libera.chat:boss</code>",
+        "<code>irc:libera.chat:pal</code>",
+        r#"action="/channels/libera/links/remove""#,
+        r#"name="identity" value="irc:libera.chat:pal""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    let remove = [("identity", "irc:libera.chat:pal")];
+
+    // Another user and the admin's pages can't revoke it, and nothing is removed.
+    let (status, _, _) = t
+        .send(
+            bob.clone(),
+            Method::POST,
+            "/channels/nope/links/remove",
+            Some(&remove),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = t
+        .send(
+            owner(),
+            Method::POST,
+            "/admin/channels/libera/links/remove",
+            Some(&remove),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/admin/channels/libera/links/remove",
+            Some(&remove),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(env.store.user_channel_identities().await.unwrap().len(), 3);
+    // Bob's identically named channel is his own: posting Ann's identity there removes nothing
+    // of hers.
+    let (status, _, _) = t
+        .send(
+            bob.clone(),
+            Method::POST,
+            "/channels/libera/links/remove",
+            Some(&remove),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(env.store.user_channel_identities().await.unwrap().len(), 3);
+
+    // She revokes one.
+    let (status, _, location) = t
+        .send(
+            ann.clone(),
+            Method::POST,
+            "/channels/libera/links/remove",
+            Some(&remove),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/channels/libera"));
+    let left: Vec<_> = env
+        .store
+        .user_channel_identities()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| (link.channel, link.identity))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            ("ann:libera".to_owned(), "irc:libera.chat:boss".to_owned()),
+            ("bob:libera".to_owned(), "irc:libera.chat:boss".to_owned()),
+        ]
+    );
+    let (_, html, _) = t
+        .send(ann.clone(), Method::GET, "/channels/libera", None)
+        .await;
+    assert!(!html.contains("irc:libera.chat:pal"), "{html}");
 }

@@ -133,19 +133,19 @@ fn time(times: &Times, at: Option<prost_types::Timestamp>) -> Option<TimeView> {
 
 /// How to link a channel that reported `NeedsAuth`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Linking {
+pub(super) struct Linking {
     /// The QR code as an `<svg>` element.
-    qr: Option<String>,
+    pub(super) qr: Option<String>,
     /// Set if the QR payload can't be drawn.
-    qr_error: Option<String>,
+    pub(super) qr_error: Option<String>,
     /// A code to enter on the device.
-    pair_code: Option<String>,
+    pub(super) pair_code: Option<String>,
     /// A URL to open, as reported.
-    url: Option<String>,
+    pub(super) url: Option<String>,
     /// The URL again if it's `http` or `https`, so the page can link it.
-    url_href: Option<String>,
+    pub(super) url_href: Option<String>,
     /// When the challenge stops working.
-    expires: Option<TimeView>,
+    pub(super) expires: Option<TimeView>,
 }
 
 /// A channel's last status: a short text, the same as a word for its pill and the details, a CSS
@@ -226,6 +226,11 @@ fn status_view(status: Option<&ChannelStatus>, times: &Times) -> StatusView {
             }
         }
     }
+}
+
+/// How to link the channel whose last status is `status`, if it needs linking or a login.
+pub(super) fn linking_of(status: Option<&ChannelStatus>, times: &Times) -> Option<Linking> {
+    status_view(status, times).linking
 }
 
 /// A configured channel on the status page.

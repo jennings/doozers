@@ -3,19 +3,27 @@
 {% block title %}New channel - Channels - Doozers{% endblock %}
 
 {% block content %}
-<a class="back" href="/admin/channels">Channels</a>
+<a class="back" href="{{ base }}">Channels</a>
 <h1>New channel</h1>
+{%- if mine %}
+<p class="lede">Choose the plugin that talks to the chat service. You can add one channel for each account or network, such as two Discord bots. Only you can use the channel, and you can only chat on it from an identity you link.</p>
+{%- else %}
 <p class="lede">Choose the plugin that talks to the chat service. You can add one channel for each account or network, such as two Discord bots or two IRC networks.</p>
+{%- endif %}
 <div class="card">
 {%- if plugins.is_empty() %}
+{%- if mine %}
+<p>No channel plugin is available. Ask an admin to add one.</p>
+{%- else %}
 <p>No channel plugin is configured. Add a <code>[channel.&lt;name&gt;]</code> table to <code>doozers.toml</code> to make one available.</p>
+{%- endif %}
 {%- else %}
 <ul>
 {%- for plugin in plugins %}
 {%- if let Some(reason) = plugin.unavailable %}
 <li><code>{{ plugin.name }}</code> <span class="warn-text">can't be used: {{ reason }}</span></li>
 {%- else %}
-<li><a href="/admin/channels/new?plugin={{ plugin.name }}"><code>{{ plugin.name }}</code></a></li>
+<li><a href="{{ base }}/new?plugin={{ plugin.name }}"><code>{{ plugin.name }}</code></a></li>
 {%- endif %}
 {%- endfor %}
 </ul>

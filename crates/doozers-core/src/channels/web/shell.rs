@@ -12,6 +12,7 @@ pub(super) enum Nav {
     Chats,
     Agents,
     MyProviders,
+    MyChannels,
     Jobs,
     MyMcpServers,
     Connections,
@@ -33,11 +34,12 @@ pub(super) enum Nav {
 }
 
 /// The links of the "You" group, then of the "Admin" group: (page, label, href).
-const YOU: [(Nav, &str, &str); 8] = [
+const YOU: [(Nav, &str, &str); 9] = [
     (Nav::Chats, "Chats", "/"),
     (Nav::Agents, "Agents", "/agents"),
     (Nav::MyProviders, "Model providers", "/providers"),
     (Nav::MyMcpServers, "MCP servers", "/mcp-servers"),
+    (Nav::MyChannels, "Channels", "/channels"),
     (Nav::Jobs, "Scheduled jobs", "/jobs"),
     (Nav::Connections, "Connections", "/connections"),
     (Nav::SshKeys, "SSH keys", "/ssh-keys"),
@@ -68,12 +70,12 @@ const ADMIN: [(Nav, &str, &str); 13] = [
 ];
 
 /// What a screen reader adds to the link's label when another link has the same label: the "SSH
-/// keys" and "Agents" of the "Admin" group list everyone's, the "Model providers" and "MCP
-/// servers" the global ones, and the ones of "You" only yours.
+/// keys" and "Agents" of the "Admin" group list everyone's, the "Model providers" and "Channels"
+/// the global ones, "MCP servers" the ones shared by all users, and the ones of "You" only yours.
 fn hint(nav: Nav) -> Option<&'static str> {
     match nav {
         Nav::AdminSshKeys | Nav::AdminAgents => Some("all users"),
-        Nav::Providers => Some("global"),
+        Nav::Providers | Nav::Channels => Some("global"),
         Nav::McpServers => Some("shared by all users"),
         _ => None,
     }
@@ -189,6 +191,7 @@ mod tests {
                         "Agents",
                         "Model providers",
                         "MCP servers",
+                        "Channels",
                         "Scheduled jobs",
                         "Connections",
                         "SSH keys",
@@ -242,6 +245,7 @@ mod tests {
                     "Agents",
                     "Model providers",
                     "MCP servers",
+                    "Channels",
                     "Scheduled jobs",
                     "Connections",
                     "SSH keys",

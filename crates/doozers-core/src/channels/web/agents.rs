@@ -1077,6 +1077,9 @@ struct RemovePage<'a> {
     id: String,
     label: String,
     routes: Vec<RouteLink>,
+    channel_routes: Vec<ChannelRouteLink>,
+    /// How many routes on other users' channels name the agent, which a member isn't shown.
+    other_channel_routes: usize,
     runtime_jobs: usize,
     config_jobs: usize,
     busy: bool,
@@ -1088,6 +1091,20 @@ struct RemovePage<'a> {
 struct RouteLink {
     id: String,
     position: usize,
+    criteria: String,
+}
+
+/// A route of a user's channel that names an agent. It doesn't keep the agent from being removed:
+/// it is left pointing nowhere.
+struct ChannelRouteLink {
+    /// Where its owner changes it: the page of the channel, for the member who owns it. An admin
+    /// has none.
+    href: Option<String>,
+    position: usize,
+    /// The channel's name, as its owner calls it.
+    channel: String,
+    /// Who owns the channel, as the pages name a user. `None` if the name has no owner.
+    owner: Option<String>,
     criteria: String,
 }
 
@@ -1113,6 +1130,15 @@ fn confirm_page(
     error: Option<String>,
 ) -> Response {
     let config = pages.manager.config().get();
+    let users = pages.app.inner.channel.users().get();
+    // A member sees the routes of their own channels, with where to change them, and only how
+    // many there are on other users' channels: the channel, its owner and its rules are not
+    // theirs to see. An admin sees every one.
+    let (channel_routes, others): (Vec<_>, Vec<_>) =
+        preview.channel_routes.into_iter().partition(|route| {
+            !pages.section.is_mine() || route.channel.owner().as_ref() == Some(&user.user)
+        });
+    let other_channel_routes = others.len();
     http::render(&RemovePage {
         shell: Shell::new(user, pages.section.nav()),
         csrf: &user.csrf,
@@ -1129,6 +1155,25 @@ fn confirm_page(
                 criteria: route.criteria,
             })
             .collect(),
+        channel_routes: channel_routes
+            .into_iter()
+            .map(|route| ChannelRouteLink {
+                // A member's routes are on their own channels, which they can open. The routes
+                // of users' channels have no page for an admin.
+                href: pages
+                    .section
+                    .is_mine()
+                    .then(|| format!("/channels/{}/routes", route.channel.own_name())),
+                position: route.position,
+                channel: route.channel.own_name().to_owned(),
+                owner: route
+                    .channel
+                    .owner()
+                    .map(|owner| owner_label(&users, Some(&owner))),
+                criteria: route.criteria,
+            })
+            .collect(),
+        other_channel_routes,
         runtime_jobs: preview.runtime_jobs,
         config_jobs: preview.config_jobs,
         busy: preview.busy,

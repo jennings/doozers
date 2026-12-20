@@ -279,6 +279,9 @@ trusts. It counts on that channel only.
 - `ChannelHost` reads the users again whenever a channel starts, since a rename changes the key.
   Removing a channel deletes its links in the same store transaction, and then the host reads the
   users again. Forgetting or removing a user deletes theirs.
+- The owner sees the links of a channel on its page and revokes one there
+  ([Web channel](web-channel.md#user-channel-pages)): `Users::remove_channel_link` deletes the row
+  and replaces the snapshot. Nothing else lists them, and an admin has no page for a user's channel.
 - Such a link adds no way to reach the user outside its channel. A job's reply goes to the
   conversation it was scheduled in, otherwise to the user's default identity, which is always a
   shared one. Proactive messages go to the default identity.

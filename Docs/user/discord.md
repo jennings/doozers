@@ -83,6 +83,21 @@ imported once.
 Messages from an ID that no user has are dropped, except `/link` and a code. The log line
 `dropped inbound message` shows the sender in exactly the form to use.
 
+## Add the bot as a member
+
+You don't need an admin to use your own bot. Once an admin has defined the `discord` plugin, add the
+channel on **Channels** in the **You** group of the sidebar, as
+[Your channels](web.md#your-channels) describes, and paste the bot token there. Only you can chat on
+this channel. It drops a direct message from any other Discord account, and no page shows the token
+again.
+
+Then link your identity, and choose who answers:
+
+1. Make a code on the **Identities** page and send `/link` and the code to your bot in a direct
+   message. Only your own code works through your bot, and the account you link counts on this bot
+   only.
+2. Open the channel, choose **Routes**, and add a route that names your agent.
+
 ## Settings
 
 These are the channel's settings, the fields of its form. Only the bot token is required.
@@ -154,7 +169,8 @@ first message to the bot is sent while Doozers is stopped, it's delivered only w
 
 ## Status
 
-`doozers status` and the [admin page](web.md#admin-pages) show the channel's last status:
+`doozers status` and the [admin page](web.md#admin-pages) show the channel's last status. The page
+of a bot you added yourself, under **Channels** in the **You** group, shows it instead:
 
 | Status | What it means | What to do |
 | ------ | ------------- | ---------- |

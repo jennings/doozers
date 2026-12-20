@@ -34,6 +34,18 @@ from the address to add. The message must pass the
 email when it has added the identity. An install upgraded from a version without users keeps the
 identities of [`[owner]`](configuration.md#owner), which Doozers imported once.
 
+### Adding a mailbox as a member
+
+You don't need an admin to use a mailbox of your own. Once an admin has defined the `email` plugin,
+add the channel on **Channels** in the **You** group of the sidebar, as
+[Your channels](web.md#your-channels) describes, with your own mailbox's settings. Only your own
+address can write to it. Doozers drops mail from any other address, even if your mail server vouches
+for it, and no page shows the passwords again.
+
+Add your address on the **Identities** page as above, then open the channel, choose **Routes**, and
+add a route that names your agent. An address you link through your own mailbox counts on that
+mailbox only.
+
 ## Settings
 
 | Key                  | Default      | Meaning                                                          |

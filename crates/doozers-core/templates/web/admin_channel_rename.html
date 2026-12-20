@@ -3,7 +3,7 @@
 {% block title %}Rename {{ name }} - Channels - Doozers{% endblock %}
 
 {% block content %}
-<a class="back" href="/admin/channels/{{ name }}">{{ name }}</a>
+<a class="back" href="{{ base }}/{{ name }}">{{ name }}</a>
 <h1>Rename {{ name }}</h1>
 {%- if let Some(error) = error %}
 <p class="banner banner-error" role="alert">{{ error }}</p>
@@ -23,8 +23,12 @@
 {%- endif %}
 </div>
 {%- endif %}
+{%- if mine %}
+<p class="lede">The name is how your routes and the log call the channel. Its routes and chats follow it to its new name, and no agent changes. The channel restarts under the new name, so it disconnects and connects again.</p>
+{%- else %}
 <p class="lede">The name is how routes, the Plugins page, and the log call the channel. Routes, chats, and users' identities follow the channel to its new name, and no agent changes. The channel restarts under the new name, so it disconnects and connects again.</p>
-<form class="card form" method="post" action="/admin/channels/{{ name }}/rename">
+{%- endif %}
+<form class="card form" method="post" action="{{ base }}/{{ name }}/rename">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="field">
 <label for="new">New name</label>
@@ -33,7 +37,7 @@
 </div>
 <div class="form-actions">
 <button type="submit" class="button-primary">Rename</button>
-<a class="button button-quiet" href="/admin/channels/{{ name }}">Cancel</a>
+<a class="button button-quiet" href="{{ base }}/{{ name }}">Cancel</a>
 </div>
 </form>
 {% endblock %}
