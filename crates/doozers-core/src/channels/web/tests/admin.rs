@@ -567,10 +567,13 @@ async fn a_channel_that_needs_linking_shows_its_qr_code_until_it_connects() {
         }),
     );
     let (_, html) = env.admin_page(&admin, "/admin").await;
-    assert!(
-        html.contains(r#"<p class="pair-code">ABCD-1234&#60;script&#62;"#),
-        "{html}"
-    );
+    for expected in [
+        r#"id="pair-code-whatsapp" class="mono" readonly value="ABCD-1234&#60;script&#62;"#,
+        r#"data-copy-from="pair-code-whatsapp""#,
+        crate::http::assets::copy_script_path(),
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
     assert!(!html.contains(XSS), "{html}");
     admin.set_channel_status(
         "whatsapp",
@@ -580,7 +583,12 @@ async fn a_channel_that_needs_linking_shows_its_qr_code_until_it_connects() {
         }),
     );
     let (_, html) = env.admin_page(&admin, "/admin").await;
-    assert!(html.contains("<code>javascript:alert(1)</code>"), "{html}");
+    assert!(
+        html.contains(
+            r#"id="login-url-whatsapp" class="mono" readonly value="javascript:alert(1)""#
+        ) && html.contains(r#"data-copy-from="login-url-whatsapp""#),
+        "{html}"
+    );
     assert!(!html.contains("href=\"javascript:"), "{html}");
 
     // Once linked, no code and no reload.
