@@ -29,9 +29,10 @@ Paths aren't sensitive. They appear in errors, logs, and config.
 
 ## Plugin credentials
 
-A remote channel or environment plugin `<name>` owns the secrets at `plugins/<kind>/<name>/…`,
-`<name>` in lower case (plugin names are unique ignoring case). The core sends them to the plugin
-only as the credentials of its connection ([Plugin host](plugin-host.md#connection-credentials)).
+A remote channel, environment, or provider plugin `<name>` owns the secrets at
+`plugins/<kind>/<name>/…`, `<name>` in lower case (plugin names are unique ignoring case). The core
+sends them to the plugin only as the credentials of its connection
+([Plugin host](plugin-host.md#connection-credentials)).
 
 | Path                                          | Holds                         |
 | --------------------------------------------- | ----------------------------- |

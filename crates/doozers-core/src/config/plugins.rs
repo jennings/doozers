@@ -17,7 +17,7 @@ use doozers_types::Kind;
 use url::Url;
 
 use super::Config;
-use super::instances::{ChannelRuntime, EnvironmentRuntime};
+use super::instances::{ChannelRuntime, EnvironmentRuntime, ProviderRuntime};
 use super::names::InstanceName;
 
 /// A plugin: a built-in, or one a `[<kind>.<name>]` table defines.
@@ -99,11 +99,16 @@ impl Config {
             location,
         };
         for provider in self.providers.values() {
+            let location = match &provider.runtime {
+                ProviderRuntime::BuiltIn => PluginLocation::BuiltIn,
+                ProviderRuntime::Plugin(launch) => PluginLocation::Binary(launch.binary.clone()),
+                ProviderRuntime::Remote(remote) => PluginLocation::Remote(remote.url.clone()),
+            };
             add(table(
                 Kind::Provider,
                 &provider.name,
                 &provider.component,
-                PluginLocation::BuiltIn,
+                location,
             ));
         }
         for channel in self.channels.values() {

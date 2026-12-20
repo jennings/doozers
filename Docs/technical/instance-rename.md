@@ -24,7 +24,7 @@ rename must change each of them, or must not need to.
 | `sessions.channel_instance_id`, `inbox.instance_id`, `outbox.instance_id`, `workspaces.channel_instance_id`, `routes.channel_instance_id`, `archived_conversations.channel_instance_id`, `conversation_titles.channel_instance_id`, `jobs.channel_instance_id` | The channel instance, by id | Nothing: the id doesn't change |
 | `workspaces.environment_instance_id`, `ssh_known_hosts.environment_instance_id` | The environment instance, by id | Nothing |
 | `usage.provider_instance_id`, `messages.provider_instance_id` | The provider instance, by id | Nothing |
-| `plugins.name`                               | A remote plugin's connection settings (channels and environments) | Renames the row, before the transaction; put back on failure |
+| `plugins.name`                               | A remote plugin's connection settings (channels, environments, and providers) | Renames the row, before the transaction; put back on failure |
 | `plugins/<kind>/<name>/…` in the secret store | The plugin's bearer token and OAuth client secret | Copies them to the new name, and deletes the originals once the rename is done |
 | `data/<kind>/<name>/`                        | The plugin's only writable directory           | Moves (`rename(2)`)            |
 | `agents/<agent>/memory.db`, `memories.owner_instance` | The channel instance of a group that owns a memory (also a shared memory's author), by id | Nothing |

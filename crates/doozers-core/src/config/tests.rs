@@ -641,11 +641,6 @@ fn instance_names_and_components() {
             "invalid component name",
         ),
         (
-            "[provider.ollama]",
-            "provider.ollama.component",
-            "provider plugins are not supported",
-        ),
-        (
             "[provider.Ollama]\ncomponent = \"openai\"\n[provider.ollama]\ncomponent = \"openai\"",
             "provider.ollama",
             "provider names must be unique, ignoring case, and `[provider.Ollama]` also uses \
@@ -687,7 +682,7 @@ fn providers_are_built_in() {
         "https://openrouter.ai/api/v1"
     );
 
-    // With other built-ins, the same name is a plugin, which providers can't be yet.
+    // With other built-ins, the same name is a plugin.
     let home = Home::new(&format!("{MINIMAL}[provider.anthropic]\n"));
     let builtins = Builtins {
         providers: &["openai"],
@@ -697,9 +692,130 @@ fn providers_are_built_in() {
         builtins,
         ..LoadOptions::default()
     };
-    let err = Config::load_with(&home.root, &options).unwrap_err();
-    assert_eq!(err.key.to_string(), "provider.anthropic.component");
-    assert!(err.reason.contains("built-in: openai"), "{err}");
+    let config = Config::load_with(&home.root, &options).unwrap();
+    assert!(matches!(
+        &config.providers["anthropic"].runtime,
+        ProviderRuntime::Plugin(launch) if launch.binary == "doozers-provider-anthropic"
+    ));
+}
+
+#[test]
+fn a_provider_table_of_another_component_is_a_plugin_that_is_launched_or_remote() {
+    let config = Home::new(&format!(
+        "{MINIMAL}[provider.ollama]\n\
+         [provider.cloud]\ncomponent = \"gateway\"\naddress = \"https://models.example.com:7443\"\n\
+         deadline = \"90s\"\nconcurrency = 4\n\
+         [provider.sealed]\nunsandboxed = true\n"
+    ))
+    .load_ok();
+
+    let ollama = &config.providers["ollama"];
+    assert_eq!(ollama.component, "ollama");
+    let ProviderRuntime::Plugin(launch) = &ollama.runtime else {
+        panic!("{:?}", ollama.runtime);
+    };
+    assert_eq!(launch.binary, "doozers-provider-ollama");
+    assert!(!launch.sandbox.unsandboxed);
+    assert_eq!(ollama.deadline, DEFAULT_COMPLETE_DEADLINE);
+    assert_eq!(ollama.concurrency, DEFAULT_COMPLETE_CONCURRENCY);
+    assert_eq!(ollama.config.to_json(), serde_json::json!({}));
+
+    let cloud = &config.providers["cloud"];
+    assert_eq!(cloud.component, "gateway");
+    let ProviderRuntime::Remote(remote) = &cloud.runtime else {
+        panic!("{:?}", cloud.runtime);
+    };
+    assert_eq!(remote.url.as_str(), "https://models.example.com:7443/");
+    assert_eq!(cloud.deadline, Duration::from_secs(90));
+    assert_eq!(cloud.concurrency, 4);
+
+    let ProviderRuntime::Plugin(sealed) = &config.providers["sealed"].runtime else {
+        panic!("not a launched plugin");
+    };
+    assert!(sealed.sandbox.unsandboxed);
+
+    // The plugins list says where each runs.
+    let found: Vec<_> = config
+        .plugins()
+        .into_iter()
+        .filter(|plugin| plugin.kind == Kind::Provider)
+        .map(|plugin| (plugin.name.to_string(), plugin.location))
+        .collect();
+    assert!(found.contains(&(
+        "ollama".to_owned(),
+        PluginLocation::Binary("doozers-provider-ollama".to_owned())
+    )));
+    assert!(found.contains(&(
+        "cloud".to_owned(),
+        PluginLocation::Remote("https://models.example.com:7443".parse().unwrap())
+    )));
+}
+
+#[test]
+fn a_provider_table_refuses_the_keys_its_shape_can_not_have() {
+    let cases = [
+        // A plugin's instances are in the database, and a remote one's credentials in the web UI.
+        (
+            "[provider.ollama]\nconfig = { x = 1 }",
+            "provider.ollama.config",
+            "not allowed on a provider plugin",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nconfig = {}",
+            "provider.cloud.config",
+            "not allowed on a provider plugin",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nauth = { bearer = \"x\" }",
+            "provider.cloud.auth",
+            "sets the credentials",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nunsandboxed = true",
+            "provider.cloud.unsandboxed",
+            "not allowed on a remote provider",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nsandbox = { network = true }",
+            "provider.cloud.sandbox",
+            "not allowed on a remote provider",
+        ),
+        (
+            "[provider.ollama]\ninsecure = true",
+            "provider.ollama.insecure",
+            "not allowed without `address`",
+        ),
+        (
+            "[provider.ollama]\ndeadline = \"0s\"",
+            "provider.ollama.deadline",
+            "longer than 0s",
+        ),
+        (
+            "[provider.ollama]\nconcurrency = 0",
+            "provider.ollama.concurrency",
+            "at least 1",
+        ),
+        // The limits and the places are a plugin's.
+        (
+            "[provider.anthropic]\ndeadline = \"1m\"",
+            "provider.anthropic.deadline",
+            "not allowed on a built-in provider",
+        ),
+        (
+            "[provider.anthropic]\naddress = \"https://m.example.com\"",
+            "provider.anthropic.address",
+            "not allowed on a built-in provider",
+        ),
+        (
+            "[provider.anthropic]\nunsandboxed = true",
+            "provider.anthropic.unsandboxed",
+            "not allowed on a built-in provider",
+        ),
+    ];
+    for (toml, key, reason) in cases {
+        let home = Home::new(&format!("{MINIMAL}{toml}\n"));
+        assert_error(&home, "doozers.toml", key, reason);
+    }
 }
 
 #[test]

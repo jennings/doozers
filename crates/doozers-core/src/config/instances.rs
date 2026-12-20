@@ -51,6 +51,15 @@ pub const DEFAULT_SEND_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// sets no `concurrency`: 16.
 pub const DEFAULT_SEND_CONCURRENCY: u32 = 16;
 
+/// How long a completion of a provider plugin may take, from the call to the end of its response
+/// stream, when the plugin's table sets no `deadline`: 10 minutes. A completion that takes longer
+/// fails as unavailable.
+pub const DEFAULT_COMPLETE_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
+/// How many completions the core has open on one instance of a provider plugin at once when the
+/// plugin's table sets no `concurrency`: 16. A request beyond that waits for one to end.
+pub const DEFAULT_COMPLETE_CONCURRENCY: u32 = 16;
+
 /// How long an environment's workspace may sit unused before it is stopped when the instance sets
 /// no `stop_after`: 30 minutes (PLAN section 8.8).
 pub const DEFAULT_STOP_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -59,18 +68,43 @@ pub const DEFAULT_STOP_AFTER: Duration = Duration::from_secs(30 * 60);
 /// no `delete_after`: 30 days (PLAN section 8.8).
 pub const DEFAULT_DELETE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// A `[provider.<instance>]`. v1 providers are all built in (PLAN section 4.1).
+/// A `[provider.<instance>]`: the plugin `<instance>`, which provider instances are of (PLAN
+/// sections 4.1 and 7.1). A built-in component has the `config` its first instance is imported
+/// from. A provider plugin, launched or remote, has none: its instances are added in the web UI.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ProviderInstance {
     /// The instance name.
     pub name: InstanceName,
-    /// The built-in provider component, e.g. `openai`.
+    /// The provider component: a built-in such as `openai`, or `<component>` of the binary
+    /// `doozers-provider-<component>`.
     pub component: String,
-    /// The `config` table for the component.
+    /// Where the component runs.
+    pub runtime: ProviderRuntime,
+    /// How long one completion of the plugin may take: [`DEFAULT_COMPLETE_DEADLINE`] unless set.
+    /// Unused for a built-in.
+    pub deadline: Duration,
+    /// How many completions the core has open on one instance of the plugin at once:
+    /// [`DEFAULT_COMPLETE_CONCURRENCY`] unless set. Unused for a built-in.
+    pub concurrency: u32,
+    /// The `config` table for the component, which the first start imports. Always empty for a
+    /// plugin.
     pub config: PluginConfig,
     /// The hash of the instance's table as written (PLAN section 7.9).
     pub config_hash: ConfigHash,
+}
+
+/// Where a provider runs.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ProviderRuntime {
+    /// Compiled into the core.
+    BuiltIn,
+    /// A plugin binary the core launches, one process for each instance.
+    Plugin(Launch),
+    /// A plugin someone else runs, reached over TCP, one connection for each instance (PLAN
+    /// section 7.6).
+    Remote(RemoteAddress),
 }
 
 /// A `[channel.<instance>]`.
@@ -464,6 +498,13 @@ pub struct StdioServer {
 pub(crate) struct RawProvider {
     component: Option<String>,
     config: Option<toml::Value>,
+    address: Option<String>,
+    auth: Option<toml::Value>,
+    insecure: Option<bool>,
+    deadline: Option<HumanDuration>,
+    concurrency: Option<u32>,
+    sandbox: Option<SandboxSpec>,
+    unsandboxed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -778,26 +819,87 @@ impl Ctx<'_> {
         config_hash: ConfigHash,
     ) -> Result<ProviderInstance, ConfigError> {
         let (name, path) = self.name(Kind::Provider, name)?;
-        let component = match self.component(Kind::Provider, &path, &name, raw.component)? {
-            Component::BuiltIn { name } => name,
-            other => {
-                return Err(self.err(
-                    path.key("component"),
-                    format!(
-                        "no built-in provider {:?} (built-in: {}); provider plugins are not \
-                         supported yet",
-                        other.name(),
-                        self.builtins.providers.join(", "),
-                    ),
-                ));
+        let component = self.component(Kind::Provider, &path, &name, raw.component)?;
+        let no_config = || PluginConfig::from_settings(serde_json::json!({}), BTreeSet::default());
+        let (runtime, config) = match (&component, raw.address) {
+            (Component::BuiltIn { .. }, address) => {
+                let why = "on a built-in provider";
+                self.forbid(&path, "address", address.is_some(), why)?;
+                self.forbid(&path, "auth", raw.auth.is_some(), why)?;
+                self.forbid(&path, "insecure", raw.insecure.is_some(), why)?;
+                self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
+                self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
+                self.forbid(&path, "deadline", raw.deadline.is_some(), why)?;
+                self.forbid(&path, "concurrency", raw.concurrency.is_some(), why)?;
+                let config = self.config(&path, raw.config, Purpose::Import)?;
+                (ProviderRuntime::BuiltIn, config)
+            }
+            (Component::Plugin { .. }, Some(address)) => {
+                let why = "on a remote provider (one with `address`)";
+                self.forbid(&path, "sandbox", raw.sandbox.is_some(), why)?;
+                self.forbid(&path, "unsandboxed", raw.unsandboxed.is_some(), why)?;
+                self.forbid_plugin_keys(&path, &raw.config, &raw.auth)?;
+                let address = self.address(&path, "address", &address, raw.insecure)?;
+                (ProviderRuntime::Remote(address), no_config())
+            }
+            (Component::Plugin { binary, .. }, None) => {
+                let why = "without `address`";
+                self.forbid(&path, "insecure", raw.insecure.is_some(), why)?;
+                self.forbid_plugin_keys(&path, &raw.config, &raw.auth)?;
+                let launch = Launch {
+                    binary: binary.clone(),
+                    sandbox: self.sandbox(
+                        Kind::Provider,
+                        &path,
+                        &name,
+                        raw.sandbox,
+                        raw.unsandboxed,
+                    )?,
+                };
+                (ProviderRuntime::Plugin(launch), no_config())
             }
         };
+        let deadline = raw.deadline.map_or(DEFAULT_COMPLETE_DEADLINE, |d| d.0);
+        if deadline.is_zero() {
+            return Err(self.err(path.key("deadline"), "must be longer than 0s"));
+        }
+        let concurrency = raw.concurrency.unwrap_or(DEFAULT_COMPLETE_CONCURRENCY);
+        if concurrency == 0 {
+            return Err(self.err(path.key("concurrency"), "must be at least 1"));
+        }
         Ok(ProviderInstance {
-            config: self.config(&path, raw.config, Purpose::Import)?,
+            config,
+            component: component.name().to_owned(),
             name,
-            component,
+            runtime,
+            deadline,
+            concurrency,
             config_hash,
         })
+    }
+
+    /// Refuses the keys a provider plugin's table can't have: its instances' settings are in the
+    /// database, and its connection credentials are set in the web UI.
+    fn forbid_plugin_keys(
+        &self,
+        path: &KeyPath,
+        config: &Option<toml::Value>,
+        auth: &Option<toml::Value>,
+    ) -> Result<(), ConfigError> {
+        self.forbid(
+            path,
+            "config",
+            config.is_some(),
+            "on a provider plugin: add an instance of it on the Model providers page, which \
+             builds the form from the settings the plugin declares",
+        )?;
+        self.forbid(
+            path,
+            "auth",
+            auth.is_some(),
+            "on a provider plugin: an admin sets the credentials for a remote one on its page in \
+             the web UI",
+        )
     }
 
     pub fn channel(

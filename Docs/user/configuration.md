@@ -298,7 +298,9 @@ The built-in providers are:
 - `anthropic`: the Anthropic Messages API.
 - `openai`: any OpenAI-compatible Chat Completions API, such as OpenAI, OpenRouter, or Ollama.
 
-Provider plugins aren't supported yet, so `component` must name one of these.
+Any other `component` is a provider plugin, the binary `doozers-provider-<component>`. Doozers
+launches it, or with `address`, connects to it where someone else runs it. You
+[write one](writing-a-plugin.md#writing-a-provider) for a model API Doozers doesn't have built in.
 
 The table defines the plugin. The providers themselves are kept in the database and changed on the
 [Model providers](web.md#model-providers) page of the web UI. On the first start, Doozers imports
@@ -310,10 +312,24 @@ After the import, Doozers ignores `config` and logs a warning at every start.
 example because its settings are invalid, is disabled with the reason on its page, and Doozers
 starts without it.
 
-| Key         | Meaning                                                                    |
-| ----------- | -------------------------------------------------------------------------- |
-| `component` | `anthropic` or `openai`; default: the instance name                        |
-| `config`    | Settings of the provider to import on the first start, ignored afterwards |
+A provider plugin's table has no `config`, because the plugin says what the settings of a provider
+are. You add its providers, one process or connection each, on the Model providers page. A remote
+plugin serves every provider of its plugin, [one connection each](remote-plugins.md).
+
+| Key           | Applies to        | Default                | Meaning                                  |
+| ------------- | ----------------- | ---------------------- | ---------------------------------------- |
+| `component`   | all               | name                   | The component                            |
+| `config`      | built-ins         | `{}`                   | Settings of the provider to import on the first start, ignored afterwards |
+| `deadline`    | plugins           | `"10m"`                | The longest one completion may take      |
+| `concurrency` | plugins           | `16`                   | How many completions run at once on a provider |
+| `sandbox`     | launched plugins  |                        | Extra sandbox grants ([Sandbox](#sandbox)) |
+| `unsandboxed` | launched plugins  | `false`                | Run without a sandbox (logged as a warning at every launch) |
+| `address`     | remote plugins    |                        | `https://host:port` (or `http://`) of a running plugin |
+| `insecure`    | remote plugins    | `false`                | Allow plain `http://` to a host other than this machine |
+
+A completion that takes longer than `deadline` fails as unavailable, and the agent tries its next
+model. A request beyond `concurrency` waits for one to end. Both apply to each provider of the
+plugin separately.
 
 ```toml
 [provider.anthropic]
@@ -321,7 +337,18 @@ starts without it.
 [provider.ollama]
 component = "openai"
 config = { base_url = "http://127.0.0.1:11434/v1" }
+
+[provider.gateway]               # runs doozers-provider-gateway
+deadline = "20m"
+
+[provider.bedrock]
+address = "https://models.example.com:7443"   # a plugin someone else runs
 ```
+
+A remote provider plugin's table has the address and nothing about credentials, which you set on the
+plugin's page in the [web UI](web.md#plugins), as for a [remote channel](#remote-plugins). A
+provider's settings go to the plugin, secrets included, so
+**a remote plugin sees every API key of its providers**. Run only plugins you trust.
 
 #### Channels
 
