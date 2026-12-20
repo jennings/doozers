@@ -1419,8 +1419,9 @@ message CompleteResponse {
   call ends, which is also when the stream is dropped.
 - Failures are statuses. `UNAVAILABLE` is a failure that may pass on its own, whether `Complete`
   fails to start or the stream ends in it. The core treats `CANCELLED`, `DEADLINE_EXCEEDED`, and
-  `UNKNOWN` the same, since a plugin that restarts mid-call gives it those. `INVALID_ARGUMENT` and
-  `NOT_FOUND` are not retryable.
+  `UNKNOWN` the same, since a plugin that restarts mid-call gives it those. A plugin's own other
+  failures are `INTERNAL`, and `INVALID_ARGUMENT` and `NOT_FOUND` are the request's fault. None of
+  those three is retryable.
 - Dropping the call cancels the completion. The core calls `ListModels` and each `Complete` with a
   deadline, and limits how many `Complete` calls an instance has open (the plugin table's `deadline`
   and `concurrency`).
