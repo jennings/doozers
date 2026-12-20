@@ -87,7 +87,7 @@ mod tests;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use doozers_store::{Instance, InstanceId};
+use doozers_store::{Access, Instance, InstanceId};
 use doozers_types::{InstanceField, Kind, Timestamp, UserId};
 use serde_json::Value;
 
@@ -305,6 +305,17 @@ pub trait InstanceHost: Send + Sync + 'static {
     fn allows_user_instances(&self) -> bool {
         false
     }
+
+    /// Whether the global instances of this kind have an [`Access`]: who may use one in their own
+    /// agents. Only a kind that a user's agent can use says so.
+    fn supports_access(&self) -> bool {
+        false
+    }
+
+    /// Tells the host who may use the global instance `name` in their own agents. Called before
+    /// each start of an instance, including the first start of one added with an access, and
+    /// when an admin changes it, only for a host that [supports access](Self::supports_access).
+    fn set_access(&self, _name: &InstanceName, _access: &Access) {}
 
     /// What an `agent.toml` calls the instance `name` that `owner` owns (`None`: a global
     /// instance), in the references [`rewrite_references`](Self::rewrite_references) rewrites. For

@@ -107,6 +107,21 @@ either. A user's provider can only reach public HTTPS addresses.
 If the provider doesn't exist or is disabled, or its owner is disabled, the agent's page lists the
 model and the agent's turns fail with the reason.
 
+## Who may use a global provider
+
+Global agents use any global provider, whoever is talking to them. The agents that users make for
+themselves use a global provider only if their owner may. By default every user may. On a provider's
+edit form, an admin can choose **Only the users ticked below** and tick the users.
+[Model providers](web.md#model-providers) describes the form.
+
+A user who may not use a provider can still name it in an agent. The agent's page lists the model,
+and the agent's turns fail with the reason, until the user changes the model or an admin adds them.
+The provider no longer shows up in the model suggestions of that user's forms. Removing a user takes
+them off every list, and removing a provider deletes its list.
+
+The choice only covers the agents users make for themselves. A user's own providers, which
+[Providers of a user's own](#providers-of-a-users-own) describes, belong to that user alone.
+
 ## Starting from doozers.toml
 
 On the first start, Doozers imports each `[provider.<name>]` table of `doozers.toml` as a provider

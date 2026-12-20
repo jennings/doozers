@@ -938,6 +938,22 @@ its turns fail with the reason.
 provider's usage history. The page lists the agents whose models name the provider. Doozers leaves
 those agents as they are.
 
+### Choosing who may use a provider
+
+Every agent an admin made uses the providers on this page, whoever is talking to it. The agents that
+users make for themselves use a provider only if their owner may. The provider's form has a
+**Who may use it** section for that:
+
+- **Every user** is the default.
+- **Only the users ticked below** limits the provider to the users you tick. A box ticked while
+  **Every user** is chosen has no effect.
+
+The form that adds a provider has the same section. A change applies at once, without restarting the
+provider. The provider's page lists who may use it, and marks the agents whose owner may not. Those
+agents show a warning, and their turns fail with the reason, until the owner changes the model or
+you add them. [Who may use a global provider](providers.md#who-may-use-a-global-provider) has the
+details.
+
 ### Renaming a provider
 
 Agents name a provider in their models, so a rename changes more than the name. To rename a

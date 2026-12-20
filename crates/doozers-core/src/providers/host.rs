@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use doozers_store::InstanceId;
+use doozers_store::{Access, InstanceId};
 use doozers_types::{InstanceField, Kind, UserId};
 
 use super::{MediaSource, ProviderSettings, build, extra_setting_keys, instance_fields};
@@ -188,6 +188,14 @@ impl InstanceHost for ProviderHost {
 
     fn allows_user_instances(&self) -> bool {
         true
+    }
+
+    fn supports_access(&self) -> bool {
+        true
+    }
+
+    fn set_access(&self, name: &InstanceName, access: &Access) {
+        self.registry.set_provider_access(name, access.clone());
     }
 
     fn reference_name(&self, owner: Option<&UserId>, name: &str) -> String {

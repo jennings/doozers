@@ -66,6 +66,24 @@
 </div>
 </section>
 {%- endif %}
+{%- if let Some(access) = access %}
+<section class="section">
+<h2>Who may use it</h2>
+{%- if access.everyone %}
+<p>Every user may use it in their own agents. Global agents use it whoever talks to them.</p>
+{%- else if access.users.is_empty() %}
+<p>No user may use it in their own agents. Global agents use it whoever talks to them.</p>
+{%- else %}
+<p>Only these users may use it in their own agents. Global agents use it whoever talks to them.</p>
+<ul>
+{%- for user in access.users %}
+<li>{{ user }}</li>
+{%- endfor %}
+</ul>
+{%- endif %}
+<p><a href="{{ base }}/{{ name }}/edit">Change who may use it</a> on its edit form.</p>
+</section>
+{%- endif %}
 <section class="section">
 <h2>Agents that use it</h2>
 {%- if agents.is_empty() %}
@@ -74,7 +92,8 @@
 <ul>
 {%- for agent in agents %}
 <li><a href="{{ agents_base }}/{{ agent.id }}/edit">{{ agent.label }}</a>:
-{%- for model in agent.models %} <code>{{ model }}</code>{% endfor %}</li>
+{%- for model in agent.models %} <code>{{ model }}</code>{% endfor %}
+{%- if agent.blocked %} <span class="warn-text">Its owner may not use this provider, so its turns fail.</span>{% endif %}</li>
 {%- endfor %}
 </ul>
 {%- endif %}
