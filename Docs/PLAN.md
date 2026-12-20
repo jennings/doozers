@@ -840,20 +840,22 @@ its row as a tombstone, so its history keeps its key and its name is free again.
 directory is stored under the name. Providers, channels, environments, and toolsets have separate
 namespaces: one of each can be named `aperture`, and the kinds keep their rows, directories, pid
 files, and sandbox specs apart. A name is unique within its kind, ignoring case, so a
-case-insensitive file system never gives two instances of a kind one directory. Renaming one in its
-config alone would orphan the directories, so `doozers <kind> rename <old> <new>` does it
-(`channel`, `environment`, `provider`, or `toolset`), with the core stopped: it renames the instance
-in the database, renames the directories, and renames the instance's config (in the current layout,
-the `[<kind>.<old>]` table in `doozers.toml`, section 11.2). The command's kind says which instance
-is renamed; it only touches that kind's instance, directories, and table. `doozers toolset rename`
-also works with the core running, for a toolset stored in the database. Doozers doesn't check for a
-rename done in the config alone: the renamed instance starts with no data, and the old name's rows
-and directories stay where they are, unused. The command finishes such a hand-rename only before the
-renamed instance has started: launching it creates `data/<kind>/<new>/`, and then `<new>` has data
-and the command refuses. Renaming a provider, channel, or environment that has no `component` key
-keeps its component by writing `component = "<old>"`, since the component defaults to the instance
-name. A toolset has no component. Renaming an environment also rewrites the name in each agent's
-`environments` list.
+case-insensitive file system never gives two instances of a kind one directory. A provider is
+renamed in the web UI, while Doozers runs: the manager renames its row and rewrites the models of
+the agents that name it, with an undo. It has no directory, since its row and its secrets belong to
+its id. Renaming a channel, environment, or toolset in its config alone would orphan the
+directories, so `doozers <kind> rename <old> <new>` does it (`channel`, `environment`, or
+`toolset`), with the core stopped: it renames the instance in the database, renames the directories,
+and renames the instance's config (in the current layout, the `[<kind>.<old>]` table in
+`doozers.toml`, section 11.2). The command's kind says which instance is renamed; it only touches
+that kind's instance, directories, and table. `doozers toolset rename` also works with the core
+running, for a toolset stored in the database. Doozers doesn't check for a rename done in the config
+alone: the renamed instance starts with no data, and the old name's rows and directories stay where
+they are, unused. The command finishes such a hand-rename only before the renamed instance has
+started: launching it creates `data/<kind>/<new>/`, and then `<new>` has data and the command
+refuses. Renaming a channel or environment that has no `component` key keeps its component by
+writing `component = "<old>"`, since the component defaults to the instance name. A toolset has no
+component. Renaming an environment also rewrites the name in each agent's `environments` list.
 
 ### 7.3 Discovery and enablement
 

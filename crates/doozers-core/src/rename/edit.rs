@@ -82,9 +82,9 @@ pub(super) fn rename_in_doozers_toml(
                  again"
             )));
         }
-        // Without a `component` key a provider or channel runs the component named like the
-        // instance, so the new name would run another one (or none). Keep the old one. A toolset
-        // runs no component.
+        // Without a `component` key a channel runs the component named like the instance, so the
+        // new name would run another one (or none). Keep the old one. A toolset runs no
+        // component.
         let pin = kind != Kind::Toolset
             && parent
                 .as_table_like()
@@ -664,7 +664,6 @@ prompt = "Hi"
         for (kind, old, new) in [
             (Kind::Channel, "web", "chat"),
             (Kind::Channel, "irc", "libera"),
-            (Kind::Provider, "anthropic", "claude"),
         ] {
             let edit = rename_in_doozers_toml(source, kind, old, new).unwrap();
             assert_eq!(component(&edit.text, kind, new).as_deref(), Some(old));

@@ -2,7 +2,9 @@
 //! change (PLAN section 7.2). The plugin's data directory and the config are stored under it; the
 //! database refers to the instance by id, so its rows, and the group memories in the agents'
 //! memory databases, don't need to move. This module renames one ([`rename_instance`], behind
-//! `doozers channel rename`, `doozers provider rename`, and `doozers toolset rename <old> <new>`).
+//! `doozers channel rename`, `doozers environment rename`, and `doozers toolset rename <old> <new>`).
+//! A provider instance is a row the web UI renames while Doozers runs, with the instance manager
+//! (`Docs/technical/instance-rename.md`), so this module refuses one ([`RenameError::Provider`]).
 //!
 //! Docs/technical/instance-rename.md describes what a name keys, the order of the steps, and what
 //! a failure leaves behind.
@@ -67,6 +69,9 @@ pub enum RenameError {
         /// The name.
         name: String,
     },
+    /// The instance is a provider, which the web UI renames while Doozers runs.
+    #[error("provider instances are renamed on the Model providers page of the web UI")]
+    Provider,
     /// The names are the same, or differ only in case.
     #[error(
         "{old:?} and {new:?} are the same name: instance names are compared ignoring case, \
@@ -275,6 +280,9 @@ pub async fn rename_instance(
     old: &str,
     new: &str,
 ) -> Result<RenameReport, RenameError> {
+    if kind == Kind::Provider {
+        return Err(RenameError::Provider);
+    }
     for name in [old, new] {
         if !is_valid_name(name) {
             return Err(RenameError::InvalidName {
@@ -307,7 +315,12 @@ pub async fn rename_instance(
     let elsewhere = |name: &str| -> Vec<Kind> {
         Kind::ALL
             .into_iter()
-            .filter(|other| *other != kind && configured.contains(&(*other, name.to_owned())))
+            .filter(|other| {
+                // A provider has no command: it is renamed in the web UI.
+                *other != kind
+                    && *other != Kind::Provider
+                    && configured.contains(&(*other, name.to_owned()))
+            })
             .collect()
     };
     // A name that differs from `old` in case only is the same name, which is reported below.

@@ -1,5 +1,5 @@
 //! The renames done with Doozers stopped: `doozers channel rename`, `doozers environment rename`,
-//! `doozers provider rename`, and `doozers toolset rename` (when no daemon runs). One driver serves
+//! and `doozers toolset rename` (when no daemon runs). One driver serves
 //! them all; the command gives the kind. It renames an instance in the database, the data
 //! directories, and the configuration (PLAN section 7.2).
 
@@ -94,8 +94,8 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
     let rows = &report.rows;
     let mut text = format!("Renamed {} instance {old:?} to {new:?}.\n", report.kind);
     match report.kind {
-        // A toolset has no rows of its own.
-        Kind::Toolset => {}
+        // A toolset has no rows of its own, and a provider is never renamed here.
+        Kind::Toolset | Kind::Provider => {}
         Kind::Environment => {
             let _ = writeln!(
                 text,
@@ -103,7 +103,7 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
                 rows.workspaces, rows.known_hosts
             );
         }
-        Kind::Channel | Kind::Provider => {
+        Kind::Channel => {
             let _ = writeln!(
                 text,
                 "  database: {} sessions, {} inbox rows, {} outbox rows, {} workspaces, \

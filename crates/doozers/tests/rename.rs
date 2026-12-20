@@ -1,4 +1,4 @@
-//! End-to-end tests of `doozers channel rename`, `doozers provider rename`, and
+//! End-to-end tests of `doozers channel rename`, `doozers environment rename`, and
 //! `doozers toolset rename` with Doozers stopped, running the real binary on a temporary data root
 //! with a populated database. The toolset command with Doozers running is tested with a real daemon
 //! in `serve.rs`.
@@ -162,47 +162,6 @@ async fn channel_rename_moves_the_data_and_prints_what_it_did() {
     let rows = store.instance_rows(Kind::Channel).await.unwrap();
     assert_eq!(rows["libera-chat"].sessions, 1);
     assert!(!rows.contains_key("libera"));
-}
-
-#[tokio::test]
-async fn provider_rename_moves_the_usage_and_rewrites_the_agents_models() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = populated(dir.path()).await;
-
-    let output = doozers(dir.path(), &["provider", "rename", "anthropic", "claude"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let out = stdout(&output);
-    assert!(
-        out.contains("Renamed provider instance \"anthropic\" to \"claude\"."),
-        "{out}"
-    );
-    assert!(out.contains("1 usage rows"), "{out}");
-    assert!(
-        out.contains("[provider.anthropic] -> [provider.claude]"),
-        "{out}"
-    );
-    assert!(
-        out.contains("agents/jeeves/agent.toml: 1 reference(s) updated"),
-        "{out}"
-    );
-
-    let config = read(&root, "doozers.toml");
-    assert!(config.contains("[provider.claude]"), "{config}");
-    assert!(!config.contains("[provider.anthropic]"), "{config}");
-    assert!(
-        read(&root, "agents/jeeves/agent.toml").contains("models = [\"claude/claude\"]"),
-        "{}",
-        read(&root, "agents/jeeves/agent.toml")
-    );
-    let store = Store::open(root.database_file()).await.unwrap();
-    let providers = store.instance_rows(Kind::Provider).await.unwrap();
-    assert_eq!(providers["claude"].usage, 1);
-    assert!(!providers.contains_key("anthropic"));
-    // The channel and the toolsets are not touched.
-    let channels = store.instance_rows(Kind::Channel).await.unwrap();
-    assert_eq!(channels["libera"].sessions, 1);
-    assert!(config.contains("[channel.libera]"), "{config}");
-    assert!(config.contains("[toolset.github]"), "{config}");
 }
 
 #[tokio::test]
@@ -371,19 +330,11 @@ async fn a_failed_rename_exits_nonzero_and_changes_nothing() {
             "no channel named \"nothing\"",
         ),
         (
-            ["provider", "rename", "nothing", "other"],
-            "no provider named \"nothing\"",
-        ),
-        (
             ["toolset", "rename", "nothing", "other"],
             "no toolset named \"nothing\"",
         ),
         (
             ["channel", "rename", "libera", "bad name"],
-            "invalid instance name",
-        ),
-        (
-            ["provider", "rename", "anthropic", "bad name"],
             "invalid instance name",
         ),
         (
@@ -419,10 +370,6 @@ async fn a_name_only_another_kind_has_is_refused() {
 
     for (args, reason) in [
         (
-            ["provider", "rename", "libera", "other"],
-            "no provider named \"libera\"",
-        ),
-        (
             ["toolset", "rename", "libera", "other"],
             "no toolset named \"libera\": doozers.toml has no `[toolset.libera]` table",
         ),
@@ -442,18 +389,10 @@ async fn a_name_only_another_kind_has_is_refused() {
             ["channel", "rename", "github", "other"],
             "no channel named \"github\"",
         ),
-        (
-            ["provider", "rename", "github", "other"],
-            "no provider named \"github\"",
-        ),
         // A stored toolset is a toolset too.
         (
             ["channel", "rename", "notes", "other"],
             "no channel named \"notes\"",
-        ),
-        (
-            ["provider", "rename", "notes", "other"],
-            "no provider named \"notes\"",
         ),
     ] {
         let output = doozers(dir.path(), &args);
@@ -550,55 +489,29 @@ async fn each_command_renames_only_its_own_kinds_instance_of_a_shared_name() {
         stdout(&output)
     };
 
-    let out = rename("provider", "gateway");
-    assert!(
-        out.contains("[provider.aperture] -> [provider.gateway]"),
-        "{out}"
-    );
-    let toml = read(&root, "doozers.toml");
-    for table in [
-        "[provider.gateway]",
-        "[channel.aperture]",
-        "[toolset.aperture]",
-    ] {
-        assert!(toml.contains(table), "{table}\n{toml}");
-    }
-    assert!(!toml.contains("[provider.aperture]"), "{toml}");
-    // Only the model references are the provider's.
-    assert_eq!(
-        read(&root, "agents/jeeves/agent.toml"),
-        SHARED_AGENT_TOML.replace("aperture/gpt", "gateway/gpt")
-    );
-    assert!(state(Kind::Provider, "gateway").is_file());
-    assert!(!state(Kind::Provider, "aperture").exists());
-    assert!(state(Kind::Channel, "aperture").is_file());
-    assert!(state(Kind::Toolset, "aperture").is_file());
-    assert_eq!(usage("gateway").await, Some(1));
-    assert_eq!(usage("aperture").await, None);
-    assert_eq!(sessions("aperture").await, Some(1));
-
     let out = rename("channel", "chat");
     assert!(
         out.contains("[channel.aperture] -> [channel.chat]"),
         "{out}"
     );
     let toml = read(&root, "doozers.toml");
-    for table in ["[provider.gateway]", "[channel.chat]", "[toolset.aperture]"] {
+    for table in [
+        "[provider.aperture]",
+        "[channel.chat]",
+        "[toolset.aperture]",
+    ] {
         assert!(toml.contains(table), "{table}\n{toml}");
     }
     assert!(toml.contains("channel = \"chat\""), "{toml}");
     // Agents don't name a channel.
-    assert_eq!(
-        read(&root, "agents/jeeves/agent.toml"),
-        SHARED_AGENT_TOML.replace("aperture/gpt", "gateway/gpt")
-    );
+    assert_eq!(read(&root, "agents/jeeves/agent.toml"), SHARED_AGENT_TOML);
     assert!(state(Kind::Channel, "chat").is_file());
     assert!(!state(Kind::Channel, "aperture").exists());
-    assert!(state(Kind::Provider, "gateway").is_file());
+    assert!(state(Kind::Provider, "aperture").is_file());
     assert!(state(Kind::Toolset, "aperture").is_file());
     assert_eq!(sessions("chat").await, Some(1));
     assert_eq!(sessions("aperture").await, None);
-    assert_eq!(usage("gateway").await, Some(1));
+    assert_eq!(usage("aperture").await, Some(1));
 
     let out = rename("toolset", "tools");
     assert!(
@@ -606,43 +519,51 @@ async fn each_command_renames_only_its_own_kinds_instance_of_a_shared_name() {
         "{out}"
     );
     let toml = read(&root, "doozers.toml");
-    for table in ["[provider.gateway]", "[channel.chat]", "[toolset.tools]"] {
+    for table in ["[provider.aperture]", "[channel.chat]", "[toolset.tools]"] {
         assert!(toml.contains(table), "{table}\n{toml}");
     }
     // Only the tool globs are the toolset's.
     assert_eq!(
         read(&root, "agents/jeeves/agent.toml"),
-        "models = [\"gateway/gpt\"]\ntools = [\"tools__*\"]\nask = [\"tools__send\"]\n"
+        "models = [\"aperture/gpt\"]\ntools = [\"tools__*\"]\nask = [\"tools__send\"]\n"
     );
     assert!(state(Kind::Toolset, "tools").is_file());
     assert!(!state(Kind::Toolset, "aperture").exists());
-    assert!(state(Kind::Provider, "gateway").is_file());
+    assert!(state(Kind::Provider, "aperture").is_file());
     assert!(state(Kind::Channel, "chat").is_file());
     assert_eq!(sessions("chat").await, Some(1));
-    assert_eq!(usage("gateway").await, Some(1));
+    assert_eq!(usage("aperture").await, Some(1));
 }
 
 #[tokio::test]
-async fn a_running_core_blocks_the_channel_and_provider_renames() {
+async fn a_running_core_blocks_the_channel_rename() {
     let dir = tempfile::tempdir().unwrap();
     let root = populated(dir.path()).await;
     let _daemon = InstanceLock::acquire(&root).unwrap();
 
-    for args in [
-        ["channel", "rename", "libera", "libera-chat"],
-        ["provider", "rename", "anthropic", "claude"],
-    ] {
-        let output = doozers(dir.path(), &args);
-        assert!(!output.status.success(), "{args:?}");
-        assert!(
-            stderr(&output).contains("already running"),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-    }
+    let args = ["channel", "rename", "libera", "libera-chat"];
+    let output = doozers(dir.path(), &args);
+    assert!(!output.status.success(), "{args:?}");
+    assert!(
+        stderr(&output).contains("already running"),
+        "{args:?}: {}",
+        stderr(&output)
+    );
     let config = read(&root, "doozers.toml");
     assert!(config.contains("[channel.libera]"), "{config}");
-    assert!(config.contains("[provider.anthropic]"), "{config}");
+}
+
+/// A provider is renamed on the Model providers page of the web UI, with Doozers running.
+#[test]
+fn the_provider_command_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = doozers(dir.path(), &["provider", "rename", "anthropic", "claude"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("unrecognized subcommand 'provider'"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]
