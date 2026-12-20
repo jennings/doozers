@@ -1015,3 +1015,41 @@ async fn a_name_can_change_case_only() {
     assert!(agent_toml(&fixture, "wooster").contains("Claude/m"));
     assert!(fixture.resolve("Claude/m").is_ok());
 }
+
+#[tokio::test]
+async fn restarting_a_plugin_restarts_each_of_its_instances_and_no_others() {
+    let fixture = Fixture::start(OLLAMA_PLUGIN).await;
+    for (plugin, name) in [
+        ("ollama", "local"),
+        ("ollama", "Gateway"),
+        ("anthropic", "claude"),
+    ] {
+        let values = if plugin == "anthropic" {
+            json!({ "api_key": "sk-1" })
+        } else {
+            json!({})
+        };
+        fixture
+            .manager
+            .add(plugin, name, settings(values))
+            .await
+            .unwrap();
+    }
+    let before = |name: &str| fixture.resolve(&format!("{name}/m")).unwrap().generation;
+    let (local, gateway, claude) = (before("local"), before("Gateway"), before("claude"));
+    let views = fixture.manager.restart_plugin("OLLAMA").await.unwrap();
+    let names: Vec<&str> = views.iter().map(|view| view.name.as_str()).collect();
+    assert_eq!(names, ["Gateway", "local"]);
+    assert!(views.iter().all(|view| view.status.is_started()));
+    assert!(before("local") > local);
+    assert!(before("Gateway") > gateway);
+    assert_eq!(before("claude"), claude);
+    assert!(
+        fixture
+            .manager
+            .restart_plugin("nothing")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

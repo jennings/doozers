@@ -173,6 +173,9 @@ impl<H: InstanceHost> InstanceManager<H> {
     /// Makes every check of a rename and decides every step, changing nothing.
     async fn plan_rename(&self, old: &str, new: &str) -> Result<Plan, InstanceError> {
         let row = self.find(old).await?;
+        if let Some(reason) = self.host.locked(&row.plugin) {
+            return Err(InstanceError::Refused { reason });
+        }
         if row.name == new {
             return Err(InstanceError::whole("the instance already has that name"));
         }

@@ -119,6 +119,8 @@ fn state_of(status: &InstanceStatus) -> (&'static str, &'static str, Option<Stri
     match status {
         InstanceStatus::Running => ("running", "ok", None),
         InstanceStatus::Disabled(reason) => ("disabled", "warn", Some(reason.clone())),
+        // A provider never starts slowly, backs off, or fails: it is registered or disabled.
+        _ => ("running", "ok", None),
     }
 }
 
@@ -849,7 +851,8 @@ async fn edit_page(
         InstanceStatus::Disabled(reason) => Some(format!(
             "This provider is disabled: {reason}. Saving starts it if the settings are valid."
         )),
-        InstanceStatus::Running => None,
+        // A provider is a client of an HTTP API: it never starts, backs off, or fails.
+        _ => None,
     };
     let models = has_models(&pages.manager, &view.plugin).then(|| model_rows(&view.settings));
     render_form(
