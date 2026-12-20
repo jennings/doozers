@@ -5,13 +5,18 @@ use crate::agents::{AgentEdit, AgentForm, AgentManager, CreateError, EditError, 
 
 use super::*;
 
-/// The users of the test registry: `owner` (an admin), and the members `ann` and `bob`.
+/// The users of the test registry and of the web channel: `owner` (an admin), and the members
+/// `ann` and `bob`.
 fn with_users(env: &Env) {
-    env.registry.users().set(vec![
-        User::admin("owner", &["web:owner"]),
-        User::member("ann", &["web:ann"]),
-        User::member("bob", &["web:bob"]),
-    ]);
+    let users = || {
+        vec![
+            User::admin("owner", &["web:owner"]),
+            User::member("ann", &["web:ann"]),
+            User::member("bob", &["web:bob"]),
+        ]
+    };
+    env.registry.users().set(users());
+    env.channel.users().set(users());
 }
 
 fn user(id: &str) -> UserId {
@@ -242,4 +247,346 @@ async fn an_agents_page_flags_a_reference_its_owner_doesnt_allow() {
         "{html}"
     );
     assert!(!html.contains("<code>memory_*</code>: "), "{html}");
+}
+
+/// A signed-in member.
+fn member(id: &str) -> WebUser {
+    WebUser {
+        user: user(id),
+        role: doozers_store::Role::Member,
+        sender: NativeId::new(id).unwrap(),
+        csrf: CSRF.into(),
+        display_name: id.to_uppercase(),
+        login: auth::Login::Test,
+    }
+}
+
+impl Env {
+    /// `method path` as `user`: the status, body, and `Location`. Every answer is `no-store`.
+    async fn agents_as(
+        &self,
+        manager: &Arc<AgentManager>,
+        user: &WebUser,
+        method: Method,
+        path: &str,
+        form: Option<&str>,
+    ) -> (StatusCode, String, Option<String>) {
+        let response = call(
+            self.agents_router(manager, Some(user.clone())),
+            method,
+            path,
+            &[],
+            form,
+        )
+        .await;
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store", "{path}");
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .map(|l| l.to_str().unwrap().to_owned());
+        (status, body_text(response).await, location)
+    }
+}
+
+#[tokio::test]
+async fn a_member_creates_and_edits_their_own_agent() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    let ann = member("ann");
+
+    // The form has no id field and no owner.
+    let (status, html, _) = env
+        .agents_as(&manager, &ann, Method::GET, "/agents/new", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"action="/agents""#), "{html}");
+    assert!(!html.contains(r#"name="id""#), "{html}");
+    assert!(!html.contains(r#"name="owner""#), "{html}");
+
+    // The id comes from the name, whatever the post says, and the agent is the member's.
+    let create = |name: &str| format!("csrf={CSRF}&name={name}&id=jeeves&models=fake%2Ftest-model");
+    let (status, _, location) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/agents",
+            Some(&create("Helper")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/agents/helper"));
+    let toml = read_agent(&env, "helper");
+    assert!(toml.contains("owner = \"ann\""), "{toml}");
+    assert!(toml.contains("name = \"Helper\""), "{toml}");
+    assert_eq!(
+        env.registry.config().agents[&AgentId::new("helper").unwrap()].owner,
+        Some(user("ann"))
+    );
+
+    // A taken id gets a number; so does the reserved `new`.
+    for (name, id) in [
+        ("Helper", "helper-2"),
+        ("helper", "helper-3"),
+        ("New", "new-2"),
+    ] {
+        let (status, _, location) = env
+            .agents_as(&manager, &ann, Method::POST, "/agents", Some(&create(name)))
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{name}");
+        assert_eq!(location, Some(format!("/agents/{id}")), "{name}");
+    }
+    // A name that has no id is refused, and writes nothing.
+    let before = env.agent_dirs();
+    let (status, html, _) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/agents",
+            Some(&create("%21%3F")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        html.contains("give the agent a name with letters or digits"),
+        "{html}"
+    );
+    assert_eq!(env.agent_dirs(), before);
+
+    // The list holds hers, not the global ones, and the page links to what she may do.
+    let (_, html, _) = env
+        .agents_as(&manager, &ann, Method::GET, "/agents", None)
+        .await;
+    for expected in [
+        r#"<a href="/agents/helper">Helper (helper)</a>"#,
+        r#"href="/agents/helper/edit""#,
+        r#"href="/agents/helper/remove""#,
+        r#"<a href="/agents" aria-current="page">Agents</a>"#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(
+        !html.contains("jeeves") && !html.contains("bunter"),
+        "{html}"
+    );
+    let (status, html, _) = env
+        .agents_as(&manager, &ann, Method::GET, "/agents/helper", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"href="/agents/helper/memory""#), "{html}");
+
+    // She edits it. A posted owner changes nothing.
+    let (status, html, _) = env
+        .agents_as(&manager, &ann, Method::GET, "/agents/helper/edit", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"action="/agents/helper/edit""#), "{html}");
+    let version = super::agent_edit::version_of(&html);
+    let (status, _, location) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/agents/helper/edit",
+            Some(&format!(
+                "csrf={CSRF}&version={version}&name=Butler&models=fake%2Ftest-model&owner=bob"
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/agents/helper"));
+    let toml = read_agent(&env, "helper");
+    assert!(toml.contains("name = \"Butler\""), "{toml}");
+    assert!(toml.contains("owner = \"ann\""), "{toml}");
+
+    // She removes it.
+    let (status, html, _) = env
+        .agents_as(
+            &manager,
+            &ann,
+            Method::POST,
+            "/agents/helper/remove",
+            Some(&format!("csrf={CSRF}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("Removed Butler (helper)"), "{html}");
+    assert!(!env.agent_dirs().contains(&"helper".to_owned()));
+}
+
+#[tokio::test]
+async fn another_users_agent_has_no_member_pages_for_anyone_else() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    manager
+        .create(&new_agent("ann-helper", Some("ann"), &[]))
+        .await
+        .unwrap();
+    let version = manager.edit_form("ann-helper").await.unwrap().version;
+    let edit_form = format!("csrf={CSRF}&version={version}&name=Mine&models=fake%2Ftest-model");
+    let csrf = format!("csrf={CSRF}");
+    let calls = [
+        (Method::GET, "/agents/ann-helper", None),
+        (Method::GET, "/agents/ann-helper/edit", None),
+        (Method::POST, "/agents/ann-helper/edit", Some(&edit_form)),
+        (Method::GET, "/agents/ann-helper/remove", None),
+        (Method::POST, "/agents/ann-helper/remove", Some(&csrf)),
+        (Method::GET, "/agents/ann-helper/memory", None),
+        // A global agent is no member's to manage either.
+        (Method::GET, "/agents/jeeves", None),
+        (Method::POST, "/agents/jeeves/remove", Some(&csrf)),
+        (Method::GET, "/agents/jeeves/memory", None),
+    ];
+    for (method, path, form) in calls {
+        for who in [member("bob"), owner()] {
+            let (status, html, _) = env
+                .agents_as(
+                    &manager,
+                    &who,
+                    method.clone(),
+                    path,
+                    form.map(String::as_str),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {html}");
+        }
+    }
+    // The agent is as it was.
+    assert!(read_agent(&env, "ann-helper").contains("owner = \"ann\""));
+    assert!(!read_agent(&env, "ann-helper").contains("Mine"));
+
+    // Their own lists don't have it.
+    for who in [member("bob"), owner()] {
+        let (_, html, _) = env
+            .agents_as(&manager, &who, Method::GET, "/agents", None)
+            .await;
+        assert!(!html.contains("ann-helper"), "{html}");
+    }
+    // An admin's list does, without a way to chat with it, and its page too.
+    let (_, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents", None)
+        .await;
+    assert!(html.contains("ann-helper"), "{html}");
+    assert!(
+        !html.contains(r#"name="agent" value="ann-helper""#),
+        "{html}"
+    );
+    assert!(html.contains(r#"name="agent" value="jeeves""#), "{html}");
+    let (status, html, _) = env
+        .agents_call(&manager, Method::GET, "/admin/agents/ann-helper", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("/chats/new"), "{html}");
+    assert!(!html.contains("/memory"), "{html}");
+    let (status, _, _) = env
+        .agents_call(
+            &manager,
+            Method::GET,
+            "/admin/agents/ann-helper/memory",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn another_user_is_refused_a_user_agent_in_web_chat() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    manager
+        .create(&new_agent("ann-helper", Some("ann"), &[]))
+        .await
+        .unwrap();
+    let agent = AgentId::new("ann-helper").unwrap();
+    let chat = crate::channels::chat_ids::new_agent_chat_id(&agent);
+
+    // The owner starts a chat with it and opens it.
+    let response = call(
+        env.router(Some(member("ann"))),
+        Method::POST,
+        "/chats/new",
+        &[],
+        Some(&format!("csrf={CSRF}&agent=ann-helper")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = call(
+        env.router(Some(member("ann"))),
+        Method::GET,
+        &format!("/chats/{chat}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Another member, and an admin, are told there's no such agent: a new chat, an agent chat's
+    // page, and a message posted to it.
+    for who in [member("bob"), owner()] {
+        let response = call(
+            env.router(Some(who.clone())),
+            Method::POST,
+            "/chats/new",
+            &[],
+            Some(&format!("csrf={CSRF}&agent=ann-helper")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(body_text(response).await.contains("no agent `ann-helper`"));
+        for (method, path, form) in [
+            (Method::GET, format!("/chats/{chat}"), None),
+            (
+                Method::POST,
+                format!("/chats/{chat}/messages"),
+                Some(format!("csrf={CSRF}&text=hello")),
+            ),
+        ] {
+            let response = call(
+                env.router(Some(who.clone())),
+                method.clone(),
+                &path,
+                &[],
+                form.as_deref(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        // And the chat list doesn't offer it.
+        let response = call(env.router(Some(who)), Method::GET, "/", &[], None).await;
+        assert!(!body_text(response).await.contains("ann-helper"));
+    }
+}
+
+#[tokio::test]
+async fn a_removal_for_an_owner_is_refused_once_the_agent_has_another_owner() {
+    let env = env().await;
+    with_users(&env);
+    let manager = env.manager().await;
+    manager
+        .create(&new_agent("ann-helper", Some("ann"), &[]))
+        .await
+        .unwrap();
+    // The page checked ann as the owner; then an admin handed the agent to bob.
+    let mut edit = edit_of(&manager, "ann-helper").await;
+    edit.owner = Some(user("bob"));
+    manager.edit(&edit).await.unwrap();
+    let error = manager
+        .remove_owned_by("ann-helper", &user("ann"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::agents::RemoveError::NotFound(_)),
+        "{error}"
+    );
+    assert!(env.root().agents_dir().join("ann-helper").exists());
+    manager
+        .remove_owned_by("ann-helper", &user("bob"))
+        .await
+        .unwrap();
+    assert!(!env.root().agents_dir().join("ann-helper").exists());
 }

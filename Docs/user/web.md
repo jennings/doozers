@@ -386,6 +386,27 @@ it.
 
 The `[[jobs]]` from `agent.toml` can't be changed here. Edit `agent.toml` to change them.
 
+## Your agents
+
+**Agents** in the **You** group of the sidebar lists the agents you made. Only you can chat with
+them. The agents an admin made, which every user can chat with, aren't listed here. You pick those
+when you start a chat.
+
+**New agent** opens the form that admins use to [create an agent](#agents), without the **Id**
+field. Doozers makes the id from the name, and adds a number, such as `helper-2`, if another agent
+has it. The agent is yours. An agent can use the model providers, MCP servers, and environments that
+admins set up.
+
+An agent of yours has no `[[jobs]]` in its `agent.toml`. Schedule its jobs on the
+[scheduled jobs](#scheduled-jobs) page.
+
+**Edit** and **Remove** work as they do for an admin, in [Editing an agent](#editing-an-agent) and
+[Removing an agent](#removing-an-agent). Removing an agent moves its files to a trash directory that
+only an admin can reach, so an admin can bring it back.
+
+An agent page, its edit form, and its removal page open only for the agent's owner. For anyone else,
+the agent isn't there.
+
 ## Admin pages
 
 The **Admin** group in the sidebar opens the admin pages. Only admins see it and can open them. A
@@ -552,7 +573,8 @@ to finish.
 ## Agents
 
 **Agents** in the sidebar lists every agent, with buttons to chat with it, edit it, or remove it. An
-agent's page shows its models and tools, and the files in `agents/<agent>/` as plain text.
+agent's page shows its models and tools, and the files in `agents/<agent>/` as plain text. You can
+chat only with agents that are global or yours, so an agent of another user has no **Chat** button.
 
 **New agent** opens a form that creates one:
 

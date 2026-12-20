@@ -5,10 +5,13 @@
 {% block content %}
 <div class="page-head">
 <h1>Agents</h1>
-<a class="button button-primary" href="/admin/agents/new">New agent</a>
+<a class="button button-primary" href="{{ base }}/new">New agent</a>
 </div>
+{%- if mine %}
+<p class="lede">Only you can chat with the agents you create. An admin sets up the agents everyone uses.</p>
+{%- endif %}
 {%- if agents.is_empty() %}
-<p>No agents yet. Create one with <a href="/admin/agents/new">New agent</a>.</p>
+<p>{% if mine %}You have no agents yet.{% else %}No agents yet.{% endif %} Create one with <a href="{{ base }}/new">New agent</a>.</p>
 {%- else %}
 <div class="table-wrap">
 <table class="table">
@@ -16,9 +19,9 @@
 <tbody>
 {%- for agent in agents %}
 <tr id="agent-{{ agent.id }}">
-<td data-label="Agent" class="m-title"><strong><a href="/admin/agents/{{ agent.id }}">{{ agent.label }}</a></strong></td>
+<td data-label="Agent" class="m-title"><strong><a href="{{ base }}/{{ agent.id }}">{{ agent.label }}</a></strong></td>
 <td data-label="Models" class="m-body"><code>{{ agent.models }}</code></td>
-<td class="row-actions"><form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent" value="{{ agent.id }}"><button type="submit" class="button-small" aria-label="Chat with {{ agent.label }}">Chat</button></form> <a class="button button-small" href="/admin/agents/{{ agent.id }}/edit" aria-label="Edit {{ agent.label }}">Edit</a> <a class="button button-small button-danger" href="/admin/agents/{{ agent.id }}/remove" aria-label="Remove {{ agent.label }}">Remove</a></td>
+<td class="row-actions">{% if agent.can_chat %}<form method="post" action="/chats/new"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent" value="{{ agent.id }}"><button type="submit" class="button-small" aria-label="Chat with {{ agent.label }}">Chat</button></form> {% endif %}<a class="button button-small" href="{{ base }}/{{ agent.id }}/edit" aria-label="Edit {{ agent.label }}">Edit</a> <a class="button button-small button-danger" href="{{ base }}/{{ agent.id }}/remove" aria-label="Remove {{ agent.label }}">Remove</a></td>
 </tr>
 {%- endfor %}
 </tbody>

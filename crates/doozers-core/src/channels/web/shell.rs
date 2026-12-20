@@ -10,6 +10,7 @@ use super::auth::WebUser;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Nav {
     Chats,
+    Agents,
     Jobs,
     Connections,
     SshKeys,
@@ -17,7 +18,7 @@ pub(super) enum Nav {
     Status,
     Plugins,
     Channels,
-    Agents,
+    AdminAgents,
     Providers,
     Users,
     Routes,
@@ -29,8 +30,9 @@ pub(super) enum Nav {
 }
 
 /// The links of the "You" group, then of the "Admin" group: (page, label, href).
-const YOU: [(Nav, &str, &str); 5] = [
+const YOU: [(Nav, &str, &str); 6] = [
     (Nav::Chats, "Chats", "/"),
+    (Nav::Agents, "Agents", "/agents"),
     (Nav::Jobs, "Scheduled jobs", "/jobs"),
     (Nav::Connections, "Connections", "/connections"),
     (Nav::SshKeys, "SSH keys", "/ssh-keys"),
@@ -40,7 +42,7 @@ const ADMIN: [(Nav, &str, &str); 12] = [
     (Nav::Status, "Status", "/admin"),
     (Nav::Plugins, "Plugins", "/admin/plugins"),
     (Nav::Channels, "Channels", "/admin/channels"),
-    (Nav::Agents, "Agents", "/admin/agents"),
+    (Nav::AdminAgents, "Agents", "/admin/agents"),
     (Nav::Providers, "Model providers", "/admin/providers"),
     (Nav::Users, "Users", "/admin/users"),
     (Nav::Routes, "Routes", "/admin/routes"),
@@ -56,10 +58,10 @@ const ADMIN: [(Nav, &str, &str); 12] = [
 ];
 
 /// What a screen reader adds to the link's label when another link has the same label: the "SSH
-/// keys" of the "Admin" group lists everyone's keys, the one of "You" only yours.
+/// keys" and "Agents" of the "Admin" group list everyone's, the ones of "You" only yours.
 fn hint(nav: Nav) -> Option<&'static str> {
     match nav {
-        Nav::AdminSshKeys => Some("all users"),
+        Nav::AdminSshKeys | Nav::AdminAgents => Some("all users"),
         _ => None,
     }
 }
@@ -163,7 +165,7 @@ mod tests {
 
     #[test]
     fn the_owner_sees_the_admin_group_with_the_page_marked_current() {
-        let shell = Shell::new(&user("owner"), Nav::Agents);
+        let shell = Shell::new(&user("owner"), Nav::AdminAgents);
         assert_eq!(
             labels(&shell),
             [
@@ -171,6 +173,7 @@ mod tests {
                     "You",
                     vec![
                         "Chats",
+                        "Agents",
                         "Scheduled jobs",
                         "Connections",
                         "SSH keys",
@@ -220,6 +223,7 @@ mod tests {
                 "You",
                 vec![
                     "Chats",
+                    "Agents",
                     "Scheduled jobs",
                     "Connections",
                     "SSH keys",

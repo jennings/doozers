@@ -59,7 +59,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use doozers_store::RouteId;
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use tracing::{error, info, warn};
 
 use super::manager::AgentManager;
@@ -230,8 +230,31 @@ impl AgentManager {
     ///
     /// A [`RemoveError`]; the files, the configuration, and the jobs are as they were.
     pub async fn remove(&self, id: &str) -> Result<Removed, RemoveError> {
+        self.remove_checked(id, None).await
+    }
+
+    /// Removes agent `id` for its owner `user`: [`remove`](Self::remove), but
+    /// [`RemoveError::NotFound`] unless the agent's owner is `user` when the manager's lock is
+    /// held. A member's page checked the owner from an earlier snapshot, and an admin may have
+    /// changed it since.
+    ///
+    /// # Errors
+    ///
+    /// As [`remove`](Self::remove).
+    pub async fn remove_owned_by(&self, id: &str, user: &UserId) -> Result<Removed, RemoveError> {
+        self.remove_checked(id, Some(user)).await
+    }
+
+    async fn remove_checked(
+        &self,
+        id: &str,
+        only_owned_by: Option<&UserId>,
+    ) -> Result<Removed, RemoveError> {
         let _one_at_a_time = self.lock.lock().await;
         let agent = self.configured_agent(id)?;
+        if only_owned_by.is_some_and(|user| agent.owner.as_ref() != Some(user)) {
+            return Err(RemoveError::NotFound(id.to_owned()));
+        }
         if self.activity.is_busy(&agent.id).await {
             return Err(RemoveError::Busy);
         }

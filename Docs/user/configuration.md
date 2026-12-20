@@ -681,7 +681,7 @@ editing `agent.toml` by hand instead. The form has every key except `[[jobs]]`.
 | Key                   | Default         | Meaning                                                           |
 | --------------------- | --------------- | ----------------------------------------------------------------- |
 | `name`                |                 | Display name                                                      |
-| `owner`               | none: a global agent | The id of the user who owns the agent and is the only one who uses it. A user agent can't have `[[jobs]]` |
+| `owner`               | none: a global agent | The id of the user whose agent this is. Only that user uses it. Without `owner`, every user uses the agent |
 | `models`              | required        | Models in order; v1 uses the first                                |
 | `compaction_model`    | `models`        | The model that summarizes old history when a session gets long    |
 | `tools`               | `[]`            | Tools the agent may use: globs over tool names, e.g. `"github__*"`, `"memory_*"` |
@@ -693,6 +693,12 @@ editing `agent.toml` by hand instead. The form has every key except `[[jobs]]`.
 | `memory_cap`          | `2200`          | Most characters of core memories in each scope (shared, each user, each group) |
 | `approval_timeout`    | `"10m"`         | How long an approval request waits before it is denied            |
 | `idle_reset`          | off             | Start a new session after this long without messages              |
+
+An agent with an `owner` is a user agent. Only its owner can chat with it, and a route can't send
+conversations to it. A user agent can't have `[[jobs]]`: its owner schedules its jobs in
+[the web UI](web.md#scheduled-jobs). Users make and change their agents in
+[the web UI](web.md#your-agents), where Doozers writes `owner` for them. An agent's owner can't be a
+user that doesn't exist.
 
 A toolset's tools are named `<instance>__<tool>`. The core tools have bare names:
 

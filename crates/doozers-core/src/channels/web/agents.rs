@@ -1,11 +1,12 @@
-//! The agent pages: every agent, one agent's configuration and files, and the
-//! forms that create and edit an agent and the page that removes one while the core runs. Next to
-//! the admin pages (`admin.rs`) and like them: behind the login, admins only, every answer
-//! `no-store`, the form post CSRF-checked.
+//! The agent pages: the agents' list, one agent's configuration and files, and the forms that
+//! create and edit an agent and the page that removes one while the core runs. Two sets of the
+//! same pages are mounted ([`Section`]): `/admin/agents` for admins, over every agent, next to the
+//! admin pages (`admin.rs`), and `/agents` for every user, over the agents they own. Like all
+//! pages here they are behind the login, every answer `no-store`, the form post CSRF-checked.
 //!
 //! The pages call the core's agent management ([`crate::agents`]) in-process. File contents are
 //! shown as escaped text in `<pre>`, within the caps of [`list_files`]; `agent.toml` holds no
-//! secrets (they live in `secrets.toml`, which no page shows).
+//! secrets (they live in the secret store, which no page shows).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -35,11 +36,76 @@ use crate::agents::{
 use crate::config::{AgentConfig, Config};
 use crate::http::{self, RouterBuilder};
 
+/// Which agent pages: the admin's, over every agent, or the signed-in user's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Section {
+    /// `/admin/agents`: admins only, every agent.
+    Admin,
+    /// `/agents`: every user, the agents they own.
+    Mine,
+}
+
+impl Section {
+    /// The address of the section's list; every page of it is under this.
+    pub(super) fn base(self) -> &'static str {
+        match self {
+            Self::Admin => "/admin/agents",
+            Self::Mine => "/agents",
+        }
+    }
+
+    pub(super) fn nav(self) -> Nav {
+        match self {
+            Self::Admin => Nav::AdminAgents,
+            Self::Mine => Nav::Agents,
+        }
+    }
+
+    pub(super) fn is_mine(self) -> bool {
+        self == Self::Mine
+    }
+}
+
 /// The agent pages' state (shared with the memory page, `memory.rs`).
 #[derive(Clone)]
 pub(super) struct AgentPages {
     pub(super) manager: Arc<AgentManager>,
     pub(super) app: WebApp,
+    pub(super) section: Section,
+}
+
+/// The 404 page for an agent that doesn't exist, or that the user may not see.
+pub(super) fn no_such_agent() -> Response {
+    error_page(
+        StatusCode::NOT_FOUND,
+        "No such agent",
+        "There is no agent with that name.",
+    )
+}
+
+impl AgentPages {
+    /// The answer for a user who may not use this section's pages, if they may not: admins only
+    /// for [`Section::Admin`].
+    fn gate(&self, user: &WebUser) -> Result<(), Box<Response>> {
+        if self.section == Section::Admin && !may_administer(user) {
+            return Err(Box::new(forbidden()));
+        }
+        Ok(())
+    }
+
+    /// The configured agent `id` as this section shows it to `user`: any agent in
+    /// [`Section::Admin`], their own in [`Section::Mine`]. Another user's agent is as if it didn't
+    /// exist there.
+    fn agent(&self, user: &WebUser, id: &str) -> Result<AgentConfig, Box<Response>> {
+        self.gate(user)?;
+        let config = self.manager.config().get();
+        AgentId::new(id)
+            .ok()
+            .and_then(|id| config.agents.get(&id))
+            .filter(|agent| !self.section.is_mine() || agent.owner.as_ref() == Some(&user.user))
+            .cloned()
+            .ok_or_else(|| Box::new(no_such_agent()))
+    }
 }
 
 /// A tool checkbox's name in a posted form is this, then the entry it stands for
@@ -171,38 +237,45 @@ fn with_status(mut response: Response, status: StatusCode) -> Response {
 impl WebApp {
     /// Adds the agent pages to `builder`, creating agents with `manager` (whose running
     /// configuration should be this app's, so the chat list offers a new agent at once), behind
-    /// the same authentication middleware as the chat pages. Every answer on these routes is
-    /// `no-store`.
+    /// the same authentication middleware as the chat pages. The admin's at `/admin/agents` and
+    /// each user's own at `/agents`. Every answer on these routes is `no-store`.
     pub fn install_agents(
         &self,
         builder: RouterBuilder,
         manager: Arc<AgentManager>,
     ) -> RouterBuilder {
-        let auth = from_fn_with_state(self.clone(), super::login::authenticate);
+        let section = |section| {
+            agent_routes()
+                .with_state(AgentPages {
+                    manager: manager.clone(),
+                    app: self.clone(),
+                    section,
+                })
+                .route_layer(from_fn_with_state(self.clone(), super::login::authenticate))
+                .route_layer(map_response(async |response: Response| no_store(response)))
+        };
         builder.merge(
             Router::new()
-                .route("/admin/agents", get(agents_page).post(create))
-                .route("/admin/agents/new", get(new_agent_page))
-                .route("/admin/agents/{agent}", get(agent_page))
-                .route("/admin/agents/{agent}/edit", get(edit_page).post(edit))
-                .route(
-                    "/admin/agents/{agent}/remove",
-                    get(remove_page).post(remove),
-                )
-                .route(
-                    "/admin/agents/{agent}/memory",
-                    get(memory::page).post(memory::add),
-                )
-                .route("/admin/agents/{agent}/memory/edit", post(memory::edit))
-                .route("/admin/agents/{agent}/memory/forget", post(memory::forget))
-                .with_state(AgentPages {
-                    manager,
-                    app: self.clone(),
-                })
-                .route_layer(auth)
-                .route_layer(map_response(async |response: Response| no_store(response))),
+                .nest("/admin", section(Section::Admin))
+                .merge(section(Section::Mine)),
         )
     }
+}
+
+/// The routes of a section, under `/agents`; the admin's are nested under `/admin`.
+fn agent_routes() -> Router<AgentPages> {
+    Router::new()
+        .route("/agents", get(agents_page).post(create))
+        .route("/agents/new", get(new_agent_page))
+        .route("/agents/{agent}", get(agent_page))
+        .route("/agents/{agent}/edit", get(edit_page).post(edit))
+        .route("/agents/{agent}/remove", get(remove_page).post(remove))
+        .route(
+            "/agents/{agent}/memory",
+            get(memory::page).post(memory::add),
+        )
+        .route("/agents/{agent}/memory/edit", post(memory::edit))
+        .route("/agents/{agent}/memory/forget", post(memory::forget))
 }
 
 /// An agent in the list.
@@ -210,6 +283,8 @@ struct AgentRow {
     id: String,
     label: String,
     models: String,
+    /// Whether the signed-in user may chat with it: not another user's agent.
+    can_chat: bool,
 }
 
 #[derive(Template)]
@@ -217,27 +292,34 @@ struct AgentRow {
 struct AgentsPage {
     shell: Shell,
     csrf: String,
+    base: &'static str,
+    mine: bool,
     agents: Vec<AgentRow>,
 }
 
-/// `GET /admin/agents`: every agent with its models, a link to its page, and a button to chat with it.
+/// `GET /admin/agents` or `/agents`: the agents with their models, a link to the page of each,
+/// and a button to chat with it. An admin's lists every agent, a user's the ones they own.
 async fn agents_page(State(pages): State<AgentPages>, user: WebUser) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     let config = pages.manager.config().get();
     let agents = config
         .agents
         .values()
+        .filter(|agent| !pages.section.is_mine() || agent.owner.as_ref() == Some(&user.user))
         .map(|agent| AgentRow {
             id: agent.id.to_string(),
             label: agent_label(&config, &agent.id),
             models: models(agent),
+            can_chat: agent.usable_by(&user.user),
         })
         .collect();
     http::render(&AgentsPage {
-        shell: Shell::new(&user, Nav::Agents),
+        shell: Shell::new(&user, pages.section.nav()),
         csrf: user.csrf.clone(),
+        base: pages.section.base(),
+        mine: pages.section.is_mine(),
         agents,
     })
 }
@@ -313,8 +395,11 @@ fn bytes(size: u64) -> String {
 struct AgentPage {
     shell: Shell,
     csrf: String,
+    base: &'static str,
     id: String,
     label: String,
+    /// Whether the signed-in user may chat with the agent and open its memory: not another user's.
+    can_use: bool,
     models: String,
     tools: String,
     ask: String,
@@ -328,28 +413,18 @@ struct AgentPage {
     problems: Vec<ReferenceProblem>,
 }
 
-/// `GET /admin/agents/<agent>`: the agent's settings and the files in its directory that the
-/// user may see.
+/// `GET /admin/agents/<agent>` or `/agents/<agent>`: the agent's settings and the files in its
+/// directory that the user may see.
 async fn agent_page(
     State(pages): State<AgentPages>,
     user: WebUser,
     Path(agent): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
-    }
-    let config = pages.manager.config().get();
-    let Some(agent) = AgentId::new(&agent)
-        .ok()
-        .and_then(|id| config.agents.get(&id))
-        .cloned()
-    else {
-        return error_page(
-            StatusCode::NOT_FOUND,
-            "No such agent",
-            "There is no agent with that name.",
-        );
+    let agent = match pages.agent(&user, &agent) {
+        Ok(agent) => agent,
+        Err(response) => return *response,
     };
+    let config = pages.manager.config().get();
     let viewer = user.user.clone();
     let listed = {
         let agent = agent.clone();
@@ -375,10 +450,12 @@ async fn agent_page(
         }
     };
     http::render(&AgentPage {
-        shell: Shell::new(&user, Nav::Agents),
+        shell: Shell::new(&user, pages.section.nav()),
         csrf: user.csrf.clone(),
+        base: pages.section.base(),
         id: agent.id.to_string(),
         label: agent_label(&config, &agent.id),
+        can_use: agent.usable_by(&user.user),
         models: models(&agent),
         tools: list(&agent.tools),
         ask: list(&agent.ask),
@@ -435,6 +512,8 @@ impl Default for CreateForm {
 struct NewAgentPage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    mine: bool,
     picker: ToolPicker,
     environments: EnvironmentPicker,
     notes: EnvironmentNotes,
@@ -454,8 +533,10 @@ async fn render_form(
     let picker = ToolPicker::new(&config, &picked(&form.checks), &split_list(&form.tools));
     let (environments, notes) = environment_boxes(&config, &form.checks, &picker);
     http::render(&NewAgentPage {
-        shell: Shell::new(user, Nav::Agents),
+        shell: Shell::new(user, pages.section.nav()),
         csrf: &user.csrf,
+        base: pages.section.base(),
+        mine: pages.section.is_mine(),
         picker,
         environments,
         notes,
@@ -465,25 +546,61 @@ async fn render_form(
     })
 }
 
-/// `GET /admin/agents/new`: the form.
+/// `GET /admin/agents/new` or `/agents/new`: the form.
 async fn new_agent_page(State(pages): State<AgentPages>, user: WebUser) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     render_form(&pages, &user, &CreateForm::default(), None).await
 }
 
-/// `POST /admin/agents` (CSRF-checked): creates the agent, then 303 to its page. An empty id is
-/// derived from the name ([`agent_id_from_name`]). An invalid form is shown again with the problem
-/// (400, or 409 for an id that's taken), with the id that was used; nothing is written.
+/// How many ids `/agents` tries for a name: the name's own, then with `-2`, `-3`, and so on.
+const MAX_ID_ATTEMPTS: u32 = 100;
+
+/// Creates `agent` for a user: its id is made from the name (`agent.id` is ignored), with a
+/// number added after it ("-2", "-3") if the id is taken or reserved. A name that has no letters
+/// or digits gives no id: `Err` with the problem to show.
+async fn create_mine(
+    manager: &AgentManager,
+    agent: &mut NewAgent,
+) -> Result<Result<AgentConfig, CreateError>, String> {
+    let base = agent_id_from_name(&agent.name);
+    if base.is_empty() {
+        return Err(
+            "Name: give the agent a name with letters or digits. Its id is made from \
+                    it."
+            .to_owned(),
+        );
+    }
+    let mut attempt = 1;
+    loop {
+        agent.id = if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        match manager.create(agent).await {
+            Err(CreateError::Exists(_) | CreateError::Reserved(_)) if attempt < MAX_ID_ATTEMPTS => {
+                attempt += 1;
+            }
+            result => return Ok(result),
+        }
+    }
+}
+
+/// `POST /admin/agents` or `/agents` (CSRF-checked): creates the agent, then 303 to its page. For
+/// an admin an empty id is derived from the name ([`agent_id_from_name`]); a user has no id field,
+/// the server always derives it, adding a number if it is taken, and the agent is theirs. An
+/// invalid form is shown again with the problem (400, or 409 for an id that's taken), with the id
+/// that was used; nothing is written.
 async fn create(
     State(pages): State<AgentPages>,
     user: WebUser,
     headers: HeaderMap,
     Form(mut form): Form<CreateForm>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
@@ -500,10 +617,10 @@ async fn create(
             return with_status(response, StatusCode::BAD_REQUEST);
         }
     };
-    let agent = NewAgent {
+    let mut agent = NewAgent {
         id: form.id.clone(),
         name: form.name.clone(),
-        owner: None,
+        owner: pages.section.is_mine().then(|| user.user.clone()),
         models: split_list(&form.models),
         tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
         ask: split_list(&form.ask),
@@ -512,8 +629,21 @@ async fn create(
         // Browsers submit a textarea's line breaks as CRLF; the file keeps plain LF.
         soul: form.soul.replace("\r\n", "\n"),
     };
-    match pages.manager.create(&agent).await {
-        Ok(created) => Redirect::to(&format!("/admin/agents/{}", created.id)).into_response(),
+    let created = if pages.section.is_mine() {
+        match create_mine(&pages.manager, &mut agent).await {
+            Ok(created) => created,
+            Err(problem) => {
+                let response = render_form(&pages, &user, &form, Some(problem)).await;
+                return with_status(response, StatusCode::BAD_REQUEST);
+            }
+        }
+    } else {
+        pages.manager.create(&agent).await
+    };
+    match created {
+        Ok(created) => {
+            Redirect::to(&format!("{}/{}", pages.section.base(), created.id)).into_response()
+        }
         Err(err) if err.is_invalid_input() => {
             let status = match err {
                 CreateError::Exists(_) => StatusCode::CONFLICT,
@@ -581,6 +711,7 @@ impl EditForm {
 struct EditAgentPage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
     id: &'a str,
     label: String,
     picker: ToolPicker,
@@ -609,8 +740,9 @@ async fn render_edit_form(
     let picker = ToolPicker::new(&config, &picked(&form.checks), &split_list(&form.tools));
     let (environments, notes) = environment_boxes(&config, &form.checks, &picker);
     http::render(&EditAgentPage {
-        shell: Shell::new(user, Nav::Agents),
+        shell: Shell::new(user, pages.section.nav()),
         csrf: &user.csrf,
+        base: pages.section.base(),
         id,
         label,
         picker,
@@ -647,14 +779,15 @@ fn edit_failed(error: &EditError, id: &str) -> Response {
     }
 }
 
-/// `GET /admin/agents/<agent>/edit`: the form, filled in from the agent's files.
+/// `GET /admin/agents/<agent>/edit` or `/agents/<agent>/edit`: the form, filled in from the
+/// agent's files.
 async fn edit_page(
     State(pages): State<AgentPages>,
     user: WebUser,
     Path(agent): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.agent(&user, &agent) {
+        return *response;
     }
     match pages.manager.edit_form(&agent).await {
         Ok(form) => {
@@ -666,9 +799,10 @@ async fn edit_page(
     }
 }
 
-/// `POST /admin/agents/<agent>/edit` (CSRF-checked): saves the edit, then 303 to the agent's page.
-/// A form that can't be saved is shown again with the problem and what was typed (400; 409 if
-/// the files changed since the form was opened), and nothing is written.
+/// `POST /admin/agents/<agent>/edit` or `/agents/<agent>/edit` (CSRF-checked): saves the edit,
+/// then 303 to the agent's page. A form that can't be saved is shown again with the problem and
+/// what was typed (400; 409 if the files changed since the form was opened), and nothing is
+/// written.
 async fn edit(
     State(pages): State<AgentPages>,
     user: WebUser,
@@ -676,9 +810,10 @@ async fn edit(
     headers: HeaderMap,
     Form(form): Form<EditForm>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
-    }
+    let found = match pages.agent(&user, &agent) {
+        Ok(found) => found,
+        Err(response) => return *response,
+    };
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
@@ -694,10 +829,7 @@ async fn edit(
     let change = AgentEdit {
         id: agent.clone(),
         name: form.name.clone(),
-        owner: AgentId::new(&agent)
-            .ok()
-            .and_then(|id| config.agents.get(&id))
-            .and_then(|configured| configured.owner.clone()),
+        owner: found.owner.clone(),
         models: split_list(&form.models),
         tools: tool_picker::compose(&config, &picked(&form.checks), &split_list(&form.tools)),
         ask: split_list(&form.ask),
@@ -708,7 +840,9 @@ async fn edit(
         version: form.version.clone(),
     };
     match pages.manager.edit(&change).await {
-        Ok(edited) => Redirect::to(&format!("/admin/agents/{}", edited.id)).into_response(),
+        Ok(edited) => {
+            Redirect::to(&format!("{}/{}", pages.section.base(), edited.id)).into_response()
+        }
         Err(err @ (EditError::NotFound(_) | EditError::Io { .. } | EditError::Task(_))) => {
             edit_failed(&err, &agent)
         }
@@ -740,6 +874,8 @@ const TRASH: &str = "trash/agents";
 struct RemovePage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    mine: bool,
     id: String,
     label: String,
     routes: Vec<RouteLink>,
@@ -761,6 +897,8 @@ struct RouteLink {
 #[template(path = "web/admin_agent_removed.html")]
 struct RemovedPage {
     shell: Shell,
+    base: &'static str,
+    mine: bool,
     id: String,
     label: String,
     trash: String,
@@ -778,8 +916,10 @@ fn confirm_page(
 ) -> Response {
     let config = pages.manager.config().get();
     http::render(&RemovePage {
-        shell: Shell::new(user, Nav::Agents),
+        shell: Shell::new(user, pages.section.nav()),
         csrf: &user.csrf,
+        base: pages.section.base(),
+        mine: pages.section.is_mine(),
         label: agent_label(&config, &preview.id),
         id: preview.id.to_string(),
         routes: preview
@@ -818,14 +958,15 @@ fn remove_failed(error: &RemoveError, id: &str) -> Response {
     }
 }
 
-/// `GET /admin/agents/<agent>/remove`: what removing the agent would do, and the button.
+/// `GET /admin/agents/<agent>/remove` or `/agents/<agent>/remove`: what removing the agent would
+/// do, and the button.
 async fn remove_page(
     State(pages): State<AgentPages>,
     user: WebUser,
     Path(agent): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.agent(&user, &agent) {
+        return *response;
     }
     match pages.manager.removal_preview(&agent).await {
         Ok(preview) => confirm_page(&pages, &user, preview, None),
@@ -833,9 +974,9 @@ async fn remove_page(
     }
 }
 
-/// `POST /admin/agents/<agent>/remove` (CSRF-checked): removes the agent and says what happened.
-/// A removal that is refused (routes name the agent, or it's busy) shows the confirmation page
-/// again with why (409), and nothing changes.
+/// `POST /admin/agents/<agent>/remove` or `/agents/<agent>/remove` (CSRF-checked): removes the
+/// agent and says what happened. A removal that is refused (routes name the agent, or it's busy)
+/// shows the confirmation page again with why (409), and nothing changes.
 async fn remove(
     State(pages): State<AgentPages>,
     user: WebUser,
@@ -843,8 +984,8 @@ async fn remove(
     headers: HeaderMap,
     Form(form): Form<CsrfForm>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.agent(&user, &agent) {
+        return *response;
     }
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
@@ -852,14 +993,21 @@ async fn remove(
     let label = AgentId::new(&agent)
         .map(|id| agent_label(&pages.manager.config().get(), &id))
         .unwrap_or_else(|_| agent.clone());
-    match pages.manager.remove(&agent).await {
+    let removed = if pages.section.is_mine() {
+        pages.manager.remove_owned_by(&agent, &user.user).await
+    } else {
+        pages.manager.remove(&agent).await
+    };
+    match removed {
         Ok(Removed {
             trash,
             runtime_jobs,
             config_jobs,
             jobs_error,
         }) => http::render(&RemovedPage {
-            shell: Shell::new(&user, Nav::Agents),
+            shell: Shell::new(&user, pages.section.nav()),
+            base: pages.section.base(),
+            mine: pages.section.is_mine(),
             id: agent,
             label,
             trash: trash.display().to_string(),

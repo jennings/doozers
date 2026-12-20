@@ -7,15 +7,15 @@
 {% endblock %}
 
 {% block content %}
-<a class="back" href="/admin/agents/{{ id }}">{{ label }}</a>
+<a class="back" href="{{ base }}/{{ id }}">{{ label }}</a>
 <h1>Edit {{ label }}</h1>
 {%- if let Some(error) = error %}
 <p class="banner banner-error" role="alert">{{ error }}</p>
 {%- endif %}
 {%- if stale %}
-<p class="banner banner-warn"><span><a href="/admin/agents/{{ id }}/edit">Reload the current values</a>. What you typed here is not saved.</span></p>
+<p class="banner banner-warn"><span><a href="{{ base }}/{{ id }}/edit">Reload the current values</a>. What you typed here is not saved.</span></p>
 {%- endif %}
-<form class="form-sections" method="post" action="/admin/agents/{{ id }}/edit">
+<form class="form-sections" method="post" action="{{ base }}/{{ id }}/edit">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="version" value="{{ form.version }}">
 <section class="card">
@@ -44,7 +44,7 @@
 </section>
 <div class="form-actions">
 <button type="submit" class="button-primary">Save</button>
-<a class="button button-quiet" href="/admin/agents/{{ id }}">Cancel</a>
+<a class="button button-quiet" href="{{ base }}/{{ id }}">Cancel</a>
 </div>
 </form>
 {% endblock %}

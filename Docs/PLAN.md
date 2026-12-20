@@ -89,10 +89,10 @@ many tools from one process.
 - There are two roles. All admins are equal; a role is changed by an admin, and no role is
   configured.
 
-  | Role     | Agents | Tools                | Manages Doozers                                      |
-  | -------- | ------ | -------------------- | ---------------------------------------------------- |
-  | `admin`  | all    | all the agent allows | yes: the admin pages, shared memories, SSH key admin |
-  | `member` | all    | all the agent allows | no                                                   |
+  | Role     | Agents         | Tools                | Manages Doozers                                      |
+  | -------- | -------------- | -------------------- | ---------------------------------------------------- |
+  | `admin`  | global and own | all the agent allows | yes: the admin pages, shared memories, SSH key admin |
+  | `member` | global and own | all the agent allows | no                                                   |
 
   "Manages Doozers" means the web admin pages (status, plugins, agents, routes, MCP servers,
   workspaces, all users' SSH keys, known SSH hosts) and the admin RPCs behind them, writing shared
@@ -105,7 +105,12 @@ many tools from one process.
   run as that user until they become runtime jobs.
 - The last active admin can't be removed, disabled, or demoted. The store refuses it in the
   transaction of the change, so concurrent changes can't leave none.
-- Agents are global. Per-user data: identity links, profile, per-agent memory, sessions.
+- An agent is global or a user's. A global agent is for every user, and only admins create and
+  change it. A user agent has an `owner` in `agent.toml`: only its owner uses it, and its owner
+  creates, edits, and removes it in the web UI. Admins list and edit every agent, change an agent's
+  owner, and remove any agent, but they use an agent only if it is global or theirs. Agent ids share
+  one namespace across the install. Per-user data: identity links, profile, per-agent memory,
+  sessions.
 
 A tool call is allowed only if the agent's allowlist allows it. Every turn has exactly one requester
 (section 6.3).
@@ -474,14 +479,16 @@ matches every conversation.
 
 The web UI lists the routes in order and adds, edits, removes, and moves them; a change applies to
 the next inbound message, with no restart. Each change is validated like configuration: the channel
-instance and the agent must exist, and a route that no message could ever reach is refused, either
-because an earlier route matches everything it does (a duplicate is the same case) or because the
-change would put a route before one it would hide. Refusing was chosen over a warning because such a
-route is nearly always a mistake, and moving routes one place at a time always passes through valid
-lists. A route that stopped working anyway, say because its agent directory was deleted, or one
-imported from `doozers.toml` (which never checked), is kept and flagged on the page and in the log
-at startup. A web chat started with a chosen agent goes to that agent ahead of every route (section
-8.7).
+instance and the agent must exist and the agent must be global (a route is global, so it may not
+name a user's agent), and a route that no message could ever reach is refused, either because an
+earlier route matches everything it does (a duplicate is the same case) or because the change would
+put a route before one it would hide. Refusing was chosen over a warning because such a route is
+nearly always a mistake, and moving routes one place at a time always passes through valid lists. A
+route that stopped working anyway, say because its agent directory was deleted, or one imported from
+`doozers.toml` (which never checked), is kept and flagged on the page and in the log at startup. A
+web chat started with a chosen agent goes to that agent ahead of every route (section 8.7). Only the
+agent's owner reaches a user agent, from a web chat or any other way: the router drops another
+user's message to it, and a turn for another requester fails.
 
 Transition: `doozers.toml` used to hold the routes as `[[routes]]`. The first start that finds no
 import recorded in the database imports them, in order, after the same checks (an invalid rule stops

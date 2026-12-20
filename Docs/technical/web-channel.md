@@ -73,6 +73,8 @@ the live-output hook.
 | `POST /admin/plugins/<k>/<i>/restart` | Restarts the `<k>` instance `<i>` (CSRF-checked), 303 back. |
 | `GET /admin/plugins/<k>/<n>/credentials` | The form that sets how Doozers authenticates to the remote plugin `<n>` (`<k>` is `channel` or `environment`). |
 | `POST /admin/plugins/<k>/<n>/credentials` | Stores the credentials and reconnects the plugin (CSRF-checked), 303 back to the plugins page. |
+| `GET /agents`, `/agents/new`, `/agents/<agent>`, `/agents/<agent>/edit`, `/agents/<agent>/remove`, `/agents/<agent>/memory` | The same pages for a user's own agents ([Agent pages](#agent-pages)). |
+| `POST /agents`, `/agents/<agent>/edit`, `/agents/<agent>/remove`, `/agents/<agent>/memory` and its `/edit` and `/forget` | The same posts (CSRF-checked); another user's agent is a 404. |
 | `GET /admin/agents`            | Every agent ([Agent pages](#agent-pages)).                       |
 | `GET /admin/agents/new`        | The form that creates an agent.                                  |
 | `POST /admin/agents`           | Creates the agent (CSRF-checked), 303 to its page.               |
@@ -1329,12 +1331,33 @@ aren't part of `Status`, and remote URLs can't carry credentials (config validat
 
 In `agents.rs`: `web.install_agents(builder, Arc<agents::AgentManager>)`, which `serve` calls after
 `install_admin` with a manager over the runtime's registry (so the chat list, reading the same
-`LiveConfig`, offers a new agent at once). Like the admin pages: the same authentication middleware,
-`may_administer` (admins only; a member gets 403, no login 401) on every route including the POST
-(except the memory page's, see [Memory page](#memory-page)), `no-store` on every answer, and
-`check_csrf` on the POST. Unlike them, they call the core directly (`doozers_core::agents`) rather
-than the admin service: there are no agent RPCs yet (PLAN section 8.7).
+`LiveConfig`, offers a new agent at once). It mounts the pages twice from one set of handlers and
+templates (`agent_routes`), each with its own `AgentPages` state whose `Section` says which set it
+is:
 
+- `Section::Admin` is `/admin/agents`, nested under `/admin`. It is the admin pages' set: every
+  agent, `may_administer` (admins only; a member gets 403, no login 401) on every route including
+  the POST (except the memory page's, see [Memory page](#memory-page)).
+- `Section::Mine` is `/agents`, for every signed-in user and their own agents. A user has the agents
+  they own: the list shows only those, and an agent page, edit form, removal page, or post for any
+  other agent, global ones included, is a 404, as if it didn't exist (`AgentPages::agent`). Its nav
+  link is "Agents" in the "You" group; the admin one, "Agents" in "Admin", has a screen-reader hint
+  to tell the two apart.
+
+Both have the same authentication middleware, `no-store` on every answer, and `check_csrf` on the
+POST. The templates take a `base` (`/admin/agents` or `/agents`) for every link and form action, and
+`mine` for the few differences (no Id field on the new-agent form, shorter wording on the removal
+pages). They call the core directly (`doozers_core::agents`) rather than the admin service: there
+are no agent RPCs yet (PLAN section 8.7).
+
+- **Creating as a user** sets `NewAgent::owner` to the user and ignores a posted `id`: `create_mine`
+  derives the id from the name (`agent_id_from_name`) and tries it, then `<id>-2`, `<id>-3`, up to
+  100 attempts, each one a `CreateError::Exists` or `Reserved` away from the next. Agent ids share
+  one namespace, so the ids other users' agents have decide the suffix. A name with no letter or
+  digit gives no id: a 400.
+- **Editing as a user** posts `AgentEdit::owner` as the agent's own owner, never a posted one.
+- The list's Chat button, and the agent page's Chat and Memory buttons, are left out for an agent
+  the viewer can't use (`AgentConfig::usable_by`): an admin looking at another user's agent.
 - The list reads the running configuration: id, label (`Name (id)`), models, a link to the page, and
   a Chat button, a form that posts to `/chats/new` with the agent
   ([Choosing an agent](#choosing-an-agent)).
@@ -1573,7 +1596,9 @@ In `memory.rs`, routed by `install_agents` (its `AgentPages` state, `agents.rs`)
 pages' middleware (authentication, `no-store`). Unlike the other agent pages it is **not**
 `may_administer`-gated: it shows each signed-in user what they could ask the agent to recall anyway.
 Any signed-in user, member or admin, uses it; the handlers read `WebUser::user` and `WebUser::role`,
-and tests sign in as a member and as a second admin.
+and tests sign in as a member and as a second admin. It is also mounted under `/agents` for a user's
+own agents. `find_agent` answers a 404 for an agent the user may not use (`AgentConfig::usable_by`:
+another user's agent, even for an admin), and under `/agents` for a global one.
 
 - **The viewer** is the store's `MemoryViewer`, built by `user_viewer(&WebUser)`:
   `MemoryViewer::new(MemoryOwner::User(user.user), may_administer(user))`, the same rule as

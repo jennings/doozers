@@ -193,7 +193,7 @@ async fn the_list_shows_every_agent_with_its_models_and_links() {
             r#"<input type="hidden" name="agent" value="jeeves">"#,
             r#"<button type="submit" class="button-small" aria-label="Chat with Jeeves (jeeves)">Chat</button></form>"#
         ),
-        r#"<a href="/admin/agents" aria-current="page">Agents</a>"#,
+        r#"<a href="/admin/agents" aria-current="page">Agents<span class="sr-only"> (all users)</span></a>"#,
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }

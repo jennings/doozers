@@ -40,10 +40,10 @@ use serde::Deserialize;
 use tracing::error;
 
 use super::admin::may_administer;
-use super::agents::AgentPages;
+use super::agents::{AgentPages, no_such_agent};
 use super::auth::{WebUser, check_csrf};
 use super::pages::{agent_label, error_page};
-use super::shell::{Nav, Shell};
+use super::shell::Shell;
 use super::times::{TimeView, Times};
 use crate::config::AgentConfig;
 use crate::http;
@@ -224,8 +224,11 @@ struct MemoryPage {
     csrf: String,
     agent: String,
     label: String,
-    /// Whether to show the admin navigation (an admin) or just a way back to the chats.
-    admin: bool,
+    /// The address of the agent pages this one belongs to (`/admin/agents` or `/agents`).
+    base: &'static str,
+    /// Whether to link back to the agent's page, which only an admin or the owner of the agent
+    /// has; anyone else has just the chats.
+    back: bool,
     notice: Option<&'static str>,
     problem: Option<Problem>,
     query: String,
@@ -247,20 +250,22 @@ struct View {
     status: Option<StatusCode>,
 }
 
-/// The configured agent `agent`, or the 404 page.
-fn find_agent(pages: &AgentPages, agent: &str) -> Result<AgentConfig, Box<Response>> {
+/// The configured agent `agent` as `user` may open its memory page, or the 404 page: a global
+/// agent for any user (not in [`Section::Mine`](super::agents::Section), which is for the user's
+/// own), a user agent for its owner alone. For anyone else the agent might as well not exist.
+fn find_agent(
+    pages: &AgentPages,
+    user: &WebUser,
+    agent: &str,
+) -> Result<AgentConfig, Box<Response>> {
     let config = pages.manager.config().get();
     doozers_types::AgentId::new(agent)
         .ok()
         .and_then(|id| config.agents.get(&id))
+        .filter(|agent| agent.usable_by(&user.user))
+        .filter(|agent| !pages.section.is_mine() || !agent.is_global())
         .cloned()
-        .ok_or_else(|| {
-            Box::new(error_page(
-                StatusCode::NOT_FOUND,
-                "No such agent",
-                "There is no agent with that name.",
-            ))
-        })
+        .ok_or_else(|| Box::new(no_such_agent()))
 }
 
 /// The agent's memory database for this request.
@@ -300,7 +305,7 @@ pub(super) async fn page(
     Path(agent): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
@@ -439,11 +444,12 @@ async fn build(
 
     let config = pages.manager.config().get();
     Ok(MemoryPage {
-        shell: Shell::new(user, Nav::Agents),
+        shell: Shell::new(user, pages.section.nav()),
         csrf: user.csrf.clone(),
         agent: agent.id.to_string(),
         label: agent_label(&config, &agent.id),
-        admin: may_administer(user),
+        base: pages.section.base(),
+        back: may_administer(user) || pages.section.is_mine(),
         notice: view.notice,
         problem: view.problem,
         query,
@@ -562,9 +568,10 @@ fn refusal(error: &StoreError) -> Option<Refusal> {
 }
 
 /// The 303 to the page, with `done` for its notice and the memory to scroll to.
-fn done(agent: &str, done: &str, id: Option<MemoryId>) -> Response {
+fn done(pages: &AgentPages, agent: &str, done: &str, id: Option<MemoryId>) -> Response {
     let anchor = id.map(|id| format!("#memory-{id}")).unwrap_or_default();
-    Redirect::to(&format!("/admin/agents/{agent}/memory?done={done}{anchor}")).into_response()
+    let base = pages.section.base();
+    Redirect::to(&format!("{base}/{agent}/memory?done={done}{anchor}")).into_response()
 }
 
 /// Answers a refused write: the page again with why, or the error page for a database failure.
@@ -605,7 +612,7 @@ pub(super) async fn add(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
@@ -632,7 +639,7 @@ pub(super) async fn add(
         .add(&viewer, new, config.memory_cap as usize, Timestamp::now())
         .await
     {
-        Ok(memory) => done(&agent, "added", Some(memory.id)),
+        Ok(memory) => done(&pages, &agent, "added", Some(memory.id)),
         Err(err) => {
             refused(
                 &pages,
@@ -684,7 +691,7 @@ pub(super) async fn edit(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
@@ -722,7 +729,7 @@ pub(super) async fn edit(
         )
         .await
     {
-        Ok(memory) => done(&agent, "saved", Some(memory.id)),
+        Ok(memory) => done(&pages, &agent, "saved", Some(memory.id)),
         Err(err) => {
             let mut response = refusal(&err);
             if let Some(Refusal { problem, .. }) = &mut response {
@@ -763,7 +770,7 @@ pub(super) async fn forget(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
@@ -779,7 +786,7 @@ pub(super) async fn forget(
         Err(response) => return *response,
     };
     match store.forget(&viewer, id).await {
-        Ok(_) => done(&agent, "forgotten", None),
+        Ok(_) => done(&pages, &agent, "forgotten", None),
         Err(err) => refused(&pages, &user, &config, &err, View::default()).await,
     }
 }
