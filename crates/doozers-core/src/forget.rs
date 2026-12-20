@@ -30,7 +30,15 @@
 //!    sweep, and the row, now without the user, stays until then.
 //! 5. **Deletes their secrets**, everything under `users/<user>/` in the secret store (their SSH
 //!    keys among them).
-//! 6. **Deletes the agents they own** ([`AgentConfig::owner`](crate::config::AgentConfig)), under
+//! 6. **Removes their model providers**, the instances they own, through the provider manager: each
+//!    is stopped and withdrawn from the registry, and its row becomes a tombstone (its secrets are
+//!    already gone with step 5). The rows then lose their owner and keep a name no live provider
+//!    can have (`my:<name>`), so the usage history stays without the user
+//!    ([`Store::instances_forget_user`], for the kind of provider only: another kind's step finds
+//!    its rows still owned). They are taken out of the access list of every global
+//!    provider that names them ([`InstanceManager::forget_access`]); a list they were alone on
+//!    stays a list of no one. Doing it again finds nothing to do.
+//! 7. **Deletes the agents they own** ([`AgentConfig::owner`](crate::config::AgentConfig)), under
 //!    the agent manager's lock: each is taken out of the running configuration, its memory
 //!    database is closed, its runtime jobs are deleted, and its directory, with `agent.toml`,
 //!    `SOUL.md`, skills, and `memory.db`, shared memories included, is renamed atomically to
@@ -38,11 +46,11 @@
 //!    the trash, since the agent's memories are the user's data. If the jobs or the rename fail,
 //!    the agent is put back untouched and the removal fails; removing the user again retries it.
 //!    If deleting the renamed directory fails, that is logged and the startup sweep finishes it.
-//! 7. **Deletes their private memories** in the `memory.db` of every other agent. A shared memory
+//! 8. **Deletes their private memories** in the `memory.db` of every other agent. A shared memory
 //!    they wrote stays for everyone, without an author.
-//! 8. **Removes `users/<user>/`** (`USER.md` and anything else in it).
-//! 9. **Deletes the user** ([`Users::remove`]), whose row cascades to their identities.
-//! 10. **Writes the summaries of group sessions again** ([`GroupSummaries`]). Summaries are
+//! 9. **Removes `users/<user>/`** (`USER.md` and anything else in it).
+//! 10. **Deletes the user** ([`Users::remove`]), whose row cascades to their identities.
+//! 11. **Writes the summaries of group sessions again** ([`GroupSummaries`]). Summaries are
 //!     cumulative, so deleting the ones that covered the user's messages (step 3) dropped a long
 //!     group's whole compacted history, which may not fit a model's context. The agent loop
 //!     compacts those sessions as a turn would, with the agent's compaction model, from the
@@ -76,8 +84,10 @@ use tracing::{error, info, warn};
 use crate::agent_loop::AgentLoop;
 use crate::agents::create::deleting_name;
 use crate::approvals::ApprovalBoard;
+use crate::instances::{InstanceError, InstanceManager};
 use crate::memory_dbs::MemoryDbs;
 use crate::paths::DataRoot;
+use crate::providers::ProviderHost;
 use crate::registry::Registry;
 use crate::scheduler::{JobChanges, Scheduler};
 use crate::secrets::{SecretError, SecretPath, SecretProvider};
@@ -149,6 +159,9 @@ pub struct ForgetOptions {
     pub agent_lock: Arc<Mutex<()>>,
     /// The secret store, from which everything under `users/<user>/` is deleted.
     pub secrets: Arc<dyn SecretProvider>,
+    /// The model providers: the ones a user owns are removed, and the user is taken off the
+    /// access list of every global one.
+    pub providers: Arc<InstanceManager<ProviderHost>>,
     /// The workspaces, deleted through their environments.
     pub workspaces: Workspaces,
     /// The pending approvals, which are denied.
@@ -231,6 +244,10 @@ pub struct ForgetPreview {
     pub agents: Vec<AgentId>,
     /// How many secrets are in their space of the secret store, SSH keys included.
     pub secrets: usize,
+    /// The names of the model providers they own, which are removed.
+    pub providers: Vec<String>,
+    /// The global providers whose access list names them, which they are taken off.
+    pub access_lists: Vec<String>,
     /// Whether `users/<user>/` exists.
     pub profile: bool,
     /// The workspaces that would be deleted, with the environments that hold them.
@@ -268,6 +285,10 @@ pub struct Forgotten {
     pub agents: Vec<AgentId>,
     /// Secrets deleted.
     pub secrets: usize,
+    /// Model providers they owned, removed.
+    pub providers: usize,
+    /// Global providers whose access list they were taken off.
+    pub access_lists: usize,
     /// Live workspaces deleted.
     pub workspaces: usize,
     /// Pending approvals denied.
@@ -307,6 +328,9 @@ pub enum ForgetError {
     /// The secret store failed.
     #[error("the secret store failed: {0}")]
     Secrets(#[from] SecretError),
+    /// A model provider couldn't be removed or an access list read.
+    #[error("cannot remove their model providers: {0}")]
+    Providers(#[from] InstanceError),
     /// A directory couldn't be read or removed.
     #[error("cannot remove {path}: {source}")]
     Io {
@@ -484,6 +508,14 @@ impl Forgetter {
             memories,
             agents,
             secrets: self.user_secrets(user).await?.len(),
+            providers: options
+                .providers
+                .owned_rows(user)
+                .await?
+                .into_iter()
+                .map(|row| row.name)
+                .collect(),
+            access_lists: options.providers.access_lists_of(user).await?,
             profile,
             workspaces: options.store.user_workspaces(user).await?,
             approvals: options.approvals.pending_for(user),
@@ -552,6 +584,7 @@ impl Forgetter {
 
         let workspaces = self.delete_workspaces(user).await?;
         let secrets = self.delete_secrets(user).await?;
+        let (providers, access_lists) = self.delete_providers(user).await?;
         let agents = self.delete_agents(user).await?;
         let (memories, shared_memories) = self.delete_memories(user).await?;
         let profile = self.delete_profile(user).await?;
@@ -567,6 +600,8 @@ impl Forgetter {
             agents = agents.len(),
             memories,
             secrets,
+            providers,
+            access_lists,
             workspaces,
             "user forgotten"
         );
@@ -578,6 +613,8 @@ impl Forgetter {
             shared_memories,
             agents,
             secrets,
+            providers,
+            access_lists,
             workspaces,
             approvals,
             profile,
@@ -647,6 +684,30 @@ impl Forgetter {
             }
         }
         Ok(deleted)
+    }
+
+    /// Removes the model providers `user` owns and takes them off the access list of every global
+    /// provider. Returns how many providers were removed and how many lists they were on. Needs
+    /// nothing from the other steps, and does nothing when it has run before.
+    async fn delete_providers(&self, user: &UserId) -> Result<(usize, usize), ForgetError> {
+        let options = self.options();
+        let providers = options.providers.owned_by(user);
+        let mut removed = 0;
+        for row in options.providers.owned_rows(user).await? {
+            match providers.remove(&row.name).await {
+                Ok(()) => removed += 1,
+                // Removed meanwhile: what the step is for.
+                Err(InstanceError::NotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Last, since a failure above must leave the rows owned, for the next attempt to find.
+        options
+            .store
+            .instances_forget_user(user, options.providers.kind(), options.clock.now())
+            .await?;
+        let lists = options.providers.forget_access(user).await?;
+        Ok((removed, lists.len()))
     }
 
     /// The agents `user` owns, by id.

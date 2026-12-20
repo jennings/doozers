@@ -315,6 +315,7 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
                     registry: runtime.registry.clone(),
                     agent_lock: agent_lock.clone(),
                     secrets: runtime.secrets.clone(),
+                    providers: runtime.providers.clone(),
                     workspaces: runtime.workspaces.clone(),
                     approvals: approvals.clone(),
                     jobs: runtime.jobs.clone(),

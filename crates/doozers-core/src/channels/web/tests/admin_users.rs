@@ -99,6 +99,7 @@ impl Pages {
             registry: env.registry.clone(),
             agent_lock: Arc::default(),
             secrets,
+            providers: env.providers().await.manager.clone(),
             workspaces: workspaces.clone(),
             approvals: Arc::new(ApprovalBoard::default()),
             jobs: env.jobs.clone(),

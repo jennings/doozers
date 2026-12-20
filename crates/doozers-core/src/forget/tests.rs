@@ -22,6 +22,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::approvals::{ApprovalOutcome, ApprovalPresenter, ApprovalTarget, TurnApprovals};
 use crate::config::{Config, InstanceName, LoadOptions, Secret};
+use crate::instances::InstanceManagerOptions;
 use crate::registry::Registry;
 use crate::secrets::{KeyFile, LocalSecrets, SecretMetadata};
 use crate::sessions::{ChannelLookup, Reply};
@@ -159,6 +160,7 @@ struct Harness {
     summaries: Arc<FakeSummaries>,
     clock: Arc<TestClock>,
     forgetter: Forgetter,
+    providers: Arc<InstanceManager<ProviderHost>>,
 }
 
 impl Harness {
@@ -231,6 +233,16 @@ impl Harness {
         let approvals = Arc::new(ApprovalBoard::new(Arc::new(Silent)));
         let activity = Arc::new(FakeActivity::default());
         let summaries = Arc::new(FakeSummaries::default());
+        let providers = InstanceManager::start(InstanceManagerOptions {
+            store: store.clone(),
+            root: root.clone(),
+            secrets: secrets.clone(),
+            config: registry.live_config().clone(),
+            host: Arc::new(ProviderHost::new(registry.clone(), Arc::new(NoMedia))),
+            agent_lock: Arc::default(),
+        })
+        .await
+        .unwrap();
         let forgetter = Forgetter::new(ForgetOptions {
             store: store.clone(),
             users: users.clone(),
@@ -239,6 +251,7 @@ impl Harness {
             registry: registry.clone(),
             agent_lock: Arc::default(),
             secrets: secrets.clone(),
+            providers: providers.clone(),
             workspaces: workspaces.clone(),
             approvals: approvals.clone(),
             jobs: JobChanges::default(),
@@ -263,6 +276,7 @@ impl Harness {
             summaries,
             clock,
             forgetter,
+            providers,
         };
         harness.add_user("root", Role::Admin).await;
         harness.add_user("bob", Role::Member).await;
@@ -1360,4 +1374,109 @@ async fn an_agent_directory_that_cant_be_emptied_is_left_aside_and_never_stops_a
     assert!(!load_config(&h).agents.contains_key(&agent("zed-helper")));
 
     std::fs::set_permissions(aside.join("skills"), std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+struct NoMedia;
+
+#[async_trait::async_trait]
+impl crate::providers::MediaSource for NoMedia {
+    async fn read(&self, media: &MediaRef) -> doozers_types::Result<bytes::Bytes> {
+        Err(doozers_types::Error::NotFound(media.id.to_string()))
+    }
+}
+
+fn provider(key: &str) -> crate::instances::Settings {
+    crate::instances::Settings {
+        values: json!({ "api_key": key }),
+        clear: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn forgetting_a_user_removes_their_providers_and_takes_them_off_the_access_lists() {
+    use doozers_store::Access;
+    let h = Harness::new().await;
+    let (zed, bob) = (id(ZED), id("bob"));
+    for (owner, name) in [(&zed, "claude"), (&zed, "second"), (&bob, "claude")] {
+        h.providers
+            .owned_by(owner)
+            .add("anthropic", name, provider("sk-1"))
+            .await
+            .unwrap();
+    }
+    for name in ["cloud", "open"] {
+        h.providers
+            .add("anthropic", name, provider("sk-2"))
+            .await
+            .unwrap();
+    }
+    let both = Access::Users([zed.clone(), bob.clone()].into());
+    h.providers.set_access("cloud", both).await.unwrap();
+    let root = id("root");
+
+    // The preview lists what goes.
+    let preview = h.forgetter.preview(&root, &zed).await.unwrap();
+    assert_eq!(preview.providers, ["claude", "second"]);
+    assert_eq!(preview.access_lists, ["cloud"]);
+    // Their provider keys are among the secrets it counts.
+    assert_eq!(preview.secrets, 2);
+
+    let forgotten = h.forgetter.forget(&root, &zed).await.unwrap();
+    assert_eq!((forgotten.providers, forgotten.access_lists), (2, 1));
+    assert_eq!(forgotten.secrets, 2);
+
+    // Their providers are gone from the registry, the database, and the secret store, and
+    // Bob's and the global ones are as they were.
+    assert!(h.providers.owned_rows(&zed).await.unwrap().is_empty());
+    assert!(
+        h.store
+            .instance_owned(doozers_types::Kind::Provider, &zed, "claude")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.registry
+            .providers_for(Some(&zed))
+            .iter()
+            .all(|listed| !listed.reference.starts_with("my:"))
+    );
+    assert_eq!(h.providers.owned_by(&bob).list().await.unwrap().len(), 1);
+    assert!(
+        h.registry
+            .providers_for(Some(&bob))
+            .iter()
+            .any(|listed| listed.reference == "my:claude")
+    );
+    let left: Vec<_> = h.secrets.list(None).await.unwrap();
+    assert!(
+        left.iter().all(|secret| secret.path.owner() != Some(ZED)),
+        "{left:?}"
+    );
+    assert_eq!(
+        h.providers.access("cloud").await.unwrap(),
+        Access::Users([bob.clone()].into())
+    );
+    assert!(h.providers.access("open").await.unwrap().is_everyone());
+    assert_eq!(h.providers.list().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn the_provider_step_can_run_again_after_a_removal_was_finished_elsewhere() {
+    let h = Harness::new().await;
+    let zed = id(ZED);
+    h.providers
+        .owned_by(&zed)
+        .add("anthropic", "claude", provider("sk-1"))
+        .await
+        .unwrap();
+    h.forgetter.forget(&id("root"), &zed).await.unwrap();
+    // Another step's own `instances_forget_user` found the rows already without an owner.
+    assert_eq!(
+        h.store
+            .instances_forget_user(&zed, doozers_types::Kind::Provider, h.now())
+            .await
+            .unwrap(),
+        0
+    );
 }
