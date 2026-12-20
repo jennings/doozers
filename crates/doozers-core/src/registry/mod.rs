@@ -31,7 +31,7 @@ use crate::config::{
 };
 use crate::core_tools::CoreTool;
 use crate::paths::{DataRoot, PathsError};
-use crate::providers::MediaSource;
+use crate::providers::{MediaSource, ProviderSettings};
 use crate::users::UserList;
 
 pub use tools::{
@@ -95,7 +95,7 @@ pub struct ResolvedModel {
     /// The settings the provider was built from, for the text that mentions them (a provider's
     /// error, scrubbed of its secrets) and the context window its configuration sets. `None` for
     /// a provider registered without them.
-    pub settings: Option<Arc<ProviderInstance>>,
+    pub settings: Option<Arc<ProviderSettings>>,
     /// Which registration of the instance this is. It changes whenever the instance is registered
     /// again, so what is cached about a model (its info) can tell a provider that was replaced.
     pub generation: u64,
@@ -212,7 +212,7 @@ type Map<T> = RwLock<BTreeMap<InstanceName, Arc<T>>>;
 struct ProviderEntry {
     provider: Arc<dyn Provider>,
     /// `None` for a provider registered without settings (a test's fake).
-    settings: Option<Arc<ProviderInstance>>,
+    settings: Option<Arc<ProviderSettings>>,
     generation: u64,
 }
 
@@ -340,7 +340,8 @@ impl Registry {
                     .key(key);
                 registry.doozers_toml_error(path, reason)
             })?;
-            registry.set_provider(&instance.name, provider, Some(Arc::new(instance.clone())));
+            let settings = ProviderSettings::from(instance);
+            registry.set_provider(&instance.name, provider, Some(Arc::new(settings)));
             let at = KeyPath::root()
                 .key("provider")
                 .key(instance.name.as_str())
@@ -494,7 +495,11 @@ impl Registry {
     ) -> Result<Option<Arc<dyn Provider>>, RegistryError> {
         self.check_configured(Kind::Provider, name)?;
         // The settings the table gives it, as when `from_config` builds it.
-        let settings = self.config().providers.get(name).cloned().map(Arc::new);
+        let settings = self
+            .config()
+            .providers
+            .get(name)
+            .map(|instance| Arc::new(ProviderSettings::from(instance)));
         Ok(self.set_provider(name, provider, settings))
     }
 
@@ -504,7 +509,7 @@ impl Registry {
         &self,
         name: &InstanceName,
         provider: Arc<dyn Provider>,
-        settings: Option<Arc<ProviderInstance>>,
+        settings: Option<Arc<ProviderSettings>>,
     ) -> Option<Arc<dyn Provider>> {
         let generation = self.provider_generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.providers
@@ -692,7 +697,7 @@ impl Registry {
     /// The settings the provider registered for instance `name` was built from: what scrubs its
     /// errors, and where the instance's configured context windows are. `None` if no provider is
     /// registered, or it was registered without settings.
-    pub fn provider_settings(&self, name: &str) -> Option<Arc<ProviderInstance>> {
+    pub fn provider_settings(&self, name: &str) -> Option<Arc<ProviderSettings>> {
         self.provider_entry(name)?.settings
     }
 
