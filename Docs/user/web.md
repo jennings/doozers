@@ -572,15 +572,19 @@ to finish.
 
 ## Agents
 
-**Agents** in the sidebar lists every agent, with buttons to chat with it, edit it, or remove it. An
-agent's page shows its models and tools, and the files in `agents/<agent>/` as plain text. You can
-chat only with agents that are global or yours, so an agent of another user has no **Chat** button.
+**Agents** in the sidebar lists every agent with its owner, and has buttons to chat with it, edit
+it, or remove it. An agent's page shows its models and tools, and the files in `agents/<agent>/` as
+plain text. You can chat only with agents that are global or yours, so an agent of another user has
+no **Chat** button.
 
 **New agent** opens a form that creates one:
 
 - **Name**: the display name. Optional if you give an id.
 - **Id**: the agent's directory name, made of letters, digits, and `-`. It fills in from the name as
   you type, and you can edit it. You can't change it once the agent exists.
+- **Owner**: who uses the agent. **Global** is the default: every user can chat with the agent, and
+  only admins change it. Pick a user to make an agent that only that user chats with. That user can
+  edit and remove it, and you can too.
 - **Models**: `<provider>/<model>`, several separated by commas.
 - **Environments**: tick the [environments](environments.md) the agent may use for a workspace. The
   form lists the environments in `doozers.toml` with their descriptions, and hides this field when
@@ -623,6 +627,18 @@ The form has every agent setting except [`[[jobs]]`](configuration.md#jobs). To 
 
 **Edit** opens the same form, filled in from the agent's files. The **Id** can't be changed. To use
 another id, create a new agent and remove the old one.
+
+Pick another **Owner** to give the agent to a user, or to make it global again.
+**Changing the owner shows the agent's shared memories to the new users**, who may be more people
+than the old owner wrote them for. Review the agent's [memories](#memory) first. Doozers checks the
+agent again and refuses the change, with the reason, if:
+
+- A [route](#routes) sends conversations to the agent. A route can name only a global agent, so
+  change the route first.
+- Another user scheduled a job with the agent. A user agent runs only its owner's jobs, so that user
+  has to delete the job first.
+- The agent has [`[[jobs]]`](configuration.md#jobs) in `agent.toml`. A user agent can't have them.
+- The agent is global and names a user's tool. A global agent can use only global tools.
 
 Saving takes effect without a restart:
 

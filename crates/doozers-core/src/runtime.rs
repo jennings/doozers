@@ -259,7 +259,9 @@ impl Runtime {
         let imported =
             crate::providers::import_tables(&store, secrets.as_ref(), &config, &root.config_file())
                 .await?;
-        let agent_lock = Arc::new(tokio::sync::Mutex::new(()));
+        // The live configuration's own lock, so a job's creation and the agent manager's changes
+        // take turns.
+        let agent_lock = registry.live_config().agent_lock().clone();
         let providers = InstanceManager::start(InstanceManagerOptions {
             store: store.clone(),
             root: root.clone(),

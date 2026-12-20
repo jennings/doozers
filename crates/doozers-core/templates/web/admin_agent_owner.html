@@ -1,0 +1,15 @@
+{#- The admin forms' Owner menu, after the name and id. A user's own forms leave it out: the agent
+    is theirs. #}
+{%- if !mine %}
+<section class="card">
+<div class="field">
+<label for="owner">Owner</label>
+<select id="owner" name="owner">
+{%- for owner in owners %}
+<option value="{{ owner.id }}"{% if owner.selected %} selected{% endif %}>{{ owner.label }}</option>
+{%- endfor %}
+</select>
+<p class="help">Who uses the agent. A global agent is for every user, and only admins change it. A user's agent is for that user alone: only they chat with it, and they can edit and remove it. Changing the owner checks again what the agent names. An agent that a route sends conversations to, or that has <code>[[jobs]]</code>, can't have an owner. <strong>Changing the owner shows the agent's shared memories to the new users.</strong> The old owner may have written them for themselves alone.</p>
+</div>
+</section>
+{%- endif %}

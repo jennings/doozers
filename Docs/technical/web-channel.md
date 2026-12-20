@@ -1356,6 +1356,21 @@ are no agent RPCs yet (PLAN section 8.7).
   one namespace, so the ids other users' agents have decide the suffix. A name with no letter or
   digit gives no id: a 400.
 - **Editing as a user** posts `AgentEdit::owner` as the agent's own owner, never a posted one.
+- **The Owner menu** (`admin_agent_owner.html`, left out when `mine`) is on both admin forms. Its
+  options are the global choice (an empty value) and every user of the channel's `UserList`
+  (`owner_choices`), labelled `Name (id)`; an owner the file names that isn't a user gets an extra
+  "(not a user)" option, so opening and saving the form never changes it unseen. The create form
+  posts `owner` as text (`parse_owner`: empty is global). The edit form posts it as an `Option`: a
+  post that leaves the field out keeps the agent's owner, as does every post of the `/agents`
+  section. A refusal of the owner change, `EditError::OwnerChange` (a route, or another user's job,
+  depends on the agent), shows the form again with the reason and a 409 like `Stale`; an unknown
+  user or a user agent with `[[jobs]]` is `Invalid`, a 400; a failed read of what depends on the
+  agent (`Database`) is the 500 error page. The list's Owner column and the agent page's Owner row
+  come from `owner_label`. The jobs a creator makes take turns with owner changes: the `/jobs` POST
+  and the `schedule` tool hold `LiveConfig::agent_lock()`, the same lock as the agent manager's,
+  while they check that the agent is the creator's and insert the job, so a job can't be made for an
+  agent after it has changed hands. The form's help text warns that a new owner sees the agent's
+  shared memories.
 - The list's Chat button, and the agent page's Chat and Memory buttons, are left out for an agent
   the viewer can't use (`AgentConfig::usable_by`): an admin looking at another user's agent.
 - The list reads the running configuration: id, label (`Name (id)`), models, a link to the page, and

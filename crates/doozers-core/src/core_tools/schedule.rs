@@ -249,6 +249,18 @@ impl ScheduleTool {
             Ok(value) => value,
             Err(error) => return ToolOutput::error(format!("cannot store the job: {error}")),
         };
+        // The agent as it is now, with changes to agents held back: an owner change that began
+        // after the caller's check must not leave a job its creator can't use.
+        let _agents = self.config.agent_lock().lock().await;
+        if !self
+            .config
+            .get()
+            .agents
+            .get(agent)
+            .is_some_and(|configured| configured.usable_by(&requester))
+        {
+            return ToolOutput::error("this agent isn't available to you");
+        }
         match self
             .store
             .job_create(agent.clone(), requester, value, now)

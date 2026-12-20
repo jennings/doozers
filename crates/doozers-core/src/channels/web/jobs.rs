@@ -576,6 +576,19 @@ async fn create(
         Ok(value) => value,
         Err(err) => return internal_error("cannot write a job's spec", &err),
     };
+    // The agent as it is now, with changes to agents held back: an owner change that began
+    // after the check above must not leave a job its creator can't use.
+    let _agents = app.inner.agents.agent_lock().lock().await;
+    if !app
+        .inner
+        .agents
+        .get()
+        .agents
+        .get(&agent)
+        .is_some_and(|configured| configured.usable_by(&user.user))
+    {
+        return refuse(StatusCode::BAD_REQUEST, "Pick an agent.".to_owned());
+    }
     match store.job_create(agent, user.user.clone(), value, now).await {
         Ok(_) => {
             app.inner.jobs.notify();

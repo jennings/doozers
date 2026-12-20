@@ -490,3 +490,37 @@ async fn a_one_shot_job_whose_time_passed_while_disabled_must_be_edited_first() 
     );
     assert_eq!(spec(&env, job).await.unwrap()["disabled"], true);
 }
+
+#[tokio::test]
+async fn a_job_posted_while_the_agent_changes_hands_is_refused_if_it_isnt_the_users_after() {
+    let env = env().await;
+    let lock = env.registry.live_config().agent_lock().clone();
+    let guard = lock.lock().await;
+    let post = post(
+        &env,
+        owner(),
+        "/jobs",
+        "agent=bunter&repeat=cron&cron=0+9+*+*+*&at=&prompt=Hi&session=dm",
+    );
+    tokio::pin!(post);
+    // The post waits for the change that is going on.
+    tokio::select! {
+        _ = &mut post => panic!("the job was created without waiting for the agent lock"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+    }
+    let mut bunter = env
+        .registry
+        .live_config()
+        .get()
+        .agents
+        .get(&AgentId::new("bunter").unwrap())
+        .unwrap()
+        .clone();
+    bunter.owner = Some(UserId::new("guest").unwrap());
+    env.registry.live_config().replace_agent(bunter).unwrap();
+    drop(guard);
+    let response = post.await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let jobs = env.store.jobs(None, Some(owner().user)).await.unwrap();
+    assert!(jobs.is_empty(), "{jobs:?}");
+}
