@@ -66,6 +66,7 @@ mod ssh_keys;
 mod toolsets;
 mod trusted_proxy;
 mod user_agents;
+mod user_toolsets;
 mod users;
 mod workspaces;
 

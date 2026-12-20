@@ -194,6 +194,7 @@ mod tests {
             let other: Vec<String> = other.iter().map(|s| (*s).to_owned()).collect();
             EnvironmentPicker::new(&config, &set(envs)).notes(&ToolPicker::new(
                 &config,
+                None,
                 &set(tools),
                 &other,
             ))
@@ -228,7 +229,7 @@ mod tests {
         let bare = self::config(false);
         let picker = EnvironmentPicker::new(&bare, &set(&[]));
         assert_eq!(
-            picker.notes(&ToolPicker::new(&bare, &set(&["bash"]), &[])),
+            picker.notes(&ToolPicker::new(&bare, None, &set(&["bash"]), &[])),
             none
         );
     }

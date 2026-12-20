@@ -35,7 +35,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use doozers_proto::admin::v1 as pb;
 use doozers_proto::admin::v1::admin_service_server::AdminService as AdminRpc;
-use doozers_types::{Timestamp, UserId};
+use doozers_types::{InstanceField, Timestamp, UserId};
 use serde_json::Value;
 use tonic::Request;
 use tracing::error;
@@ -43,20 +43,80 @@ use tracing::error;
 use super::WebChannel;
 use super::admin::{PluginRow, call_failed, forbidden, may_administer, plugin_row};
 use super::auth::{WebUser, check_csrf};
-use super::connections::callback_path;
+use super::connections::{callback_path, mine_callback_path};
 use super::instance_form::{self, FieldError, FormView, KindLabels, Setting, settings_of};
 use super::pages::{WebApp, agent_label, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::{TimeView, Times};
-use crate::config::{Config, LiveConfig, MCP_TOOLSET};
+use crate::config::{Config, LiveConfig, MCP_TOOLSET, TOOL_USER_PREFIX};
 use crate::http::{self, RouterBuilder};
 use crate::instances::{
-    AgentRewritten, InstanceError, InstanceManager, InstanceStatus, InstanceView, Settings,
+    AgentRewritten, InstanceError, InstanceManager, InstanceStatus, InstanceView, RenamePreview,
+    Renamed, Settings,
 };
 use crate::registry::{Registry, ToolTarget};
 use crate::toolsets::{NotImported, ToolsetInstanceHost};
 
 type Manager = InstanceManager<ToolsetInstanceHost>;
+
+/// Whose MCP servers a set of pages is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// `/admin/mcp-servers`: admins only, the global servers.
+    Admin,
+    /// `/mcp-servers`: every user, the servers they own.
+    Mine,
+}
+
+impl Scope {
+    /// The address of the section's list; every page of it is under this.
+    fn base(self) -> &'static str {
+        match self {
+            Self::Admin => "/admin/mcp-servers",
+            Self::Mine => "/mcp-servers",
+        }
+    }
+
+    fn nav(self) -> Nav {
+        match self {
+            Self::Admin => Nav::McpServers,
+            Self::Mine => Nav::MyMcpServers,
+        }
+    }
+
+    fn is_mine(self) -> bool {
+        self == Self::Mine
+    }
+
+    /// What the add and edit forms say.
+    fn kind(self) -> &'static KindLabels {
+        match self {
+            Self::Admin => &KIND,
+            Self::Mine => &KIND_MINE,
+        }
+    }
+
+    /// What a tool of an instance called `name` starts with, before `__`: `<name>`, or
+    /// `my_<name>` for a user's.
+    fn prefix(self, name: &str) -> String {
+        match self {
+            Self::Admin => name.to_owned(),
+            Self::Mine => format!("{TOOL_USER_PREFIX}{name}"),
+        }
+    }
+
+    /// The address of the agents' pages that an agent in this section is edited on.
+    fn agents(self) -> &'static str {
+        match self {
+            Self::Admin => "/admin/agents",
+            Self::Mine => "/agents",
+        }
+    }
+}
+
+/// The settings of the `mcp` plugin that a user's form leaves out: a user's server can't offer
+/// skill directories of this machine, and can't use a plain `http` URL anyway.
+const USER_HIDDEN: [&str; 2] = ["skills", "insecure"];
 
 /// The MCP server pages' state.
 #[derive(Clone)]
@@ -69,6 +129,8 @@ struct ToolsetPages {
     channel: Arc<WebChannel>,
     /// The stored servers this start couldn't import, and why.
     not_imported: Arc<Vec<NotImported>>,
+    /// Whose servers these pages are about.
+    scope: Scope,
 }
 
 impl ToolsetPages {
@@ -92,6 +154,191 @@ impl ToolsetPages {
                 &status,
             ))),
         }
+    }
+
+    /// The answer for a user who may not use this section's pages, if they may not: admins only
+    /// for [`Scope::Admin`].
+    fn gate(&self, user: &WebUser) -> Result<(), Box<Response>> {
+        if self.scope == Scope::Admin && !may_administer(user) {
+            return Err(Box::new(forbidden()));
+        }
+        Ok(())
+    }
+
+    /// The owner of the instances this section's pages are about: the signed-in user in
+    /// [`Scope::Mine`], and none (the global ones) for the admin's.
+    fn owner<'a>(&self, user: &'a WebUser) -> Option<&'a UserId> {
+        self.scope.is_mine().then_some(&user.user)
+    }
+
+    /// The instances this section lists.
+    async fn list(&self, user: &WebUser) -> Result<Vec<InstanceView>, InstanceError> {
+        match self.owner(user) {
+            None => self.manager.list().await,
+            Some(owner) => self.manager.owned_by(owner).list().await,
+        }
+        .map(|views| views.into_iter().map(|view| self.shown(view)).collect())
+    }
+
+    /// The instance `name` of this section.
+    async fn get(&self, user: &WebUser, name: &str) -> Result<InstanceView, InstanceError> {
+        match self.owner(user) {
+            None => self.manager.get(name).await,
+            Some(owner) => self.manager.owned_by(owner).get(name).await,
+        }
+        .map(|view| self.shown(view))
+    }
+
+    /// `view` with the settings this section's forms don't offer left out: a user's `mcp`
+    /// instance has no skill directories and no `insecure` (it only means a plain `http` URL, which
+    /// a user's instance can't have).
+    fn shown(&self, mut view: InstanceView) -> InstanceView {
+        if self.scope.is_mine() && view.plugin.eq_ignore_ascii_case(MCP_TOOLSET) {
+            view.fields
+                .retain(|field| !USER_HIDDEN.contains(&field.key.as_str()));
+        }
+        view
+    }
+
+    /// The settings an instance of `plugin` has in this section.
+    fn fields(&self, plugin: &str) -> Result<Vec<InstanceField>, String> {
+        let mut fields = self.manager.fields(plugin)?;
+        if self.scope.is_mine() && plugin.eq_ignore_ascii_case(MCP_TOOLSET) {
+            fields.retain(|field| !USER_HIDDEN.contains(&field.key.as_str()));
+        }
+        Ok(fields)
+    }
+
+    /// Refuses the server `settings` name if it is a user's and its address isn't allowed: the
+    /// look-up of the host name that the manager's own check, which doesn't wait for the network,
+    /// leaves out. It says so before anything is stored; the connection checks again.
+    async fn check_address(
+        &self,
+        user: &WebUser,
+        plugin: &str,
+        settings: &Settings,
+    ) -> Result<(), InstanceError> {
+        let Some(owner) = self.owner(user) else {
+            return Ok(());
+        };
+        if !plugin.eq_ignore_ascii_case(MCP_TOOLSET) {
+            return Ok(());
+        }
+        let Some(url) = settings
+            .values
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|url| url::Url::parse(url.trim()).ok())
+        else {
+            return Ok(());
+        };
+        self.registry
+            .config()
+            .core
+            .addresses_for(Some(owner))
+            .check_saved(&url)
+            .await
+            .map_err(|refusal| InstanceError::Invalid {
+                key: "url".to_owned(),
+                reason: refusal.to_string(),
+            })
+    }
+
+    async fn add(
+        &self,
+        user: &WebUser,
+        plugin: &str,
+        name: &str,
+        settings: Settings,
+    ) -> Result<InstanceView, InstanceError> {
+        self.check_address(user, plugin, &settings).await?;
+        match self.owner(user) {
+            None => self.manager.add(plugin, name, settings).await,
+            Some(owner) => {
+                self.manager
+                    .owned_by(owner)
+                    .add(plugin, name, settings)
+                    .await
+            }
+        }
+        .map(|view| self.shown(view))
+    }
+
+    async fn update(
+        &self,
+        user: &WebUser,
+        view: &InstanceView,
+        settings: Settings,
+        expected: Option<Timestamp>,
+    ) -> Result<InstanceView, InstanceError> {
+        self.check_address(user, &view.plugin, &settings).await?;
+        match self.owner(user) {
+            None => self.manager.update(&view.name, settings, expected).await,
+            Some(owner) => {
+                self.manager
+                    .owned_by(owner)
+                    .update(&view.name, settings, expected)
+                    .await
+            }
+        }
+        .map(|view| self.shown(view))
+    }
+
+    async fn remove(&self, user: &WebUser, name: &str) -> Result<(), InstanceError> {
+        match self.owner(user) {
+            None => self.manager.remove(name).await,
+            Some(owner) => self.manager.owned_by(owner).remove(name).await,
+        }
+    }
+
+    async fn restart(&self, user: &WebUser, name: &str) -> Result<InstanceView, InstanceError> {
+        match self.owner(user) {
+            None => self.manager.restart(name).await,
+            Some(owner) => self.manager.owned_by(owner).restart(name).await,
+        }
+        .map(|view| self.shown(view))
+    }
+
+    async fn rename_preview(
+        &self,
+        user: &WebUser,
+        old: &str,
+        new: &str,
+    ) -> Result<RenamePreview, InstanceError> {
+        match self.owner(user) {
+            None => self.manager.rename_preview(old, new).await,
+            Some(owner) => self.manager.owned_by(owner).rename_preview(old, new).await,
+        }
+    }
+
+    async fn rename(&self, user: &WebUser, old: &str, new: &str) -> Result<Renamed, InstanceError> {
+        match self.owner(user) {
+            None => self.manager.rename(old, new).await,
+            Some(owner) => self.manager.owned_by(owner).rename(old, new).await,
+        }
+    }
+
+    /// The tools `user`'s new conversations get from the instance `name` of this section, by name.
+    async fn tools_of(&self, user: &WebUser, name: &str) -> Vec<ToolRow> {
+        let tools = match self.owner(user) {
+            None => self
+                .registry
+                .tools_for(Some(&user.user))
+                .await
+                .tools()
+                .to_vec(),
+            Some(owner) => self.registry.user_tools(owner).await,
+        };
+        tools
+            .iter()
+            .filter(|tool| {
+                matches!(&tool.target, ToolTarget::Toolset { instance, .. } if instance.as_str() == name)
+            })
+            .map(|tool| ToolRow {
+                name: tool.spec.name.clone(),
+                description: tool.spec.description.clone(),
+            })
+            .collect()
     }
 }
 
@@ -120,28 +367,28 @@ impl WebApp {
             config: self.inner.agents.clone(),
             channel: self.inner.channel.clone(),
             not_imported: Arc::new(not_imported),
+            scope: Scope::Admin,
+        };
+        let section = |scope| {
+            Router::new()
+                .route("/mcp-servers", get(list_page).post(create))
+                .route("/mcp-servers/new", get(new_page))
+                .route("/mcp-servers/{name}", get(detail_page))
+                .route("/mcp-servers/{name}/edit", get(edit_page).post(update))
+                .route("/mcp-servers/{name}/rename", get(rename_page).post(rename))
+                .route("/mcp-servers/{name}/remove", get(remove_page).post(remove))
+                .route("/mcp-servers/{name}/restart", post(restart))
+                .with_state(ToolsetPages {
+                    scope,
+                    ..pages.clone()
+                })
+                .route_layer(auth.clone())
+                .route_layer(map_response(async |response: Response| no_store(response)))
         };
         builder.merge(
             Router::new()
-                .route("/admin/mcp-servers", get(list_page).post(create))
-                .route("/admin/mcp-servers/new", get(new_page))
-                .route("/admin/mcp-servers/{name}", get(detail_page))
-                .route(
-                    "/admin/mcp-servers/{name}/edit",
-                    get(edit_page).post(update),
-                )
-                .route(
-                    "/admin/mcp-servers/{name}/rename",
-                    get(rename_page).post(rename),
-                )
-                .route(
-                    "/admin/mcp-servers/{name}/remove",
-                    get(remove_page).post(remove),
-                )
-                .route("/admin/mcp-servers/{name}/restart", post(restart))
-                .with_state(pages)
-                .route_layer(auth)
-                .route_layer(map_response(async |response: Response| no_store(response))),
+                .nest("/admin", section(Scope::Admin))
+                .merge(section(Scope::Mine)),
         )
     }
 }
@@ -202,6 +449,25 @@ fn standing(status: &InstanceStatus, plugin: Option<PluginRow>) -> Standing {
     }
 }
 
+/// How a user's own instance is doing, from what its supervisor reports through the manager
+/// ([`InstanceHost::status`](crate::instances::InstanceHost::status)): the admin service lists
+/// the global instances only.
+fn owned_standing(status: &InstanceStatus) -> Standing {
+    let (state, class, error) = match status {
+        InstanceStatus::Disabled(reason) => ("disabled", "warn", Some(reason.clone())),
+        InstanceStatus::Running => ("running", "ok", None),
+        InstanceStatus::Starting => ("starting", "warn", None),
+        InstanceStatus::BackingOff { error, .. } => ("down", "bad", Some(error.clone())),
+        InstanceStatus::Failed(error) => ("failed", "bad", Some(error.clone())),
+    };
+    Standing {
+        state: state.to_owned(),
+        class,
+        plugin: None,
+        error: error.filter(|error| !error.is_empty()),
+    }
+}
+
 /// An instance in the list.
 struct ToolsetRow {
     name: String,
@@ -216,31 +482,58 @@ struct ToolsetRow {
 #[template(path = "web/admin_toolsets.html")]
 struct ToolsetsPage {
     shell: Shell,
+    base: &'static str,
+    mine: bool,
     toolsets: Vec<ToolsetRow>,
     not_imported: Vec<NotImported>,
 }
 
 /// `GET /admin/mcp-servers`: every instance with its plugin, its state, its tool count, and its
-/// last error or the reason it is disabled.
+/// last error or the reason it is disabled. `GET /mcp-servers` lists a user's own.
 async fn list_page(State(pages): State<ToolsetPages>, user: WebUser) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
-    let views = match pages.manager.list().await {
+    let views = match pages.list(&user).await {
         Ok(views) => views,
         Err(err) => return failed(&err, "MCP servers unavailable"),
     };
     let times = pages.app.times(&user.user);
-    let mut plugins = match pages.plugins(&times).await {
-        Ok(plugins) => plugins,
-        Err(response) => return *response,
+    let mut plugins = if pages.scope.is_mine() {
+        HashMap::new()
+    } else {
+        match pages.plugins(&times).await {
+            Ok(plugins) => plugins,
+            Err(response) => return *response,
+        }
     };
+    // A user's server reports how many tools the index has of it.
+    let owned = pages
+        .owner(&user)
+        .map(|owner| pages.registry.tools().owned_tools(owner))
+        .unwrap_or_default();
     let toolsets = views
         .into_iter()
         .map(|view| {
-            let standing = standing(&view.status, plugins.remove(&view.name));
+            let (standing, tools) = if pages.scope.is_mine() {
+                let count = owned
+                    .iter()
+                    .filter(|tool| {
+                        matches!(&tool.target, ToolTarget::Toolset { instance, .. }
+                            if instance.as_str() == view.name)
+                    })
+                    .count();
+                (
+                    owned_standing(&view.status),
+                    u32::try_from(count).ok().filter(|count| *count > 0),
+                )
+            } else {
+                let standing = standing(&view.status, plugins.remove(&view.name));
+                let tools = standing.plugin.as_ref().and_then(|plugin| plugin.tools);
+                (standing, tools)
+            };
             ToolsetRow {
-                tools: standing.plugin.as_ref().and_then(|plugin| plugin.tools),
+                tools,
                 name: view.name,
                 plugin: view.plugin,
                 state: standing.state,
@@ -250,9 +543,15 @@ async fn list_page(State(pages): State<ToolsetPages>, user: WebUser) -> Response
         })
         .collect();
     http::render(&ToolsetsPage {
-        shell: Shell::new(&user, Nav::McpServers),
+        shell: Shell::new(&user, pages.scope.nav()),
+        base: pages.scope.base(),
+        mine: pages.scope.is_mine(),
         toolsets,
-        not_imported: pages.not_imported.as_ref().clone(),
+        not_imported: if pages.scope.is_mine() {
+            Vec::new()
+        } else {
+            pages.not_imported.as_ref().clone()
+        },
     })
 }
 
@@ -260,23 +559,6 @@ async fn list_page(State(pages): State<ToolsetPages>, user: WebUser) -> Response
 struct ToolRow {
     name: String,
     description: String,
-}
-
-/// The tools `user`'s new conversations get from the instance `name`, by name.
-async fn tools_of(registry: &Registry, user: &UserId, name: &str) -> Vec<ToolRow> {
-    registry
-        .tools_for(Some(user))
-        .await
-        .tools()
-        .iter()
-        .filter(|tool| {
-            matches!(&tool.target, ToolTarget::Toolset { instance, .. } if instance.as_str() == name)
-        })
-        .map(|tool| ToolRow {
-            name: tool.spec.name.clone(),
-            description: tool.spec.description.clone(),
-        })
-        .collect()
 }
 
 /// Whether the instance signs each user in: it is of the `mcp` plugin and its authentication is
@@ -291,6 +573,10 @@ fn signs_in(view: &InstanceView) -> bool {
 struct ToolsetPage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    mine: bool,
+    /// What the instance's tools start with, before `__`.
+    prefix: String,
     name: String,
     plugin: String,
     created: TimeView,
@@ -307,31 +593,45 @@ struct ToolsetPage<'a> {
 }
 
 /// `GET /admin/mcp-servers/<name>`: the settings (a secret only as stored or not), how it is
-/// doing, the tools it offers now with their descriptions, and the buttons.
+/// doing, the tools it offers now with their descriptions, and the buttons. `GET
+/// /mcp-servers/<name>` is the same for a user's own.
 async fn detail_page(
     State(pages): State<ToolsetPages>,
     user: WebUser,
     Path(name): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.get(&user, &name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "MCP server unavailable"),
     };
     let times = pages.app.times(&user.user);
-    let mut plugins = match pages.plugins(&times).await {
-        Ok(plugins) => plugins,
-        Err(response) => return *response,
+    let standing = if pages.scope.is_mine() {
+        owned_standing(&view.status)
+    } else {
+        let mut plugins = match pages.plugins(&times).await {
+            Ok(plugins) => plugins,
+            Err(response) => return *response,
+        };
+        standing(&view.status, plugins.remove(&view.name))
     };
-    let standing = standing(&view.status, plugins.remove(&view.name));
-    let callback = signs_in(&view)
-        .then(|| format!("{}{}", pages.channel.link_base(), callback_path(&view.name)));
-    let tools = tools_of(&pages.registry, &user.user, &view.name).await;
+    let callback = signs_in(&view).then(|| {
+        let path = if pages.scope.is_mine() {
+            mine_callback_path(&view.name)
+        } else {
+            callback_path(&view.name)
+        };
+        format!("{}{path}", pages.channel.link_base())
+    });
+    let tools = pages.tools_of(&user, &view.name).await;
     http::render(&ToolsetPage {
-        shell: Shell::new(&user, Nav::McpServers),
+        shell: Shell::new(&user, pages.scope.nav()),
         csrf: &user.csrf,
+        base: pages.scope.base(),
+        mine: pages.scope.is_mine(),
+        prefix: pages.scope.prefix(&view.name),
         settings: settings_of(&view, &[]),
         created: times.show(view.created_at),
         updated: times.show(view.updated_at),
@@ -362,6 +662,8 @@ struct PluginChoice {
 #[template(path = "web/admin_toolset_new.html")]
 struct PickPage {
     shell: Shell,
+    base: &'static str,
+    mine: bool,
     plugins: Vec<PluginChoice>,
 }
 
@@ -408,6 +710,17 @@ const KIND: KindLabels = KindLabels {
     name_help_edit: "The name can't be changed here. It is the prefix of the MCP server's tools (<code>{name}__&lt;tool&gt;</code>).",
 };
 
+/// What a user's own MCP server pages say on the form that adds or edits an instance.
+const KIND_MINE: KindLabels = KindLabels {
+    nav: Nav::MyMcpServers,
+    plural: "MCP servers",
+    path: "/mcp-servers",
+    noun: "MCP server",
+    new_title: "New MCP server",
+    name_help_new: "Letters, digits, and <code>-</code>, such as <code>notes</code>. It is the prefix of the server's tools, which your agents use as <code>my_notes__query</code>. It can't be <code>new</code>.",
+    name_help_edit: "The name can't be changed here. It is the prefix of the MCP server's tools (<code>my_{name}__&lt;tool&gt;</code>).",
+};
+
 /// What the form is shown as: the values, and what is wrong with them.
 struct FormState {
     name: String,
@@ -428,7 +741,7 @@ fn method_of(key: &str) -> Option<&'static str> {
     }
 }
 
-fn render_form(user: &WebUser, editing: bool, state: FormState) -> Response {
+fn render_form(scope: Scope, user: &WebUser, editing: bool, state: FormState) -> Response {
     let mut fields = state.fields;
     if state.plugin.eq_ignore_ascii_case(MCP_TOOLSET) {
         // Only the chosen authentication method's settings are shown, and submitted.
@@ -439,7 +752,7 @@ fn render_form(user: &WebUser, editing: bool, state: FormState) -> Response {
     }
     instance_form::render(
         user,
-        &KIND,
+        scope.kind(),
         editing,
         FormView {
             name: state.name,
@@ -462,13 +775,13 @@ async fn new_page(
     user: WebUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
-    let manager = &pages.manager;
     if let Some(plugin) = query.get("plugin") {
-        return match manager.fields(plugin) {
+        return match pages.fields(plugin) {
             Ok(fields) => render_form(
+                pages.scope,
                 &user,
                 false,
                 FormState {
@@ -483,17 +796,20 @@ async fn new_page(
             Err(reason) => error_page(StatusCode::BAD_REQUEST, "No such plugin", &reason),
         };
     }
-    let plugins = manager
+    let plugins = pages
+        .manager
         .plugins()
         .into_iter()
         .map(|name| PluginChoice {
             selected: name == MCP_TOOLSET,
-            unavailable: manager.fields(&name).err(),
+            unavailable: pages.fields(&name).err(),
             name,
         })
         .collect();
     http::render(&PickPage {
-        shell: Shell::new(&user, Nav::McpServers),
+        shell: Shell::new(&user, pages.scope.nav()),
+        base: pages.scope.base(),
+        mine: pages.scope.is_mine(),
         plugins,
     })
 }
@@ -506,7 +822,7 @@ fn read_form(
     posted: &HashMap<String, String>,
     stored: &BTreeSet<String>,
 ) -> Result<Settings, Box<FormState>> {
-    let fields = match pages.manager.fields(plugin) {
+    let fields = match pages.fields(plugin) {
         Ok(fields) => fields,
         Err(reason) => {
             return Err(Box::new(FormState {
@@ -551,7 +867,7 @@ fn refused(
     err: &InstanceError,
 ) -> Option<FormState> {
     let problem = Problem::of(err)?;
-    let fields = pages.manager.fields(plugin).unwrap_or_default();
+    let fields = pages.fields(plugin).unwrap_or_default();
     let key_errors: Vec<FieldError> = match err {
         InstanceError::Invalid { key, reason } => instance_form::error_of(key, reason),
         _ => Vec::new(),
@@ -574,8 +890,8 @@ async fn create(
     headers: HeaderMap,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
@@ -587,12 +903,12 @@ async fn create(
     let name = posted.get("name").map_or("", |name| name.trim()).to_owned();
     let settings = match read_form(&pages, &plugin, &posted, &BTreeSet::new()) {
         Ok(read) => read,
-        Err(state) => return render_form(&user, false, *state),
+        Err(state) => return render_form(pages.scope, &user, false, *state),
     };
-    match pages.manager.add(&plugin, &name, settings).await {
-        Ok(view) => Redirect::to(&format!("/admin/mcp-servers/{}", view.name)).into_response(),
+    match pages.add(&user, &plugin, &name, settings).await {
+        Ok(view) => Redirect::to(&format!("{}/{}", pages.scope.base(), view.name)).into_response(),
         Err(err) => match refused(&pages, &plugin, &posted, &BTreeSet::new(), &err) {
-            Some(state) => render_form(&user, false, state),
+            Some(state) => render_form(pages.scope, &user, false, state),
             None => failed(&err, "MCP server not added"),
         },
     }
@@ -605,10 +921,10 @@ async fn edit_page(
     user: WebUser,
     Path(name): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.get(&user, &name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "MCP server not changed"),
     };
@@ -628,6 +944,7 @@ async fn edit_page(
         _ => None,
     };
     render_form(
+        pages.scope,
         &user,
         true,
         FormState {
@@ -652,13 +969,13 @@ async fn update(
     Path(name): Path<String>,
     Form(mut posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.get(&user, &name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "MCP server not changed"),
     };
@@ -683,7 +1000,7 @@ async fn update(
                     )),
                     notice: None,
                 };
-                return render_form(&user, true, state);
+                return render_form(pages.scope, &user, true, state);
             }
         },
     };
@@ -691,15 +1008,15 @@ async fn update(
         Ok(read) => read,
         Err(mut state) => {
             state.name.clone_from(&view.name);
-            return render_form(&user, true, *state);
+            return render_form(pages.scope, &user, true, *state);
         }
     };
-    match pages.manager.update(&view.name, settings, expected).await {
+    match pages.update(&user, &view, settings, expected).await {
         Ok(updated) => {
-            Redirect::to(&format!("/admin/mcp-servers/{}", updated.name)).into_response()
+            Redirect::to(&format!("{}/{}", pages.scope.base(), updated.name)).into_response()
         }
         Err(err) => match refused(&pages, &view.plugin, &posted, &view.secrets_set, &err) {
-            Some(state) => render_form(&user, true, state),
+            Some(state) => render_form(pages.scope, &user, true, state),
             None => failed(&err, "MCP server not changed"),
         },
     }
@@ -709,23 +1026,24 @@ async fn update(
 struct Mention {
     id: String,
     label: String,
-    /// The `tools` and `ask` entries that start with `<instance>__`.
+    /// The `tools` and `ask` entries that start with `<prefix>__`.
     entries: Vec<String>,
 }
 
-/// The agents whose `tools` or `ask` mention tools of the instance `name` (entries that start with
-/// `<name>__`), by id.
-fn mentions(config: &Config, name: &str) -> Vec<Mention> {
-    let prefix = format!("{name}__");
+/// The agents whose `tools` or `ask` mention tools of the instance with the tool prefix `prefix`
+/// (entries that start with `<prefix>__`), by id. `owner` limits them to the agents of that user.
+fn mentions(config: &Config, prefix: &str, owner: Option<&UserId>) -> Vec<Mention> {
+    let start = format!("{prefix}__");
     config
         .agents
         .values()
+        .filter(|agent| owner.is_none() || agent.owner.as_ref() == owner)
         .filter_map(|agent| {
             let entries: Vec<String> = agent
                 .tools
                 .iter()
                 .chain(&agent.ask)
-                .filter(|entry| entry.starts_with(&prefix))
+                .filter(|entry| entry.starts_with(&start))
                 .cloned()
                 .collect();
             (!entries.is_empty()).then(|| Mention {
@@ -742,6 +1060,11 @@ fn mentions(config: &Config, name: &str) -> Vec<Mention> {
 struct RemovePage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    agents_base: &'static str,
+    mine: bool,
+    /// What the instance's tools start with, before `__`.
+    prefix: String,
     name: String,
     agents: Vec<Mention>,
 }
@@ -753,17 +1076,22 @@ async fn remove_page(
     user: WebUser,
     Path(name): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.get(&user, &name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "MCP server not removed"),
     };
+    let prefix = pages.scope.prefix(&view.name);
     http::render(&RemovePage {
-        shell: Shell::new(&user, Nav::McpServers),
+        shell: Shell::new(&user, pages.scope.nav()),
         csrf: &user.csrf,
-        agents: mentions(&pages.config.get(), &view.name),
+        base: pages.scope.base(),
+        agents_base: pages.scope.agents(),
+        mine: pages.scope.is_mine(),
+        agents: mentions(&pages.config.get(), &prefix, pages.owner(&user)),
+        prefix,
         name: view.name,
     })
 }
@@ -777,14 +1105,14 @@ async fn remove(
     Path(name): Path<String>,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    match pages.manager.remove(&name).await {
-        Ok(()) => Redirect::to("/admin/mcp-servers").into_response(),
+    match pages.remove(&user, &name).await {
+        Ok(()) => Redirect::to(pages.scope.base()).into_response(),
         Err(err) => failed(&err, "MCP server not removed"),
     }
 }
@@ -827,8 +1155,13 @@ enum RenameState {
 struct RenamePage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    agents_base: &'static str,
+    mine: bool,
+    /// What the instance's tools start with, before `__`.
+    prefix: String,
     name: String,
-    /// What the admin typed as the new name.
+    /// What the user typed as the new name.
     new: String,
     error: Option<String>,
     failure: Option<RenameFailure>,
@@ -856,7 +1189,13 @@ fn agent_rows(config: &Config, changes: &[AgentRewritten]) -> Vec<AgentRow> {
 }
 
 /// The rename page for the instance `name` and the new name `new`, in `state`.
-fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> Response {
+fn render_rename(
+    scope: Scope,
+    user: &WebUser,
+    name: &str,
+    new: &str,
+    state: RenameState,
+) -> Response {
     let (status, error, failure, preview) = match state {
         RenameState::Form => (StatusCode::OK, None, None, None),
         RenameState::Preview(agents) => (StatusCode::OK, None, None, Some(agents)),
@@ -866,8 +1205,12 @@ fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> R
         }
     };
     let mut response = http::render(&RenamePage {
-        shell: Shell::new(user, Nav::McpServers),
+        shell: Shell::new(user, scope.nav()),
         csrf: &user.csrf,
+        base: scope.base(),
+        agents_base: scope.agents(),
+        mine: scope.is_mine(),
+        prefix: scope.prefix(name),
         name: name.to_owned(),
         new: new.to_owned(),
         error,
@@ -883,12 +1226,18 @@ fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> R
 /// The answer to a rename the manager refused or that failed: the form again with the typed name
 /// and the reason (400 for a name or a glob that isn't valid, 409 for a name that is taken, 500
 /// for a failed step), or [`failed`]'s page for an instance that is gone.
-fn rename_problem(user: &WebUser, name: &str, new: &str, err: &InstanceError) -> Response {
+fn rename_problem(
+    scope: Scope,
+    user: &WebUser,
+    name: &str,
+    new: &str,
+    err: &InstanceError,
+) -> Response {
     let state = match err {
         InstanceError::Refused { reason } => {
             RenameState::Refused(StatusCode::BAD_REQUEST, reason.clone())
         }
-        // The manager logs a failed rename, and the page tells the admin why a check couldn't run.
+        // The manager logs a failed rename, and the page tells the user why a check couldn't run.
         InstanceError::Failed {
             step,
             error,
@@ -903,7 +1252,7 @@ fn rename_problem(user: &WebUser, name: &str, new: &str, err: &InstanceError) ->
             None => return failed(err, "MCP server not renamed"),
         },
     };
-    render_rename(user, name, new, state)
+    render_rename(scope, user, name, new, state)
 }
 
 /// `GET /admin/mcp-servers/<name>/rename`: the form for the new name. With `?new=`, the agents
@@ -914,23 +1263,24 @@ async fn rename_page(
     Path(name): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.get(&user, &name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "MCP server not renamed"),
     };
+    let scope = pages.scope;
     let new = query.get("new").map_or("", |new| new.trim());
     if new.is_empty() {
-        return render_rename(&user, &view.name, "", RenameState::Form);
+        return render_rename(scope, &user, &view.name, "", RenameState::Form);
     }
-    match pages.manager.rename_preview(&view.name, new).await {
+    match pages.rename_preview(&user, &view.name, new).await {
         Ok(preview) => {
             let agents = agent_rows(&pages.config.get(), &preview.agents);
-            render_rename(&user, &view.name, new, RenameState::Preview(agents))
+            render_rename(scope, &user, &view.name, new, RenameState::Preview(agents))
         }
-        Err(err) => rename_problem(&user, &view.name, new, &err),
+        Err(err) => rename_problem(scope, &user, &view.name, new, &err),
     }
 }
 
@@ -944,29 +1294,30 @@ async fn rename(
     Path(name): Path<String>,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.get(&user, &name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "MCP server not renamed"),
     };
+    let scope = pages.scope;
     let new = posted.get("new").map_or("", |new| new.trim());
     if new.is_empty() {
         let state = RenameState::Refused(
             StatusCode::BAD_REQUEST,
             "enter the new name of the MCP server".to_owned(),
         );
-        return render_rename(&user, &view.name, "", state);
+        return render_rename(scope, &user, &view.name, "", state);
     }
-    match pages.manager.rename(&view.name, new).await {
+    match pages.rename(&user, &view.name, new).await {
         Ok(renamed) => {
-            Redirect::to(&format!("/admin/mcp-servers/{}", renamed.view.name)).into_response()
+            Redirect::to(&format!("{}/{}", scope.base(), renamed.view.name)).into_response()
         }
-        Err(err) => rename_problem(&user, &view.name, new, &err),
+        Err(err) => rename_problem(scope, &user, &view.name, new, &err),
     }
 }
 
@@ -979,14 +1330,14 @@ async fn restart(
     Path(name): Path<String>,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(response) = pages.gate(&user) {
+        return *response;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    match pages.manager.restart(&name).await {
-        Ok(view) => Redirect::to(&format!("/admin/mcp-servers/{}", view.name)).into_response(),
+    match pages.restart(&user, &name).await {
+        Ok(view) => Redirect::to(&format!("{}/{}", pages.scope.base(), view.name)).into_response(),
         Err(err) => failed(&err, "MCP server not restarted"),
     }
 }
@@ -1016,7 +1367,7 @@ mod tests {
                 "put the instance's row back: <busy>".to_owned(),
             ],
         };
-        let response = rename_problem(&user, "box", "chest", &err);
+        let response = rename_problem(Scope::Admin, &user, "box", "chest", &err);
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

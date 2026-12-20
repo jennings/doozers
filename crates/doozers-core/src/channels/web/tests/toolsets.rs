@@ -195,19 +195,23 @@ impl Toolsets {
         path: &str,
         pairs: Option<&[(&str, &str)]>,
     ) -> (StatusCode, String, Option<String>) {
+        self.send_as(owner(), method, path, pairs).await
+    }
+
+    /// [`Self::send`] as `user`.
+    pub(super) async fn send_as(
+        &self,
+        user: WebUser,
+        method: Method,
+        path: &str,
+        pairs: Option<&[(&str, &str)]>,
+    ) -> (StatusCode, String, Option<String>) {
         let form = pairs.map(|pairs| {
             let mut all = vec![("csrf", CSRF)];
             all.extend_from_slice(pairs);
             encode(&all)
         });
-        let response = call(
-            self.router(Some(owner())),
-            method,
-            path,
-            &[],
-            form.as_deref(),
-        )
-        .await;
+        let response = call(self.router(Some(user)), method, path, &[], form.as_deref()).await;
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store", "{path}");
         let status = response.status();
         let location = response
@@ -230,8 +234,16 @@ impl Toolsets {
         self.send(Method::POST, path, Some(pairs)).await
     }
 
-    /// The agent form, which has a box for each toolset in the running configuration.
-    async fn agent_form(&self, env: &Env) -> String {
+    /// `method path` of the agent pages as `user`, over this registry, whose agent forms have a box
+    /// for each toolset in the running configuration. The status, body, and `Location`.
+    pub(super) async fn agents_as(
+        &self,
+        env: &Env,
+        user: WebUser,
+        method: Method,
+        path: &str,
+        pairs: Option<&[(&str, &str)]>,
+    ) -> (StatusCode, String, Option<String>) {
         let manager = Arc::new(AgentManager::new(AgentManagerOptions {
             registry: self.registry.clone(),
             store: env.store.clone(),
@@ -249,14 +261,43 @@ impl Toolsets {
             .app
             .install_agents(self.app.install(RouterBuilder::new()), manager)
             .build()
-            .layer(Extension(owner()));
-        let response = call(app, Method::GET, "/admin/agents/new", &[], None).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        body_text(response).await
+            .layer(Extension(user));
+        let form = pairs.map(|pairs| {
+            let mut all = vec![("csrf", CSRF)];
+            all.extend_from_slice(pairs);
+            encode(&all)
+        });
+        let response = call(app, method, path, &[], form.as_deref()).await;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .map(|l| l.to_str().unwrap().to_owned());
+        (status, body_text(response).await, location)
+    }
+
+    /// The admin's new agent form.
+    pub(super) async fn agent_form(&self, env: &Env) -> String {
+        let (status, html, _) = self
+            .agents_as(env, owner(), Method::GET, "/admin/agents/new", None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        html
+    }
+
+    /// Makes `users` the users of the registry, who are members: the instances a user owns run
+    /// only while the user exists.
+    pub(super) fn set_members(&self, users: &[&str]) {
+        self.registry.users().set(
+            users
+                .iter()
+                .map(|id| crate::users::User::member(id, &[&format!("web:{id}")]))
+                .collect(),
+        );
     }
 
     /// The names of the instances, sorted.
-    async fn names(&self) -> Vec<String> {
+    pub(super) async fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .manager
             .list()
@@ -294,7 +335,7 @@ impl Toolsets {
         self.manager.get(name).await.unwrap().updated_at.to_string()
     }
 
-    async fn add_box(&self, name: &str) {
+    pub(super) async fn add_box(&self, name: &str) {
         self.manager.add("mcp", name, box_settings()).await.unwrap();
     }
 
@@ -469,7 +510,7 @@ async fn the_list_shows_both_kinds_with_state_tools_errors_and_why_one_is_disabl
     let (status, html) = t.get("/admin/mcp-servers").await;
     assert_eq!(status, StatusCode::OK);
     for expected in [
-        r#"<a href="/admin/mcp-servers" aria-current="page">MCP servers</a>"#,
+        r#"<a href="/admin/mcp-servers" aria-current="page">MCP servers<span class="sr-only"> (shared by all users)</span></a>"#,
         r#"<a class="button button-primary" href="/admin/mcp-servers/new">New MCP server</a>"#,
         r#"<a href="/admin/mcp-servers/box">box</a>"#,
         r#"<a href="/admin/mcp-servers/work">work</a>"#,

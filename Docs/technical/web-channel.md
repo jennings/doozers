@@ -1423,16 +1423,19 @@ are no agent RPCs yet (PLAN section 8.7).
   (`agents::split_list`).
 - Tools are chosen with checkboxes (`agents::tool_picker`), shared by the create and edit forms.
   `agent.toml` keeps `tools` as a list of globs; a box stands for one entry: a core tool's name
-  (`CORE_TOOLS`, with a one-line note each) or `<instance>__*` for each toolset in the running
-  configuration, of `doozers.toml` or stored. A box is posted as the field `tool:<entry>` (browsers
-  send only ticked boxes, so the forms read them through a flattened map). Any other entry is the
-  "Other tools" text (`tools`): `split` separates the two when the form is filled in, `compose`
-  joins them on save (boxes in the picker's order, then the text as written, without repeats), so a
-  hand-written `github__create_*` or `memory*` survives a save. An entry in the text that covers a
-  box (`glob::matches(entry, <box's entry>)`; for a toolset the probe is `<instance>__*` itself, so
-  `*` covers it and `github__create_*` doesn't) shows the box ticked and disabled, and `compose`
-  leaves that box out. A posted `tool:` field that no box stands for is ignored. Saving rewrites
-  `tools` only if the resulting list differs from the file's.
+  (`CORE_TOOLS`, with a one-line note each), `<instance>__*` for each global toolset in the running
+  configuration, of `doozers.toml` or stored, or `my_<instance>__*` for each toolset the agent's
+  owner has. `ToolPicker::new`, `split`, and `compose` take the owner: the signed-in user in their
+  own section, the owner the admin's form names or else the agent's, and none for a global agent,
+  which has no such box. A box is posted as the field `tool:<entry>` (browsers send only ticked
+  boxes, so the forms read them through a flattened map). Any other entry is the "Other tools" text
+  (`tools`): `split` separates the two when the form is filled in, `compose` joins them on save
+  (boxes in the picker's order, then the text as written, without repeats), so a hand-written
+  `github__create_*` or `memory*` survives a save. An entry in the text that covers a box
+  (`glob::matches(entry, <box's entry>)`; for a toolset the probe is `<instance>__*` itself, so `*`
+  covers it and `github__create_*` doesn't) shows the box ticked and disabled, and `compose` leaves
+  that box out. A posted `tool:` field that no box stands for is ignored. Saving rewrites `tools`
+  only if the resulting list differs from the file's.
 - Environments are chosen with checkboxes too (`agents::environment_picker`), between Models and
   Tools, on both forms. A box is posted as `environment:<instance>`, read from the same flattened
   map as the tool boxes (`picked_environments`). The boxes are the instances of the running
@@ -1765,7 +1768,8 @@ every POST. [Environment workspaces](environments.md#calls) describes the calls 
 ## Toolset pages
 
 The web UI calls toolset instances MCP servers: the sidebar entry, the pages, and their addresses
-(`/admin/mcp-servers`). The code and the rest of the docs keep the name toolset.
+(`/admin/mcp-servers` for the shared ones, `/mcp-servers` for a user's own). The code and the rest
+of the docs keep the name toolset.
 
 In `toolsets.rs`: `web.install_toolsets(builder, manager, admin, registry, not_imported)`, which
 `serve` calls last, with the `Arc<InstanceManager<ToolsetInstanceHost>>`, the
@@ -1853,6 +1857,31 @@ plugins page's `plugin_row`) and the registry for the tool list, because the man
   - On the error page, 404 for a toolset that is gone, and 500 for a database error (`Store`).
 
   The page says that running conversations keep the old tool names.
+
+The same routes are under `/mcp-servers` for a user's own servers: `install_toolsets` merges two
+copies of the router, each with its own `ToolsetPages` state whose `Scope` says which it is, as the
+agent pages do. `Scope::Admin` is everything above, behind `may_administer`. `Scope::Mine` is for
+every signed-in user and their own instances only:
+
+- **Calls.** Every call goes through `manager.owned_by(&user)` with the signed-in user, so another
+  user's server, and a shared one, is a 404 as if it didn't exist: a name is looked up among the
+  owner's instances only. The routes are `/mcp-servers`, `/mcp-servers/new`, `/mcp-servers/<name>`,
+  and the `edit`, `rename`, `remove`, and `restart` pages under it, with the same answers.
+- **Navigation.** The link is "MCP servers" in the "You" group (`Nav::MyMcpServers`). The admin one,
+  "MCP servers" in "Admin", has the screen-reader hint "shared by all users".
+- **The form.** It leaves out the settings a user's server can't have: `skills` and `insecure` of
+  `mcp` (`USER_HIDDEN`), so a posted one is never read. The name help and the pages show the tool
+  prefix as `my_<name>`. A user's server is checked before it is stored:
+  `AddressPolicy::check_saved` (`ToolsetPages::check_address`) refuses a plain `http` URL,
+  `localhost`, a private or link-local address, and a host name that resolves to one, as a 400 on
+  the `url` field. The connection checks again.
+- **State.** The admin service lists the global instances only, so a user's page shows the state
+  that the manager reports from the supervisor (`InstanceHost::status`), and the tool count and the
+  tools from `ToolIndex::owned_tools`.
+- **Sign-in callback.** The page of an OAuth server shows `/connections/my_<name>/callback` in a
+  read-only box with a copy button, as the shared one does.
+- **Agent links.** The removal and rename pages list the owner's agents (`/agents/<id>/edit`) whose
+  entries start with `my_<name>__`.
 
 ## Provider pages
 
@@ -2007,10 +2036,16 @@ answer is `no-store`.
 
 | Route                                  | Does                                                           |
 | -------------------------------------- | -------------------------------------------------------------- |
-| `GET /connections`                     | the toolsets with `auth.oauth`, and whether the user is signed in |
+| `GET /connections`                     | the global toolsets with `auth.oauth` and the user's own as `my_<name>`, and whether the user is signed in |
 | `GET /connections/<name>/sign-in?csrf=` | `check_csrf`, `begin_sign_in`, then 303 to the authorization server |
 | `GET /connections/<name>/callback`     | `finish_sign_in` for `<name>` with `code`, `state`, and `iss`; 303 back |
 | `POST /connections/<name>/sign-out`    | `check_csrf`, then `sign_out`; 303 back                        |
+
+The routes are the same for the user's own servers, with `my_<name>` in the place of `<name>`:
+`/connections/my_notes/sign-in`, `/callback`, and `/sign-out`. A global instance name never has a
+`_`, so `Target::of` tells them apart by the prefix: a `my_` name is the signed-in user's own
+instance (`SignIns::begin_sign_in_of` and its siblings take the owner), and no other user can reach
+it. For another user the name is a server they don't have, and the sign-in is a 404.
 
 - **GETs that leave Doozers.** The sign-in and the callback are `GET`s, as the redirects are. The
   pages' `form-action 'self'` would stop a form post that redirects to another origin. The sign-in
@@ -2021,9 +2056,10 @@ answer is `no-store`.
   signs no one in. The session cookie is `SameSite=Lax`, so it comes with the top-level redirect
   back.
 - **The callback URL** is `WebChannel::link_base()` (`public_url`, else the listener's address) plus
-  `/connections/<name>/callback`, one per toolset, with the name as stored. The toolset's page shows
-  it as **Sign-in callback**, for the owner to register with the server's OAuth app. A rename
-  changes it.
+  `/connections/<name>/callback`, one per toolset, with the name as stored, or
+  `/connections/my_<name>/callback` for a user's own. The toolset's page shows it as
+  **Sign-in callback**, in a read-only box with a copy button, for the owner to register with the
+  server's OAuth app. A rename changes it.
 - **Errors.** An `error` from the authorization server is a 400 page naming it. A sign-in that can't
   start or finish is a 502 page with the reason, and a toolset that isn't there or isn't running is
   a 404.

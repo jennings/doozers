@@ -3,10 +3,14 @@
 {% block title %}New MCP server - MCP servers - Doozers{% endblock %}
 
 {% block content %}
-<a class="back" href="/admin/mcp-servers">MCP servers</a>
+<a class="back" href="{{ base }}">MCP servers</a>
 <h1>New MCP server</h1>
+{%- if mine %}
+<p class="lede">Choose the plugin. <code>mcp</code> reaches a remote MCP server by its URL. Any other plugin runs a server on this machine, from a table your administrator put in doozers.toml, with the settings you give it. Only your agents can use the server.</p>
+{%- else %}
 <p class="lede">Choose the plugin. <code>mcp</code> reaches a remote MCP server by its URL. Any other plugin runs a server on this machine from a <code>[toolset.&lt;name&gt;]</code> table in doozers.toml. You can add one MCP server for each set of settings, such as one per account.</p>
-<form class="card form" method="get" action="/admin/mcp-servers/new">
+{%- endif %}
+<form class="card form" method="get" action="{{ base }}/new">
 <div class="field">
 <label for="plugin">Plugin</label>
 <select id="plugin" name="plugin">
@@ -21,7 +25,7 @@
 </div>
 <div class="form-actions">
 <button type="submit" class="button-primary">Continue</button>
-<a class="button button-quiet" href="/admin/mcp-servers">Cancel</a>
+<a class="button button-quiet" href="{{ base }}">Cancel</a>
 </div>
 </form>
 {% endblock %}

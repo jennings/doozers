@@ -1114,7 +1114,8 @@ toolset is a stdio MCP server written with `rmcp` and configured with `command` 
 
 Each toolset instance is one MCP server: a row of the `instances` table (section 7.2) of a toolset
 plugin. Admins make, edit, rename, and remove them in the web UI (Admin → MCP servers) and the admin
-RPCs while Doozers runs. There are two toolset plugins:
+RPCs while Doozers runs, and members do the same for their own on You → MCP servers. There are two
+toolset plugins:
 
 - A stdio plugin: a `[toolset.<name>]` table of `doozers.toml`, written by the operator: a required
   `command` (an absolute path or a name on the operator's `PATH`) with `args` and `env`, the sandbox
@@ -1146,13 +1147,15 @@ OAuth tokens) is keyed by its id, so a rename changes the prefix, rewrites the a
 `ask` globs, and moves nothing.
 
 A member can have toolset instances of their own: an instance of `mcp` with any authentication
-method, or of a stdio plugin with its own values for the plugin's fields. A user's instance is used
-by the user's own agents only, and its tools are named `my_<name>__<tool>` (section 6.5). The name
-only has to be unique among the user's own toolset instances. A connection the core makes for one
-follows the user address limits (a public address over HTTPS, plus `[core] user_networks`), a member
-can't offer skill directories on the host, and a disabled user's instances don't connect. Removing a
-user deletes their instances and secrets, which sit in the user's own space of the secret store
-(`users/<user>/instances/<id>/…`). A user's OAuth server is signed in by the owner alone.
+method, or of a stdio plugin with its own values for the plugin's fields. They add them on You → MCP
+servers, and the owner's agent forms have a box for each. A user's instance is used by the user's
+own agents only, and its tools are named `my_<name>__<tool>` (section 6.5). The name only has to be
+unique among the user's own toolset instances. A connection the core makes for one follows the user
+address limits (a public address over HTTPS, plus `[core] user_networks`), a member can't offer
+skill directories on the host, and a disabled user's instances don't connect. Removing a user
+deletes their instances and secrets, which sit in the user's own space of the secret store
+(`users/<user>/instances/<id>/…`). A user's OAuth server is signed in by the owner alone, on
+Connections, where it is listed as `my_<name>`.
 
 How MCP maps onto Doozers:
 

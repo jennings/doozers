@@ -16,22 +16,22 @@
 <thead><tr><th>MCP server</th><th>Your sign-in</th><th><span class="sr-only">Actions</span></th></tr></thead>
 <tbody>
 {%- for server in servers %}
-<tr id="connection-{{ server.name }}">
-<td data-label="MCP server" class="m-title"><code>{{ server.name }}</code></td>
+<tr id="connection-{{ server.label }}">
+<td data-label="MCP server" class="m-title"><code>{{ server.label }}</code></td>
 {%- if let Some(error) = server.failure %}
 <td data-label="Your sign-in" class="m-split"><span class="pill pill-warn m-aside">Not available</span> <span class="muted m-body">{{ error }}</span></td>
 <td></td>
 {%- else if let Some(since) = server.signed_in %}
 <td data-label="Your sign-in" class="m-split"><span class="pill pill-ok m-aside">Signed in</span> <span class="muted m-meta">Tokens updated {{ since }}</span></td>
 <td class="row-actions">
-<form method="post" action="/connections/{{ server.name }}/sign-out">
+<form method="post" action="{{ server.base }}/sign-out">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<button type="submit" class="button-small" aria-label="Sign out of {{ server.name }}">Sign out</button>
+<button type="submit" class="button-small" aria-label="Sign out of {{ server.label }}">Sign out</button>
 </form>
 </td>
 {%- else %}
 <td data-label="Your sign-in" class="m-split"><span class="pill pill-neutral m-aside">Not signed in</span></td>
-<td class="row-actions"><a class="button button-small button-primary" href="/connections/{{ server.name }}/sign-in?csrf={{ csrf }}" aria-label="Sign in to {{ server.name }}">Sign in</a></td>
+<td class="row-actions"><a class="button button-small button-primary" href="{{ server.base }}/sign-in?csrf={{ csrf }}" aria-label="Sign in to {{ server.label }}">Sign in</a></td>
 {%- endif %}
 </tr>
 {%- endfor %}
