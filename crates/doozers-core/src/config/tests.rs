@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use doozers_store::JournalMode;
+use doozers_types::UserId;
 use tempfile::TempDir;
 
 use super::*;
@@ -1210,6 +1211,46 @@ fn agent_defaults() {
     assert_eq!(agent.approval_timeout, Duration::from_secs(600));
     assert_eq!(agent.idle_reset, None);
     assert!(agent.jobs.is_empty());
+    assert_eq!(agent.owner, None);
+    assert!(agent.is_global());
+    assert!(agent.usable_by(&UserId::new("ann").unwrap()));
+}
+
+#[test]
+fn a_user_agent_has_an_owner_only_that_user_may_use_and_no_jobs() {
+    let home = with_provider();
+    home.agent(
+        "ann-helper",
+        "owner = \"ann\"\nmodels = [\"anthropic/claude-sonnet-4-5\"]",
+    );
+    let config = home.load_ok();
+    let agent = &config.agents[&agent_id("ann-helper")];
+    assert_eq!(agent.owner, Some(UserId::new("ann").unwrap()));
+    assert!(!agent.is_global());
+    assert!(agent.usable_by(&UserId::new("ann").unwrap()));
+    assert!(!agent.usable_by(&UserId::new("bob").unwrap()));
+
+    let job = "[[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"";
+    let home = with_provider();
+    home.agent(
+        "ann-helper",
+        &format!("owner = \"ann\"\nmodels = [\"anthropic/m\"]\n{job}"),
+    );
+    assert_error(
+        &home,
+        "agents/ann-helper/agent.toml",
+        "jobs",
+        "no `[[jobs]]`",
+    );
+
+    let home = with_provider();
+    home.agent("ann-helper", "owner = \"\"\nmodels = [\"anthropic/m\"]");
+    assert_error(
+        &home,
+        "agents/ann-helper/agent.toml",
+        "owner",
+        "must not be empty",
+    );
 }
 
 #[test]
@@ -1249,7 +1290,7 @@ fn validate_agent_checks_a_source_as_loading_does() {
         .validate_agent(
             &home.root,
             "bunter",
-            "models = [\"anthropic/m\"]\nowner = \"x\"",
+            "models = [\"anthropic/m\"]\ncolour = \"x\"",
         )
         .unwrap();
     assert_eq!(ignored.id.as_str(), "bunter");
@@ -1767,7 +1808,7 @@ fn unknown_agent_keys_are_ignored_and_reported_after_those_of_doozers_toml() {
     let home = with_provider();
     home.agent(
         "jeeves",
-        "models = [\"anthropic/m\"]\nowner = \"stephen\"\n\
+        "models = [\"anthropic/m\"]\ncolour = \"stephen\"\n\
          [[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"\ndeliver_to = \"stephen\"\n",
     )
     .agent("bunter", "models = [\"anthropic/m\"]\ntoools = [\"x\"]\n");
@@ -1796,7 +1837,7 @@ fn unknown_agent_keys_are_ignored_and_reported_after_those_of_doozers_toml() {
                 home.path("agents/bunter/agent.toml").display()
             ),
             format!(
-                "{}:2:1: unknown key `owner` (ignored)",
+                "{}:2:1: unknown key `colour` (ignored)",
                 home.path("agents/jeeves/agent.toml").display()
             ),
             format!(
