@@ -289,7 +289,7 @@ impl<H: InstanceHost> InstanceManager<H> {
             .remove_instance(self.kind(), &row.name, Timestamp::now())
             .await?;
         if let Ok(instance_name) = InstanceName::new(row.name.clone()) {
-            self.host.stop(row.id, &instance_name).await;
+            self.host.stop_removed(row.id, &instance_name).await;
         }
         lock(&self.state).remove(&row.id);
         self.host.removed(row.id).await;

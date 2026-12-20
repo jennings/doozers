@@ -3,9 +3,8 @@
 //! client credentials from a fake token endpoint, or TLS with a test certificate authority. A
 //! wrong token, a refused token request, or an untrusted certificate leaves it backing off; an
 //! unreachable plugin is retried until it comes up, and again after it goes away; stopping the
-//! core only disconnects, which ends the plugin's channel for it; a restart closes the old
-//! connection for good, even though its channel object is still referenced; and one plugin serves
-//! several instances, a connection and a channel each.
+//! core only disconnects, and the next core gets the events that arrived in between; a restart
+//! closes the old connection for good, even though its channel object is still referenced.
 
 mod support;
 
@@ -182,15 +181,6 @@ fn header(head: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The table of the remote echo plugin at `url`, whose test files are in `files`, followed by
-/// `extra` lines.
-fn table(url: &str, files: &Path, extra: &str) -> String {
-    format!(
-        "[channel.echo]\naddress = \"{url}\"\nconfig = {{ files = \"{}\" }}\n{extra}",
-        files.display()
-    )
-}
-
 /// The echo instance's state.
 fn state(core: &Core) -> PluginState {
     core.host.status("echo").unwrap().state
@@ -238,20 +228,14 @@ async fn round_trip(home: &Home, core: &Core, id: &str, count: usize) {
     .await;
 }
 
-/// How many connections of the plugin whose data directory is `data` have a channel's state now.
-fn connections(data: &Path) -> usize {
-    std::fs::read_dir(data.join("connections")).map_or(0, Iterator::count)
-}
-
 #[tokio::test]
 async fn a_remote_plugin_carries_messages_and_a_stopping_core_only_disconnects() {
     let mut home = Home::serving("");
     let data = home.remote_data_dir("echo");
     let mut plugin = Remote::start("127.0.0.1:0", &data, Some("s3cret-token"), None).await;
-    home.add_channels(&table(
-        &format!("http://{}", plugin.addr),
-        &data,
-        "auth = { bearer = { env = \"ECHO_TOKEN\" } }",
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"\nauth = {{ bearer = {{ env = \"ECHO_TOKEN\" }} }}",
+        plugin.addr
     ));
     home.set_env("ECHO_TOKEN", "s3cret-token");
 
@@ -265,20 +249,15 @@ async fn a_remote_plugin_carries_messages_and_a_stopping_core_only_disconnects()
     assert_eq!(status.describe.unwrap().version, env!("CARGO_PKG_VERSION"));
     round_trip(&home, &core, "first", 1).await;
 
-    // Stopping the core disconnects; the plugin keeps running, and the connection's channel and
-    // data directory are gone with it.
-    assert_eq!(connections(&data), 1);
+    // Stopping the core disconnects; the plugin keeps running.
     core.stop().await;
     assert!(plugin.alive());
-    wait_until(|| (connections(&data) == 0).then_some(())).await;
 
-    // A message that arrives while no core is connected waits for the next connection: the
-    // plugin has no channel to read it.
+    // A message arriving while no core is connected waits in the plugin's spool.
     home.inject("echo", "between", &owner_message("between", "between", &[]));
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(data.join("inject/between.json").exists());
+    wait_until(|| (!data.join("inject/between.json").exists()).then_some(())).await;
 
-    // The next core connects (configuring a channel again) and gets it.
+    // The next core connects (configuring the plugin the same way again) and gets it.
     let core = home.start_core().await;
     assert!(matches!(state(&core), PluginState::Running { .. }));
     let messages = core.turns.wait_for(1).await;
@@ -292,9 +271,11 @@ async fn a_remote_plugin_carries_messages_and_a_stopping_core_only_disconnects()
 #[tokio::test]
 async fn a_restart_closes_the_old_connection_for_good() {
     let home = Home::serving("");
-    let data = home.remote_data_dir("echo");
-    let plugin = Remote::start("127.0.0.1:0", &data, None, None).await;
-    home.add_channels(&table(&format!("http://{}", plugin.addr), &data, ""));
+    let plugin = Remote::start("127.0.0.1:0", &home.remote_data_dir("echo"), None, None).await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"",
+        plugin.addr
+    ));
     let core = home.start_core().await;
     round_trip(&home, &core, "before", 1).await;
 
@@ -333,12 +314,16 @@ async fn a_restart_closes_the_old_connection_for_good() {
 #[tokio::test]
 async fn a_wrong_bearer_token_is_refused_and_retried() {
     let mut home = Home::serving("");
-    let data = home.remote_data_dir("echo");
-    let plugin = Remote::start("127.0.0.1:0", &data, Some("right"), None).await;
-    home.add_channels(&table(
-        &format!("http://{}", plugin.addr),
-        &data,
-        "auth = { bearer = { env = \"ECHO_TOKEN\" } }",
+    let plugin = Remote::start(
+        "127.0.0.1:0",
+        &home.remote_data_dir("echo"),
+        Some("right"),
+        None,
+    )
+    .await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"\nauth = {{ bearer = {{ env = \"ECHO_TOKEN\" }} }}",
+        plugin.addr
     ));
     home.set_env("ECHO_TOKEN", "right");
     // The first start imports the channel and connects. The plugin's answer imports its settings,
@@ -383,12 +368,16 @@ async fn a_plugin_with_no_credentials_stays_unconnected_and_a_credential_change_
     home.start_core().await.stop().await;
 
     // A remote plugin added since has no credentials, and `auth` in its table is ignored.
-    let data = home.remote_data_dir("echo");
-    let mut plugin = Remote::start("127.0.0.1:0", &data, Some("right"), None).await;
-    home.add_channels(&table(
-        &format!("http://{}", plugin.addr),
-        &data,
-        "auth = { bearer = \"right\" }",
+    let mut plugin = Remote::start(
+        "127.0.0.1:0",
+        &home.remote_data_dir("echo"),
+        Some("right"),
+        None,
+    )
+    .await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"\nauth = {{ bearer = \"right\" }}",
+        plugin.addr
     ));
     let core = home.start_core_without_credentials().await;
     let keys: Vec<String> = core
@@ -438,12 +427,20 @@ async fn a_plugin_with_no_credentials_stays_unconnected_and_a_credential_change_
             "echo",
             "echo",
             Settings {
-                values: serde_json::json!({ "files": data }),
+                values: serde_json::json!({}),
                 ..Settings::default()
             },
         )
         .await
         .unwrap();
+    let row = core
+        .runtime
+        .store
+        .instance(Kind::Channel, "echo")
+        .await
+        .unwrap()
+        .unwrap();
+    home.track_remote("echo", &home.remote_data_dir("echo"), &row.key);
     running(&core).await;
     round_trip(&home, &core, "connected", 1).await;
 
@@ -477,7 +474,7 @@ async fn an_unreachable_plugin_is_retried_until_it_comes_up_and_after_it_goes_aw
     let data = home.remote_data_dir("echo");
     let plugin = Remote::start("127.0.0.1:0", &data, None, None).await;
     let addr = plugin.addr;
-    home.add_channels(&table(&format!("http://{addr}"), &data, ""));
+    home.add_channels(&format!("[channel.echo]\naddress = \"http://{addr}\""));
     // The first start imports the channel and connects, and the plugin's answer imports its
     // settings, which Doozers remembers.
     home.start_core().await.stop().await;
@@ -516,15 +513,18 @@ async fn oauth_client_credentials_get_the_bearer_token() {
     )
     .await;
     let mut home = Home::serving("");
-    let data = home.remote_data_dir("echo");
-    let plugin = Remote::start("127.0.0.1:0", &data, Some("issued-token"), None).await;
-    home.add_channels(&table(
-        &format!("http://{}", plugin.addr),
-        &data,
-        &format!(
-            "\n[channel.echo.auth.oauth]\ntoken_url = \"{token_url}\"\nclient_id = \"doozers\"\n\
-             client_secret = {{ env = \"CLIENT_SECRET\" }}\nscopes = [\"echo\"]"
-        ),
+    let plugin = Remote::start(
+        "127.0.0.1:0",
+        &home.remote_data_dir("echo"),
+        Some("issued-token"),
+        None,
+    )
+    .await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"\n\n[channel.echo.auth.oauth]\n\
+         token_url = \"{token_url}\"\nclient_id = \"doozers\"\n\
+         client_secret = {{ env = \"CLIENT_SECRET\" }}\nscopes = [\"echo\"]",
+        plugin.addr
     ));
     home.set_env("CLIENT_SECRET", "client-s3cret");
     let core = home.start_core().await;
@@ -558,15 +558,18 @@ async fn a_refused_token_request_leaves_the_plugin_backing_off() {
     )
     .await;
     let mut home = Home::serving("");
-    let data = home.remote_data_dir("echo");
-    let plugin = Remote::start("127.0.0.1:0", &data, Some("issued-token"), None).await;
-    home.add_channels(&table(
-        &format!("http://{}", plugin.addr),
-        &data,
-        &format!(
-            "\n[channel.echo.auth.oauth]\ntoken_url = \"{token_url}\"\nclient_id = \"doozers\"\n\
-             client_secret = {{ env = \"CLIENT_SECRET\" }}"
-        ),
+    let plugin = Remote::start(
+        "127.0.0.1:0",
+        &home.remote_data_dir("echo"),
+        Some("issued-token"),
+        None,
+    )
+    .await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"http://{}\"\n\n[channel.echo.auth.oauth]\n\
+         token_url = \"{token_url}\"\nclient_id = \"doozers\"\n\
+         client_secret = {{ env = \"CLIENT_SECRET\" }}",
+        plugin.addr
     ));
     home.set_env("CLIENT_SECRET", "client-s3cret");
     // The first start imports the channel and connects, and the plugin's answer imports its
@@ -593,12 +596,16 @@ async fn a_refused_token_request_leaves_the_plugin_backing_off() {
 async fn tls_connects_to_a_trusted_certificate_only() {
     let pki = Pki::new();
     let home = Home::serving("");
-    let data = home.remote_data_dir("echo");
-    let plugin = Remote::start("127.0.0.1:0", &data, None, Some(&pki)).await;
-    home.add_channels(&table(
-        &format!("https://localhost:{}", plugin.addr.port()),
-        &data,
-        "",
+    let plugin = Remote::start(
+        "127.0.0.1:0",
+        &home.remote_data_dir("echo"),
+        None,
+        Some(&pki),
+    )
+    .await;
+    home.add_channels(&format!(
+        "[channel.echo]\naddress = \"https://localhost:{}\"",
+        plugin.addr.port()
     ));
 
     // The test authority is trusted: the first start imports the channel and connects, and the
@@ -652,6 +659,34 @@ async fn instance_running(core: &Core, view: &InstanceView) {
     .await;
 }
 
+/// Adds the instance `name` of `plugin` with `values`, waits until it runs, and finds its state
+/// on the plugin server whose data directory is `server`, under the key the core gave it.
+async fn add_remote(
+    home: &Home,
+    core: &Core,
+    server: &Path,
+    plugin: &str,
+    name: &str,
+    values: serde_json::Value,
+) -> InstanceView {
+    let view = core
+        .channels
+        .manager
+        .add(plugin, name, settings(values))
+        .await
+        .unwrap();
+    let row = core
+        .runtime
+        .store
+        .instance(Kind::Channel, name)
+        .await
+        .unwrap()
+        .unwrap();
+    home.track_remote(name, server, &row.key);
+    instance_running(core, &view).await;
+    view
+}
+
 #[tokio::test]
 async fn one_remote_plugin_serves_an_instance_on_each_connection() {
     let home = Home::serving("");
@@ -669,30 +704,19 @@ async fn one_remote_plugin_serves_an_instance_on_each_connection() {
     let core = home.start_core().await;
     let manager = &core.channels.manager;
     manager.refresh("echo").await;
-    wait_until(|| (connections(&server) == 0).then_some(())).await;
 
     // Two instances with different settings run on one server, a connection each.
-    let one_files = home.remote_data_dir("one");
-    let two_files = home.remote_data_dir("two");
-    let one = manager
-        .add(
-            "echo",
-            "one",
-            settings(serde_json::json!({ "files": one_files, "unavailable": ["bob"] })),
-        )
-        .await
-        .unwrap();
-    let two = manager
-        .add(
-            "echo",
-            "two",
-            settings(serde_json::json!({ "files": two_files })),
-        )
-        .await
-        .unwrap();
-    instance_running(&core, &one).await;
-    instance_running(&core, &two).await;
-    wait_until(|| (connections(&server) == 2).then_some(())).await;
+    let one = add_remote(
+        &home,
+        &core,
+        &server,
+        "echo",
+        "one",
+        serde_json::json!({ "unavailable": ["bob"] }),
+    )
+    .await;
+    let two = add_remote(&home, &core, &server, "echo", "two", serde_json::json!({})).await;
+    assert_ne!(home.data_dir("one"), home.data_dir("two"));
 
     // Each has the settings it was added with.
     let registry = &core.runtime.registry;
@@ -735,40 +759,40 @@ async fn one_remote_plugin_serves_an_instance_on_each_connection() {
     // opens a connection that is closed again, and disturbs neither instance.
     manager.refresh("echo2").await;
     manager.fields("echo2").unwrap();
-    wait_until(|| (connections(&server) == 2).then_some(())).await;
     say(&home, "one", "m3").await;
     say(&home, "two", "m4").await;
     assert!(plugin.alive());
 
     // A third instance, of the other table, takes a third connection.
-    let three_files = home.remote_data_dir("three");
-    let three = manager
-        .add(
-            "echo2",
-            "three",
-            settings(serde_json::json!({ "files": three_files })),
-        )
-        .await
-        .unwrap();
-    instance_running(&core, &three).await;
-    wait_until(|| (connections(&server) == 3).then_some(())).await;
+    add_remote(
+        &home,
+        &core,
+        &server,
+        "echo2",
+        "three",
+        serde_json::json!({}),
+    )
+    .await;
     say(&home, "three", "m5").await;
 
-    // Removing one closes its connection and destroys its channel. The others keep working.
+    // Removing one tells the plugin to forget its state. The others keep working.
+    let one_state = home.data_dir("one");
+    assert!(one_state.is_dir());
     manager.remove("one").await.unwrap();
-    wait_until(|| (connections(&server) == 2).then_some(())).await;
+    wait_until(|| (!one_state.exists()).then_some(())).await;
     say(&home, "two", "m6").await;
     say(&home, "three", "m7").await;
+    assert!(home.data_dir("two").is_dir());
 
-    // Restarting one is a new connection that configures the instance again.
+    // Restarting one is a new connection that configures the instance again, and finds the state
+    // the last one left.
     let first = home.lines("two", "sent.jsonl").len();
     manager.restart("two").await.unwrap();
     instance_running(&core, &two).await;
-    wait_until(|| (connections(&server) == 2).then_some(())).await;
     say(&home, "two", "m8").await;
     say(&home, "three", "m9").await;
     assert!(home.lines("two", "sent.jsonl").len() > first);
+    let _ = one;
     core.stop().await;
-    wait_until(|| (connections(&server) == 0).then_some(())).await;
     plugin.kill().await;
 }

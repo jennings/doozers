@@ -302,13 +302,28 @@ same way without `Shutdown`.
 Every channel instance of a remote plugin has its own supervisor, so its own `RemotePlugin`: its own
 TCP (and TLS) connection, `Configure` with that instance's settings, event stream, `GetBlob` and
 `PutBlob` calls, health checks, and `Secrets`. Nothing is shared between two instances of one plugin
-except the address and the credentials of the plugin's page. The SDK builds a component for each
+except the address and the credentials of the plugin's page. The SDK builds a channel for each
 connection ([Remote plugins](plugin-sdk.md#remote-plugins)), so an instance's backlog can't hold up
 another's, and one can't fetch another's blobs. Closing an instance's connection (a settings change,
-a restart, removing it) destroys its component in the plugin and leaves the others running. The
-connection that reconnects after a loss is a new connection, and the plugin gets the instance's
-current settings in its `Configure`. Nothing of the old connection is left, so work that was cut off
-is handled like a crash: the outbox sends it again, and event ids drop duplicates.
+a restart, a loss) drops its channel in the plugin and leaves the others running.
+
+The instance's state doesn't go with the connection. `Configure` carries the instance's key
+(`doozers_store::Instance::key`, 128 random bits the store gives every instance when its row is
+created and never changes, so a rename keeps it and a new instance of a removed one's name gets
+another), and the plugin keeps the instance's spool, blobs, and data directory under it. The
+connection that reconnects gets the instance's current settings in its `Configure` and finds the
+state: the events the core hadn't acked are sent again, the inbox drops the ones it stored by event
+id, and the outbox sends again what was cut off. A launched plugin isn't sent the key: its data
+directory is the core's, `data/channel/<id>/`. If the plugin still holds an older connection of the
+instance (a half-open one), it closes that one first, so the instance has one channel.
+
+Removing the instance tells the plugin to forget. `InstanceManager::remove` calls
+`InstanceHost::stop_removed`, and `ChannelHost` passes `forget` down through
+`PluginHost::remove_channel` and `Supervision::remove` to `Launch::forget`. The `Connected` plugin
+then sends `Shutdown` with `forget` set as it disconnects. This is best effort. An instance that
+isn't connected when it is removed leaves its state to the plugin's sweep of directories nothing
+used for 30 days, and so does a plugin that can't be reached. A stop for a settings change, a
+rename, or a disabled instance never sets it.
 
 `describe_channel_plugin`, which asks a plugin what it is before there is an instance, launches a
 process for a launched plugin. For a remote plugin it opens a connection of its own and closes it.
@@ -732,10 +747,14 @@ withdrawals.
   fail and nothing reaches the plugin through it, while the new connection carries messages. A
   plugin added after the first start has no credentials: it stays `Failed` and unconnected with its
   `auth` ignored (and listed), setting them connects it at once, and changing them to a wrong token
-  and back reconnects it each time without waiting for the backoff. Several instances of one remote
-  plugin, with different settings (the echo plugin's `files` and `unavailable`), run on one server,
-  a connection and a channel each: each answers with its own settings and its own messages, asking
-  about the plugin for another table of it (the `Describe` probe) leaves them running, a third
-  instance takes a third connection, removing one closes its connection and leaves the others
-  working, and restarting one connects and configures it again. The plugin's `connections/`
-  directory shows each connection's state, and it empties as they close.
+  and back reconnects it each time without waiting for the backoff. A message that arrives while no
+  core is connected is delivered once the next core connects, from the instance's own state in the
+  plugin. Several instances of one remote plugin, with different settings (the echo plugin's
+  `unavailable`), run on one server, a connection and a channel each, each with a state directory
+  under its own key: each answers with its own settings and its own messages, asking about the
+  plugin for another table of it (the `Describe` probe) leaves them running, a third instance takes
+  a third connection, removing one deletes its state in the plugin and leaves the others working,
+  and restarting one connects and configures it again, to the state it had.
+- `settings_tests.rs` and `supervisor/tests.rs` check that a remote instance's `Configure` carries
+  its key and a launched one's doesn't, and that only an instance removed for good is told to
+  forget.

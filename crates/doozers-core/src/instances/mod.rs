@@ -239,6 +239,13 @@ pub trait InstanceHost: Send + Sync + 'static {
     /// Stops the instance `id` called `name`, if it runs, and forgets why it was disabled.
     async fn stop(&self, id: InstanceId, name: &InstanceName);
 
+    /// Stops the instance `id` called `name` because it was removed for good. A host that keeps
+    /// state for an instance somewhere it can't delete itself (a remote plugin's) tells that place
+    /// to forget it. Otherwise the same as [`stop`](Self::stop).
+    async fn stop_removed(&self, id: InstanceId, name: &InstanceName) {
+        self.stop(id, name).await;
+    }
+
     /// Cleans up after the instance `id`, which was removed and stopped: what the host kept for it
     /// outside the secrets at `instances/<id>` (a data directory, a cache, users' own secrets).
     /// Called once, after [`stop`](Self::stop), under the manager's lock. A failure is the host's

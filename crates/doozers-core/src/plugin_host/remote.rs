@@ -85,13 +85,14 @@ impl RemotePlugin {
     }
 
     /// Disconnects (PLAN section 7.6): calls `Shutdown`, waiting up to `grace` for the answer,
-    /// and closes the connection. The plugin keeps running.
-    pub async fn stop(self, grace: Duration) {
+    /// and closes the connection. The plugin keeps running. With `forget`, the instance was
+    /// removed, and `Shutdown` tells the plugin to delete the state it keeps for it.
+    pub async fn stop(self, grace: Duration, forget: bool) {
         let span = self.span.clone();
         async move {
             if !self.closed.is_cancelled() {
                 let mut client = self.connection.plugin();
-                let shutdown = client.shutdown(ShutdownRequest::default());
+                let shutdown = client.shutdown(ShutdownRequest { forget });
                 match tokio::time::timeout(grace, shutdown).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(status)) => tracing::debug!(%status, "Shutdown failed"),

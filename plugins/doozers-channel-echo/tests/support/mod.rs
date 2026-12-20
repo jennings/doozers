@@ -39,6 +39,8 @@ pub struct Home {
     /// instance of a core started on this home is keyed by its id, and a remote plugin keeps its
     /// state outside the core's data root.
     data_dirs: Mutex<BTreeMap<String, PathBuf>>,
+    /// The data directory of the remote plugin server each remote instance is on, by name.
+    remote_servers: Mutex<BTreeMap<String, PathBuf>>,
 }
 
 impl Home {
@@ -88,6 +90,7 @@ impl Home {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             data_dirs: Mutex::default(),
+            remote_servers: Mutex::default(),
         }
     }
 
@@ -189,8 +192,9 @@ impl Home {
             .join(format!("{key}.json"))
     }
 
-    /// The data directory of the remote plugin `instance`, which the plugin keeps wherever its
-    /// operator put it. [`Home::data_dir`] returns it from now on.
+    /// The data directory of the remote plugin server that serves `instance`, which the plugin
+    /// keeps wherever its operator put it. A core started on this home finds the instance's own
+    /// state in it ([`Home::track_remote`]).
     pub fn remote_data_dir(&self, instance: &str) -> PathBuf {
         let dir = self
             .root
@@ -200,8 +204,15 @@ impl Home {
             .join("remote")
             .join(instance);
         fs::create_dir_all(&dir).unwrap();
-        lock_dirs(&self.data_dirs).insert(instance.to_owned(), dir.clone());
+        lock_dirs(&self.remote_servers).insert(instance.to_owned(), dir.clone());
         dir
+    }
+
+    /// Makes [`Home::data_dir`] of `instance` the directory the plugin server with data directory
+    /// `server` keeps the state of the instance with `key` in.
+    pub fn track_remote(&self, instance: &str, server: &Path, key: &[u8]) {
+        let dir = doozers_plugin_sdk::instance_data_dir(server, key);
+        lock_dirs(&self.data_dirs).insert(instance.to_owned(), dir);
     }
 
     /// Makes the echo plugin of `instance` emit `injection` (an `inject/*.json` document), as
@@ -325,7 +336,13 @@ impl Home {
                 let dir = self
                     .root
                     .plugin_data_dir(Kind::Channel, &row.id.to_string());
-                lock_dirs(&self.data_dirs).insert(row.name, dir.unwrap());
+                lock_dirs(&self.data_dirs).insert(row.name.clone(), dir.unwrap());
+            }
+            let server = lock_dirs(&self.remote_servers)
+                .get(row.name.as_str())
+                .cloned();
+            if let Some(server) = server {
+                self.track_remote(&row.name, &server, &row.key);
             }
         }
         tokio::time::timeout(WAIT, async {

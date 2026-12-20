@@ -12,10 +12,7 @@
 //!   "attachment_texts": [...]}`, the attachments read back through the SDK as UTF-8 (lossy).
 //! - `acks.jsonl`: one line per event the core acked: `{"event_id": "..."}`.
 //!
-//! Config (all optional): `files` (default: the data directory) is the directory of those files. A
-//! remote plugin's data directory belongs to one connection and is deleted with it, so the tests of
-//! remote instances keep the files elsewhere, one directory per instance. `namespace` (default
-//! `"echo"`), `echo` (default `false`: when set, every
+//! Config (all optional): `namespace` (default `"echo"`), `echo` (default `false`: when set, every
 //! sent message also comes back as an inbound message from `echo_sender`, default `"echo-user"`, in
 //! the same conversation, with its attachments, event id `echo-<n>`), and `unavailable` (recipients
 //! whose sends fail with `UNAVAILABLE`). Unknown keys are refused.
@@ -91,11 +88,6 @@ fn instance_fields() -> Vec<InstanceField> {
             .label("Token")
             .help("Unused: a secret setting, so tests can see where secrets go.")
             .secret(),
-        InstanceField::string("files")
-            .label("Directory of the test files")
-            .help(
-                "Where `inject/`, `sent.jsonl`, and `acks.jsonl` are. Default: the data directory.",
-            ),
     ]
 }
 
@@ -110,8 +102,6 @@ struct Config {
     echo_sender: String,
     #[serde(default)]
     unavailable: Vec<String>,
-    #[serde(default)]
-    files: Option<PathBuf>,
     /// Unused. Declared as a secret so tests can see where the core keeps secrets.
     #[serde(default)]
     #[allow(dead_code)]
@@ -183,10 +173,7 @@ struct Echo {
 impl Echo {
     async fn configure(ctx: Configure) -> Result<Self> {
         let config: Config = ctx.parse_config()?;
-        let data_dir = config
-            .files
-            .clone()
-            .unwrap_or_else(|| ctx.data_dir().to_owned());
+        let data_dir = ctx.data_dir().to_owned();
         tokio::fs::create_dir_all(data_dir.join(INJECT_DIR))
             .await
             .map_err(Error::other)?;

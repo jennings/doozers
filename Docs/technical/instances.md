@@ -198,12 +198,15 @@ is still launching waits for the old plugin's stop, so two copies never share a 
 - **Remote plugins serve an instance for each connection.** `check` has no limit on the instances of
   a remote plugin. Each instance has its own supervisor, which opens a connection with the
   instance's `Configure`, and the SDK's remote server builds a channel for each connection
-  ([Plugin host](plugin-host.md#one-connection-for-each-instance)). A settings change or removal
-  closes that instance's connection and destroys its channel, and the other instances keep working.
-  One server holds every connected instance's secrets, which the docs say plainly.
-- **Removing** stops the supervisor and plugin, unregisters the channel, and then `removed(id)`
-  deletes what the plugin host kept under the id: the data directory, pid file, sandbox spec, and
-  `Describe` cache entry. The secrets are deleted by the manager.
+  ([Plugin host](plugin-host.md#one-connection-for-each-instance)). `start` reads the instance's key
+  from its row and passes it down, and a remote plugin keeps the instance's state under it. A
+  settings change closes that instance's connection and drops its channel, and the state stays for
+  the next one. The other instances keep working. One server holds every connected instance's
+  secrets, so users who don't trust each other need launched plugins.
+- **Removing** stops the supervisor and plugin (`stop_removed`, which tells a connected remote
+  plugin to forget the instance's state), unregisters the channel, and then `removed(id)` deletes
+  what the plugin host kept under the id: the data directory, pid file, sandbox spec, and `Describe`
+  cache entry. The secrets are deleted by the manager.
 - **Disabled** instances are stopped, stay listed in the running configuration
   (`LiveConfig::set_channel_instance`), and so stay valid in routes, with the reason in
   `status(id)`. A plugin that is gone from `doozers.toml` disables its instances.

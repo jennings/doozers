@@ -40,6 +40,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -51,7 +52,7 @@ use doozers_proto::plugin::v1::{
     ConfigureRequest, DescribeRequest, DescribeResponse, SandboxGrants, ShutdownRequest,
     describe_response,
 };
-use doozers_store::{BlobStore, InstanceId};
+use doozers_store::{BlobStore, InstanceId, InstanceKey};
 use doozers_types::{Channel, Environment as _, validate_settings, without_blank};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::process::ChildStdout;
@@ -705,10 +706,16 @@ async fn describe_and_configure(
         config = without_blank(&config);
     }
 
+    // A remote plugin keeps the instance's state under its key. A launched plugin has a data
+    // directory of its own, and an environment has no key.
+    let instance_key = match instance.runtime {
+        InstanceRuntime::Remote(_) => instance.instance_key.clone(),
+        InstanceRuntime::Launched(_) => Vec::new(),
+    };
     let request = ConfigureRequest {
         instance: instance.name.as_str().to_owned(),
         config_json: config.to_string(),
-        ..ConfigureRequest::default()
+        instance_key,
     };
     let configured =
         tokio::time::timeout(CONFIGURE_TIMEOUT, connection.plugin().configure(request))
@@ -1050,6 +1057,11 @@ impl PluginHost {
     ///    the core had stored, by event id. Sends the old plugin was making fail as unavailable,
     ///    and the outbox sends them again.
     ///
+    /// `instance_key` is the stored instance's key ([`doozers_store::Instance::key`]), which a
+    /// remote plugin keeps the instance's state under, so step 3 holds for a remote plugin too: it
+    /// finds the files and the unacked events the instance had, whatever its settings now are. A
+    /// launched plugin has a data directory of its own and isn't sent the key.
+    ///
     /// Returns once step 1 is done and the new supervisor is started: the launch itself is the
     /// supervisor's, and shows in [`channel_status`](Self::channel_status). A built-in channel
     /// isn't a plugin and is refused.
@@ -1066,6 +1078,7 @@ impl PluginHost {
     pub async fn start_channel(
         &self,
         id: InstanceId,
+        instance_key: InstanceKey,
         plugin: &InstanceName,
         instance: &ChannelInstance,
         limits: ChannelLimits,
@@ -1073,7 +1086,8 @@ impl PluginHost {
     ) -> Result<(), String> {
         let key = id.to_string();
         let launching = PluginInstance::channel_keyed(instance, key.clone(), plugin.clone())
-            .ok_or_else(|| format!("the channel `{}` is built into Doozers", instance.name))?;
+            .ok_or_else(|| format!("the channel `{}` is built into Doozers", instance.name))?
+            .with_instance_key(instance_key);
         if let Some(earlier) = self.channels.status_of(&key) {
             self.wiring.detach(earlier.instance.as_str()).await;
         }
@@ -1100,13 +1114,18 @@ impl PluginHost {
     /// plugin is stopped (or its connection closed), and its channel is unregistered. Returns
     /// when that is done. Does nothing for an instance that isn't supervised. Its data directory
     /// stays.
-    pub async fn remove_channel(&self, id: InstanceId) {
+    ///
+    /// With `forget`, the instance is being removed for good, and a remote plugin that is
+    /// connected is told so in its `Shutdown`, so that it deletes the state it keeps for the
+    /// instance. That is best effort: an instance that isn't connected when it is removed, or a
+    /// plugin that can't be reached, leaves the state for the plugin's own sweep.
+    pub async fn remove_channel(&self, id: InstanceId, forget: bool) {
         let key = id.to_string();
         let Some(status) = self.channels.status_of(&key) else {
             return;
         };
         self.wiring.detach(status.instance.as_str()).await;
-        self.channels.remove(&key).await;
+        self.channels.remove(&key, forget).await;
         self.wiring.unregister(&status.instance);
     }
 
@@ -1287,6 +1306,7 @@ impl PluginHost {
                 instance,
                 attach,
                 plugins: self.plugins.clone(),
+                forget: Arc::default(),
             }),
         };
         supervision.supervise(key, name, component, config_hash, launch)
@@ -1614,6 +1634,8 @@ struct RemoteLaunch {
     instance: PluginInstance,
     attach: Arc<dyn Attach>,
     plugins: Plugins,
+    /// Set when the instance is removed, for the connection that is up (or the next).
+    forget: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -1652,7 +1674,7 @@ impl Launch for RemoteLaunch {
                 until_restart: false,
             })?;
         if let Err(error) = self.attach.attach_remote(&plugin).await {
-            plugin.stop(REMOTE_SHUTDOWN_TIMEOUT).await;
+            plugin.stop(REMOTE_SHUTDOWN_TIMEOUT, false).await;
             return Err(LaunchFailure {
                 message: format!(
                     "cannot register the plugin's {}: {}",
@@ -1666,11 +1688,16 @@ impl Launch for RemoteLaunch {
         Ok(Box::new(Connected {
             plugin,
             service: self.instance.spec.service,
+            forget: Arc::clone(&self.forget),
         }))
     }
 
     async fn ended(&self) {
         self.attach.detach();
+    }
+
+    fn forget(&self) {
+        self.forget.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1679,6 +1706,8 @@ struct Connected {
     plugin: RemotePlugin,
     /// The gRPC service whose health is checked.
     service: &'static str,
+    /// Set when the instance is removed: its `Shutdown` then says to forget its state.
+    forget: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -1706,7 +1735,8 @@ impl Running for Connected {
     }
 
     async fn stop(self: Box<Self>) {
-        self.plugin.stop(REMOTE_SHUTDOWN_TIMEOUT).await;
+        let forget = self.forget.load(Ordering::SeqCst);
+        self.plugin.stop(REMOTE_SHUTDOWN_TIMEOUT, forget).await;
     }
 }
 

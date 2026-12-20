@@ -41,7 +41,8 @@ token_file = "/etc/doozers/discord.token"
 ```
 
 - `listen`: the address to listen on. Required.
-- `data`: the plugin's data directory. Required. Doozers creates it if it's missing.
+- `data`: the directory where the plugin keeps the state of each channel it serves. Required. The
+  plugin creates it if it's missing.
 - `tls_cert` and `tls_key`: a PEM certificate chain and its private key. Set both or neither.
 - `token_file`: the file with the token.
 
@@ -118,18 +119,35 @@ bots.
 
 **One plugin process holds the settings of every channel connected to it in its memory, including
 secrets such as a Discord bot token.** Only the plugin's code and the person who runs it keep the
-channels apart. Launch plugins whose users don't trust each other: Doozers then starts a process for
-each channel. Don't share one remote plugin between them.
+channels apart. If the people who use the channels don't trust each other, let Doozers launch the
+plugin, which gives each channel a process of its own.
+
+## Where the plugin keeps a channel's state
+
+The plugin keeps what a channel needs between connections, such as the messages Doozers hasn't
+acknowledged, an email channel's conversation threads, and a WhatsApp login, in a directory of its
+own for that channel. Renaming a channel keeps its state.
+
+Changing a channel's settings, restarting it, restarting Doozers, or losing the network closes the
+connection and opens a new one. The channel keeps its state, and the plugin sends again the messages
+Doozers hadn't acknowledged. Doozers drops the ones it already has.
+
+Removing a channel deletes its state, if Doozers can reach the plugin. A channel that stays
+disabled, or that Doozers doesn't connect for 30 days, loses its state the same way. Back up the
+plugin's `data` directory if you need the state to survive losing the machine.
+
+## Upgrade from an earlier version
+
+Earlier versions kept a remote channel plugin's state at the top of its `data` directory. The plugin
+doesn't read or delete that now, and warns at startup that it is there. Messages that were waiting
+there when you upgraded aren't sent. Link a WhatsApp channel again. Replies to email conversations
+from before the upgrade fail. Delete the old files when nothing needs them.
 
 ## Change the plugin's settings
 
 Change a channel's settings on its page. Doozers closes the channel's connection and opens a new one
-with the new settings. The plugin doesn't restart, and its other channels aren't affected.
-
-The plugin keeps nothing between connections. It builds the channel again from the settings Doozers
-sends, its data directory starts empty, and events Doozers hadn't acknowledged when the connection
-closed are lost. A plugin that has to keep something, such as a WhatsApp login, needs Doozers to
-launch it.
+with the new settings. The plugin doesn't restart, and its other channels aren't affected. The
+channel keeps its state, as described above.
 
 ## Run an environment plugin remotely
 

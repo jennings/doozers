@@ -39,6 +39,8 @@ struct FakeLaunch {
     healthy: Arc<AtomicBool>,
     health_checks: Arc<AtomicU32>,
     pids: AtomicU32,
+    /// How many times the instance was removed for good.
+    forgotten: AtomicU32,
 }
 
 #[async_trait]
@@ -88,6 +90,10 @@ impl Launch for FakeLaunch {
                 }))
             }
         }
+    }
+
+    fn forget(&self) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -171,6 +177,7 @@ impl Harness {
             healthy: Arc::new(AtomicBool::new(true)),
             health_checks: Arc::new(AtomicU32::new(0)),
             pids: AtomicU32::new(0),
+            forgotten: AtomicU32::new(0),
         });
         Self {
             supervision: Supervision::new(DescribeCache::new(&root, Kind::Channel)),
@@ -445,6 +452,7 @@ fn another_launch(
         healthy: Arc::new(AtomicBool::new(true)),
         health_checks: Arc::new(AtomicU32::new(0)),
         pids: AtomicU32::new(0),
+        forgotten: AtomicU32::new(0),
     });
     (fake, launched, stopped)
 }
@@ -513,14 +521,36 @@ async fn a_removed_instance_is_stopped_and_forgotten() {
     h.start();
     h.next_launch().await;
     h.settle().await;
-    h.supervision.remove("irc").await;
+    h.supervision.remove("irc", false).await;
     assert_eq!(h.stopped.try_recv().ok(), Some(1));
     assert!(h.supervision.status_of("irc").is_none());
     assert!(!h.supervision.restart_key("irc"));
     // Removing what isn't supervised changes nothing.
-    h.supervision.remove("irc").await;
+    h.supervision.remove("irc", false).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(h.launched.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_instance_removed_for_good_is_told_to_forget() {
+    let mut h = Harness::new(&[]);
+    h.start();
+    h.next_launch().await;
+    h.settle().await;
+    h.supervision.remove("irc", false).await;
+    assert_eq!(
+        h.fake.forgotten.load(Ordering::SeqCst),
+        0,
+        "stopped, to start again"
+    );
+
+    h.start();
+    h.next_launch().await;
+    h.settle().await;
+    h.supervision.remove("irc", true).await;
+    assert_eq!(h.fake.forgotten.load(Ordering::SeqCst), 1);
+    // The plugin was told before it was stopped.
+    assert_eq!(h.stopped.try_recv().ok(), Some(1));
 }
 
 /// What a subscriber wrote, to see how the supervisor's log lines read.
