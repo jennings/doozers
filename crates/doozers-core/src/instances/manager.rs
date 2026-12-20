@@ -48,6 +48,9 @@ pub struct InstanceManager<H: InstanceHost> {
     /// Held for the whole of each change.
     pub(super) changing: tokio::sync::Mutex<()>,
     state: Mutex<BTreeMap<InstanceId, InstanceStatus>>,
+    /// The user instances that aren't started because their owner can't be served
+    /// ([`InstanceHost::owner_unavailable`]), so a change in the owner's state finds them.
+    owner_stopped: Mutex<BTreeSet<InstanceId>>,
 }
 
 impl<H: InstanceHost> std::fmt::Debug for InstanceManager<H> {
@@ -79,6 +82,7 @@ impl<H: InstanceHost> InstanceManager<H> {
             agent_lock: options.agent_lock,
             changing: tokio::sync::Mutex::new(()),
             state: Mutex::new(BTreeMap::new()),
+            owner_stopped: Mutex::new(BTreeSet::new()),
         });
         let rows = manager.store.managed_instances(manager.kind()).await?;
         // Each plugin is asked what its settings are once, all at once: a plugin that doesn't
@@ -354,6 +358,18 @@ impl<H: InstanceHost> InstanceManager<H> {
         if let Some(reason) = self.host.locked(&row.plugin) {
             return Err(InstanceError::Refused { reason });
         }
+        // An instance that doesn't run (its owner is disabled, or it failed to start) can't be told
+        // to forget by stopping it, so the host is given what it needs to do that, while the
+        // settings the removal clears are still there.
+        let running = matches!(
+            lock(&self.state).get(&row.id),
+            Some(InstanceStatus::Running)
+        );
+        let stopped = if running || !self.host.forgets_stopped() {
+            None
+        } else {
+            self.forgettable(&row).await
+        };
         match owner {
             None => {
                 self.store
@@ -371,7 +387,11 @@ impl<H: InstanceHost> InstanceManager<H> {
                 .stop_removed(row.id, row.owner.as_ref(), &instance_name)
                 .await;
         }
+        if let Some(candidate) = stopped {
+            self.host.forget_stopped(&row, &candidate).await;
+        }
         lock(&self.state).remove(&row.id);
+        lock(&self.owner_stopped).remove(&row.id);
         self.host.removed(row.id).await;
         if let Some(root) = secrets_root(row.owner.as_ref(), row.id) {
             for secret in self.secrets.list(Some(&root)).await? {
@@ -420,6 +440,29 @@ impl<H: InstanceHost> InstanceManager<H> {
             }
         }
         Ok(views)
+    }
+
+    /// Brings the instances users own in line with their owners, after the users changed: an
+    /// instance whose owner can't be served now ([`InstanceHost::owner_unavailable`], a disabled
+    /// user's) is stopped and shown disabled with the reason, and one that was stopped for that
+    /// reason is started again when the reason is gone. Nothing else is touched: an instance that
+    /// failed for another reason isn't tried again, and one that is running stays so.
+    ///
+    /// # Errors
+    ///
+    /// [`InstanceError::Store`] if the rows can't be read.
+    pub async fn sync_owners(&self) -> Result<(), InstanceError> {
+        let _changing = self.changing.lock().await;
+        let rows = self.store.managed_instances(self.kind()).await?;
+        for row in rows {
+            let Some(owner) = &row.owner else { continue };
+            let stopped = lock(&self.owner_stopped).contains(&row.id);
+            let unavailable = self.host.owner_unavailable(owner).is_some();
+            if unavailable != stopped {
+                self.load(&row).await;
+            }
+        }
+        Ok(())
     }
 
     /// The managed instance `name` of `owner` (`None`: the global one).
@@ -473,6 +516,13 @@ impl<H: InstanceHost> InstanceManager<H> {
         if let Some(reason) = self.owner_refusal(row.owner.as_ref()) {
             return Err(reason);
         }
+        if let Some(owner) = &row.owner {
+            if let Some(reason) = self.host.owner_unavailable(owner) {
+                lock(&self.owner_stopped).insert(row.id);
+                return Err(reason);
+            }
+            lock(&self.owner_stopped).remove(&row.id);
+        }
         let name = InstanceName::new(row.name.clone())?;
         // An instance whose settings aren't imported yet runs on the ones the host has outside the
         // database, whether or not its plugin can be asked now: the host imports them once the
@@ -485,23 +535,46 @@ impl<H: InstanceHost> InstanceManager<H> {
         if awaiting {
             return self.host.start_awaiting(row).await;
         }
+        let candidate = self.candidate_of(row, &name).await?;
+        self.host.start(row.id, &candidate).await
+    }
+
+    /// What the stored instance `row`, called `name`, is built from: its settings with its secrets
+    /// in place, checked against what its plugin declares.
+    async fn candidate_of(&self, row: &Instance, name: &InstanceName) -> Result<Candidate, String> {
         self.host.refresh(&row.plugin).await;
         let fields = self.host.fields(&row.plugin)?;
         let stored = self
             .stored_secrets(row, &fields)
             .await
             .map_err(|error| format!("cannot read its secrets: {error}"))?;
-        let candidate = self
-            .prepare(
-                row.owner.as_ref(),
-                &name,
-                &row.plugin,
-                &fields,
-                &row.settings,
-                &stored,
-            )
-            .map_err(|error| error.to_string())?;
-        self.host.start(row.id, &candidate).await
+        self.prepare(
+            row.owner.as_ref(),
+            name,
+            &row.plugin,
+            &fields,
+            &row.settings,
+            &stored,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// What the host needs to tell the place that keeps state for the stopped instance `row` to
+    /// forget it ([`InstanceHost::forget_stopped`]). `None` if the instance waits for an import,
+    /// whose settings aren't in its row, or if it can't be built now (its plugin is gone): the
+    /// state is then left for the plugin's own sweep.
+    async fn forgettable(&self, row: &Instance) -> Option<Candidate> {
+        let name = InstanceName::new(row.name.clone()).ok()?;
+        if self.store.instance_awaiting_import(row.id).await.ok()? {
+            return None;
+        }
+        match self.candidate_of(row, &name).await {
+            Ok(candidate) => Some(candidate),
+            Err(reason) => {
+                warn!(kind = %self.kind(), instance = %row.name, %reason, "cannot tell the plugin of a removed instance to forget it");
+                None
+            }
+        }
     }
 
     /// Starts `candidate` and records the outcome, as [`load`](Self::load) does. `refused` is the

@@ -1576,11 +1576,13 @@ the module docs; in short, under the manager's lock:
    isolated run's turn goes straight to the turn runner, so the session manager can't see it; the
    scheduler counts each run (`JobsRunning`) from the moment a job's time comes, before the run
    reads the agent's configuration, until it ends. Busy is `RemoveError::Busy` (a 409 page).
-2. `Routes::hold_unrouted(agent)` takes the routes' change lock, reads the stored routes, and
-   returns the guard only if none names the agent (`HoldError::Routed` otherwise, which the page
-   lists with links `/admin/routes#route-<id>`). `Routes::add` and `update` now validate (the agent
-   exists) *after* taking the same lock, so no route can be made for an agent between the check and
-   its removal, and none for a removed agent afterwards.
+2. `Routes::hold_unrouted(agent)` takes the routes' change lock, reads the stored routes of the
+   global channels, and returns the guard only if none names the agent (`HoldError::Routed`
+   otherwise, which the page lists with links `/admin/routes#route-<id>`, numbered in the admin's
+   list). The routes of users' channels that name the agent don't hold it: `RemovalPreview` lists
+   them (`channel_routes`), and they stay, flagged on their owners' routes pages. `Routes::add` and
+   `update` now validate (the agent exists) *after* taking the same lock, so no route can be made
+   for an agent between the check and its removal, and none for a removed agent afterwards.
 3. `LiveConfig::remove_agent`, then `is_busy` again. From the take-out on no turn or job run can
    start (a turn reads the agent when it starts; a job run reads it after it has been counted), so
    what this second look sees is all there is. Work seen: the agent is put back with `add_agent` (a

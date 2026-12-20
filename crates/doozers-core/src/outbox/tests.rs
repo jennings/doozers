@@ -819,3 +819,26 @@ fn until_rounds_up_to_the_millisecond() {
     assert_eq!(until(now, now), Duration::ZERO);
     assert_eq!(until(at(5), now), Duration::ZERO);
 }
+
+#[test]
+fn a_global_channel_comes_before_the_users_own_of_the_same_namespace() {
+    let configured = |name: &str| Configured {
+        instance: InstanceName::from_key(name).unwrap(),
+        component: "discord".to_owned(),
+        channel: None,
+    };
+    // Sorted by name, a user's id puts their channel before the global one called `alerts`.
+    let channels = [configured("0abc:discord"), configured("alerts")];
+    let user = UserId::new("0abc").unwrap();
+    let identity = NativeId::new("discord:123").unwrap();
+    let Err((instances, _)) = route_identity(&identity, "stored", Some(&user), &channels) else {
+        panic!("no channel is registered, so the send waits");
+    };
+    assert_eq!(instances, "alerts,0abc:discord");
+    // Another user's channel is no candidate.
+    let other = UserId::new("0def").unwrap();
+    let Err((instances, _)) = route_identity(&identity, "stored", Some(&other), &channels) else {
+        panic!("no channel is registered, so the send waits");
+    };
+    assert_eq!(instances, "alerts");
+}

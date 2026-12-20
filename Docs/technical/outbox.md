@@ -55,17 +55,23 @@ a reply into a conversation the channel already has, so it works on the web chan
 
 A conversation's row goes to its `instance` as `SendTarget::Conversation`. It waits (retried with
 backoff) while no channel is registered for the instance, and is dropped once the instance is no
-longer configured.
+longer configured. A user's channel is called `<owner>:<name>`
+([Identity and routing](identity-and-routing.md#a-users-channel)), which is the `instance` of its
+rows.
 
 For an identity, at each attempt the sender routes it again over the configured channel instances
-(sorted by name) and the channels registered for them now, so a restarted plugin's channel is picked
-up:
+(`channel_instances` of the running configuration) and the channels registered for them now, so a
+restarted plugin's channel is picked up. The instances come in a fixed order: the global ones first,
+then the user's own, each sorted by name. A user's channel is a candidate only for a row that is for
+its owner (`OutboxItem::user`): a message for another user, or for no one, never goes out through
+someone's own bot.
 
 1. A registered channel owns the identity when its `ChannelInfo::identity_namespace` followed by `:`
    is a prefix of the identity and a non-empty native id is left: `irc:libera.chat:account:stephen`
    belongs to namespace `irc:libera.chat` with native id `account:stephen`. The longest such
-   namespace wins, then a channel that can initiate, then the first instance by name. If it can
-   initiate, the row is sent to it as `SendTarget::Recipient(native id)`; otherwise it's dropped.
+   namespace wins, then a channel that can initiate, then the first in that order, so a global
+   channel wins over the user's own of the same namespace. If it can initiate, the row is sent to it
+   as `SendTarget::Recipient(native id)`; otherwise it's dropped.
 2. Otherwise the instances with no channel registered whose component is the identity's first
    segment may own it (a namespace is its component or starts with `<component>:`, as
    `validate_namespace` enforces), so the row waits for them: retried with backoff.

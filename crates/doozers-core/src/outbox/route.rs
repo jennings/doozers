@@ -43,12 +43,12 @@ pub(crate) enum Route<'a> {
     Unowned,
 }
 
-/// Routes `identity` (`<namespace>:<native id>`) over `slots`, which come sorted by instance
-/// name:
+/// Routes `identity` (`<namespace>:<native id>`) over `slots`, which come with the global
+/// instances first and then a user's own, each sorted by name:
 ///
 /// - Registered channels whose namespace is a prefix of the identity, followed by `:` and a
 ///   non-empty native id, own it; the longest namespace wins, then a channel that can initiate,
-///   then the first by name.
+///   then the first of the slots, so a global channel before a user's own.
 /// - Otherwise the instances with no channel registered whose component is the identity's first
 ///   segment may own it (a channel's namespace is its component or starts with `<component>:`),
 ///   so the send waits for them.

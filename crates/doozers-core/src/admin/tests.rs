@@ -71,7 +71,7 @@ struct FakeStatuses(Mutex<BTreeMap<InstanceName, ChannelStatusRecord>>);
 impl FakeStatuses {
     fn set(&self, instance: &str, status: ChannelStatus, at: Timestamp) {
         self.0.lock().unwrap().insert(
-            InstanceName::new(instance).unwrap(),
+            InstanceName::from_key(instance).unwrap(),
             ChannelStatusRecord { status, at },
         );
     }
@@ -403,6 +403,8 @@ struct Fakes {
     /// A fresh install: `doozers.toml` has no `[owner]`.
     fresh: bool,
     sandbox: Option<Result<HostReport, String>>,
+    /// A channel `alice:mine` that a user owns.
+    user_channel: bool,
 }
 
 impl Harness {
@@ -427,6 +429,14 @@ impl Harness {
         .unwrap_or_else(|e| panic!("{e}"));
         run_plugins(&mut config);
         add_toolsets(&root, &mut config, [GITHUB]);
+        if fakes.user_channel {
+            let name = InstanceName::from_key("alice:mine").unwrap();
+            let plugin = InstanceName::new("libera").unwrap();
+            config.channel_instances.insert(
+                name.clone(),
+                crate::config::ChannelInstanceRecord::new(name, plugin, "irc"),
+            );
+        }
         let store = Store::open(root.database_file()).await.unwrap();
         let blobs = BlobStore::open(root.blobs_dir(), store.clone())
             .await
@@ -831,6 +841,52 @@ async fn a_host_without_a_sandbox_is_reported() {
     let libera = status.plugins[0].sandbox.as_ref().unwrap();
     assert!(libera.enabled);
     assert!(libera.missing[0].contains("Landlock is not available"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_link_challenge_of_a_users_channel_is_not_listed() {
+    let h = Harness::start(Fakes {
+        user_channel: true,
+        ..Fakes::default()
+    })
+    .await;
+    let needs_linking = |code: &str| ChannelStatus::NeedsAuth {
+        challenge: doozers_types::AuthChallenge::PairCode { code: code.into() },
+        expires_at: None,
+    };
+    h.statuses
+        .set("libera", needs_linking("GLOBAL-CODE"), at(1));
+    h.statuses
+        .set("alice:mine", needs_linking("ALICE-CODE"), at(2));
+
+    let list = h
+        .client()
+        .await
+        .list_plugins(pb::ListPluginsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let status_of = |name: &str| {
+        list.plugins
+            .iter()
+            .find(|plugin| plugin.instance == name)
+            .unwrap_or_else(|| panic!("{name} isn't listed: {:?}", list.plugins))
+            .channel_status
+            .clone()
+            .unwrap()
+            .state
+    };
+    // The operator's own channel shows the code, and a user's says only that its owner links it.
+    assert!(matches!(
+        status_of("libera"),
+        Some(channel_pb::channel_status::State::NeedsAuth(_))
+    ));
+    assert!(matches!(
+        status_of("alice:mine"),
+        Some(channel_pb::channel_status::State::Error(m)) if m == "waiting for its owner to link it"
+    ));
+    assert!(!format!("{:?}", list.plugins).contains("ALICE-CODE"));
     h.stop().await;
 }
 

@@ -215,15 +215,27 @@ impl ChannelHost {
             .cloned()
     }
 
-    /// The record the running configuration has for the instance `name` of `plugin`.
+    /// What the instance `name` of the user `owner` (`None`: a global instance) is called in the
+    /// running core: sessions, routes, the router, and the log call a user's channel
+    /// `<owner>:<name>`, so it never meets a global one of the same name.
+    fn key_name(owner: Option<&UserId>, name: &InstanceName) -> InstanceName {
+        match owner {
+            Some(owner) => InstanceName::owned(owner, name),
+            None => name.clone(),
+        }
+    }
+
+    /// The record the running configuration has for the instance called `name` (see
+    /// [`key_name`](Self::key_name)) of `plugin`.
     fn record(&self, name: &InstanceName, plugin: &str) -> ChannelInstanceRecord {
         let component = self
             .plugin(plugin)
             .map(|found| found.component)
             .unwrap_or_default();
-        let plugin = self
-            .table(plugin)
-            .map_or_else(|| name.clone(), |table| table.name);
+        let plugin = self.table(plugin).map_or_else(
+            || InstanceName::new(plugin).unwrap_or_else(|_| name.clone()),
+            |table| table.name,
+        );
         ChannelInstanceRecord::new(name.clone(), plugin, component)
     }
 
@@ -383,10 +395,11 @@ impl ChannelHost {
         })
     }
 
-    /// What the instance is built from, for the plugin host: the settings without the core's, and
-    /// a hash of them that doesn't depend on a secret.
+    /// What the instance called `name` is built from, for the plugin host: the settings without
+    /// the core's, and a hash of them that doesn't depend on a secret.
     fn instance_of(
         table: &ChannelInstance,
+        name: InstanceName,
         candidate: &Candidate,
         limits: &ChannelLimits,
     ) -> ChannelInstance {
@@ -397,7 +410,7 @@ impl ChannelHost {
         let config = PluginConfig::from_settings(settings, candidate.secret_paths.clone());
         let hash = toml::Table::try_from(config.redacted()).unwrap_or_default();
         let mut instance = table.clone();
-        instance.name = candidate.name.clone();
+        instance.name = name;
         instance.max_blob = limits.max_blob;
         instance.deadline = limits.send_deadline;
         instance.concurrency = u32::try_from(limits.send_concurrency).unwrap_or(u32::MAX);
@@ -546,13 +559,16 @@ impl InstanceHost for ChannelHost {
         let defined = self.plugin(&candidate.plugin)?;
         if Self::is_builtin(&defined) {
             // The web channel's instance is made by the import, so it is listed already when it
-            // is validated at startup; an add of one has no instance yet.
+            // is validated at startup; an add of one has no instance yet. It is never a user's.
             let exists = self
                 .registry
                 .config()
                 .channel_instances
                 .contains_key(candidate.name.as_str());
-            return if exists && candidate.name.as_str() == defined.name.as_str() {
+            return if candidate.owner.is_none()
+                && exists
+                && candidate.name.as_str() == defined.name.as_str()
+            {
                 Ok(())
             } else {
                 Err(
@@ -584,12 +600,13 @@ impl InstanceHost for ChannelHost {
 
     async fn start(&self, id: InstanceId, candidate: &Candidate) -> Result<(), String> {
         let defined = self.plugin(&candidate.plugin)?;
-        let record = self.record(&candidate.name, &candidate.plugin);
+        let name = Self::key_name(candidate.owner.as_ref(), &candidate.name);
+        let record = self.record(&name, &candidate.plugin);
         self.registry.live_config().set_channel_instance(record);
         self.reload_routes().await;
         lock(&self.disabled).remove(&id);
         if Self::is_builtin(&defined) {
-            return if self.registry.channel(candidate.name.as_str()).is_some() {
+            return if self.registry.channel(name.as_str()).is_some() {
                 lock(&self.builtin).insert(id);
                 Ok(())
             } else {
@@ -603,7 +620,7 @@ impl InstanceHost for ChannelHost {
             )
         })?;
         let limits = Self::limits(&table, &candidate.settings)?;
-        let instance = Self::instance_of(&table, candidate, &limits);
+        let instance = Self::instance_of(&table, name, candidate, &limits);
         let key = self
             .store
             .instance_by_id(id)
@@ -616,8 +633,33 @@ impl InstanceHost for ChannelHost {
             .await
     }
 
+    fn forgets_stopped(&self) -> bool {
+        true
+    }
+
+    async fn forget_stopped(&self, row: &Instance, candidate: &Candidate) {
+        let Ok(defined) = self.plugin(&candidate.plugin) else {
+            return;
+        };
+        if Self::is_builtin(&defined) {
+            return;
+        }
+        let Some(table) = self.table(&candidate.plugin) else {
+            return;
+        };
+        let Ok(limits) = Self::limits(&table, &candidate.settings) else {
+            return;
+        };
+        let name = Self::key_name(candidate.owner.as_ref(), &candidate.name);
+        let instance = Self::instance_of(&table, name, candidate, &limits);
+        self.plugins
+            .forget_channel(row.id, row.key, &table.name, &instance)
+            .await;
+    }
+
     async fn start_awaiting(&self, row: &Instance) -> Result<(), String> {
-        let name = InstanceName::new(row.name.clone())?;
+        let own = InstanceName::new(row.name.clone())?;
+        let name = Self::key_name(row.owner.as_ref(), &own);
         let defined = self.plugin(&row.plugin)?;
         if Self::is_builtin(&defined) {
             return Err("the web channel has no settings to import".to_owned());
@@ -650,12 +692,25 @@ impl InstanceHost for ChannelHost {
             .await
     }
 
-    async fn stop(&self, id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
-        self.stop_instance(id, name, false).await;
+    async fn stop(&self, id: InstanceId, owner: Option<&UserId>, name: &InstanceName) {
+        self.stop_instance(id, &Self::key_name(owner, name), false)
+            .await;
     }
 
-    async fn stop_removed(&self, id: InstanceId, _owner: Option<&UserId>, name: &InstanceName) {
-        self.stop_instance(id, name, true).await;
+    async fn stop_removed(&self, id: InstanceId, owner: Option<&UserId>, name: &InstanceName) {
+        self.stop_instance(id, &Self::key_name(owner, name), true)
+            .await;
+        // A user's channel takes its routes with it. A global channel's stay, flagged by the
+        // routes page, as an admin removed it on purpose and may add it again.
+        if owner.is_some() {
+            match self.store.routes_remove_instance(id).await {
+                Ok(0) => {}
+                Ok(_) => self.reload_routes().await,
+                Err(error) => {
+                    warn!(%error, "cannot delete the routes of a removed channel instance");
+                }
+            }
+        }
     }
 
     async fn removed(&self, id: InstanceId) {
@@ -676,22 +731,35 @@ impl InstanceHost for ChannelHost {
     async fn disabled(
         &self,
         id: InstanceId,
-        _owner: Option<&UserId>,
+        owner: Option<&UserId>,
         name: &InstanceName,
         reason: &str,
     ) {
+        let name = Self::key_name(owner, name);
         self.plugins.remove_channel(id, false).await;
         lock(&self.disabled).insert(id, reason.to_owned());
         // The instance still exists: routes to it stay valid.
         match self.store.instance_by_id(id).await {
             Ok(Some(row)) => {
-                let record = self.record(name, &row.plugin);
+                let record = self.record(&name, &row.plugin);
                 self.registry.live_config().set_channel_instance(record);
             }
             Ok(None) => {}
             Err(error) => warn!(%error, "cannot read the plugin of a disabled channel instance"),
         }
         self.reload_routes().await;
+    }
+
+    fn allows_user_instances(&self) -> bool {
+        true
+    }
+
+    fn owner_unavailable(&self, owner: &UserId) -> Option<String> {
+        match self.registry.users().get().user(owner) {
+            Some(user) if user.is_active() => None,
+            Some(_) => Some("its owner is disabled".to_owned()),
+            None => Some("its owner doesn't exist".to_owned()),
+        }
     }
 
     fn status(&self, id: InstanceId) -> Option<InstanceStatus> {

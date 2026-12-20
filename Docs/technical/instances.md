@@ -233,7 +233,13 @@ is still launching waits for the old plugin's stop, so two copies never share a 
 - **Removing** stops the supervisor and plugin (`stop_removed`, which tells a connected remote
   plugin to forget the instance's state), unregisters the channel, and then `removed(id)` deletes
   what the plugin host kept under the id: the data directory, pid file, sandbox spec, and `Describe`
-  cache entry. The secrets are deleted by the manager.
+  cache entry. The secrets are deleted by the manager. An instance that isn't running when it is
+  removed (its owner is disabled, or it failed to start) has no connection to send the forget on, so
+  the manager builds its candidate before the removal clears its settings and, for a host that
+  `forgets_stopped`, passes it to `forget_stopped` after `stop_removed`. `ChannelHost` hands it to
+  `PluginHost::forget_channel`, which connects to the remote plugin once, configures the instance,
+  sends `Shutdown { forget: true }`, and disconnects. It is best effort like the other: a plugin
+  that can't be reached leaves the state for its own sweep.
 - **Disabled** instances are stopped, stay listed in the running configuration
   (`LiveConfig::set_channel_instance`), and so stay valid in routes, with the reason in
   `status(id)`. A plugin that is gone from `doozers.toml` disables its instances.
@@ -246,6 +252,38 @@ A restart or a change of the plugin's connection credentials goes through the ma
 again, and one that waits for its import is relaunched at once. `PluginRestarts` is what
 `Plugins::reconnect_through` holds: it does that for channels and leaves environments to the plugin
 host.
+
+### User channels
+
+`ChannelHost` says a user may have channel instances (`allows_user_instances`), of every plugin but
+`web`: `check` refuses a user's instance of the built-in plugin. A member's pages go through
+`InstanceManager::owned_by(user)`, so a handler can't reach another owner's instances, and the
+manager keeps a user's secrets at `users/<user>/instances/<id>/<field>`.
+
+- **Names.** A user's channel is `<owner>:<name>` in the running configuration (`LiveConfig`'s
+  `channel_instances`), the plugin host's wiring, the session manager, the routes, and the rows that
+  name it ([Identity and routing](identity-and-routing.md#a-users-channel)). `ChannelHost::key_name`
+  makes it from the owner and the name the manager passes each hook, so `stop`, `disabled`, and
+  `start` act on the right channel when a user and an admin have an instance called `libera`. The
+  plugin's `Configure` gets that name as its label.
+- **Limits.** The plugin's table caps `core.max_blob`, `core.deadline`, and `core.concurrency` for a
+  user's instance as for any. The address policy of `[core] user_networks`
+  ([Address policy](address-policy.md)) doesn't apply to a user's channel, and nothing else limits
+  the addresses it connects to. The core makes no connection for a channel, a launched plugin's
+  sandbox can limit ports but not addresses, and a remote plugin connects from its own machine. A
+  member can point a channel's server setting at an address the plugin's machine can reach, such as
+  a loopback or LAN address. [Issue #243](https://github.com/jennings/doozers/issues/243) tracks it.
+- **Owners that can't be served.** `InstanceHost::owner_unavailable(owner)` gives the reason a
+  user's instances can't run: `ChannelHost` says "its owner is disabled" (or doesn't exist). The
+  manager doesn't start such an instance, shows it disabled with that reason, and remembers it in
+  `owner_stopped`. `Runtime::start_channels` spawns a task that calls `InstanceManager::sync_owners`
+  each time the users change (`UserList::subscribe`): it loads again every user instance whose
+  owner's state no longer matches `owner_stopped`, so disabling a user stops their channels and
+  enabling them starts the channels again, and nothing else is touched.
+- **Removing.** `stop_removed` deletes the instance's routes (`routes_remove_instance`) as well as
+  disconnecting it, so a tombstone's name never keeps a route that a later channel of that name
+  would match. The manager deletes the secrets, and `removed` the files, as for any instance.
+  Removing a user calls this for each of their channels ([Storage](storage.md#forgetting-a-user)).
 
 ### Importing the channel tables
 

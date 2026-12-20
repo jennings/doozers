@@ -8,7 +8,7 @@ use std::sync::Arc;
 use doozers_plugin_sdk::convert::{status_to_proto, timestamp_to_proto};
 use doozers_proto::admin::v1 as pb;
 use doozers_proto::plugin::v1::SandboxGrants;
-use doozers_types::Timestamp;
+use doozers_types::{ChannelStatus, Timestamp};
 
 use crate::config::{
     ChannelRuntime, Config, EnvironmentRuntime, InstanceName, Kind, NetworkGrant, Sandbox,
@@ -218,9 +218,9 @@ pub(super) fn plugin_instances(
                 ..pb::PluginInstance::default()
             };
             if c.kind == Kind::Channel {
-                instance.channel_status = statuses
-                    .get(c.instance)
-                    .and_then(|record| status_to_proto(record.status.clone()).ok());
+                instance.channel_status = statuses.get(c.instance).and_then(|record| {
+                    status_to_proto(listed_status(c.instance, record.status.clone())).ok()
+                });
             }
             let first = runtimes.iter_mut().find(|r| {
                 r.as_ref()
@@ -244,6 +244,18 @@ pub(super) fn plugin_instances(
         instance
     }));
     instances
+}
+
+/// A channel's status as `Status` and `ListPlugins` show it. The pair code, QR code or address of a
+/// user's channel that needs linking are for its owner alone, so the operator is only told that the
+/// owner must link it.
+fn listed_status(instance: &InstanceName, status: ChannelStatus) -> ChannelStatus {
+    match status {
+        ChannelStatus::NeedsAuth { .. } if instance.is_owned() => ChannelStatus::Error {
+            message: "waiting for its owner to link it".to_owned(),
+        },
+        other => other,
+    }
 }
 
 /// The kind as the admin protocol names it.

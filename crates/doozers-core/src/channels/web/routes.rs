@@ -225,10 +225,12 @@ async fn render_form(
 ) -> Response {
     let config = pages.routes.config().get();
     let mut channels = vec![("".to_owned(), "Any channel".to_owned())];
+    // A user's channel has routes of its own, made by its owner: an admin's can't name it.
     channels.extend(
         config
             .channel_instances
             .keys()
+            .filter(|c| !c.is_owned())
             .map(|c| (c.to_string(), c.to_string())),
     );
     let kinds = vec![

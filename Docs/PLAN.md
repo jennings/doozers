@@ -150,6 +150,11 @@ Messages from identities with no link never reach an agent. What happens instead
 | `disabled`          | Drop silently (logged)                                                    |
 | `open`              | Create a user (role `member`) and link the identity |
 
+A channel instance a user owns (section 7.2) accepts only its owner's identities, and it has no
+`unknown_senders` policy and no pairing. A message from anyone else, another user's identity or no
+one's, is dropped and logged, and the sender gets no answer. `/link` still works there, so the owner
+can link an identity to a channel that has none of theirs yet.
+
 Pairing: an admin approves a code with `doozers pair approve <code> --user <user>` or on the web
 admin pages, linking the identity to an existing user. `--new-user <user> [--role <role>]` instead
 creates the user (default role `member`) and links to it. `doozers pair deny <code>` rejects it.
@@ -490,6 +495,13 @@ route that stopped working anyway, say because its agent directory was deleted, 
 web chat started with a chosen agent goes to that agent ahead of every route (section 8.7). Only the
 agent's owner reaches a user agent, from a web chat or any other way: the router drops another
 user's message to it, and a turn for another requester fails.
+
+A channel instance a user owns (section 7.2) has a route list of its own, which its owner edits on
+the channel's page: each route names a global agent or one of the owner's, and the same checks apply
+among the channel's routes. The two lists never mix. A route with no `channel` serves the global
+channels only, so a global route never matches a user's channel, and an admin's route can't name
+one. The router's session key calls a user's channel `<owner>:<name>`, so a user's `libera` and the
+global `libera` have sessions of their own. Removing the channel, or the user, deletes its routes.
 
 Transition: `doozers.toml` used to hold the routes as `[[routes]]`. The first start that finds no
 import recorded in the database imports them, in order, after the same checks (an invalid rule stops
@@ -883,6 +895,11 @@ new name, and the router's list of routes is read again. A provider has no direc
 and its secrets belong to its id. `doozers toolset rename <old> <new>` does the same through the
 running core. The web channel is the one instance of the built-in plugin `web`, and it can't be
 added, removed, or renamed.
+
+A user can own channel instances too, of any channel plugin but `web`. A user's channel is a
+different instance from a global one of the same name, and it accepts only its owner's identities
+and routes only by its own routes (sections 3.2 and 6.1). Its secrets are in the user's space of the
+secret store. A disabled user's channels don't connect, and removing the user deletes them.
 
 An environment is renamed with `doozers environment rename <old> <new>`, with the core stopped: it
 renames the instance in the database, renames the directories (`data/environment/<name>/`), and
@@ -1494,17 +1511,19 @@ agent replaces the old one in the running configuration: chats started afterward
 session already running keeps the tools and `system` it started with (section 6.3). Removing an
 agent moves `agents/<agent>/` to `trash/agents/<agent>-<UTC time>/` (nothing is deleted, and the
 trash is neither read nor backed up), takes the agent out of the running configuration, stops its
-config jobs, and deletes its runtime jobs. It is refused while a stored route names the agent (the
-page lists the routes) or while the agent is working (a chat turn running or messages queued, or a
-job run in progress); the agent is taken out of the running configuration before its files move and
-checked again, and put back if work appears or the move fails. Its sessions, messages, and usage
-stay in the database, inert; creating an agent with the same id again reattaches them. Web chats can
-be started with a chosen agent, which routes them to it ahead of the stored routes. Who sees which
-agent file is one per-viewer check: an admin sees all of them, and `memory.db` is listed by size,
-not contents. Memories have their own page per agent (`/admin/agents/<agent>/memory`), under the
-visibility rules of section 6.7: each signed-in user sees and edits their own private memories and
-the shared ones (writing shared ones only as an admin, or as the owner of a user agent), and an
-admin also sees and edits each group conversation's memories there.
+config jobs, and deletes its runtime jobs. It is refused while a stored route of the global channels
+names the agent (the page lists the routes) or while the agent is working (a chat turn running or
+messages queued, or a job run in progress). A route on a user's channel doesn't refuse it: it stays,
+and is shown as broken on the channel's routes page. The agent is taken out of the running
+configuration before its files move and checked again, and put back if work appears or the move
+fails. Its sessions, messages, and usage stay in the database, inert; creating an agent with the
+same id again reattaches them. Web chats can be started with a chosen agent, which routes them to it
+ahead of the stored routes. Who sees which agent file is one per-viewer check: an admin sees all of
+them, and `memory.db` is listed by size, not contents. Memories have their own page per agent
+(`/admin/agents/<agent>/memory`), under the visibility rules of section 6.7: each signed-in user
+sees and edits their own private memories and the shared ones (writing shared ones only as an admin,
+or as the owner of a user agent), and an admin also sees and edits each group conversation's
+memories there.
 
 The route pages (list, add, edit, remove, and reorder the routes of section 6.1) are admin-only
 admin pages too, also without RPCs: they call the core's route management in-process, and a change

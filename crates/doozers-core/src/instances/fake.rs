@@ -24,6 +24,8 @@ struct State {
     held: BTreeMap<String, Arc<Notify>>,
     /// How many times `check_saved` was called.
     saved_checks: usize,
+    /// The users whose instances can't run.
+    unavailable_owners: BTreeSet<UserId>,
 }
 
 /// `name` as the recorded calls spell it: `<owner>/<name>` for a user's instance.
@@ -126,6 +128,16 @@ impl FakeHost {
     pub(crate) fn saved_checks(&self) -> usize {
         self.state().saved_checks
     }
+
+    /// Makes the host say the instances of `owner` can't run (`unavailable`), or that they can.
+    pub(crate) fn set_owner_unavailable(&self, owner: &UserId, unavailable: bool) {
+        let mut state = self.state();
+        if unavailable {
+            state.unavailable_owners.insert(owner.clone());
+        } else {
+            state.unavailable_owners.remove(owner);
+        }
+    }
 }
 
 #[async_trait]
@@ -204,6 +216,13 @@ impl InstanceHost for FakeHost {
 
     fn allows_user_instances(&self) -> bool {
         self.user_instances
+    }
+
+    fn owner_unavailable(&self, owner: &UserId) -> Option<String> {
+        self.state()
+            .unavailable_owners
+            .contains(owner)
+            .then(|| "its owner is disabled".to_owned())
     }
 
     fn reference_name(&self, owner: Option<&UserId>, name: &str) -> String {
@@ -559,6 +578,56 @@ mod tests {
             "{:?}",
             view.status
         );
+    }
+
+    /// An instance whose owner can't be served doesn't start, is shown disabled with the reason,
+    /// and starts when the reason is gone; an instance of another owner or a global one is
+    /// left alone.
+    #[tokio::test]
+    async fn a_users_instances_stop_and_start_with_their_owner() {
+        let host = with_token();
+        let (_dir, manager) = start(&host).await;
+        let (alice, bob) = (user("alice"), user("bob"));
+        manager.add("p", "g", token("g")).await.unwrap();
+        manager
+            .owned_by(&alice)
+            .add("p", "mine", token("a"))
+            .await
+            .unwrap();
+        manager
+            .owned_by(&bob)
+            .add("p", "mine", token("b"))
+            .await
+            .unwrap();
+
+        // Nothing changed: nothing is touched.
+        host.clear_calls();
+        manager.sync_owners().await.unwrap();
+        assert_eq!(host.calls(), Vec::<String>::new());
+
+        // The owner is disabled: only their instance stops, and says why.
+        host.set_owner_unavailable(&alice, true);
+        manager.sync_owners().await.unwrap();
+        assert_eq!(host.calls(), ["disabled:alice/mine"]);
+        let view = manager.owned_by(&alice).get("mine").await.unwrap();
+        assert_eq!(
+            view.status,
+            InstanceStatus::Disabled("its owner is disabled".to_owned())
+        );
+        // Asking again changes nothing, and an admin's restart of the plugin doesn't start it.
+        host.clear_calls();
+        manager.sync_owners().await.unwrap();
+        assert_eq!(host.calls(), Vec::<String>::new());
+        manager.restart_plugin("p").await.unwrap();
+        assert!(!host.calls().contains(&"start:alice/mine".to_owned()));
+
+        // The owner is enabled: it starts again.
+        host.set_owner_unavailable(&alice, false);
+        host.clear_calls();
+        manager.sync_owners().await.unwrap();
+        assert_eq!(host.calls(), ["refresh:p", "start:alice/mine"]);
+        let view = manager.owned_by(&alice).get("mine").await.unwrap();
+        assert_eq!(view.status, InstanceStatus::Running);
     }
 
     /// Waits until the host has been asked `count` times for what waits on the network.

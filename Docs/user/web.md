@@ -792,8 +792,8 @@ answers them with its own settings. To start clean, pick another id.
 
 Doozers refuses to remove an agent in two cases:
 
-- **Routes still name it.** The page lists them. Point each at another agent or remove it, then try
-  again.
+- **Routes still name it.** The page lists the routes on the [routes page](#routes) that name it.
+  Point each at another agent or remove it, then try again.
 - **It is working right now.** A chat turn or one of its jobs is running, or messages are waiting.
   Stop the chat with `/stop` or wait, then try again.
 
