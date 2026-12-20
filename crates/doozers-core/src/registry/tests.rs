@@ -445,7 +445,7 @@ fn plugin_instances_stay_pending_until_registered() {
 }
 
 #[tokio::test]
-async fn registering_needs_a_configured_instance_of_that_kind() {
+async fn registering_a_channel_or_toolset_needs_a_configured_instance_of_that_kind() {
     let home = Home::new("[channel.libera]\ncomponent = \"irc\"\n");
     let registry = home.build().unwrap();
     let err = expect_err(registry.register_channel(&name("oftc"), Arc::new(FakeChannel::new())));
@@ -467,17 +467,6 @@ async fn registering_needs_a_configured_instance_of_that_kind() {
             err,
             RegistryError::NotConfigured {
                 kind: Kind::Toolset,
-                ..
-            }
-        ),
-        "{err}"
-    );
-    let err = expect_err(registry.register_provider(&name("libera"), Arc::new(FakeProvider)));
-    assert!(
-        matches!(
-            err,
-            RegistryError::NotConfigured {
-                kind: Kind::Provider,
                 ..
             }
         ),
@@ -691,4 +680,62 @@ async fn agent_skills_combine_toolset_global_and_agent_sources() {
         skills.get("github__pdf").unwrap().description,
         "The toolset's PDF skill."
     );
+}
+
+#[test]
+fn a_provider_is_registered_replaced_and_withdrawn_at_runtime() {
+    // A provider instance is a row of the database: the configuration names none.
+    let registry = Home::new("").empty();
+    let model = || registry.resolve_model(&"cloud/m".parse().unwrap());
+    assert!(matches!(
+        expect_err(model()),
+        RegistryError::UnknownProvider(n) if n.as_str() == "cloud"
+    ));
+
+    registry.register_provider(&name("cloud"), Arc::new(FakeProvider));
+    let first = model().unwrap();
+    assert_eq!(first.model, "m");
+    assert!(first.settings.is_none());
+    assert_eq!(registry.provider_problem(&name("cloud")), None);
+
+    // Registering again replaces the provider and gives the registration a new generation.
+    registry.register_provider(&name("cloud"), Arc::new(FakeProvider));
+    let second = model().unwrap();
+    assert!(!Arc::ptr_eq(&first.provider, &second.provider));
+    assert!(second.generation > first.generation);
+
+    assert!(registry.unregister_provider(&name("cloud")).is_some());
+    assert!(registry.unregister_provider(&name("cloud")).is_none());
+    assert!(registry.providers().is_empty());
+}
+
+#[test]
+fn a_disabled_provider_fails_a_model_with_the_reason_until_it_is_registered() {
+    let registry = Home::new("").empty();
+    registry.set_provider_disabled(&name("cloud"), Some("its plugin is gone".to_owned()));
+    let err = expect_err(registry.resolve_model(&"cloud/m".parse().unwrap()));
+    assert_eq!(
+        err.to_string(),
+        "the provider `cloud` is disabled: its plugin is gone"
+    );
+    assert_eq!(
+        registry.provider_problem(&name("cloud")),
+        Some(err.to_string())
+    );
+    // Another provider that isn't known stays unknown.
+    assert!(matches!(
+        expect_err(registry.resolve_model(&"other/m".parse().unwrap())),
+        RegistryError::UnknownProvider(_)
+    ));
+
+    registry.register_provider(&name("cloud"), Arc::new(FakeProvider));
+    assert!(registry.resolve_model(&"cloud/m".parse().unwrap()).is_ok());
+    assert_eq!(registry.provider_problem(&name("cloud")), None);
+
+    registry.unregister_provider(&name("cloud"));
+    registry.set_provider_disabled(&name("cloud"), None);
+    assert!(matches!(
+        expect_err(registry.resolve_model(&"cloud/m".parse().unwrap())),
+        RegistryError::UnknownProvider(_)
+    ));
 }

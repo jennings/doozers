@@ -121,14 +121,22 @@ Components built outside the registry are added with:
   constructed elsewhere.
 - `register_toolset(&InstanceName, Arc<dyn Toolset>).await`: every MCP toolset, by the toolset host
   ([Toolsets](toolsets.md#lifecycle)), at startup and when one is added or replaced.
-- `register_provider(&InstanceName, Arc<dyn Provider>)`: future provider plugins and fakes in tests.
+- `register_provider_settings(ProviderSettings, Arc<dyn Provider>)`: a provider instance, at startup
+  and when one is added, edited, or renamed in the web UI. The registry keeps the settings the
+  provider was built from, for the agent loop. `register_provider(&InstanceName, Arc<dyn Provider>)`
+  registers one without settings, for fakes in tests.
+- `unregister_provider` withdraws one, and `set_provider_disabled` records why an instance doesn't
+  run, so a model on it fails with the reason (`RegistryError::ProviderDisabled`) instead of "no
+  such provider".
 
-Each requires `[<kind>.<name>]` to be in the live configuration (else
+Providers are rows of the database, so registering one needs no entry in the configuration. The
+channel and toolset calls require `[<kind>.<name>]` to be in the live configuration (else
 `RegistryError::NotConfigured`), so a toolset just added with `LiveConfig::add_toolset` can
-register, and replaces any object registered earlier under that name, returning it, so a restarted
-plugin's new adapter can take over. The maps sit behind `RwLock`s and lookups (`provider`,
-`channel`, `toolset`, and the `providers()`/`channels()`/`toolsets()` lists) clone an `Arc`, so
-nothing holds a lock across an `await`. Consuming a channel's events is the caller's job.
+register. Each registration replaces any object registered earlier under that name, so a restarted
+plugin's new adapter can take over, and a replaced provider gets a new generation, which keys the
+cached model lists. The maps sit behind `RwLock`s and lookups (`provider`, `channel`, `toolset`, and
+the `providers()`/`channels()`/`toolsets()` lists) clone an `Arc`, so nothing holds a lock across an
+`await`. Consuming a channel's events is the caller's job.
 
 `pending()` lists configured channels and toolsets with nothing registered, with what will start
 them (the plugin host once the plugin is up, or a task still to land); `log_summary()` logs each as

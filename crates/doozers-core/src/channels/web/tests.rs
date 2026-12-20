@@ -3074,8 +3074,7 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
         .unwrap();
     runtime
         .registry
-        .register_provider(&InstanceName::new("fake").unwrap(), provider)
-        .unwrap();
+        .register_provider(&InstanceName::new("fake").unwrap(), provider);
     let shutdown = CancellationToken::new();
     let approvals = Arc::new(crate::approvals::ApprovalBoard::default());
     let sessions = runtime

@@ -358,9 +358,10 @@ impl Harness {
             .users()
             .set(crate::users::legacy_owner_users(&config));
         let provider = Arc::new(FakeProvider::default());
-        registry
-            .register_provider(&name("anthropic"), provider.clone())
-            .unwrap();
+        registry.register_provider_settings(
+            crate::providers::ProviderSettings::from(&config.providers["anthropic"]),
+            provider.clone(),
+        );
         let toolset = Arc::new(FakeToolset::default());
         registry
             .register_toolset(&name("github"), toolset.clone())
@@ -1496,8 +1497,7 @@ async fn a_job_run_in_a_dm_stores_its_prompt_and_uses_its_model_and_the_jobs_lim
     .await;
     let ollama = Arc::new(FakeProvider::default());
     h.registry
-        .register_provider(&name("ollama"), ollama.clone())
-        .unwrap();
+        .register_provider(&name("ollama"), ollama.clone());
     ollama.push(one_call(1));
     ollama.push(text("Nothing to report."));
     let (turn, _) = job_turn(&h, "Check in.", Some("ollama/qwen3:8b"), None);
@@ -2403,9 +2403,10 @@ async fn an_unlisted_model_uses_the_context_window_its_provider_config_sets() {
     // `ollama` is an OpenAI-compatible instance whose config gives `qwen3:8b` a 2,000-token
     // window; its model list doesn't have the model.
     let mut h = Harness::with_agent("models = [\"ollama/qwen3:8b\"]\n").await;
-    h.registry
-        .register_provider(&name("ollama"), h.provider.clone())
-        .unwrap();
+    h.registry.register_provider_settings(
+        crate::providers::ProviderSettings::from(&h.registry.config().providers["ollama"]),
+        h.provider.clone(),
+    );
     let agent_loop = h.ticking_agent_loop();
     h.provider
         .push(sized(vec![Block::text("One.")], StopReason::EndTurn, 1_700));
