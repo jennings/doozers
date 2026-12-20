@@ -1,13 +1,19 @@
 //! The Providers pages: every model provider, one provider's settings, and the forms that add,
 //! edit, rename, restart, and remove a provider while the core runs. Next to the toolset pages
-//! (`toolsets.rs`), and like them: behind the login, admins only, every answer `no-store`, every
-//! change a CSRF-checked form post.
+//! (`toolsets.rs`), and like them: behind the login, every answer `no-store`, every change a
+//! CSRF-checked form post.
+//!
+//! Two sets of the same pages are mounted ([`Section`]), as for the agents (`agents.rs`):
+//! `/admin/providers` for admins, over the global providers every agent may use, and `/providers`
+//! for every user, over the providers they own, which only their own agents use (`my:<name>`).
 //!
 //! A change is made by the [`InstanceManager`] over the [`ProviderHost`], which validates it,
-//! stores it, and registers the provider. The forms are built from the plugin's settings fields by
-//! [`instance_form`](super::instance_form). No page shows a secret value: an API key or a header
-//! value goes into a write-only box that the manager stores in the secret store, the pages only
-//! say whether one is stored, and an edit that leaves the box blank keeps it.
+//! stores it, and registers the provider. A user's providers go through
+//! [`InstanceManager::owned_by`], so a handler can't reach another owner's. The forms are built
+//! from the plugin's settings fields by [`instance_form`](super::instance_form). No page shows a
+//! secret value: an API key or a header value goes into a write-only box that the manager stores
+//! in the secret store, the pages only say whether one is stored, and an edit that leaves the box
+//! blank keeps it.
 //!
 //! A provider that doesn't run (its plugin was removed from `doozers.toml`, or its settings stopped
 //! validating) is listed as disabled with the reason, keeps its values, and can be restarted,
@@ -27,7 +33,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use doozers_types::Timestamp;
+use doozers_types::{Timestamp, UserId};
 use serde_json::{Map, Value};
 use tracing::error;
 
@@ -39,14 +45,70 @@ use super::instance_form::{
 use super::pages::{WebApp, agent_label, error_page, no_store};
 use super::shell::{Nav, Shell};
 use super::times::TimeView;
-use crate::config::{Config, LiveConfig};
+use crate::config::{Config, LiveConfig, USER_PREFIX};
 use crate::http::{self, RouterBuilder};
 use crate::instances::{
-    AgentRewritten, InstanceError, InstanceManager, InstanceStatus, InstanceView, Settings,
+    AgentRewritten, InstanceError, InstanceManager, InstanceStatus, InstanceView, OwnedInstances,
+    RenamePreview, Renamed, Settings,
 };
 use crate::providers::ProviderHost;
 
 type Manager = InstanceManager<ProviderHost>;
+
+/// Which provider pages: the admin's, over the global providers, or the signed-in user's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    /// `/admin/providers`: admins only, the global providers.
+    Admin,
+    /// `/providers`: every user, the providers they own.
+    Mine,
+}
+
+impl Section {
+    /// The address of the section's list; every page of it is under this.
+    fn base(self) -> &'static str {
+        match self {
+            Self::Admin => "/admin/providers",
+            Self::Mine => "/providers",
+        }
+    }
+
+    /// The address of the section's agent pages, where the agents that use a provider are.
+    fn agents_base(self) -> &'static str {
+        match self {
+            Self::Admin => "/admin/agents",
+            Self::Mine => "/agents",
+        }
+    }
+
+    fn nav(self) -> Nav {
+        match self {
+            Self::Admin => Nav::Providers,
+            Self::Mine => Nav::MyProviders,
+        }
+    }
+
+    fn is_mine(self) -> bool {
+        self == Self::Mine
+    }
+
+    /// What the section's provider forms say.
+    fn labels(self) -> &'static KindLabels {
+        match self {
+            Self::Admin => &ADMIN_KIND,
+            Self::Mine => &MINE_KIND,
+        }
+    }
+
+    /// What a model of the provider `name` is written after: `name/` for a global provider,
+    /// `my:name/` for a user's.
+    fn reference_prefix(self, name: &str) -> String {
+        match self {
+            Self::Admin => format!("{name}/"),
+            Self::Mine => format!("{USER_PREFIX}{name}/"),
+        }
+    }
+}
 
 /// The Providers pages' state.
 #[derive(Clone)]
@@ -54,44 +116,143 @@ struct ProviderPages {
     app: WebApp,
     manager: Arc<Manager>,
     config: LiveConfig,
+    section: Section,
+}
+
+/// The providers a page works on: the global ones, or the signed-in user's own. Both run the same
+/// operations of the manager.
+enum Providers<'a> {
+    Global(&'a Manager),
+    Owned(OwnedInstances<'a, ProviderHost>),
+}
+
+impl Providers<'_> {
+    async fn list(&self) -> Result<Vec<InstanceView>, InstanceError> {
+        match self {
+            Self::Global(manager) => manager.list().await,
+            Self::Owned(owned) => owned.list().await,
+        }
+    }
+
+    async fn get(&self, name: &str) -> Result<InstanceView, InstanceError> {
+        match self {
+            Self::Global(manager) => manager.get(name).await,
+            Self::Owned(owned) => owned.get(name).await,
+        }
+    }
+
+    async fn add(
+        &self,
+        plugin: &str,
+        name: &str,
+        input: Settings,
+    ) -> Result<InstanceView, InstanceError> {
+        match self {
+            Self::Global(manager) => manager.add(plugin, name, input).await,
+            Self::Owned(owned) => owned.add(plugin, name, input).await,
+        }
+    }
+
+    async fn update(
+        &self,
+        name: &str,
+        input: Settings,
+        expected: Option<Timestamp>,
+    ) -> Result<InstanceView, InstanceError> {
+        match self {
+            Self::Global(manager) => manager.update(name, input, expected).await,
+            Self::Owned(owned) => owned.update(name, input, expected).await,
+        }
+    }
+
+    async fn remove(&self, name: &str) -> Result<(), InstanceError> {
+        match self {
+            Self::Global(manager) => manager.remove(name).await,
+            Self::Owned(owned) => owned.remove(name).await,
+        }
+    }
+
+    async fn restart(&self, name: &str) -> Result<InstanceView, InstanceError> {
+        match self {
+            Self::Global(manager) => manager.restart(name).await,
+            Self::Owned(owned) => owned.restart(name).await,
+        }
+    }
+
+    async fn rename_preview(&self, old: &str, new: &str) -> Result<RenamePreview, InstanceError> {
+        match self {
+            Self::Global(manager) => manager.rename_preview(old, new).await,
+            Self::Owned(owned) => owned.rename_preview(old, new).await,
+        }
+    }
+
+    async fn rename(&self, old: &str, new: &str) -> Result<Renamed, InstanceError> {
+        match self {
+            Self::Global(manager) => manager.rename(old, new).await,
+            Self::Owned(owned) => owned.rename(old, new).await,
+        }
+    }
+}
+
+impl ProviderPages {
+    /// The answer for a user who may not use this section's pages, if they may not: admins only
+    /// for [`Section::Admin`].
+    fn gate(&self, user: &WebUser) -> Result<(), Box<Response>> {
+        if self.section == Section::Admin && !may_administer(user) {
+            return Err(Box::new(forbidden()));
+        }
+        Ok(())
+    }
+
+    /// The providers this section shows `user`: the global ones, or their own.
+    fn providers<'a>(&'a self, user: &'a WebUser) -> Providers<'a> {
+        match self.section {
+            Section::Admin => Providers::Global(&self.manager),
+            Section::Mine => Providers::Owned(self.manager.owned_by(&user.user)),
+        }
+    }
 }
 
 impl WebApp {
     /// Adds the Providers pages to `builder`, changing providers with `manager`, behind the same
-    /// authentication middleware as the chat pages. The pages read this app's running
-    /// configuration for the agents that name a provider, which should be the one `manager`
-    /// renames them in. Every answer on these routes is `no-store`.
+    /// authentication middleware as the chat pages. The admin's are at `/admin/providers` and each
+    /// user's own at `/providers`. The pages read this app's running configuration for the agents
+    /// that name a provider, which should be the one `manager` renames them in. Every answer on
+    /// these routes is `no-store`.
     pub fn install_providers(
         &self,
         builder: RouterBuilder,
         manager: Arc<InstanceManager<ProviderHost>>,
     ) -> RouterBuilder {
-        let auth = from_fn_with_state(self.clone(), super::login::authenticate);
-        let pages = ProviderPages {
-            app: self.clone(),
-            manager,
-            config: self.inner.agents.clone(),
+        let section = |section| {
+            provider_routes()
+                .with_state(ProviderPages {
+                    app: self.clone(),
+                    manager: manager.clone(),
+                    config: self.inner.agents.clone(),
+                    section,
+                })
+                .route_layer(from_fn_with_state(self.clone(), super::login::authenticate))
+                .route_layer(map_response(async |response: Response| no_store(response)))
         };
         builder.merge(
             Router::new()
-                .route("/admin/providers", get(list_page).post(create))
-                .route("/admin/providers/new", get(new_page))
-                .route("/admin/providers/{name}", get(detail_page))
-                .route("/admin/providers/{name}/edit", get(edit_page).post(update))
-                .route(
-                    "/admin/providers/{name}/rename",
-                    get(rename_page).post(rename),
-                )
-                .route(
-                    "/admin/providers/{name}/remove",
-                    get(remove_page).post(remove),
-                )
-                .route("/admin/providers/{name}/restart", post(restart))
-                .with_state(pages)
-                .route_layer(auth)
-                .route_layer(map_response(async |response: Response| no_store(response))),
+                .nest("/admin", section(Section::Admin))
+                .merge(section(Section::Mine)),
         )
     }
+}
+
+/// The routes of a section, under `/providers`; the admin's are nested under `/admin`.
+fn provider_routes() -> Router<ProviderPages> {
+    Router::new()
+        .route("/providers", get(list_page).post(create))
+        .route("/providers/new", get(new_page))
+        .route("/providers/{name}", get(detail_page))
+        .route("/providers/{name}/edit", get(edit_page).post(update))
+        .route("/providers/{name}/rename", get(rename_page).post(rename))
+        .route("/providers/{name}/remove", get(remove_page).post(remove))
+        .route("/providers/{name}/restart", post(restart))
 }
 
 /// The page for a failed read or a change that has no form to show: 404 for a provider that is
@@ -138,15 +299,18 @@ struct ProviderRow {
 #[template(path = "web/admin_providers.html")]
 struct ProvidersPage {
     shell: Shell,
+    base: &'static str,
+    mine: bool,
     providers: Vec<ProviderRow>,
 }
 
-/// `GET /admin/providers`: every provider with its plugin, its state, and why it is disabled.
+/// `GET /admin/providers` or `/providers`: the providers with their plugin, their state, and why
+/// one is disabled. An admin's lists the global providers, a user's the ones they own.
 async fn list_page(State(pages): State<ProviderPages>, user: WebUser) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
-    let views = match pages.manager.list().await {
+    let views = match pages.providers(&user).list().await {
         Ok(views) => views,
         Err(err) => return failed(&err, "Providers unavailable"),
     };
@@ -164,7 +328,9 @@ async fn list_page(State(pages): State<ProviderPages>, user: WebUser) -> Respons
         })
         .collect();
     http::render(&ProvidersPage {
-        shell: Shell::new(&user, Nav::Providers),
+        shell: Shell::new(&user, pages.section.nav()),
+        base: pages.section.base(),
+        mine: pages.section.is_mine(),
         providers,
     })
 }
@@ -218,11 +384,14 @@ struct Mention {
     models: Vec<String>,
 }
 
-/// The agents whose `models`, `compaction_model`, or a job's `model` name the provider `name`.
-fn mentions(config: &Config, name: &str) -> Vec<Mention> {
+/// The agents whose `models`, `compaction_model`, or a job's `model` name the provider `name`: the
+/// global provider of that name for [`Section::Admin`], and for [`Section::Mine`] the user's own,
+/// in their agents (`my:<name>`).
+fn mentions(config: &Config, section: Section, user: &UserId, name: &str) -> Vec<Mention> {
     config
         .agents
         .values()
+        .filter(|agent| !section.is_mine() || agent.owner.as_ref() == Some(user))
         .filter_map(|agent| {
             let jobs = agent.jobs.iter().filter_map(|job| job.model.as_ref());
             let mut models: Vec<String> = Vec::new();
@@ -233,7 +402,10 @@ fn mentions(config: &Config, name: &str) -> Vec<Mention> {
                 .chain(jobs)
             {
                 let text = model.to_string();
-                if model.provider.as_str() == name && !models.contains(&text) {
+                if model.user == section.is_mine()
+                    && model.provider.as_str() == name
+                    && !models.contains(&text)
+                {
                     models.push(text);
                 }
             }
@@ -251,7 +423,11 @@ fn mentions(config: &Config, name: &str) -> Vec<Mention> {
 struct ProviderPage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    agents_base: &'static str,
+    mine: bool,
     name: String,
+    reference_prefix: String,
     plugin: String,
     state: &'static str,
     class: &'static str,
@@ -263,30 +439,35 @@ struct ProviderPage<'a> {
     agents: Vec<Mention>,
 }
 
-/// `GET /admin/providers/<name>`: the settings (a secret only as stored or not), whether it runs,
-/// the models it has settings for, the agents that use it, and the buttons.
+/// `GET /admin/providers/<name>` or `/providers/<name>`: the settings (a secret only as stored or
+/// not), whether it runs, the models it has settings for, the agents that use it, and the
+/// buttons.
 async fn detail_page(
     State(pages): State<ProviderPages>,
     user: WebUser,
     Path(name): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.providers(&user).get(&name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider unavailable"),
     };
     let times = pages.app.times(&user.user);
     let (state, class, reason) = state_of(&view.status);
     http::render(&ProviderPage {
-        shell: Shell::new(&user, Nav::Providers),
+        shell: Shell::new(&user, pages.section.nav()),
         csrf: &user.csrf,
+        base: pages.section.base(),
+        agents_base: pages.section.agents_base(),
+        mine: pages.section.is_mine(),
         settings: settings_of(&view, &["models"]),
         models: model_facts(&view.settings),
-        agents: mentions(&pages.config.get(), &view.name),
+        agents: mentions(&pages.config.get(), pages.section, &user.user, &view.name),
         created: times.show(view.created_at),
         updated: times.show(view.updated_at),
+        reference_prefix: pages.section.reference_prefix(&view.name),
         name: view.name,
         plugin: view.plugin,
         state,
@@ -306,6 +487,7 @@ struct PluginChoice {
 #[template(path = "web/admin_provider_new.html")]
 struct PickPage {
     shell: Shell,
+    base: &'static str,
     plugins: Vec<PluginChoice>,
 }
 
@@ -549,8 +731,8 @@ impl Problem {
     }
 }
 
-/// What the Model providers pages say on the form that adds or edits a provider.
-const KIND: KindLabels = KindLabels {
+/// What the admin's Model providers pages say on the form that adds or edits a provider.
+const ADMIN_KIND: KindLabels = KindLabels {
     nav: Nav::Providers,
     plural: "Model providers",
     path: "/admin/providers",
@@ -560,7 +742,18 @@ const KIND: KindLabels = KindLabels {
     name_help_edit: "The name can't be changed here. Agents use it in their models (<code>{name}/&lt;model id&gt;</code>).",
 };
 
-fn render_form(user: &WebUser, editing: bool, state: FormState) -> Response {
+/// What a user's Model providers pages say on the same form.
+const MINE_KIND: KindLabels = KindLabels {
+    nav: Nav::MyProviders,
+    plural: "Model providers",
+    path: "/providers",
+    noun: "provider",
+    new_title: "New provider",
+    name_help_new: "Letters, digits, and <code>-</code>, such as <code>ollama</code>. Your agents use it in their models (<code>my:ollama/qwen3:8b</code>). It can't be <code>new</code>.",
+    name_help_edit: "The name can't be changed here. Your agents use it in their models (<code>my:{name}/&lt;model id&gt;</code>).",
+};
+
+fn render_form(user: &WebUser, section: Section, editing: bool, state: FormState) -> Response {
     // The Models section is the one part of the form that only some plugins have.
     let extra = state.models.map(|rows| {
         ModelsSection {
@@ -575,7 +768,7 @@ fn render_form(user: &WebUser, editing: bool, state: FormState) -> Response {
     });
     instance_form::render(
         user,
-        &KIND,
+        section.labels(),
         editing,
         FormView {
             name: state.name,
@@ -597,21 +790,22 @@ fn has_models(manager: &Manager, plugin: &str) -> bool {
     manager.extra_keys(plugin).contains(&"models")
 }
 
-/// `GET /admin/providers/new`: the plugins to choose from, or with `?plugin=` the form for one,
-/// blank.
+/// `GET /admin/providers/new` or `/providers/new`: the plugins to choose from, or with
+/// `?plugin=` the form for one, blank.
 async fn new_page(
     State(pages): State<ProviderPages>,
     user: WebUser,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
     let manager = &pages.manager;
     if let Some(plugin) = query.get("plugin") {
         return match manager.fields(plugin) {
             Ok(fields) => render_form(
                 &user,
+                pages.section,
                 false,
                 FormState {
                     name: String::new(),
@@ -636,7 +830,8 @@ async fn new_page(
         })
         .collect();
     http::render(&PickPage {
-        shell: Shell::new(&user, Nav::Providers),
+        shell: Shell::new(&user, pages.section.nav()),
+        base: pages.section.base(),
         plugins,
     })
 }
@@ -739,16 +934,16 @@ fn refused(
     })
 }
 
-/// `POST /admin/providers` (CSRF-checked): adds the provider, then 303 to its page. A form that
-/// isn't valid is shown again with the key and the reason; nothing is stored.
+/// `POST /admin/providers` or `/providers` (CSRF-checked): adds the provider, then 303 to its
+/// page. A form that isn't valid is shown again with the key and the reason; nothing is stored.
 async fn create(
     State(pages): State<ProviderPages>,
     user: WebUser,
     headers: HeaderMap,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
@@ -760,28 +955,30 @@ async fn create(
     let name = posted.get("name").map_or("", |name| name.trim()).to_owned();
     let settings = match read_form(&pages, &plugin, &posted, &BTreeSet::new()) {
         Ok(read) => read,
-        Err(state) => return render_form(&user, false, *state),
+        Err(state) => return render_form(&user, pages.section, false, *state),
     };
-    match pages.manager.add(&plugin, &name, settings).await {
-        Ok(view) => Redirect::to(&format!("/admin/providers/{}", view.name)).into_response(),
+    match pages.providers(&user).add(&plugin, &name, settings).await {
+        Ok(view) => {
+            Redirect::to(&format!("{}/{}", pages.section.base(), view.name)).into_response()
+        }
         Err(err) => match refused(&pages, &plugin, &posted, &BTreeSet::new(), &err) {
-            Some(state) => render_form(&user, false, state),
+            Some(state) => render_form(&user, pages.section, false, state),
             None => failed(&err, "Provider not added"),
         },
     }
 }
 
-/// `GET /admin/providers/<name>/edit`: the form, filled in from the stored settings (a secret only
-/// as stored), with the `updated_at` it was read at.
+/// `GET /admin/providers/<name>/edit` or `/providers/<name>/edit`: the form, filled in from the
+/// stored settings (a secret only as stored), with the `updated_at` it was read at.
 async fn edit_page(
     State(pages): State<ProviderPages>,
     user: WebUser,
     Path(name): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.providers(&user).get(&name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider not changed"),
     };
@@ -804,6 +1001,7 @@ async fn edit_page(
     let models = has_models(&pages.manager, &view.plugin).then(|| model_rows(&view.settings));
     render_form(
         &user,
+        pages.section,
         true,
         FormState {
             fields: instance_form::from_settings(&view.fields, &view.settings, &view.secrets_set),
@@ -818,10 +1016,10 @@ async fn edit_page(
     )
 }
 
-/// `POST /admin/providers/<name>/edit` (CSRF-checked): replaces the settings and restarts the
-/// provider with them, then 303 to its page. A form that isn't valid is shown again with the key
-/// and the reason; one for a provider that changed since the form was loaded is a 409 with a link
-/// to reload it.
+/// `POST /admin/providers/<name>/edit` or `/providers/<name>/edit` (CSRF-checked): replaces the
+/// settings and restarts the provider with them, then 303 to its page. A form that isn't valid is
+/// shown again with the key and the reason; one for a provider that changed since the form was
+/// loaded is a 409 with a link to reload it.
 async fn update(
     State(pages): State<ProviderPages>,
     user: WebUser,
@@ -829,13 +1027,14 @@ async fn update(
     Path(name): Path<String>,
     Form(mut posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let view = match pages.manager.get(&name).await {
+    let providers = pages.providers(&user);
+    let view = match providers.get(&name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider not changed"),
     };
@@ -849,7 +1048,7 @@ async fn update(
                 state.problem = Some(Problem::invalid(
                     "the form's updated_at isn't a time: reload the form".to_owned(),
                 ));
-                return render_form(&user, true, state);
+                return render_form(&user, pages.section, true, state);
             }
         },
     };
@@ -857,13 +1056,15 @@ async fn update(
         Ok(read) => read,
         Err(mut state) => {
             state.name.clone_from(&view.name);
-            return render_form(&user, true, *state);
+            return render_form(&user, pages.section, true, *state);
         }
     };
-    match pages.manager.update(&view.name, settings, expected).await {
-        Ok(updated) => Redirect::to(&format!("/admin/providers/{}", updated.name)).into_response(),
+    match providers.update(&view.name, settings, expected).await {
+        Ok(updated) => {
+            Redirect::to(&format!("{}/{}", pages.section.base(), updated.name)).into_response()
+        }
         Err(err) => match refused(&pages, &view.plugin, &posted, &view.secrets_set, &err) {
-            Some(state) => render_form(&user, true, state),
+            Some(state) => render_form(&user, pages.section, true, state),
             None => failed(&err, "Provider not changed"),
         },
     }
@@ -893,34 +1094,40 @@ fn reshown(
 struct RemovePage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    agents_base: &'static str,
+    mine: bool,
     name: String,
     agents: Vec<Mention>,
 }
 
-/// `GET /admin/providers/<name>/remove`: what removing does, the agents that use the provider, and
-/// the button. Nothing happens until the form is posted.
+/// `GET /admin/providers/<name>/remove` or `/providers/<name>/remove`: what removing does, the
+/// agents that use the provider, and the button. Nothing happens until the form is posted.
 async fn remove_page(
     State(pages): State<ProviderPages>,
     user: WebUser,
     Path(name): Path<String>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
-    let view = match pages.manager.get(&name).await {
+    let view = match pages.providers(&user).get(&name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider not removed"),
     };
     http::render(&RemovePage {
-        shell: Shell::new(&user, Nav::Providers),
+        shell: Shell::new(&user, pages.section.nav()),
         csrf: &user.csrf,
-        agents: mentions(&pages.config.get(), &view.name),
+        base: pages.section.base(),
+        agents_base: pages.section.agents_base(),
+        mine: pages.section.is_mine(),
+        agents: mentions(&pages.config.get(), pages.section, &user.user, &view.name),
         name: view.name,
     })
 }
 
-/// `POST /admin/providers/<name>/remove` (CSRF-checked): removes the provider and its secrets,
-/// then 303 to the list.
+/// `POST /admin/providers/<name>/remove` or `/providers/<name>/remove` (CSRF-checked): removes the
+/// provider and its secrets, then 303 to the list.
 async fn remove(
     State(pages): State<ProviderPages>,
     user: WebUser,
@@ -928,14 +1135,14 @@ async fn remove(
     Path(name): Path<String>,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    match pages.manager.remove(&name).await {
-        Ok(()) => Redirect::to("/admin/providers").into_response(),
+    match pages.providers(&user).remove(&name).await {
+        Ok(()) => Redirect::to(pages.section.base()).into_response(),
         Err(err) => failed(&err, "Provider not removed"),
     }
 }
@@ -967,8 +1174,11 @@ enum RenameState {
 struct RenamePage<'a> {
     shell: Shell,
     csrf: &'a str,
+    base: &'static str,
+    agents_base: &'static str,
+    mine: bool,
     name: String,
-    /// What the admin typed as the new name.
+    /// What the owner typed as the new name.
     new: String,
     error: Option<String>,
     failure: Option<RenameFailure>,
@@ -986,7 +1196,13 @@ fn agent_rows(config: &Config, changes: &[AgentRewritten]) -> Vec<AgentRow> {
         .collect()
 }
 
-fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> Response {
+fn render_rename(
+    user: &WebUser,
+    section: Section,
+    name: &str,
+    new: &str,
+    state: RenameState,
+) -> Response {
     let (status, error, failure, preview) = match state {
         RenameState::Form => (StatusCode::OK, None, None, None),
         RenameState::Preview(agents) => (StatusCode::OK, None, None, Some(agents)),
@@ -996,8 +1212,11 @@ fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> R
         }
     };
     let mut response = http::render(&RenamePage {
-        shell: Shell::new(user, Nav::Providers),
+        shell: Shell::new(user, section.nav()),
         csrf: &user.csrf,
+        base: section.base(),
+        agents_base: section.agents_base(),
+        mine: section.is_mine(),
         name: name.to_owned(),
         new: new.to_owned(),
         error,
@@ -1013,7 +1232,13 @@ fn render_rename(user: &WebUser, name: &str, new: &str, state: RenameState) -> R
 /// The answer to a rename the manager refused or that failed: the form again with the typed name
 /// and the reason (400 for a name that isn't valid, 409 for one that is taken, 500 for a failed
 /// step), or [`failed`]'s page for a provider that is gone.
-fn rename_problem(user: &WebUser, name: &str, new: &str, err: &InstanceError) -> Response {
+fn rename_problem(
+    user: &WebUser,
+    section: Section,
+    name: &str,
+    new: &str,
+    err: &InstanceError,
+) -> Response {
     let state = match err {
         InstanceError::Refused { reason } => {
             RenameState::Refused(StatusCode::BAD_REQUEST, reason.clone())
@@ -1032,40 +1257,48 @@ fn rename_problem(user: &WebUser, name: &str, new: &str, err: &InstanceError) ->
             None => return failed(err, "Provider not renamed"),
         },
     };
-    render_rename(user, name, new, state)
+    render_rename(user, section, name, new, state)
 }
 
-/// `GET /admin/providers/<name>/rename`: the form for the new name. With `?new=`, the agents whose
-/// models would change, and the button that renames. Nothing is changed.
+/// `GET /admin/providers/<name>/rename` or `/providers/<name>/rename`: the form for the new name.
+/// With `?new=`, the agents whose models would change, and the button that renames. Nothing is
+/// changed.
 async fn rename_page(
     State(pages): State<ProviderPages>,
     user: WebUser,
     Path(name): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
-    let view = match pages.manager.get(&name).await {
+    let providers = pages.providers(&user);
+    let view = match providers.get(&name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider not renamed"),
     };
     let new = query.get("new").map_or("", |new| new.trim());
     if new.is_empty() {
-        return render_rename(&user, &view.name, "", RenameState::Form);
+        return render_rename(&user, pages.section, &view.name, "", RenameState::Form);
     }
-    match pages.manager.rename_preview(&view.name, new).await {
+    match providers.rename_preview(&view.name, new).await {
         Ok(preview) => {
             let agents = agent_rows(&pages.config.get(), &preview.agents);
-            render_rename(&user, &view.name, new, RenameState::Preview(agents))
+            render_rename(
+                &user,
+                pages.section,
+                &view.name,
+                new,
+                RenameState::Preview(agents),
+            )
         }
-        Err(err) => rename_problem(&user, &view.name, new, &err),
+        Err(err) => rename_problem(&user, pages.section, &view.name, new, &err),
     }
 }
 
-/// `POST /admin/providers/<name>/rename` (CSRF-checked): renames the provider to the form's `new`,
-/// then 303 to its page under the new name. A name that is refused is shown on the form again with
-/// the typed name; nothing is changed.
+/// `POST /admin/providers/<name>/rename` or `/providers/<name>/rename` (CSRF-checked): renames the
+/// provider to the form's `new`, then 303 to its page under the new name. A name that is refused
+/// is shown on the form again with the typed name; nothing is changed.
 async fn rename(
     State(pages): State<ProviderPages>,
     user: WebUser,
@@ -1073,13 +1306,14 @@ async fn rename(
     Path(name): Path<String>,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    let view = match pages.manager.get(&name).await {
+    let providers = pages.providers(&user);
+    let view = match providers.get(&name).await {
         Ok(view) => view,
         Err(err) => return failed(&err, "Provider not renamed"),
     };
@@ -1089,18 +1323,19 @@ async fn rename(
             StatusCode::BAD_REQUEST,
             "enter the new name of the provider".to_owned(),
         );
-        return render_rename(&user, &view.name, "", state);
+        return render_rename(&user, pages.section, &view.name, "", state);
     }
-    match pages.manager.rename(&view.name, new).await {
+    match providers.rename(&view.name, new).await {
         Ok(renamed) => {
-            Redirect::to(&format!("/admin/providers/{}", renamed.view.name)).into_response()
+            Redirect::to(&format!("{}/{}", pages.section.base(), renamed.view.name)).into_response()
         }
-        Err(err) => rename_problem(&user, &view.name, new, &err),
+        Err(err) => rename_problem(&user, pages.section, &view.name, new, &err),
     }
 }
 
-/// `POST /admin/providers/<name>/restart` (CSRF-checked): validates the provider again and starts
-/// it, then 303 back to its page, which says why if it is still disabled.
+/// `POST /admin/providers/<name>/restart` or `/providers/<name>/restart` (CSRF-checked): validates
+/// the provider again and starts it, then 303 back to its page, which says why if it is still
+/// disabled.
 async fn restart(
     State(pages): State<ProviderPages>,
     user: WebUser,
@@ -1108,14 +1343,16 @@ async fn restart(
     Path(name): Path<String>,
     Form(posted): Form<HashMap<String, String>>,
 ) -> Response {
-    if !may_administer(&user) {
-        return forbidden();
+    if let Err(denied) = pages.gate(&user) {
+        return *denied;
     }
     if let Err(rejected) = check_csrf(&user, &headers, posted.get("csrf").map(String::as_str)) {
         return rejected.into_response();
     }
-    match pages.manager.restart(&name).await {
-        Ok(view) => Redirect::to(&format!("/admin/providers/{}", view.name)).into_response(),
+    match pages.providers(&user).restart(&name).await {
+        Ok(view) => {
+            Redirect::to(&format!("{}/{}", pages.section.base(), view.name)).into_response()
+        }
         Err(err) => failed(&err, "Provider not restarted"),
     }
 }

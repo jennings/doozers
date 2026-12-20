@@ -2,18 +2,22 @@
 
 {% block title %}{{ name }} - Model providers - Doozers{% endblock %}
 
+{% block head %}
+<script src="{{ crate::http::assets::copy_script_path() }}" defer></script>
+{% endblock %}
+
 {% block content %}
-<a class="back" href="/admin/providers">Model providers</a>
+<a class="back" href="{{ base }}">Model providers</a>
 <div class="page-head">
 <h1>{{ name }}</h1>
 <div class="actions">
-<a class="button button-primary" href="/admin/providers/{{ name }}/edit">Edit</a>
-<form method="post" action="/admin/providers/{{ name }}/restart">
+<a class="button button-primary" href="{{ base }}/{{ name }}/edit">Edit</a>
+<form method="post" action="{{ base }}/{{ name }}/restart">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <button type="submit">Restart</button>
 </form>
-<a class="button" href="/admin/providers/{{ name }}/rename">Rename</a>
-<a class="button button-danger" href="/admin/providers/{{ name }}/remove">Remove</a>
+<a class="button" href="{{ base }}/{{ name }}/rename">Rename</a>
+<a class="button button-danger" href="{{ base }}/{{ name }}/remove">Remove</a>
 </div>
 </div>
 {%- if let Some(reason) = reason %}
@@ -33,6 +37,17 @@
 <dd><code>{{ setting.value }}</code></dd>
 {%- endfor %}
 </dl>
+<section class="section">
+<h2>Using it in an agent</h2>
+<div class="field">
+<label for="reference-prefix">Start of a model</label>
+<div class="input-group">
+<input id="reference-prefix" class="mono" readonly value="{{ reference_prefix }}">
+<button type="button" class="input-group-button" data-copy-from="reference-prefix" aria-label="Copy the start of a model" title="Copy the start of a model" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+<p class="help">Put the model id after it in an agent's models, such as <code>{{ reference_prefix }}qwen3:8b</code>.</p>
+</div>
+</section>
 {%- if !models.is_empty() %}
 <section class="section">
 <h2>Models</h2>
@@ -54,11 +69,11 @@
 <section class="section">
 <h2>Agents that use it</h2>
 {%- if agents.is_empty() %}
-<p>No agent's models name <code>{{ name }}</code>.</p>
+<p>{% if mine %}None of your agents' models name <code>my:{{ name }}</code>.{% else %}No agent's models name <code>{{ name }}</code>.{% endif %}</p>
 {%- else %}
 <ul>
 {%- for agent in agents %}
-<li><a href="/admin/agents/{{ agent.id }}/edit">{{ agent.label }}</a>:
+<li><a href="{{ agents_base }}/{{ agent.id }}/edit">{{ agent.label }}</a>:
 {%- for model in agent.models %} <code>{{ model }}</code>{% endfor %}</li>
 {%- endfor %}
 </ul>

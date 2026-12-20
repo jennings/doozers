@@ -5,11 +5,15 @@
 {% block content %}
 <div class="page-head">
 <h1>Model providers</h1>
-<a class="button button-primary" href="/admin/providers/new">New provider</a>
+<a class="button button-primary" href="{{ base }}/new">New provider</a>
 </div>
+{%- if mine %}
+<p class="lede">A provider connects Doozers to a model API. Only your own agents can use the providers you add here. They name a model as <code>my:&lt;provider&gt;/&lt;model id&gt;</code>, such as <code>my:ollama/qwen3:8b</code>. A change here applies at once, without a restart.</p>
+{%- else %}
 <p class="lede">A provider connects Doozers to a model API. An agent names a model as <code>&lt;provider&gt;/&lt;model id&gt;</code>, such as <code>anthropic/claude-opus-5-5</code>. A change here applies at once, without a restart.</p>
+{%- endif %}
 {%- if providers.is_empty() %}
-<p>No providers yet. Add one with <a href="/admin/providers/new">New provider</a>.</p>
+<p>{% if mine %}You have no providers yet.{% else %}No providers yet.{% endif %} Add one with <a href="{{ base }}/new">New provider</a>.</p>
 {%- else %}
 <div class="table-wrap">
 <table class="table table-wide">
@@ -17,13 +21,13 @@
 <tbody>
 {%- for provider in providers %}
 <tr id="provider-{{ provider.name }}">
-<td data-label="Name" class="m-title"><strong><a href="/admin/providers/{{ provider.name }}">{{ provider.name }}</a></strong></td>
+<td data-label="Name" class="m-title"><strong><a href="{{ base }}/{{ provider.name }}">{{ provider.name }}</a></strong></td>
 <td data-label="Plugin" class="secondary m-meta"><code>{{ provider.plugin }}</code></td>
 <td data-label="State" class="m-aside"><span class="pill pill-{{ provider.class }}">{{ provider.state }}</span></td>
 <td data-label="Why it isn't running" class="long m-body m-label">{% if let Some(reason) = provider.reason %}<span class="warn-text">{{ reason }}</span>{% endif %}</td>
 <td class="row-actions">
-<a class="button button-small" href="/admin/providers/{{ provider.name }}/edit" aria-label="Edit {{ provider.name }}">Edit</a>
-<a class="button button-small button-danger" href="/admin/providers/{{ provider.name }}/remove" aria-label="Remove {{ provider.name }}">Remove</a>
+<a class="button button-small" href="{{ base }}/{{ provider.name }}/edit" aria-label="Edit {{ provider.name }}">Edit</a>
+<a class="button button-small button-danger" href="{{ base }}/{{ provider.name }}/remove" aria-label="Remove {{ provider.name }}">Remove</a>
 </td>
 </tr>
 {%- endfor %}

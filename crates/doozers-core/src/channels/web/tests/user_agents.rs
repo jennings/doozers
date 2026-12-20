@@ -7,7 +7,7 @@ use super::*;
 
 /// The users of the test registry and of the web channel: `owner` (an admin), and the members
 /// `ann` and `bob`.
-fn with_users(env: &Env) {
+pub(super) fn with_users(env: &Env) {
     let users = || {
         let mut ann = User::member("ann", &["web:ann"]);
         ann.display_name = "Ann Example".to_owned();
@@ -21,12 +21,12 @@ fn with_users(env: &Env) {
     env.channel.users().set(users());
 }
 
-fn user(id: &str) -> UserId {
+pub(super) fn user(id: &str) -> UserId {
     UserId::new(id).unwrap()
 }
 
 /// A new agent on the test provider.
-fn new_agent(id: &str, owner: Option<&str>, tools: &[&str]) -> NewAgent {
+pub(super) fn new_agent(id: &str, owner: Option<&str>, tools: &[&str]) -> NewAgent {
     NewAgent {
         id: id.into(),
         owner: owner.map(user),

@@ -137,12 +137,14 @@ Components built outside the registry are added with:
 - `register_toolset(&InstanceName, Arc<dyn Toolset>).await`: every MCP toolset, by the toolset host
   ([Toolsets](toolsets.md#lifecycle)), at startup and when one is added or replaced.
 - `register_provider_settings(ProviderSettings, Arc<dyn Provider>)`: a provider instance, at startup
-  and when one is added, edited, or renamed in the web UI. The registry keeps the settings the
-  provider was built from, for the agent loop. `register_provider(&InstanceName, Arc<dyn Provider>)`
-  registers one without settings, for fakes in tests.
-- `unregister_provider` withdraws one, and `set_provider_disabled` records why an instance doesn't
-  run, so a model on it fails with the reason (`RegistryError::ProviderDisabled`) instead of "no
-  such provider".
+  and when one is added, edited, or renamed in the web UI. The settings carry the instance's owner,
+  so a user's provider is registered under that owner. The registry keeps the settings the provider
+  was built from, for the agent loop. `register_provider(&InstanceName, Arc<dyn Provider>)`
+  registers a global one without settings, for fakes in tests.
+- `unregister_provider` withdraws a global provider, and `set_provider_disabled` records why an
+  instance doesn't run, so a model on it fails with the reason (`RegistryError::ProviderDisabled`)
+  instead of "no such provider". `unregister_user_provider` and `set_user_provider_disabled` do the
+  same for a user's provider, which they find by owner and name.
 
 Providers are rows of the database, so registering one needs no entry in the configuration. The
 toolset call requires `[toolset.<name>]` to be in the live configuration, and the channel call a
@@ -229,10 +231,24 @@ the next lookup.
 
 ## Models
 
-`resolve_model(&ModelRef)` gives a `ResolvedModel { instance, provider: Arc<dyn Provider>, model }`,
-or `RegistryError::UnknownProvider`. `agent_model(&AgentConfig)` is the first of `models` (v1 has no
-fallback, PLAN section 1.1); `compaction_model(&AgentConfig)` is `compaction_model`, else the agent
-model.
+`resolve_model(agent_owner, &ModelRef)` gives a
+`ResolvedModel { instance, provider_owner, provider: Arc<dyn Provider>, model }`, or a
+`RegistryError` that says why the model can't be served. `agent_model(&AgentConfig)` is the first of
+`models` (v1 has no fallback, PLAN section 1.1); `compaction_model(&AgentConfig)` is
+`compaction_model`, else the agent model. Both pass the agent's owner. `model_problem` runs the same
+lookup and returns the reason as text, for the agent pages.
+
+The registry keeps provider instances in two places: the global ones by name, and each user's by
+owner and name, so a user's `ollama` and the global `ollama` are two providers. A model written
+`my:<name>/<model>` (`ModelRef::user`) is looked up among the providers of the agent's owner. A
+global agent has no owner, so `my:` fails with `RegistryError::UserProviderForGlobalAgent`, and so
+does a model of a user whose account is disabled (`ProviderOwnerDisabled`). A missing or disabled
+`my:` provider has its own errors (`UnknownUserProvider`, `UserProviderDisabled`), which name the
+provider as the owner wrote it. Any other model is looked up among the global providers.
+
+`providers_for(owner)` lists the running providers an agent of `owner` may name: the global ones,
+and for a user's agent also the owner's own as `my:<name>`. The agent forms' model suggestions use
+it.
 
 ## Blob media
 

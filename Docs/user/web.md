@@ -403,8 +403,8 @@ when you start a chat.
 
 **New agent** opens the form that admins use to [create an agent](#agents), without the **Id**
 field. Doozers makes the id from the name, and adds a number, such as `helper-2`, if another agent
-has it. The agent is yours. An agent can use the model providers, MCP servers, and environments that
-admins set up.
+has it. The agent is yours. An agent can use the model providers and MCP servers that admins set up,
+your own [model providers](#your-model-providers), and the environments that admins set up.
 
 An agent of yours has no `[[jobs]]` in its `agent.toml`. Schedule its jobs on the
 [scheduled jobs](#scheduled-jobs) page.
@@ -415,6 +415,32 @@ only an admin can reach, so an admin can bring it back.
 
 An agent page, its edit form, and its removal page open only for the agent's owner. For anyone else,
 the agent isn't there.
+
+## Your model providers
+
+**Model providers** in the **You** group of the sidebar lists the providers you added. Only your own
+agents can use them. The providers an admin added, which every agent can use, are under
+**Model providers** in the admin group.
+
+You add, edit, rename, restart, and remove a provider the way an admin does in
+[Model providers](#model-providers). Three things differ:
+
+- Your agents name its models `my:<provider>/<model id>`, such as `my:ollama/qwen3:8b`. The
+  provider's page has a box with `my:<name>/` and a button that copies it. Put the model id after it
+  in your agent's **Models**.
+- Its **Base URL** can reach only public addresses, over `https`. Doozers refuses any other address
+  when you save the provider, or shows the provider as disabled with the reason.
+  [`[core] user_networks`](configuration.md#user_networks) allows more networks.
+- Your name for a provider only has to be free among your own providers. You can have an `ollama`
+  when an admin has one too. Your agents write yours as `my:ollama/…`, and an admin's as `ollama/…`.
+
+Renaming a provider rewrites the `my:<old name>/` in your agents' models. A conversation that is
+already going keeps the old name, and its next turn fails until you start a new conversation. The
+page that removes a provider lists your agents that use it. Their turns fail until you change their
+models or add a provider with the same name.
+
+A provider's API key and headers are secrets. Doozers keeps them in your own space of the secret
+store, and no page shows them again.
 
 ## Admin pages
 
