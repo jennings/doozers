@@ -406,6 +406,15 @@ impl ChannelHost {
         instance
     }
 
+    /// Stops the instance `id` called `name`. With `forget`, it is being removed for good, and a
+    /// remote plugin that is connected is told to delete the state it keeps for it.
+    async fn stop_instance(&self, id: InstanceId, name: &InstanceName, forget: bool) {
+        self.plugins.remove_channel(id, forget).await;
+        lock(&self.disabled).remove(&id);
+        lock(&self.builtin).remove(&id);
+        self.registry.live_config().remove_channel_instance(name);
+    }
+
     /// The directories and files of the instance `id` that the plugin host keeps: its data
     /// directory, pid file, sandbox spec, and `Describe` cache.
     fn files_of(&self, id: InstanceId) -> Vec<PathBuf> {
@@ -595,8 +604,15 @@ impl InstanceHost for ChannelHost {
         })?;
         let limits = Self::limits(&table, &candidate.settings)?;
         let instance = Self::instance_of(&table, candidate, &limits);
+        let key = self
+            .store
+            .instance_by_id(id)
+            .await
+            .map_err(|error| format!("cannot read the instance: {error}"))?
+            .ok_or_else(|| "the instance is gone".to_owned())?
+            .key;
         self.plugins
-            .start_channel(id, &table.name, &instance, limits, None)
+            .start_channel(id, key, &table.name, &instance, limits, None)
             .await
     }
 
@@ -623,15 +639,23 @@ impl InstanceHost for ChannelHost {
         instance.name = name;
         let on_described = self.imports_when_described(row.id, &row.name, &table);
         self.plugins
-            .start_channel(row.id, &table.name, &instance, limits, Some(on_described))
+            .start_channel(
+                row.id,
+                row.key,
+                &table.name,
+                &instance,
+                limits,
+                Some(on_described),
+            )
             .await
     }
 
     async fn stop(&self, id: InstanceId, name: &InstanceName) {
-        self.plugins.remove_channel(id).await;
-        lock(&self.disabled).remove(&id);
-        lock(&self.builtin).remove(&id);
-        self.registry.live_config().remove_channel_instance(name);
+        self.stop_instance(id, name, false).await;
+    }
+
+    async fn stop_removed(&self, id: InstanceId, name: &InstanceName) {
+        self.stop_instance(id, name, true).await;
     }
 
     async fn removed(&self, id: InstanceId) {
@@ -650,7 +674,7 @@ impl InstanceHost for ChannelHost {
     }
 
     async fn disabled(&self, id: InstanceId, name: &InstanceName, reason: &str) {
-        self.plugins.remove_channel(id).await;
+        self.plugins.remove_channel(id, false).await;
         lock(&self.disabled).insert(id, reason.to_owned());
         // The instance still exists: routes to it stay valid.
         match self.store.instance_by_id(id).await {

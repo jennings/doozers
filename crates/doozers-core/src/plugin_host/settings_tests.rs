@@ -32,6 +32,8 @@ struct Fake {
     describe: DescribeResponse,
     /// The `config_json` of every `Configure`.
     configured: Arc<Mutex<Vec<String>>>,
+    /// The `instance_key` of every `Configure`.
+    keys: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 #[tonic::async_trait]
@@ -49,10 +51,9 @@ impl PluginService for Fake {
         &self,
         request: Request<ConfigureRequest>,
     ) -> Result<Response<ConfigureResponse>, Status> {
-        self.configured
-            .lock()
-            .unwrap()
-            .push(request.into_inner().config_json);
+        let request = request.into_inner();
+        self.keys.lock().unwrap().push(request.instance_key);
+        self.configured.lock().unwrap().push(request.config_json);
         Ok(Response::new(ConfigureResponse {
             identity_namespace: "fake".into(),
         }))
@@ -174,6 +175,7 @@ async fn run_describing(
     let fake = Fake {
         describe,
         configured: Arc::default(),
+        keys: Arc::default(),
     };
     let configured = Arc::clone(&fake.configured);
     tokio::spawn(
@@ -398,4 +400,50 @@ async fn malformed_declarations_are_refused_before_configure() {
     let mut wire = describe(Some(vec![InstanceField::string("a").label("A")]));
     wire.instance_fields[0].default_json = "{not json".into();
     assert!(declared_fields(&wire).is_err());
+}
+
+/// The `instance_key` the plugin got in the `Configure` of `instance`.
+async fn key_sent_for(instance: PluginInstance) -> Vec<u8> {
+    let (core_end, plugin_end) = StdUnixStream::pair().unwrap();
+    plugin_end.set_nonblocking(true).unwrap();
+    let io = tokio::net::UnixStream::from_std(plugin_end).unwrap();
+    let fake = Fake {
+        describe: describe(None),
+        configured: Arc::default(),
+        keys: Arc::default(),
+    };
+    let keys = Arc::clone(&fake.keys);
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(PluginServiceServer::new(fake))
+            .serve_with_incoming(
+                stream::iter([Ok::<_, std::io::Error>(io)]).chain(stream::pending()),
+            ),
+    );
+    let connection = PluginConnection::connect(core_end, &Secret::new("token"))
+        .await
+        .unwrap();
+    describe_and_configure(&connection, &instance, &[])
+        .await
+        .unwrap();
+    let keys = keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 1);
+    keys[0].clone()
+}
+
+#[tokio::test]
+async fn a_remote_instance_is_configured_with_its_key_and_a_launched_one_with_none() {
+    use crate::config::RemoteAddress;
+
+    let key = [7_u8; 16];
+    let (_dir, launched) = instance("");
+    let launched = launched.with_instance_key(key);
+    assert_eq!(key_sent_for(launched.clone()).await, Vec::<u8>::new());
+
+    let mut remote = launched;
+    remote.runtime = InstanceRuntime::Remote(RemoteAddress {
+        url: "http://127.0.0.1:1".parse().unwrap(),
+        insecure: false,
+    });
+    assert_eq!(key_sent_for(remote).await, key);
 }

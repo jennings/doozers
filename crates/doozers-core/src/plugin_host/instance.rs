@@ -11,6 +11,7 @@ use doozers_proto::channel::v1::channel_service_server::SERVICE_NAME as CHANNEL_
 use doozers_proto::environment::v1::environment_service_server::SERVICE_NAME as ENVIRONMENT_SERVICE;
 use doozers_proto::plugin::v1::{DescribeResponse, PluginKind, describe_response};
 
+use doozers_store::InstanceKey;
 use doozers_types::{InstanceField, check_fields};
 
 use crate::config::{
@@ -149,6 +150,10 @@ pub(crate) struct PluginInstance {
     /// Only ask the plugin what it is: `Describe`, and no `Configure`. For learning the settings
     /// of a plugin that has no instance yet.
     pub probe: bool,
+    /// What a remote plugin keeps the instance's state under: sent in `Configure`. Empty for an
+    /// instance that isn't stored, and for a launched plugin, which has a data directory of its
+    /// own.
+    pub instance_key: Vec<u8>,
 }
 
 impl PluginInstance {
@@ -184,7 +189,15 @@ impl PluginInstance {
             config: instance.config.clone(),
             config_hash: instance.config_hash,
             probe: false,
+            instance_key: Vec::new(),
         })
+    }
+
+    /// This instance with the key the core gives its stored instance, which a remote plugin keeps
+    /// the instance's state under ([`doozers_store::Instance::key`]).
+    pub(crate) fn with_instance_key(mut self, key: InstanceKey) -> Self {
+        self.instance_key = key.to_vec();
+        self
     }
 
     /// An instance of the plugin that `table` defines that only asks it what it is, in files of
@@ -213,6 +226,7 @@ impl PluginInstance {
             config: instance.config.clone(),
             config_hash: instance.config_hash,
             probe: false,
+            instance_key: Vec::new(),
         }
     }
 }

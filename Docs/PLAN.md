@@ -1001,13 +1001,14 @@ write-only: a page says whether one is set and never shows it, and a blank field
   doesn't disturb the running ones. One instance's backlog can't hold up another's, and one can't
   fetch another's blobs.
 - A remote instance's state outlives its connections. `ConfigureRequest.instance_key` is a random
-  key of the instance's own, the same on every connection and never another instance's. It isn't the
-  instance's name, which people change, or a database id, which two cores sharing a plugin server
-  would both have. The SDK opens the instance's spool, blobs, and data directory in
-  `<data>/instances/<hex(sha256(key))>/` when `Configure` arrives, so the next connection finds the
-  files the channel left and sends the events the core hadn't acked again. The core stores events by
-  id, so a repeat is dropped. A connection that sends no key gets a directory that is deleted with
-  it.
+  key of the instance's own, the same on every connection and never another instance's. The core
+  generates 128 bits when it creates the instance's row (`instances.instance_key`), and a rename
+  keeps it. It isn't the instance's name, which people change, or a database id, which two cores
+  sharing a plugin server would both have. The SDK opens the instance's spool, blobs, and data
+  directory in `<data>/instances/<hex(sha256(key))>/` when `Configure` arrives, so the next
+  connection finds the files the channel left and sends the events the core hadn't acked again. The
+  core stores events by id, so a repeat is dropped. A connection that sends no key gets a directory
+  that is deleted with it.
 - One connection holds a key at a time, and the newest wins. A `Configure` for a key another
   connection holds closes the older one, which the core would see as stale or half open, and waits
   for its channel to be dropped and its tasks to stop before it opens the directory. So an instance

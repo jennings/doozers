@@ -118,6 +118,11 @@ pub(crate) trait Launch: Send + Sync {
     /// restarted, crashed, or failed a health check. Withdraws what `launch` registered if it
     /// must not outlive the plugin.
     async fn ended(&self) {}
+
+    /// The instance is being removed for good, not stopped to be started again: called before the
+    /// plugin that is up (or the next one, if a launch is in progress) is stopped, so that the
+    /// stop can say so.
+    fn forget(&self) {}
 }
 
 /// A launched plugin, or a connected remote plugin, as supervision sees it.
@@ -185,6 +190,17 @@ struct Entry {
     stop: CancellationToken,
     /// Cancelled once its task has ended.
     done: CancellationToken,
+    /// Its launches, to tell them the instance is being removed.
+    launch: LaunchHandle,
+}
+
+/// An instance's [`Launch`], which `Debug` can show.
+struct LaunchHandle(Arc<dyn Launch>);
+
+impl std::fmt::Debug for LaunchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Launch")
+    }
 }
 
 impl Supervision {
@@ -245,6 +261,7 @@ impl Supervision {
                 restart: Arc::clone(&restart),
                 stop: stop.clone(),
                 done: done.clone(),
+                launch: LaunchHandle(Arc::clone(&launch)),
             },
         );
         // Launches log under their own `launch` span inside this one.
@@ -308,10 +325,14 @@ impl Supervision {
 
     /// Stops supervising the instance under `key`, which stops its plugin, and waits until it has
     /// gone (or the launch in progress is abandoned, which kills the plugin's process group).
-    /// Does nothing for a key that isn't supervised.
-    pub(crate) async fn remove(&self, key: &str) {
+    /// Does nothing for a key that isn't supervised. With `forget`, the instance is being removed
+    /// for good, and its plugin is told so as it stops ([`Launch::forget`]).
+    pub(crate) async fn remove(&self, key: &str, forget: bool) {
         let removed = lock(&self.entries).remove(key);
         if let Some(removed) = removed {
+            if forget {
+                removed.launch.0.forget();
+            }
             removed.stop.cancel();
             removed.done.cancelled().await;
         }

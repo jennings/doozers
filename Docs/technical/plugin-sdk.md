@@ -450,9 +450,9 @@ side in [Plugin Host](plugin-host.md#remote-plugins)), is
   state at the top of its data directory (`doozers-sdk/`, with the plugin's own files beside it).
   Nothing reads or deletes that now. The plugin logs a warning at startup that names what it finds
   there other than `instances/` and `connections/`, and the
-  [user documentation](../user/remote-plugins.md) says to delete it once nothing needs it. Moving it
-  into an instance's directory would take the key of an instance that doesn't exist yet when the
-  plugin starts.
+  [user documentation](../user/remote-plugins.md#upgrade-from-an-earlier-version) says to delete it
+  once nothing needs it. Moving it into an instance's directory would take the key of an instance
+  that doesn't exist yet when the plugin starts.
 - **A probe is a connection.** The core's `Describe` of a plugin without an instance (to build the
   form for a new one) is a connection that calls `Describe`, maybe `Shutdown`, and closes. It
   configures nothing, shares nothing with the connections that run instances, and makes no
@@ -568,9 +568,9 @@ Config, all optional, unknown keys refused: `namespace` (default `"echo"`); `ech
 when set, every sent message comes back as an inbound message from `echo_sender`, default
 `"echo-user"`, in the same conversation, with event and message id `echo-<n>` and the attachments
 stored again as the plugin's own blobs); `unavailable` (recipients whose sends fail with
-`UNAVAILABLE`); `files` (the directory of the files above, default the data directory: a remote
-channel's data directory belongs to one connection, so the tests of remote instances give each its
-own). It reports `output = blocks` and `can_initiate = true`.
+`UNAVAILABLE`). The files are in the data directory, which for a remote instance is its directory
+under `instances/` (`doozers_plugin_sdk::instance_data_dir`). It reports `output = blocks` and
+`can_initiate = true`.
 
 It's built on `run` like the shipped plugins, so `doozers-channel-echo serve` runs it as a remote
 plugin, with the token in `DOOZERS_CHANNEL_ECHO_TOKEN` or `--no-auth`.
