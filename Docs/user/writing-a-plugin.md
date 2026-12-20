@@ -285,7 +285,8 @@ async fn main() -> std::io::Result<()> {
 ```
 
 The directory you pass is where the plugin keeps its state. It's created if it doesn't exist. Each
-connection gets a subdirectory of its own as `ctx.data_dir()`, deleted when the connection closes.
+instance gets a subdirectory of its own as `ctx.data_dir()`, which is kept across connections and
+deleted when Doozers removes the instance.
 
 Choose how the plugin checks Doozers' calls:
 
@@ -304,9 +305,18 @@ instance sets `insecure = true`.
 Doozers opens a connection for each instance of your plugin, at its startup and again after a lost
 connection, and calls `configure` with that instance's settings on each. Each connection has its own
 channel, so two instances with different settings run side by side in one process. Closing a
-connection ends its channel, and nothing carries over to the next connection: its data directory is
-empty and its unacknowledged events are gone. Keep state that must survive in the service your
-plugin talks to, or run the plugin launched.
+connection drops its channel, and the next connection of the instance builds a new one.
+
+An instance's files and unacknowledged events outlive its connections. The SDK keeps `data_dir()`,
+the blobs, and the events Doozers hasn't acknowledged in a directory of the instance's own, and a
+new connection of the instance finds them there. Doozers drops an event it already stored, by event
+id, so an event sent again does no harm. The SDK deletes the directory when Doozers removes the
+instance, and when no connection has used it for 30 days.
+
+Only one channel of an instance exists at a time. If a connection configures an instance that
+another connection still holds, the SDK closes the old one and drops its channel before it calls
+`configure`, so a plugin logs in to its network once. Doozers reconnects now and then, so stop a
+channel's own tasks when the channel is dropped.
 
 **The plugin holds the settings of every connected instance in its memory, secrets included.** Keep
 one instance's settings and data away from another's, and don't share them in statics or between the

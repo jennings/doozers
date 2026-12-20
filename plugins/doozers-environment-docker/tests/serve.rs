@@ -83,6 +83,7 @@ fn configure() -> ConfigureRequest {
     ConfigureRequest {
         instance: "sandbox".into(),
         config_json: "{}".into(),
+        ..ConfigureRequest::default()
     }
 }
 

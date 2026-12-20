@@ -112,7 +112,8 @@ the token its `RemoteAuth` names instead ([Remote plugins](#remote-plugins)).
 ## State in the data directory
 
 The SDK keeps its own state in `doozers-sdk/` inside `DOOZERS_PLUGIN_DATA`; plugin authors use the
-rest of the directory.
+rest of the directory. A remote channel plugin has this layout in the directory of each instance,
+under `instances/` ([Remote plugins](#remote-plugins)).
 
 ```text
 doozers-sdk/
@@ -396,37 +397,75 @@ side in [Plugin Host](plugin-host.md#remote-plugins)), is
   instance's `Configure`. `serve_remote` builds the services of a channel (the channel service,
   `PluginService`, and health) for each accepted connection, in the module `server::connections`,
   and serves that connection with a tonic server of its own, so each connection has its own `Shared`
-  state, spool, `Blobs`, health status, and `Shutdown` token. The `Configure` of the connection
-  builds the channel (`configure` runs once per connection, and another `Configure` on it is
-  refused), the settings of one instance never reach another's channel, and a `GetBlob` for another
-  connection's blob is `NOT_FOUND`. One connection's event backlog or slow `Send` doesn't hold up
-  another's, because they share no queue.
-- **Closing the connection destroys the channel.** The connection's stream is wrapped (`Tracked`) so
-  that dropping it, which hyper does when the HTTP/2 connection ends for any reason, cancels the
-  connection's token. That ends the channel's pump, its `Events` streams, and its acking tasks,
-  stops the connection's server, drops the channel, and deletes the connection's data directory. The
-  plugin pings an idle connection every 30 s and closes it after 20 s without an answer, so a core
-  that vanished doesn't keep its channel, and the settings in it, forever. Stopping the plugin
-  cancels every connection's token the same way and drains each for `DRAIN_TIMEOUT`.
-- **Nothing carries over.** `ctx.data_dir()` is `<data>/connections/<n>/`, new for each connection
-  (the SDK's `doozers-sdk/` is inside it) and deleted when the connection closes. The directories of
-  a crashed plugin are deleted when the next one starts. The spool is gone with the connection, so
-  events the core hadn't acked are lost and the next connection starts clean. A plugin whose state
-  has to outlive a connection runs launched, where the instance's data directory is kept (state
-  stored by the core is [#236](https://github.com/jennings/doozers/issues/236)). `serve` doesn't
-  create `<data>/doozers-sdk/`.
+  state, health status, and `Shutdown` token. The `Configure` of the connection builds the channel
+  (`configure` runs once per connection, and another `Configure` on it is refused), the settings of
+  one instance never reach another's channel, and a `GetBlob` for another connection's blob is
+  `NOT_FOUND`. One connection's event backlog or slow `Send` doesn't hold up another's, because they
+  share no queue.
+- **A connection has no state until `Configure`.** The spool, the blobs, and `ctx.data_dir()` are
+  opened by the connection's `Configure`, which is an authenticated call like any other, so a peer
+  that can't authenticate, or a core that only calls `Describe`, makes no directories. The blob
+  calls of a connection that hasn't configured fail with `FAILED_PRECONDITION`.
+- **State is the instance's, found by its key.** `ConfigureRequest.instance_key` is 128 random bits
+  the core gives the instance for life, and the SDK keeps the instance's state in
+  `<data>/instances/<hex(sha256(key))>/` (`instance_data_dir`, in `server::instances`): the spool,
+  the blobs, and `ctx.data_dir()` with the SDK's `doozers-sdk/` inside it. The hash keeps the key
+  out of paths and logs and makes any key a safe directory name. The directory survives the
+  connection, so the next connection of the instance, with new settings or none, finds what the last
+  channel left and the events the core hadn't acked, which `Events` sends again. The core stores
+  events by id, so the ones it had stored are dropped. A key longer than 256 bytes is refused with
+  `INVALID_ARGUMENT`. A `Configure` with no key (a core that predates it) gets
+  `<data>/connections/<n>/`, deleted when the connection ends, and the directories a crash left
+  there are deleted when the plugin starts. That is the only place the startup cleanup touches.
+- **The newest connection wins a key.** `server::instances::Instances` holds one gate for each key
+  that some connection holds or waits for. A `Configure` cancels the `taken_over` token of the
+  connection that asked for the key before, and waits up to 15 s for the gate. The older connection
+  stops its server, cancels the channel's tasks, waits `DRAIN_TIMEOUT` for them, drops the channel,
+  and only then lets go of the gate (`Kind::ended`), so the new `configure` runs with the old
+  channel gone and its pump stopped. The core opens one connection per instance, so the older
+  connection is stale or half open. This also keeps one login to the instance's network (an IRC
+  nick, a Discord Gateway session, an IMAP idle) and one pump writing the spool. A `Configure` that
+  was overtaken while it waited fails with `ABORTED`, and one the older connection never released in
+  time with `UNAVAILABLE`, which the core retries. A `Configure` still running when its connection
+  ends is waited for (`configure_lock`, bounded by `DRAIN_TIMEOUT`): it sees the cancelled token,
+  drops the channel it built, lets go of the claim, and fails with `UNAVAILABLE`, so the key never
+  has a second channel. Tasks that don't stop within `DRAIN_TIMEOUT` are aborted and awaited before
+  the channel is dropped and the key released.
+- **Closing the connection ends the channel, not the state.** The connection's stream is wrapped
+  (`Tracked`) so that dropping it, which hyper does when the HTTP/2 connection ends for any reason,
+  cancels the connection's token. That ends the channel's pump, its `Events` streams, and its acking
+  tasks, stops the connection's server, and drops the channel. The directory stays. The plugin pings
+  an idle connection every 30 s and closes it after 20 s without an answer, so a core that vanished
+  doesn't keep its channel, and the settings in it, forever. Stopping the plugin cancels every
+  connection's token the same way and drains each for `DRAIN_TIMEOUT`.
+- **When the state is deleted.** `ShutdownRequest.forget`, which the core sends on a connection it
+  is closing because it removed the instance, deletes the connection's directory once the channel is
+  dropped, unless a newer connection has taken the key since. The core sends it best effort, so a
+  sweep deletes a directory nothing has used for 30 days. A connection touches
+  `doozers-sdk/last-used` in its directory when it configures and when it ends, and the sweep, at
+  startup and daily, deletes the directories whose marker is older, leaving the ones a connection
+  holds or waits for. It moves a directory aside before it deletes it, so a connection that claims
+  the key meanwhile finds none.
+- **Old state isn't read.** Before the state was kept by key, a remote channel plugin kept the SDK's
+  state at the top of its data directory (`doozers-sdk/`, with the plugin's own files beside it).
+  Nothing reads or deletes that now. The plugin logs a warning at startup that names what it finds
+  there other than `instances/` and `connections/`, and the
+  [user documentation](../user/remote-plugins.md) says to delete it once nothing needs it. Moving it
+  into an instance's directory would take the key of an instance that doesn't exist yet when the
+  plugin starts.
 - **A probe is a connection.** The core's `Describe` of a plugin without an instance (to build the
   form for a new one) is a connection that calls `Describe`, maybe `Shutdown`, and closes. It
-  configures nothing and shares nothing with the connections that run instances, so it can't disturb
-  them, and its directory is deleted when it closes.
+  configures nothing, shares nothing with the connections that run instances, and makes no
+  directory, so it can't disturb them.
 - **Isolation is the plugin's.** All the connections run in one process, and the plugin holds every
   connected instance's settings, secrets included, in memory. The SDK keeps the instances' state
   apart, but code that shares statics or a client between the channels it builds shares it between
-  instances, and so does anyone who runs the plugin. The docs say so plainly, and tell an operator
-  to launch plugins whose users don't trust each other.
-- `Shutdown` (`base::OnShutdown::Detach`) ends the connection's current `Events` stream and nothing
-  else: the core is disconnecting, and the plugin keeps serving its other connections. The health
-  status of the connection stays `SERVING`.
+  instances, and so does anyone who runs the plugin. An operator launches plugins whose users don't
+  trust each other.
+- `Shutdown` (`base::OnShutdown::Detach`) ends the connection's current `Events` stream, and with
+  `forget` marks the connection's state for deletion. Nothing else: the core is disconnecting, and
+  the plugin keeps serving its other connections. The health status of the connection stays
+  `SERVING`.
 - A remote environment plugin is the exception to the connection-per-component model: it has one
   environment, built by the first `Configure` and shared by every connection, and it has no config
   from the core. `EnvironmentPlugin::serve_remote` takes the plugin's own settings as an extra
@@ -438,10 +477,15 @@ side in [Plugin Host](plugin-host.md#remote-plugins)), is
 `crates/doozers-plugin-sdk/tests/remote_instances.rs` serves a channel on loopback and opens several
 connections to it as a core does: two instances with different settings, each with its own events,
 blobs, and data directory and unable to fetch the other's blobs; closing one connection dropping its
-channel and deleting its directory while the other keeps working; a connection that only calls
-`Describe` and `Shutdown` leaving a running instance alone; a reconnect configuring again with new
-settings and none of the old state; stopping the plugin ending every channel; and a crashed plugin's
-directories deleted at startup.
+channel and keeping its state while the other keeps working; a connection that only calls `Describe`
+and `Shutdown`, or never authenticates, making no state; a reconnect with new settings getting the
+events the core hadn't acked, their blobs, and the files the channel left; an instance with another
+key seeing none of that; a newer connection taking a key from an open older one, with the old
+channel dropped before the new `configure` runs; a core that sends no key getting a directory that
+goes with its connection; `forget` deleting the state of one instance and a plain `Shutdown` keeping
+another's; stopping the plugin ending every channel and keeping the state; and startup deleting what
+a crash left and the directories nothing has used for 30 days. The unit tests of
+`server/instances.rs` cover the gate, the sweep, and the legacy-state report.
 
 ## TLS
 

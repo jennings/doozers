@@ -708,6 +708,7 @@ async fn describe_and_configure(
     let request = ConfigureRequest {
         instance: instance.name.as_str().to_owned(),
         config_json: config.to_string(),
+        ..ConfigureRequest::default()
     };
     let configured =
         tokio::time::timeout(CONFIGURE_TIMEOUT, connection.plugin().configure(request))
@@ -870,7 +871,7 @@ impl LaunchedPlugin {
             let start = Instant::now();
             if self.process.exit_status().is_none() {
                 let mut client = self.connection.plugin();
-                let shutdown = client.shutdown(ShutdownRequest {});
+                let shutdown = client.shutdown(ShutdownRequest::default());
                 match tokio::time::timeout(grace, shutdown).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(status)) => tracing::debug!(%status, "Shutdown failed"),

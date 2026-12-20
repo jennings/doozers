@@ -151,6 +151,14 @@ message ConfigureRequest {
   string instance = 1;
   // The instance's config table as a JSON object, secrets already resolved.
   string config_json = 2;
+  // Channels over a remote connection only: an opaque key that is the same on every connection of
+  // one instance, random, and never another instance's, which the plugin may keep the instance's
+  // state under. It isn't the instance name (which people change) or a database id (which two
+  // cores sharing a plugin server would both have). A plugin that sees a second connection
+  // configured with a key it holds a connection for serves the newer one; the older is closed.
+  // Empty from a core that predates the key, and for a launched plugin, which has a data
+  // directory of its own.
+  bytes instance_key = 3;
 }
 
 message ConfigureResponse {
@@ -159,7 +167,13 @@ message ConfigureResponse {
   string identity_namespace = 1;
 }
 
-message ShutdownRequest {}
+message ShutdownRequest {
+  // Remote channels only: the instance is being removed for good, so the plugin may delete the
+  // state it keeps under the connection's instance_key. Best effort: a core that can't connect
+  // when it removes an instance sends nothing, and the plugin deletes state nobody has used for
+  // a long time on its own.
+  bool forget = 1;
+}
 
 message ShutdownResponse {}
 

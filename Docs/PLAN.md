@@ -995,21 +995,36 @@ write-only: a page says whether one is set and never shows it, and a blank field
   (section 7.7), so they cross the network to the plugin in that instance's `Configure`. Reading
   plugin settings on the plugin's own machine, so that a secret never leaves it, is deferred.
 - A remote channel plugin serves many instances. The core opens one connection per instance, and
-  each connection has its own `Configure`, event stream, and blobs. The SDK builds one component
-  from each connection's `Configure`, and closing the connection destroys it. Nothing carries over
-  to the next connection: its data directory is new and empty, and the events the core hadn't acked
-  are lost. One instance's backlog can't hold up another's, and one can't fetch another's blobs. A
-  plugin without an instance (a `Describe` to build a form) is a connection that configures nothing,
-  so it doesn't disturb the running ones.
+  each connection has its own `Configure`, event stream, and blobs. The SDK builds one channel from
+  each connection's `Configure`, and closing the connection drops it. A plugin without an instance
+  (a `Describe` to build a form) is a connection that configures nothing, so it makes no state and
+  doesn't disturb the running ones. One instance's backlog can't hold up another's, and one can't
+  fetch another's blobs.
+- A remote instance's state outlives its connections. `ConfigureRequest.instance_key` is a random
+  key of the instance's own, the same on every connection and never another instance's. It isn't the
+  instance's name, which people change, or a database id, which two cores sharing a plugin server
+  would both have. The SDK opens the instance's spool, blobs, and data directory in
+  `<data>/instances/<hex(sha256(key))>/` when `Configure` arrives, so the next connection finds the
+  files the channel left and sends the events the core hadn't acked again. The core stores events by
+  id, so a repeat is dropped. A connection that sends no key gets a directory that is deleted with
+  it.
+- One connection holds a key at a time, and the newest wins. A `Configure` for a key another
+  connection holds closes the older one, which the core would see as stale or half open, and waits
+  for its channel to be dropped and its tasks to stop before it opens the directory. So an instance
+  has one channel, one login to its network, and one pump on its spool.
+- The state is deleted when the core removes the instance (`ShutdownRequest.forget`, which the core
+  sends if it can reach the plugin) and when nothing has used it for 30 days, which covers an
+  instance removed while the plugin was unreachable.
 - Isolation between instances of a remote plugin is the plugin's. One remote plugin server holds
   every connected instance's settings, secrets included, in memory. Only the plugin's code and its
   operator keep users apart, so plugins whose users don't trust each other are launched, one process
-  and data directory per instance. The docs say so plainly.
-- Environment plugins are the exception to the last three bullets. A remote environment plugin reads
-  its own settings from the `[config]` table of its `--config` file, and the core refuses `config`
-  together with `address` for an environment instance (the SDK also refuses a non-empty `config` in
-  `Configure`). Its settings are mostly credentials for something on the plugin's own host, such as
-  a container engine or registry logins, so they stay there instead of crossing the network.
+  and data directory per instance.
+- Environment plugins are the exception to the bullets about remote channels. A remote environment
+  plugin reads its own settings from the `[config]` table of its `--config` file, and the core
+  refuses `config` together with `address` for an environment instance (the SDK also refuses a
+  non-empty `config` in `Configure`). Its settings are mostly credentials for something on the
+  plugin's own host, such as a container engine or registry logins, so they stay there instead of
+  crossing the network.
 
 ### 7.7 Configuration and secrets
 
@@ -1202,9 +1217,14 @@ message InstanceField {
 message ConfigureRequest {
   string instance = 1;    // instance name, for logs and messages
   string config_json = 2; // secrets already resolved
+  bytes instance_key = 3; // remote channels: the instance's own random key, the same on every
+                          // connection of it (section 7.6); empty from a core that sends none
 }
 message ConfigureResponse {
   string identity_namespace = 1; // channels only, e.g. "whatsapp", "irc:libera.chat" (section 3.2)
+}
+message ShutdownRequest {
+  bool forget = 1;        // remote channels: the instance was removed, so delete its state (7.6)
 }
 ```
 

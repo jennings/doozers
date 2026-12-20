@@ -33,6 +33,9 @@ use crate::startup::{
 };
 
 mod connections;
+mod instances;
+
+pub(crate) use instances::{Claim, Instances, instance_dir};
 
 /// How long in-flight calls get to finish once the plugin stops. Long-lived streams (a health
 /// `Watch`, a channel's `Events`) would otherwise hold a graceful shutdown open indefinitely.
@@ -52,16 +55,30 @@ pub(crate) struct Context {
 pub(crate) type Build<'a> =
     Box<dyn FnOnce(&Context) -> io::Result<(Arc<dyn Kind>, Routes)> + Send + 'a>;
 
-/// Builds the kind and service of one connection of a remote plugin, once its state is open.
+/// One connection of a remote channel plugin. Its state isn't open: the connection's `Configure`
+/// opens it, in the directory its instance key names.
+pub(crate) struct Connection {
+    /// Numbers the connections of one run, from 1.
+    pub(crate) id: u64,
+    pub(crate) instances: Arc<Instances>,
+    pub(crate) health: HealthReporter,
+    /// Cancelled when the connection ends, whatever the reason.
+    pub(crate) shutdown: CancellationToken,
+    /// Cancelled when a newer connection configures the instance this one has.
+    pub(crate) taken_over: CancellationToken,
+}
+
+/// Builds the kind and service of one connection of a remote plugin.
 pub(crate) type BuildPerConnection =
-    Arc<dyn Fn(&Context) -> io::Result<(Arc<dyn Kind>, Routes)> + Send + Sync>;
+    Arc<dyn Fn(Connection) -> (Arc<dyn Kind>, Routes) + Send + Sync>;
 
 /// How a remote plugin's services are built.
 pub(crate) enum Remote<'a> {
     /// Once, for every connection to share: what the plugin has is the plugin's, and a core that
     /// connects again finds it as the last one left it.
     Shared(Build<'a>),
-    /// For each connection, from that connection's `Configure`, and destroyed when it closes.
+    /// For each connection, from that connection's `Configure`. The connection's state is the
+    /// instance's, found by its key.
     PerConnection(BuildPerConnection),
 }
 
@@ -151,7 +168,9 @@ pub(crate) async fn run_remote(server: RemoteServer, remote: Remote<'_>) -> io::
 
 /// The plugin's services, built and ready to serve.
 struct Services {
-    context: Context,
+    kind: Arc<dyn Kind>,
+    shutdown: CancellationToken,
+    health: HealthReporter,
     routes: Routes,
 }
 
@@ -166,27 +185,59 @@ impl Services {
         build: impl FnOnce(&Context) -> io::Result<(Arc<dyn Kind>, Routes)>,
     ) -> Result<Self, StartupError> {
         let dirs = Arc::new(SdkDirs::open(&data_dir).map_err(StartupError::State)?);
+        let token = shutdown.clone();
+        Self::assemble(on_shutdown, shutdown, |health| {
+            build(&Context {
+                data_dir,
+                blobs: Blobs::new(Arc::clone(&dirs)),
+                dirs,
+                health,
+                shutdown: token,
+            })
+            .map_err(StartupError::State)
+        })
+        .await
+    }
+
+    /// The services of one connection of a remote channel plugin, which open no state: the
+    /// connection's `Configure` does. `shutdown` is the token the connection's work stops on.
+    async fn open_connection(
+        build: &BuildPerConnection,
+        id: u64,
+        instances: Arc<Instances>,
+        shutdown: CancellationToken,
+        taken_over: CancellationToken,
+    ) -> Self {
+        let token = shutdown.clone();
+        let built = Self::assemble(OnShutdown::Detach, shutdown, |health| {
+            Ok::<_, std::convert::Infallible>(build(Connection {
+                id,
+                instances,
+                health,
+                shutdown: token,
+                taken_over,
+            }))
+        })
+        .await;
+        built.unwrap_or_else(|never| match never {})
+    }
+
+    /// Builds the kind with the health reporter `build` is given, and adds `PluginService` and
+    /// health to its routes.
+    async fn assemble<E>(
+        on_shutdown: OnShutdown,
+        shutdown: CancellationToken,
+        build: impl FnOnce(HealthReporter) -> Result<(Arc<dyn Kind>, Routes), E>,
+    ) -> Result<Self, E> {
         let (health, health_service) = tonic_health::server::health_reporter();
-        let context = Context {
-            data_dir,
-            blobs: Blobs::new(Arc::clone(&dirs)),
-            dirs,
-            health: health.clone(),
-            shutdown,
-        };
-        let (kind, routes) = build(&context).map_err(StartupError::State)?;
+        let (kind, routes) = build(health.clone())?;
         health
             .set_service_status(plugin_service_server::SERVICE_NAME, ServingStatus::Serving)
             .await;
         health
             .set_service_status(kind.service_name(), ServingStatus::NotServing)
             .await;
-        let base = Base::new(
-            kind,
-            context.blobs.clone(),
-            on_shutdown,
-            context.shutdown.clone(),
-        );
+        let base = Base::new(Arc::clone(&kind), on_shutdown, shutdown.clone());
         let routes = routes
             .add_service(
                 PluginServiceServer::new(base)
@@ -198,7 +249,12 @@ impl Services {
                     .max_decoding_message_size(MAX_MESSAGE_SIZE)
                     .max_encoding_message_size(MAX_MESSAGE_SIZE),
             );
-        Ok(Self { context, routes })
+        Ok(Self {
+            kind,
+            shutdown,
+            health,
+            routes,
+        })
     }
 
     /// Serves the connections from `incoming`, every call checked by `check`; calls `started` once
@@ -214,7 +270,12 @@ impl Services {
     where
         IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
     {
-        let Self { context, routes } = self;
+        let Self {
+            shutdown,
+            health,
+            routes,
+            ..
+        } = self;
         let stop = CancellationToken::new();
         let mut server = tokio::spawn(
             Server::builder()
@@ -226,12 +287,11 @@ impl Services {
 
         tokio::select! {
             () = ended => {}
-            () = context.shutdown.cancelled() => tracing::info!("shutting down"),
+            () = shutdown.cancelled() => tracing::info!("shutting down"),
             result = &mut server => return Err(serve_error(result)),
         }
-        context.shutdown.cancel();
-        context
-            .health
+        shutdown.cancel();
+        health
             .set_service_status("", ServingStatus::NotServing)
             .await;
         stop.cancel();

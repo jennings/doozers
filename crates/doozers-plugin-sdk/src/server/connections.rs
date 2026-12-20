@@ -1,19 +1,21 @@
 //! A remote channel plugin's connections: each connection from a core gets a gRPC server of its
-//! own, with its own component, event stream, blobs, and data directory (PLAN section 7.6).
+//! own, with its own channel and event stream (PLAN section 7.6).
 //!
 //! A core opens one connection per channel instance and sends it the instance's `Configure`. The
-//! component built from it belongs to that connection alone, and ends with it: the connection
-//! closing (or the plugin stopping) cancels the component's tasks and deletes its data directory.
-//! Nothing carries over to the next connection, and nothing is visible across connections: one
-//! connection can't fetch another's blobs, and one connection's event backlog never holds up
-//! another's stream.
+//! channel built from it belongs to that connection, and ends with it: the connection closing (or
+//! the plugin stopping) cancels the channel's tasks and drops it. The instance's state doesn't end
+//! with the connection. `Configure` opens it in the directory the instance's key names
+//! ([`super::instances`]), so the next connection of the instance finds the events the core hadn't
+//! acked, and a newer connection for the key takes it over from an older one. Nothing is visible
+//! across instances: one connection can't fetch another's blobs, and one connection's event
+//! backlog never holds up another's stream. Until a connection configures, it has no state at all.
 
 use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::stream::{self, Stream, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -24,12 +26,9 @@ use tonic::transport::Server;
 use tonic::transport::server::Connected;
 use tracing::Instrument as _;
 
+use super::instances::{Instances, SWEEP_EVERY};
 use super::{BuildPerConnection, DRAIN_TIMEOUT, Services, serve_error};
 use crate::auth::RequireBearer;
-use crate::base::OnShutdown;
-
-/// The directory of the connections' data directories, inside the plugin's data directory.
-const CONNECTIONS_DIR: &str = "connections";
 
 /// How often an idle connection is pinged (HTTP/2 `PING`). A core that vanishes without closing
 /// its connection (a network failure) would otherwise keep its instance, and the settings and
@@ -40,9 +39,10 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Serves the connections from `incoming` until `ended` completes, each in its own server built by
-/// `build`, every call checked by `check`. The data directory of a connection is deleted when it
-/// closes, and those a crash left behind when the plugin starts. Connections still open when the
-/// plugin stops get [`DRAIN_TIMEOUT`].
+/// `build`, every call checked by `check`. The data directories of connections that sent no key,
+/// which a crash left behind, are deleted when the plugin starts, and the state of instances
+/// nothing has used for a long time once a day. Connections still open when the plugin stops get
+/// [`DRAIN_TIMEOUT`].
 pub(super) async fn serve<IO>(
     data_dir: PathBuf,
     build: BuildPerConnection,
@@ -53,17 +53,29 @@ pub(super) async fn serve<IO>(
 where
     IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
 {
-    let root = data_dir.join(CONNECTIONS_DIR);
-    match std::fs::remove_dir_all(&root) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    let instances = Instances::open(data_dir)?;
+    match instances.leftovers() {
+        Ok(found) if !found.is_empty() => {
+            let found: Vec<_> = found
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            tracing::warn!(
+                "the data directory holds state from before instances were kept in instances/: {}. \
+                 It isn't used. Delete it when nothing needs it.",
+                found.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("cannot look for state from an earlier version: {e}"),
     }
-    create_private_dir(&root)?;
 
     let stop = CancellationToken::new();
     let mut connections = JoinSet::new();
     let mut incoming = std::pin::pin!(incoming);
     let mut ended = std::pin::pin!(ended);
+    let mut sweep = tokio::time::interval(SWEEP_EVERY);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_id = 1_u64;
     let outcome = loop {
         tokio::select! {
@@ -76,7 +88,8 @@ where
                     connections.spawn(
                         serve_connection(
                             io,
-                            root.join(id.to_string()),
+                            id,
+                            Arc::clone(&instances),
                             build.clone(),
                             check.clone(),
                             stop.clone(),
@@ -92,6 +105,10 @@ where
                     tracing::error!("a connection's task failed: {e}");
                 }
             }
+            _ = sweep.tick() => {
+                let instances = Arc::clone(&instances);
+                tokio::task::spawn_blocking(move || instances.sweep(SystemTime::now()));
+            }
         }
     };
     tracing::info!("shutting down");
@@ -105,32 +122,28 @@ where
     outcome
 }
 
-/// Serves one connection until it closes or `plugin_stop` is cancelled, then deletes its data
-/// directory.
+/// Serves one connection until it closes, a newer connection takes its instance, or `plugin_stop`
+/// is cancelled, then ends its channel.
 async fn serve_connection<IO>(
     io: IO,
-    dir: PathBuf,
+    id: u64,
+    instances: Arc<Instances>,
     build: BuildPerConnection,
     check: RequireBearer,
     plugin_stop: CancellationToken,
 ) where
     IO: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
 {
-    if let Err(e) = run_connection(io, &dir, build, check, plugin_stop).await {
+    if let Err(e) = run_connection(io, id, instances, build, check, plugin_stop).await {
         tracing::warn!("the connection ended with an error: {e}");
-    }
-    match tokio::fs::remove_dir_all(&dir).await {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            tracing::warn!(path = %dir.display(), "cannot delete a closed connection's state: {e}");
-        }
-        _ => {}
     }
     tracing::info!("the connection closed");
 }
 
 async fn run_connection<IO>(
     io: IO,
-    dir: &Path,
+    id: u64,
+    instances: Arc<Instances>,
     build: BuildPerConnection,
     check: RequireBearer,
     plugin_stop: CancellationToken,
@@ -143,18 +156,14 @@ where
         io,
         _closed: closed.clone().drop_guard(),
     };
-    create_private_dir(dir)?;
-    // Cancelled when this connection ends, whatever the reason: it ends the component's tasks and
+    // Cancelled when this connection ends, whatever the reason: it ends the channel's tasks and
     // streams.
     let shutdown = plugin_stop.child_token();
-    let services = Services::open(
-        dir.to_owned(),
-        OnShutdown::Detach,
-        shutdown.clone(),
-        |context| build(context),
-    )
-    .await
-    .map_err(io::Error::other)?;
+    let taken_over = CancellationToken::new();
+    let services =
+        Services::open_connection(&build, id, instances, shutdown.clone(), taken_over.clone())
+            .await;
+    let kind = Arc::clone(&services.kind);
 
     let stop = CancellationToken::new();
     // The one connection, then a stream that stays open: the end of `incoming` would end the
@@ -171,11 +180,15 @@ where
     let finished = tokio::select! {
         () = closed.cancelled() => None,
         () = shutdown.cancelled() => None,
+        () = taken_over.cancelled() => {
+            tracing::info!("a newer connection took this one's instance; closing");
+            None
+        }
         result = &mut server => Some(result),
     };
     shutdown.cancel();
     stop.cancel();
-    match finished {
+    let outcome = match finished {
         Some(result) => Err(io::Error::other(serve_error(result))),
         None => {
             if tokio::time::timeout(DRAIN_TIMEOUT, &mut server)
@@ -187,14 +200,11 @@ where
             }
             Ok(())
         }
-    }
-}
-
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
+    };
+    // The channel's tasks are cancelled; what's left is waiting for them, and only then letting go
+    // of the instance's state to the next connection.
+    kind.ended().await;
+    outcome
 }
 
 /// A connection that cancels a token when it's dropped, which hyper does when the HTTP/2

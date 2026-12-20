@@ -166,6 +166,7 @@ fn configure_request(config_json: &str) -> ConfigureRequest {
     ConfigureRequest {
         instance: "sandbox".into(),
         config_json: config_json.into(),
+        ..ConfigureRequest::default()
     }
 }
 
