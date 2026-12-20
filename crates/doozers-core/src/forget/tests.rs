@@ -236,6 +236,8 @@ impl Harness {
             users: users.clone(),
             root: root.clone(),
             memory_dbs: memory_dbs.clone(),
+            registry: registry.clone(),
+            agent_lock: Arc::default(),
             secrets: secrets.clone(),
             workspaces: workspaces.clone(),
             approvals: approvals.clone(),
@@ -1139,4 +1141,222 @@ async fn a_disabled_user_is_forgotten_and_a_workspace_the_plugin_keeps_is_left_t
     );
     let bytes = database_bytes(&h.store, h.dir.path()).await;
     assert!(!contains(&bytes, ZED));
+}
+
+impl Harness {
+    /// Creates the configured agent `name` with its `agent.toml` on disk, owned by `owner`
+    /// (global with `None`).
+    fn add_agent(&self, name: &str, owner: Option<&str>) {
+        let source = match owner {
+            Some(owner) => format!("models = [\"fake/m\"]\nowner = \"{owner}\"\n"),
+            None => "models = [\"fake/m\"]\n".to_owned(),
+        };
+        let dir = self.root.agents_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), &source).unwrap();
+        std::fs::write(dir.join("SOUL.md"), "You are a helper.\n").unwrap();
+        let config = self
+            .registry
+            .config()
+            .validate_agent(&self.root, name, &source)
+            .unwrap();
+        self.registry.live_config().add_agent(config).unwrap();
+    }
+
+    /// A shared memory and a private one of `user` in `agent`'s database.
+    async fn remember_in(&self, agent_id: &str, user: &str) {
+        let store = self.memory_dbs.get(&agent(agent_id)).await.unwrap();
+        let viewer = MemoryViewer::new(MemoryOwner::User(id(user)), true);
+        for (content, shared) in [("A house rule.", true), ("A private note.", false)] {
+            store
+                .add(
+                    &viewer,
+                    NewMemory {
+                        content: content.into(),
+                        core: false,
+                        shared,
+                        source_session: None,
+                    },
+                    2_200,
+                    self.now(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn forgetting_a_user_deletes_the_agents_they_own_with_their_memory_db() {
+    let h = Harness::new().await;
+    h.add_agent("jeeves", None);
+    h.add_agent("zed-helper", Some(ZED));
+    h.add_agent("zed-second", Some(ZED));
+    h.add_agent("bob-helper", Some("bob"));
+    for (agent_id, user) in [
+        ("jeeves", ZED),
+        ("zed-helper", ZED),
+        ("zed-second", ZED),
+        ("bob-helper", "bob"),
+    ] {
+        h.remember_in(agent_id, user).await;
+    }
+    h.store
+        .job_create(
+            agent("zed-helper"),
+            id(ZED),
+            json!({"prompt": "x"}),
+            h.now(),
+        )
+        .await
+        .unwrap();
+    let agents_dir = h.root.agents_dir();
+    assert!(agents_dir.join("zed-helper/memory.db").exists());
+
+    // The preview lists the agents, and counts private memories only in the agents that stay.
+    let preview = h.forgetter.preview(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(preview.agents, [agent("zed-helper"), agent("zed-second")]);
+    assert_eq!(
+        preview.memories,
+        [AgentMemories {
+            agent: agent("jeeves"),
+            memories: 1
+        }]
+    );
+
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.agents, [agent("zed-helper"), agent("zed-second")]);
+    assert_eq!(forgotten.memories, 1, "only jeeves's private memory");
+    assert_eq!(forgotten.shared_memories, 1, "jeeves's shared one stays");
+    h.forgetter.settled().await;
+
+    // Their agents are gone, files and all, from the directory, the configuration, and the jobs.
+    for gone in ["zed-helper", "zed-second"] {
+        assert!(!agents_dir.join(gone).exists(), "{gone}");
+        assert!(
+            !h.registry.config().agents.contains_key(&agent(gone)),
+            "{gone}"
+        );
+    }
+    assert!(
+        h.store
+            .jobs(Some(agent("zed-helper")), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Nothing of them went to the trash.
+    assert!(!h.root.trash_dir().join("agents").exists());
+    // Everyone else's agents are as they were, and so is the other user's memory.
+    for kept in ["jeeves", "bob-helper"] {
+        assert!(agents_dir.join(kept).join("agent.toml").exists(), "{kept}");
+        assert!(
+            h.registry.config().agents.contains_key(&agent(kept)),
+            "{kept}"
+        );
+    }
+    assert!(agents_dir.join("bob-helper/memory.db").exists());
+    assert_eq!(
+        h.memory_dbs
+            .get(&agent("bob-helper"))
+            .await
+            .unwrap()
+            .user_memories(&id("bob"))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(h.user(ZED).is_none());
+}
+
+/// The configuration of the harness's data root as a restart would load it.
+fn load_config(h: &Harness) -> Config {
+    Config::load_with(
+        &h.root,
+        &LoadOptions {
+            env: &|_| None,
+            doozers_exe: None,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("the data root no longer loads: {e}"))
+}
+
+/// Whether a write to `dir` is refused: false for root, for whom permissions stop nothing.
+fn writes_are_refused(dir: &Path) -> bool {
+    let probe = dir.join(".probe");
+    let wrote = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(probe);
+    !wrote
+}
+
+#[tokio::test]
+async fn an_agent_that_cant_be_renamed_is_put_back_whole_and_a_retry_deletes_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Harness::new().await;
+    h.add_agent("zed-helper", Some(ZED));
+    let agents = h.root.agents_dir();
+    let dir = agents.join("zed-helper");
+    // An agents directory that can't be changed makes the rename fail.
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if !writes_are_refused(&agents) {
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return; // Running as root: permissions stop nothing, so there is nothing to test.
+    }
+
+    let failed = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap_err();
+    assert!(matches!(failed, ForgetError::Io { .. }), "{failed}");
+    assert_eq!(h.user(ZED).unwrap().state, UserState::Disabled);
+    assert!(
+        h.registry
+            .config()
+            .agents
+            .contains_key(&agent("zed-helper")),
+        "put back"
+    );
+    // The agent is whole, and a restart would load it.
+    assert!(dir.join("agent.toml").exists());
+    assert!(dir.join("SOUL.md").exists());
+    assert!(load_config(&h).agents.contains_key(&agent("zed-helper")));
+
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.agents, [agent("zed-helper")]);
+    assert!(!dir.exists());
+    assert!(h.user(ZED).is_none());
+}
+
+#[tokio::test]
+async fn an_agent_directory_that_cant_be_emptied_is_left_aside_and_never_stops_a_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Harness::new().await;
+    h.add_agent("zed-helper", Some(ZED));
+    let agents = h.root.agents_dir();
+    // A directory inside that can't be emptied makes the deletion fail after the rename.
+    let skills = agents.join("zed-helper/skills");
+    std::fs::create_dir_all(skills.join("deep")).unwrap();
+    std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if !writes_are_refused(&skills) {
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return; // Running as root: permissions stop nothing, so there is nothing to test.
+    }
+
+    // The removal finishes: the agent is gone, and what couldn't be deleted is out of the way.
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.agents, [agent("zed-helper")]);
+    assert!(h.user(ZED).is_none());
+    assert!(!agents.join("zed-helper").exists());
+    let aside = agents.join(".zed-helper.deleting");
+    assert!(aside.exists(), "left for the sweep at startup");
+    assert!(
+        !h.registry
+            .config()
+            .agents
+            .contains_key(&agent("zed-helper"))
+    );
+    assert!(!load_config(&h).agents.contains_key(&agent("zed-helper")));
+
+    std::fs::set_permissions(aside.join("skills"), std::fs::Permissions::from_mode(0o700)).unwrap();
 }

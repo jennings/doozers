@@ -171,7 +171,9 @@ changes that would make it longer are refused until it's under again.
 
 Each agent's memories are in `agents/<agent>/memory.db`, a SQLite database.
 [`doozers backup`](backups.md) includes it, and it moves with the agent's directory when you
-[remove the agent](web.md#removing-an-agent) in the web UI.
+[remove the agent](web.md#removing-an-agent) in the web UI. When an admin
+[removes a user](web.md#removing-a-user), Doozers deletes the memories of each agent the user owns
+along with the agent, `memory.db` included.
 
 Don't open or copy it while Doozers runs, for the same reasons as `doozers.db`.
 

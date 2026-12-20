@@ -22,7 +22,7 @@ use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use doozers_store::{Role, UserData, UserState, WorkspaceOwner};
-use doozers_types::{Timestamp, UserId};
+use doozers_types::{AgentId, Timestamp, UserId};
 use serde::Deserialize;
 use tracing::error;
 
@@ -262,6 +262,17 @@ fn deletes(preview: &ForgetPreview) -> Vec<String> {
             memories,
             if memories == 1 { "memory" } else { "memories" },
             agents.join(", ")
+        ));
+    }
+    if !preview.agents.is_empty() {
+        let ids: Vec<&str> = preview.agents.iter().map(AgentId::as_str).collect();
+        let many = preview.agents.len() != 1;
+        lines.push(format!(
+            "{} they own, with everything in {}, including {} memories: {}.",
+            counted(preview.agents.len() as u64, "agent", "agents"),
+            if many { "them" } else { "it" },
+            if many { "their" } else { "its" },
+            ids.join(", ")
         ));
     }
     if preview.profile {
@@ -639,6 +650,9 @@ mod tests {
                     memories: n,
                 },
             ],
+            agents: (0..n)
+                .map(|i| AgentId::new(format!("helper-{i}")).unwrap())
+                .collect(),
             secrets: n as usize,
             profile: true,
             workspaces: (0..n).map(|_| workspace()).collect(),
@@ -658,6 +672,7 @@ mod tests {
                 "In group chats, 1 message they sent is replaced with \"message removed\", and 1 \
                  summary covering them is deleted, to be written again.",
                 "2 private memories, in bunter (1), jeeves (1).",
+                "1 agent they own, with everything in it, including its memories: helper-0.",
                 "Their profile, USER.md, and everything else in the folder users/mia/.",
                 "1 channel identity and 1 pending link code.",
                 "Their way to sign in: their password, 1 passkey, 1 identity provider connection, \
@@ -690,6 +705,8 @@ mod tests {
                 "In group chats, 2 messages they sent are replaced with \"message removed\", and \
                  2 summaries covering them are deleted, to be written again.",
                 "4 private memories, in bunter (2), jeeves (2).",
+                "2 agents they own, with everything in them, including their memories: helper-0, \
+                 helper-1.",
                 "Their profile, USER.md, and everything else in the folder users/mia/.",
                 "2 channel identities and 2 pending link codes.",
                 "Their way to sign in: their password, 2 passkeys, 2 identity provider \

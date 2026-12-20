@@ -1738,6 +1738,10 @@ users/<user>/
   It is its own SQLite database, not a table of `doozers.db`. Memory files from earlier versions
   (`MEMORY.md`, `users/<user>/MEMORY.md`, `groups/<instance>/<conversation>/MEMORY.md`) are not
   read, written, or migrated.
+- `agent.toml` may set `owner`, the id of the user whose agent it is (without it the agent is
+  global), and `disabled = true`, which switches the agent off for everyone (section 3.1). An
+  agent's directory, `memory.db` included, belongs to its owner: removing a user deletes their
+  agents' directories outright, not into `trash/agents/` (section 11.4).
 - Conversation ids are percent-encoded in paths (`#giles` becomes `%23giles`).
 
 ### 11.4 SQLite
@@ -1782,11 +1786,13 @@ Per-user operations:
   deletes the user's row last, and each step does nothing when its work is done, so a removal that
   stops halfway is finished by removing the user again. It covers every table and file that holds
   the user's data:
-  - Deleted: DM sessions and their summaries, their private memories in each agent's `memory.db`,
-    `users/<user>/` (`USER.md`), identity links, link codes, web sessions, runtime jobs, pending
-    approvals, their `inbox` and `outbox` rows, their password, passkeys, OpenID Connect
-    connections, and invites, their SSH keys and everything else under `users/<user>/` in the secret
-    store, and their direct conversations' workspaces.
+  - Deleted: DM sessions and their summaries, the agents they own with their whole directories
+    (`agent.toml`, `SOUL.md`, skills, and `memory.db`, shared memories included) and their runtime
+    jobs, their private memories in each other agent's `memory.db`, `users/<user>/` (`USER.md`),
+    identity links, link codes, web sessions, runtime jobs, pending approvals, their `inbox` and
+    `outbox` rows, their password, passkeys, OpenID Connect connections, and invites, their SSH keys
+    and everything else under `users/<user>/` in the secret store, and their direct conversations'
+    workspaces.
   - In group sessions: the content of their messages is replaced with a tombstone, and summaries
     covering those messages are deleted and regenerated.
   - The `search` index is maintained by triggers, so their rows leave it with the messages.
