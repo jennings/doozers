@@ -163,8 +163,21 @@ impl Store {
         options: OpenOptions,
         migrations: &'static [Migration],
     ) -> Result<Self> {
+        Self::open_migrating_with(path, options, migrations, |_| Ok(())).await
+    }
+
+    /// Like [`open_migrating`](Self::open_migrating), running `setup` on the writer connection
+    /// first: the place to give the migrations what they read from outside the file (temporary
+    /// tables only live as long as the connection).
+    pub(crate) async fn open_migrating_with(
+        path: PathBuf,
+        options: OpenOptions,
+        migrations: &'static [Migration],
+        setup: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             let (mut writer, mode) = open_writer(&path, options.journal_mode)?;
+            setup(&writer)?;
             migrate::migrate(&mut writer, migrations, options.before_migrate)?;
             let readers = (0..options.readers)
                 .map(|_| open_reader(&path, mode))
@@ -260,6 +273,22 @@ impl Store {
             let _permit = permit;
             let mut pooled = Pooled::take(&inner);
             migrate::vacuum_into(pooled.conn(), &dest)
+        })
+        .await?
+    }
+
+    /// Writes a consistent copy of the database file at `path` to `dest` with `VACUUM INTO`,
+    /// without migrating it or changing its journal mode: whatever schema version the file has,
+    /// the copy has. See [`vacuum_into`](Self::vacuum_into) for what `dest` must be.
+    pub(crate) async fn snapshot_file(path: PathBuf, dest: PathBuf) -> Result<()> {
+        tokio::task::spawn_blocking(move || {
+            let (writer, mode) = open_writer(&path, None)?;
+            // As for an open store: a reader in WAL mode, the writer in the other modes.
+            if mode == JournalMode::Wal {
+                migrate::vacuum_into(&open_reader(&path, mode)?, &dest)
+            } else {
+                migrate::vacuum_into(&writer, &dest)
+            }
         })
         .await?
     }

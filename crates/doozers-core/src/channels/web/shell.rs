@@ -10,13 +10,19 @@ use super::auth::WebUser;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Nav {
     Chats,
+    Agents,
+    MyProviders,
+    MyChannels,
     Jobs,
+    MyMcpServers,
     Connections,
     SshKeys,
     Account,
     Status,
     Plugins,
-    Agents,
+    Channels,
+    AdminAgents,
+    Providers,
     Users,
     Routes,
     McpServers,
@@ -24,20 +30,27 @@ pub(super) enum Nav {
     AdminSshKeys,
     AdminSshHosts,
     AdminIdentityProviders,
+    AdminTrustedProxy,
 }
 
 /// The links of the "You" group, then of the "Admin" group: (page, label, href).
-const YOU: [(Nav, &str, &str); 5] = [
+const YOU: [(Nav, &str, &str); 9] = [
     (Nav::Chats, "Chats", "/"),
+    (Nav::Agents, "Agents", "/agents"),
+    (Nav::MyProviders, "Model providers", "/providers"),
+    (Nav::MyMcpServers, "MCP servers", "/mcp-servers"),
+    (Nav::MyChannels, "Channels", "/channels"),
     (Nav::Jobs, "Scheduled jobs", "/jobs"),
     (Nav::Connections, "Connections", "/connections"),
     (Nav::SshKeys, "SSH keys", "/ssh-keys"),
     (Nav::Account, "Account", "/account"),
 ];
-const ADMIN: [(Nav, &str, &str); 10] = [
+const ADMIN: [(Nav, &str, &str); 13] = [
     (Nav::Status, "Status", "/admin"),
     (Nav::Plugins, "Plugins", "/admin/plugins"),
-    (Nav::Agents, "Agents", "/admin/agents"),
+    (Nav::Channels, "Channels", "/admin/channels"),
+    (Nav::AdminAgents, "Agents", "/admin/agents"),
+    (Nav::Providers, "Model providers", "/admin/providers"),
     (Nav::Users, "Users", "/admin/users"),
     (Nav::Routes, "Routes", "/admin/routes"),
     (Nav::McpServers, "MCP servers", "/admin/mcp-servers"),
@@ -49,13 +62,21 @@ const ADMIN: [(Nav, &str, &str); 10] = [
         "Identity providers",
         "/admin/identity-providers",
     ),
+    (
+        Nav::AdminTrustedProxy,
+        "Trusted proxy",
+        "/admin/trusted-proxy",
+    ),
 ];
 
 /// What a screen reader adds to the link's label when another link has the same label: the "SSH
-/// keys" of the "Admin" group lists everyone's keys, the one of "You" only yours.
+/// keys" and "Agents" of the "Admin" group list everyone's, the "Model providers" and "Channels"
+/// the global ones, "MCP servers" the ones shared by all users, and the ones of "You" only yours.
 fn hint(nav: Nav) -> Option<&'static str> {
     match nav {
-        Nav::AdminSshKeys => Some("all users"),
+        Nav::AdminSshKeys | Nav::AdminAgents => Some("all users"),
+        Nav::Providers | Nav::Channels => Some("global"),
+        Nav::McpServers => Some("shared by all users"),
         _ => None,
     }
 }
@@ -159,7 +180,7 @@ mod tests {
 
     #[test]
     fn the_owner_sees_the_admin_group_with_the_page_marked_current() {
-        let shell = Shell::new(&user("owner"), Nav::Agents);
+        let shell = Shell::new(&user("owner"), Nav::AdminAgents);
         assert_eq!(
             labels(&shell),
             [
@@ -167,6 +188,10 @@ mod tests {
                     "You",
                     vec![
                         "Chats",
+                        "Agents",
+                        "Model providers",
+                        "MCP servers",
+                        "Channels",
                         "Scheduled jobs",
                         "Connections",
                         "SSH keys",
@@ -178,14 +203,17 @@ mod tests {
                     vec![
                         "Status",
                         "Plugins",
+                        "Channels",
                         "Agents",
+                        "Model providers",
                         "Users",
                         "Routes",
                         "MCP servers",
                         "Workspaces",
                         "SSH keys",
                         "Known SSH hosts",
-                        "Identity providers"
+                        "Identity providers",
+                        "Trusted proxy"
                     ]
                 ),
             ]
@@ -214,6 +242,10 @@ mod tests {
                 "You",
                 vec![
                     "Chats",
+                    "Agents",
+                    "Model providers",
+                    "MCP servers",
+                    "Channels",
                     "Scheduled jobs",
                     "Connections",
                     "SSH keys",

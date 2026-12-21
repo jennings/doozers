@@ -376,11 +376,35 @@ fn pruning_keeps_the_newest_pre_migration_snapshots_and_nothing_else_is_touched(
     assert!(prune_pre_migration(dir.path(), 5).unwrap().is_empty());
 }
 
-/// Rewinds the database at `path` to schema version 1, as an older binary left it.
+/// Rewinds the database at `path` to schema version 1, as an older binary left it: the tables
+/// that came later are dropped, and the ones version 1 had are made again as version 1 made them
+/// (the rows of `job_runs` stay).
 fn downgrade_to_v1(path: &Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
-        "DROP TABLE conversation_titles; DROP TABLE web_sessions; CREATE TABLE web_sessions (token_hash BLOB PRIMARY KEY CHECK (length(token_hash) = 32), user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL) STRICT, WITHOUT ROWID; CREATE INDEX web_sessions_expires ON web_sessions (expires_at); DROP TABLE user_link_codes; DROP TABLE user_oidc_connections; DROP TABLE oidc_providers; DROP TABLE passkey_fake_key; DROP TABLE user_passkeys; DROP TABLE user_passwords; DROP TABLE user_invites; DROP INDEX inbox_user; DROP INDEX sessions_user; DROP TABLE users_imported; DROP TABLE user_identities; DROP TABLE users; DROP TABLE ssh_known_hosts; DROP TABLE ssh_keys; DROP TABLE archived_conversations; ALTER TABLE outbox DROP COLUMN target; DROP TABLE secret_key; DROP TABLE secrets; DROP TABLE workspaces; DROP TABLE toolsets; DROP TABLE routes_imported; DROP TABLE routes; DROP TABLE blobs;
+        "CREATE TEMP TABLE kept_job_runs AS SELECT * FROM job_runs;
+         DROP TABLE user_channel_identities; DROP TABLE instance_access;
+         DROP TABLE instances_awaiting_import;
+         DROP TABLE instances_imported; DROP TABLE plugins_imported; DROP TABLE plugins;
+         DROP TABLE conversation_titles; DROP TABLE user_link_codes;
+         DROP TABLE user_oidc_connections; DROP TABLE oidc_providers;
+         DROP TABLE passkey_fake_key; DROP TABLE user_passkeys; DROP TABLE user_passwords;
+         DROP TABLE user_invites; DROP TABLE users_imported; DROP TABLE user_identities;
+         DROP TABLE users; DROP TABLE ssh_known_hosts; DROP TABLE ssh_keys;
+         DROP TABLE archived_conversations; DROP TABLE secret_key; DROP TABLE secrets;
+         DROP TABLE workspaces; DROP TABLE toolsets; DROP TABLE routes_imported;
+         DROP TABLE routes; DROP TABLE blobs; DROP TABLE instances;
+         DROP TABLE web_sessions; DROP TABLE usage; DROP TABLE job_runs; DROP TABLE jobs;
+         DROP TABLE outbox; DROP TABLE inbox; DROP TABLE search; DROP TABLE summaries;
+         DROP TABLE messages; DROP TABLE sessions;",
+    )
+    .unwrap();
+    conn.execute_batch(include_str!(
+        "../../../doozers-store/src/migrations/0001_initial.sql"
+    ))
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO job_runs SELECT * FROM kept_job_runs;
          PRAGMA user_version = 1;",
     )
     .unwrap();
@@ -899,6 +923,7 @@ async fn open_memory(root: &DataRoot, agent: &str) -> MemoryStore {
     MemoryStore::open(
         root.agent_memory_db(agent).unwrap(),
         doozers_store::OpenOptions::new(),
+        &Store::open(root.database_file()).await.unwrap(),
     )
     .await
     .unwrap()
@@ -1019,6 +1044,8 @@ async fn a_backup_and_restore_keep_every_agents_memories() {
 
     // Restoring is unpacking the archive: every database opens with what it held.
     let (_fresh_dir, fresh) = restore(&snapshot.archive);
+    // With the database snapshot, which has the instances the groups' memories belong to.
+    fs::copy(&snapshot.database, fresh.database_file()).unwrap();
     let main_restored = open_memory(&fresh, "main").await;
     let helper_restored = open_memory(&fresh, "helper").await;
     for memory in [&main_user, &main_shared, &main_group] {
@@ -1068,6 +1095,7 @@ async fn memory_databases_in_a_rollback_journal_mode_are_backed_up_too() {
         let main = MemoryStore::open(
             root.agent_memory_db("main").unwrap(),
             doozers_store::OpenOptions::new().journal_mode(mode),
+            &Store::open(root.database_file()).await.unwrap(),
         )
         .await
         .unwrap();
@@ -1179,6 +1207,7 @@ async fn a_symlinked_memory_database_is_left_out_with_a_warning() {
     let linked_db = MemoryStore::open(
         elsewhere.path().join("memory.db"),
         doozers_store::OpenOptions::new(),
+        &Store::open(root.database_file()).await.unwrap(),
     )
     .await
     .unwrap();

@@ -14,6 +14,7 @@ use super::config::AnthropicConfig;
 use super::models::{ModelsPage, model_info};
 use super::request;
 use super::stream::{ApiError, StreamMapper};
+use crate::net::AddressPolicy;
 use crate::providers::{MediaSource, http, sse, wire};
 
 /// Models requested per `/v1/models` page, the API's maximum.
@@ -37,10 +38,16 @@ impl std::fmt::Debug for AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// A provider for `config` that reads attachment bytes from `media`. Builds the HTTP client
-    /// and the request headers; sends nothing. [`Error::InvalidRequest`] if a header value from
-    /// the config isn't valid (the message never includes the key).
-    pub fn new(config: AnthropicConfig, media: Arc<dyn MediaSource>) -> Result<Self> {
+    /// A provider for `config` that reads attachment bytes from `media`, whose connections
+    /// `addresses` limits: [`AddressPolicy::unrestricted`] for a provider an admin created, and
+    /// the user policy for one a user created. Builds the HTTP client and the request headers;
+    /// sends nothing. [`Error::InvalidRequest`] if a header value from the config isn't valid (the
+    /// message never includes the key), or `base_url` isn't allowed by `addresses`.
+    pub fn new(
+        config: AnthropicConfig,
+        media: Arc<dyn MediaSource>,
+        addresses: &AddressPolicy,
+    ) -> Result<Self> {
         let invalid = |what: &str| {
             Error::InvalidRequest(format!("anthropic provider config: invalid {what} header"))
         };
@@ -62,7 +69,7 @@ impl AnthropicProvider {
                     .map_err(|_| invalid("anthropic-beta"))?,
             );
         }
-        let client = http::client(&config.http)?;
+        let client = http::client(&config.http, &config.base_url, addresses)?;
         Ok(Self {
             config,
             client,
@@ -177,7 +184,11 @@ mod tests {
     }
 
     fn provider(key: &str) -> Result<AnthropicProvider> {
-        AnthropicProvider::new(AnthropicConfig::new(ApiKey::new(key)), Arc::new(NoMedia))
+        AnthropicProvider::new(
+            AnthropicConfig::new(ApiKey::new(key)),
+            Arc::new(NoMedia),
+            &AddressPolicy::unrestricted(),
+        )
     }
 
     #[test]

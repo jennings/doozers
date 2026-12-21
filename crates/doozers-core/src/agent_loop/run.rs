@@ -23,6 +23,7 @@ use super::{
     AgentLoop, CANCELLED_RESULT, ITERATION_LIMIT_RESULT, NOTICE_TIMEOUT, SKIPPED_RESULT,
     TRUNCATED_RESULT,
 };
+use crate::agents::{ReferenceProblem, scope_problems};
 use crate::approvals::TurnApprovals;
 use crate::config::{AgentConfig, BusyMode};
 use crate::core_tools::TurnContext;
@@ -39,6 +40,16 @@ const MAX_NOTICE_ERROR_CHARS: usize = 300;
 pub(super) enum TurnError {
     #[error("agent `{0}` is not configured")]
     UnknownAgent(String),
+    /// The requester isn't the owner of the user agent. The router and the web pages keep this
+    /// from happening; this is for an agent whose owner changed under a session that was open.
+    #[error("agent `{0}` belongs to another user")]
+    NotYourAgent(String),
+    /// An admin disabled the agent, so no turn runs for it, a job's included.
+    #[error("agent `{0}` is disabled by an admin")]
+    Disabled(String),
+    /// The agent names something its owner doesn't allow it.
+    #[error("this agent can't use {0}")]
+    Reference(ReferenceProblem),
     #[error(transparent)]
     Model(#[from] RegistryError),
     #[error(transparent)]
@@ -158,6 +169,16 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         .agents
         .get(&session.agent)
         .ok_or_else(|| TurnError::UnknownAgent(session.agent.to_string()))?;
+    if turn
+        .requester
+        .as_ref()
+        .is_some_and(|requester| !agent.usable_by(requester))
+    {
+        return Err(TurnError::NotYourAgent(agent.id.to_string()));
+    }
+    if agent.disabled {
+        return Err(TurnError::Disabled(agent.id.to_string()));
+    }
 
     // The messages (a job run's prompt) are part of the transcript however the turn ends.
     let tz = history::message_timezone(
@@ -177,6 +198,11 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         .store
         .append_messages(session.id, messages)
         .await?;
+    // What the agent names but its owner doesn't allow it (a global agent's user toolset) fails
+    // the turn with the reason, before anything is offered or asked of a model.
+    if let Some(problem) = scope_problems(agent).into_iter().next() {
+        return Err(TurnError::Reference(problem));
+    }
 
     let mut prompt = agent_loop.session_prompt(session, agent).await?;
     // The user's settings as they are now, for every request of this turn: a change reaches the
@@ -192,16 +218,17 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         agent_loop.clock.now(),
     );
     let model = match turn.job.as_ref().and_then(|job| job.model.as_ref()) {
-        Some(model) => agent_loop.registry.resolve_model(model)?,
+        Some(model) => agent_loop
+            .registry
+            .resolve_model(agent.owner.as_ref(), model)?,
         None => agent_loop.registry.agent_model(agent)?,
     };
     // The model's context window (compaction) and media types, looked up once per turn.
-    let Some(model_info) = or_cancel(&turn.cancel, agent_loop.models.get(&model, &config)).await
-    else {
+    let Some(model_info) = or_cancel(&turn.cancel, agent_loop.models.get(&model)).await else {
         return Ok(TurnOutcome::Cancelled);
     };
     let mut compaction = Compaction::new(
-        compaction::context_window(model_info.as_deref(), &model, &config),
+        compaction::context_window(model_info.as_deref(), &model),
         &prompt,
     );
     let context = CallContexts {
@@ -282,7 +309,7 @@ async fn drive(agent_loop: &AgentLoop, turn: &Turn) -> Result<TurnOutcome, TurnE
         }
 
         let mut meta = MessageMeta::new(agent_loop.clock.now());
-        meta.provider = Some(model.instance.to_string());
+        meta.provider = Some(model.label());
         meta.model = Some(model.model.clone());
         meta.usage = Some(response.usage);
         let message = Message {
@@ -388,7 +415,7 @@ pub(super) async fn receive(
     let Some(started) = or_cancel(&turn.cancel, model.provider.complete(request)).await else {
         return Ok(Received::Cancelled);
     };
-    let mut stream = started.map_err(|error| provider_error(agent_loop, model, &error))?;
+    let mut stream = started.map_err(|error| provider_error(model, &error))?;
     let mut response = Response::default();
     let end: Result<bool, String> = loop {
         let item = tokio::select! {
@@ -414,30 +441,31 @@ pub(super) async fn receive(
         Ok(false) => Ok(Received::Cancelled),
         Err(error) => {
             output.message_aborted().await;
-            Err(provider_error(agent_loop, model, &error))
+            Err(provider_error(model, &error))
         }
     }
 }
 
 /// A provider failure, with the provider instance's secrets scrubbed from the text.
-fn provider_error(
-    agent_loop: &AgentLoop,
-    model: &ResolvedModel,
-    error: &dyn std::fmt::Display,
-) -> TurnError {
-    let text = error.to_string();
-    let scrubbed = match agent_loop.registry.config().providers.get(&model.instance) {
-        Some(instance) => instance.config.scrub(&text),
-        None => text,
-    };
-    TurnError::Provider(scrubbed)
+fn provider_error(model: &ResolvedModel, error: &dyn std::fmt::Display) -> TurnError {
+    TurnError::Provider(model.scrub(&error.to_string()))
 }
 
-/// Records one `usage` row (PLAN section 11.7). A failure is logged; the turn goes on.
+/// Records one `usage` row (PLAN section 11.7). A failure is logged; the turn goes on. The row goes
+/// to the instance the turn resolved, by its id, so renaming or removing it meanwhile doesn't lose
+/// the row.
 async fn record_usage(agent_loop: &AgentLoop, turn: &Turn, model: &ResolvedModel, usage: Usage) {
+    let provider_instance = model.settings.as_ref().and_then(|settings| settings.id);
+    if model.provider_owner.is_some() && provider_instance.is_none() {
+        // A user's provider is registered by its manager, with its id. Without one, the name
+        // would find a global instance.
+        error!(session = %turn.session.id, provider = %model.label(), "cannot record usage: no instance id");
+        return;
+    }
     let record = UsageRecord {
         at: agent_loop.clock.now(),
         provider: model.instance.to_string(),
+        provider_instance,
         model: model.model.clone(),
         agent: turn.session.agent.clone(),
         user: turn.requester.clone(),

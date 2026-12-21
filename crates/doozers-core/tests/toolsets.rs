@@ -29,6 +29,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use doozers_core::config::{Builtins, Config, Kind, LoadOptions};
+use doozers_core::net::AddressPolicy;
 use doozers_core::paths::DataRoot;
 use doozers_core::sandbox::{self, SandboxError, Spec};
 use doozers_core::secrets::{KeyFile, LocalSecrets};
@@ -45,7 +46,7 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::json;
 
 use self::mcp_server::{TOOLS, TestServer};
-use self::stored_toolsets::add_toolsets;
+use self::stored_toolsets::{add_toolsets, run_plugins};
 
 /// Set (to the port to probe) in the server's configured `env`.
 const SERVER_ENV: &str = "DOOZERS_TOOLSET_TEST_SERVER";
@@ -176,7 +177,7 @@ impl Home {
     fn config(&self) -> Config {
         let path = self.path();
         let env = move |name: &str| (name == "PATH").then(|| path.clone());
-        Config::load_with(
+        let mut config = Config::load_with(
             &self.root,
             &LoadOptions {
                 builtins: Builtins::V1,
@@ -184,7 +185,9 @@ impl Home {
                 doozers_exe: None,
             },
         )
-        .unwrap()
+        .unwrap();
+        run_plugins(&mut config);
+        config
     }
 
     /// The data root's blob store.
@@ -378,7 +381,8 @@ async fn sandboxed_stdio_server(log: &Log) {
         .await
         .unwrap_or_else(|e| panic!("{e}\nlog:\n{}", log.contents()));
     assert_eq!(tool_names(&toolset).await, TOOLS);
-    media_reaches_the_server(&home, "probe", &toolset, &blobs).await;
+    let probe = config.toolsets["probe"].id.to_string();
+    media_reaches_the_server(&home, &probe, &toolset, &blobs).await;
     assert_eq!(log.report("probe", "env").await, SERVER_ENV_NAMES);
     assert_eq!(log.report("probe", "token").await, "passed");
     assert_eq!(log.report("probe", "cwd").await, "data dir");
@@ -392,7 +396,7 @@ async fn sandboxed_stdio_server(log: &Log) {
 
     // The spec: private, the instance's data directory, the server's directories granted, and
     // the credential's name but not its value.
-    let spec_file = home.root.sandbox_spec_file(Kind::Toolset, "probe").unwrap();
+    let spec_file = home.root.sandbox_spec_file(Kind::Toolset, &probe).unwrap();
     let mode = fs::metadata(&spec_file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     let json = fs::read_to_string(&spec_file).unwrap();
@@ -400,7 +404,7 @@ async fn sandboxed_stdio_server(log: &Log) {
     let spec = Spec::parse(&json).unwrap();
     assert_eq!(
         spec.data_dir,
-        home.root.plugin_data_dir(Kind::Toolset, "probe").unwrap()
+        home.root.plugin_data_dir(Kind::Toolset, &probe).unwrap()
     );
     assert!(!spec.unsandboxed);
     assert!(spec.inherit_env.contains(TOKEN_ENV));
@@ -444,7 +448,8 @@ async fn unsandboxed_stdio_server(log: &Log) {
         .await;
     let toolset = launcher.connect(&config.toolsets["loose"]).await.unwrap();
     assert_eq!(tool_names(&toolset).await, TOOLS);
-    media_reaches_the_server(&home, "loose", &toolset, &blobs).await;
+    let loose = config.toolsets["loose"].id.to_string();
+    media_reaches_the_server(&home, &loose, &toolset, &blobs).await;
     // The same scrubbed environment and working directory, without the sandbox.
     assert_eq!(log.report("loose", "env").await, SERVER_ENV_NAMES);
     assert_eq!(log.report("loose", "token").await, "passed");
@@ -455,7 +460,7 @@ async fn unsandboxed_stdio_server(log: &Log) {
     assert!(
         !home
             .root
-            .sandbox_spec_file(Kind::Toolset, "loose")
+            .sandbox_spec_file(Kind::Toolset, &loose)
             .unwrap()
             .exists()
     );
@@ -464,7 +469,7 @@ async fn unsandboxed_stdio_server(log: &Log) {
     // A copy a crash left behind is removed at the next start; the server's own files stay.
     let tmp = home
         .root
-        .plugin_data_dir(Kind::Toolset, "loose")
+        .plugin_data_dir(Kind::Toolset, &loose)
         .unwrap()
         .join("tmp");
     fs::write(tmp.join("doozers-media-0123-left.txt"), "left").unwrap();
@@ -504,15 +509,9 @@ async fn remote_server_with_a_bearer_token(_log: &Log) {
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await });
 
-    // Remote toolsets are stored ones, with their tokens in `secrets.toml`.
+    // A remote toolset's credential is its value, as the toolset host builds it from the secret
+    // store.
     let home = Home::new("");
-    let secrets = home.root.secrets_file();
-    fs::write(
-        &secrets,
-        format!("remote = \"{BEARER}\"\nwrong = \"not-the-token\"\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o600)).unwrap();
     let mut config = home.config();
     add_toolsets(
         &home.root,
@@ -520,11 +519,11 @@ async fn remote_server_with_a_bearer_token(_log: &Log) {
         &[
             (
                 "remote",
-                &format!("url = \"{url}\"\nauth = {{ bearer = {{ secret = \"remote\" }} }}\n"),
+                &format!("url = \"{url}\"\nauth = {{ bearer = \"{BEARER}\" }}\n"),
             ),
             (
                 "wrong",
-                &format!("url = \"{url}\"\nauth = {{ bearer = {{ secret = \"wrong\" }} }}\n"),
+                &format!("url = \"{url}\"\nauth = {{ bearer = \"not-the-token\" }}\n"),
             ),
         ],
     );
@@ -535,5 +534,16 @@ async fn remote_server_with_a_bearer_token(_log: &Log) {
     match launcher.connect(&config.toolsets["wrong"]).await {
         Err(error @ Error::InvalidRequest(_)) => assert!(!error.is_retryable()),
         other => panic!("expected rejected credentials, got {other:?}"),
+    }
+    // The same remote server under the user policy is refused before any connection: it's http,
+    // and on loopback.
+    let mut user = config.toolsets["remote"].clone();
+    user.addresses = AddressPolicy::user([]);
+    match launcher.connect(&user).await {
+        Err(error @ Error::InvalidRequest(_)) => {
+            assert!(!error.is_retryable());
+            assert!(error.to_string().contains("must use `https://`"), "{error}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
     }
 }

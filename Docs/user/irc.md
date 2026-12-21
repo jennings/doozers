@@ -2,7 +2,13 @@
 
 The IRC channel plugin, `doozers-channel-irc`, lets you talk to the agent on an IRC network.
 
-Each instance of component `irc` connects to one network. For two networks, add two instances.
+Each channel of component `irc` connects to one network. For two networks, add two channels.
+
+Define the plugin in `doozers.toml` with `[channel.irc]` and `component = "irc"`, then add each
+network on the [Channels page](web.md#adding-a-channel): choose the plugin `irc`, name the channel
+after the network (`libera` here), and fill in the form. The form's fields are the
+[settings](#settings) below, with the same names. The first time Doozers starts, it also creates a
+channel from each table that has a `config`, such as this one, and then ignores `config`:
 
 ```toml
 [channel.libera]
@@ -12,7 +18,6 @@ component = "irc"
 server = "irc.libera.chat"
 network = "libera.chat"
 nick = "jeeves"
-sasl = { password = { secret = "libera" } }
 ```
 
 Talk to the agent in a private message (a query) to its nick. Doozers only accepts messages from a
@@ -50,8 +55,8 @@ the key, for example `invalid config: nick: not a valid IRC nick`.
 `network` names the network in identities. It isn't taken from `server`, so you can change servers
 within a network and keep your identities. It can't contain `:` or spaces.
 
-Put passwords and keys in [secrets](configuration.md#secrets), such as `{ secret = "libera" }`,
-rather than writing them into `doozers.toml`.
+Enter passwords and keys in the secret boxes of the channel's form in the web UI. Doozers keeps them
+encrypted and never shows them again.
 
 ### TLS
 
@@ -67,8 +72,8 @@ with `insecure`.
 
 ### SASL
 
-`sasl = { password = { secret = "libera" } }` logs in with SASL PLAIN. The account is
-`sasl.username`, which defaults to the nick.
+Setting the SASL password (`sasl.password`) logs in with SASL PLAIN. The account is `sasl.username`,
+which defaults to the nick.
 
 `sasl = { mechanism = "external" }` logs in with the client certificate in `client_cert` and
 `client_key`. Register the certificate with the network's services first, for example with NickServ
@@ -135,6 +140,19 @@ an alias. Either one can be your identity.
 
 Use them only with a host nobody else can have, such as a network cloak tied to your account, on a
 network you trust to report hosts honestly.
+
+## Add the network as a member
+
+You don't need an admin to use your own IRC connection. Once an admin has defined the `irc` plugin,
+add the channel on **Channels** in the **You** group of the sidebar, as
+[Your channels](web.md#your-channels) describes. Only you can use it. It accepts private messages
+from your own identities and drops every other nick, including one that is logged in to an account
+that belongs to another user.
+
+Link your identity with a code from the **Identities** page, as [Identities](#identities) says, and
+send it in a private message to your channel's nick. An identity you link there counts on this
+channel only, so it can be a nick on a network only you use. Then open the channel, choose
+**Routes**, and add a route that names your agent.
 
 ## Conversations
 

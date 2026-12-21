@@ -49,18 +49,18 @@ token (after the socket answers, so it's the running core's). A missing socket, 
 | RPC               | Behavior                                                                                    |
 | ----------------- | ------------------------------------------------------------------------------------------- |
 | `Status`          | Version, start time, `config_error` (always unset in v1: an invalid configuration stops startup, and there is no reload), the host's sandbox (`SandboxHost`: the startup check's report or error, and the Landlock ABI on Linux), every configured channel with its runtime and last recorded status (from `Sessions::channel_statuses`), and the plugins as in `ListPlugins`. |
-| `ListPlugins`     | Every configured channel plugin (launched or remote) and MCP toolset, channels first, each sorted by name. v1 providers are all built in, so none is listed. A configured instance takes the first supervision report with its kind and name (the plugin host's and the toolset host's come before the toolset manager's). A report left over is a stored toolset that failed to start (`ToolsetManager`, [Toolsets](toolsets.md#stored-toolsets)): it is listed after the configured instances as a toolset in state `FAILED` with the reason in `last_error`, also when a `doozers.toml` toolset took its name. |
-| `RestartPlugin`   | The request names the `kind` (`InstanceKind`) and the instance: `INVALID_ARGUMENT` for `UNSPECIFIED` or a number the protocol doesn't name, before anything else is looked up. `NOT_FOUND` for an instance of that kind that `ListPlugins` doesn't list (a configured instance, or an instance the control reports, so a failed stored toolset is found; a same-named instance of another kind doesn't count, and a provider never is one); `UNAVAILABLE` without plugin supervision; `FAILED_PRECONDITION` if supervision doesn't know the instance; else `PluginControl::restart(kind, instance)`. For a failed stored toolset that is the manager's: it re-reads `secrets.toml`, validates the stored spec again, and starts it in the background (still failing, it stays `FAILED` with the new reason). |
+| `ListPlugins`     | Every configured channel plugin (launched or remote) and MCP toolset, channels first, each sorted by name. v1 providers are all built in, so none is listed. A configured instance takes the first supervision report with its kind and name (the plugin host's and the toolset host's come first). A report left over is a toolset instance that is disabled (`ToolsetInstanceHost`, [Toolsets](toolsets.md#toolset-instances)): it is listed after the configured instances as a toolset in state `FAILED` with the reason in `last_error`. A user's channel (`<owner>:<name>`) is listed too, but its owner alone sees how to link it: where it reports `NeedsAuth`, the status is the error "waiting for its owner to link it", with no pair code, QR code, or address. |
+| `RestartPlugin`   | The request names the `kind` (`InstanceKind`) and the instance: `INVALID_ARGUMENT` for `UNSPECIFIED` or a number the protocol doesn't name, before anything else is looked up. `NOT_FOUND` for an instance of that kind that `ListPlugins` doesn't list (a configured instance, or an instance the control reports, so a disabled toolset instance is found; a same-named instance of another kind doesn't count, and a provider never is one); `UNAVAILABLE` without plugin supervision; `FAILED_PRECONDITION` if supervision doesn't know the instance; else `PluginControl::restart(kind, instance)`. For a disabled toolset instance that is `ToolsetInstanceHost::restart`: it validates the stored instance again and starts it in the background (still failing, it stays `FAILED` with the new reason). |
 | `ListSessions`    | `Store::list_sessions`: newest activity first, optionally one agent's, open ones unless `include_ended`. `INVALID_ARGUMENT` for an invalid agent id. |
 | `ResetSession`    | Ends the session like `/new` (`Store::end_session` at the current time; a running turn finishes, and the conversation's next message opens a new session). `NOT_FOUND`, `FAILED_PRECONDITION` if it already ended, `INVALID_ARGUMENT` for a malformed id. |
 | `CreateLoginLink` | A recovery link, or an invite for the first admin: `Users::login_user` picks the user and the kind (it creates the first admin on a fresh install, who gets `Invite`, and every user that existed gets `Recovery`), `Users::create_invite(user, kind, None, now)` stores the link for 72 hours, and `InviteLinks::invite_url(token, kind)` gives its URL (`/recover/<token>` or `/invite/<token>`); the response's `kind` (`LoginLinkKind`) says which (`INVITE` or `RECOVERY`, and `UNSPECIFIED`, from a server that predates the field, is a recovery link); `UNAVAILABLE` without the web channel, checked first. `NeedUser` maps to `INVALID_ARGUMENT`, `NoSuchUser` to `NOT_FOUND`, and `Disabled` and `WebIdentityTaken` to `FAILED_PRECONDITION`. See [Invite and recovery links](web-channel.md#invite-and-recovery-links). |
 | `UsageReport`     | `Store::usage_by_model(since, until)`: one row per agent, provider instance, and model. |
 | `Backup`          | `backup::create` into `dir` (absolute, existing): `VACUUM INTO` plus a tar of the files; answers the two paths written. See [Backups](backups.md). |
-| `ListToolsets`    | `ToolsetAdmin::list`: every stored toolset and every toolset of `doozers.toml`, ordered by name ignoring case. See [Toolset RPCs](#toolset-rpcs). |
+| `ListToolsets`    | `ToolsetAdmin::list`: every toolset instance, remote servers and instances of stdio plugins, ordered by name ignoring case. See [Toolset RPCs](#toolset-rpcs). |
 | `GetToolset`      | `ToolsetAdmin::get`: one toolset, the name matched ignoring case. `NOT_FOUND` if there is none. |
-| `SetToolset`      | Creates a stored toolset or replaces the spec of the one with that name: `ToolsetAdmin::update`, or `add` when there is no such toolset and the call has no `expected_updated_at`. |
-| `RemoveToolset`   | `ToolsetAdmin::remove`: deletes a stored toolset and stops it. Answers the name the toolset has. |
-| `RenameToolset`   | `ToolsetAdmin::rename`: renames a stored toolset and the globs of the agents that name its tools, with no restart. Answers the toolset under its new name (its `failure` says why it didn't start under it) and the agents whose globs were rewritten, each with its `tools` and `ask` globs before and after. See [Toolset RPCs](#toolset-rpcs). |
+| `SetToolset`      | Creates a remote server or replaces the spec of the one with that name: `ToolsetAdmin::update`, or `add` when there is no such toolset and the call has no `expected_updated_at`. |
+| `RemoveToolset`   | `ToolsetAdmin::remove`: deletes a toolset instance and stops it. Answers the name the toolset has. |
+| `RenameToolset`   | `ToolsetAdmin::rename`: renames a toolset instance and the globs of the agents that name its tools, with no restart. Answers the toolset under its new name (its `failure` says why it didn't start under it) and the agents whose globs were rewritten, each with its `tools` and `ask` globs before and after. See [Toolset RPCs](#toolset-rpcs). |
 
 Store failures are logged and answered with `INTERNAL`.
 
@@ -86,18 +86,23 @@ The web admin pages call the same service for an admin only
 
 ### Toolset RPCs
 
-The five toolset RPCs call `ToolsetManager` ([Toolsets](toolsets.md#stored-toolsets)) through the
-`ToolsetAdmin` trait, so validation, the live change, and the stored data are the manager's. They
-answer `UNAVAILABLE` when `AdminOptions::toolsets` is `None`. `RestartPlugin` is the restart: the
-manager is part of the `MergedControl` that handles it.
+The five toolset RPCs call the toolset `InstanceManager` ([Toolsets](toolsets.md#toolset-instances))
+through the `ToolsetAdmin` trait, so validation, the live change, and the stored data are the
+manager's. They answer `UNAVAILABLE` when `AdminOptions::toolsets` is `None`. `RestartPlugin` is the
+restart: the toolset host is part of the `MergedControl` that handles it. `SetToolset` changes only
+an instance of the `mcp` plugin, with its credentials as `{ secret = "instances/<id>/<key>" }`
+references. An instance of a stdio plugin is listed with no spec, and its settings are changed in
+the web UI.
 
-A `Toolset` message has the name as it was written, the `source` (`STORED` or `DOOZERS_TOML`), the
-spec as TOML text, `updated_at`, and `failure`. The spec is `ToolsetSpec::to_toml`: the keys of a
-`[toolset.<name>]` table at the top level, with the bearer token as the reference it was stored as
-(`{ secret = "name" }`), so no call ever resolves a secret or shows its value. Durations are whole
-milliseconds (`"300000ms"`), as in the stored JSON. A toolset of `doozers.toml` has no `spec_toml`
-and no `updated_at`. A stored toolset whose JSON can't be read has no `spec_toml` either, and
-`failure` says why. `updated_at` is the stale-update token: the stored time, to the millisecond.
+A `Toolset` message has the name as it was written, the `source`, the spec as TOML text,
+`updated_at`, and `failure`. The `source` is always `STORED`, since every toolset is an instance in
+the database; `DOOZERS_TOML` stays in the enum for the wire format and isn't sent. The spec is
+`ToolsetSpec::to_toml`, for an instance of `mcp`: the keys of a `[toolset.<name>]` table with `url`
+at the top level, with each credential (the bearer token, the basic password, or the OAuth client
+secret) as the reference to its stored secret, so no call ever resolves a secret or shows its value.
+Durations are whole milliseconds (`"300000ms"`). An instance of a stdio plugin has no `spec_toml`.
+Neither has one whose settings can't be turned into a spec, and its `failure` says why. `updated_at`
+is the stale-update token: the stored time, to the millisecond.
 
 `SetToolset` reads `spec_toml` with `ToolsetSpec::from_toml`, which refuses a key the spec doesn't
 have (`doozers.toml` only warns about one), so a typo isn't dropped silently. It then calls
@@ -107,9 +112,9 @@ have (`doozers.toml` only warns about one), so a typo isn't dropped silently. It
 there is `NOT_FOUND`, because the caller read a toolset that has since gone. The response carries
 the toolset as stored.
 
-The manager stores only remote servers. A spec without `url` (a stdio server, which belongs in
-`doozers.toml`) is `Invalid` at `url`, and a bearer token that isn't `{ secret = "name" }` is
-`Invalid` at `auth.bearer`.
+`SetToolset` changes only remote servers. A spec without `url` is `Invalid` at `url`. A credential
+is the value itself, or `{ secret = "instances/<id>/<key>" }` for the secret the instance already
+stores, which is how `show` writes it, so a credential nobody retyped is kept.
 
 | What happened                                              | Status                                                                 |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------- |
@@ -118,20 +123,18 @@ The manager stores only remote servers. A spec without `url` (a stdio server, wh
 | Another call created the name between `update` and `add` (`Exists`) | `ALREADY_EXISTS`                                               |
 | No toolset has the name (`NotFound`)                        | `NOT_FOUND`                                                            |
 | The toolset changed since `expected_updated_at` (`Stale`)   | `FAILED_PRECONDITION`                                                  |
-| The name is a toolset of `doozers.toml` (`Unsupported`)    | `FAILED_PRECONDITION`                                                  |
+| The name is an instance of a stdio plugin (`SetToolset`)   | `INVALID_ARGUMENT`: its settings are changed in the web UI             |
 | The database failed (`Store`)                               | `INTERNAL`, logged                                                     |
 | `RenameToolset` refuses the new name, or an agent's globs (`Invalid`, `Refused`) | `INVALID_ARGUMENT`. The message is the manager's reason, which names each glob that can't be rewritten. |
-| `RenameToolset` finds another stored toolset with the new name (`Exists`) | `ALREADY_EXISTS`, naming the new name                                  |
+| `RenameToolset` finds another toolset with the new name (`Exists`) | `ALREADY_EXISTS`, naming the new name                                  |
 | A step of `RenameToolset` failed (`Failed`)                 | `INTERNAL`, logged. The message has the step, why, and what the undo could not put back. |
 | No toolset manager                                          | `UNAVAILABLE`                                                          |
 
-`RenameToolset` takes `old` and `new`. `old` matches ignoring case, and `NOT_FOUND` and
-`FAILED_PRECONDITION` (a toolset of `doozers.toml`) are about it. For a toolset of `doozers.toml`
-the message says to stop Doozers first and run `doozers toolset rename <old> <new>`, which renames
-it offline ([Instance rename](instance-rename.md#renaming-while-doozers-runs)). The manager's checks
-and steps, and the undo of a failed step, are in [Toolsets](toolsets.md#stored-toolsets). The
-response's agents are the manager's `ToolsetRenamed::agents`, ordered by agent id, and its `old` is
-`ToolsetRenamed::from`, the name the toolset had as stored.
+`RenameToolset` takes `old` and `new`. `old` matches ignoring case, and `NOT_FOUND` is about it. The
+manager renames any toolset instance, rewriting the agents' globs
+([Instance rename](instance-rename.md#renaming-a-stored-instance)). The response's agents are the
+manager's `ToolsetRenamed::agents`, ordered by agent id, and its `old` is `ToolsetRenamed::from`,
+the name the toolset had as stored.
 
 ### `doozers toolset`
 
@@ -143,12 +146,12 @@ the daemon answers `NOT_FOUND` to a call that sent a time (a copy of another too
 output), `set` says to remove the comment. `restart` looks the toolset up with `GetToolset` and
 restarts it under the name that answers, so it restarts only toolsets and gets the spelling right.
 
-`rename` with a running daemon prints the old and the new name as the daemon stored them
-(`RenameToolsetResponse.old` and `toolset.name`, which can differ in case from the arguments), each
-glob of each agent that was rewritten, and says that running sessions keep the old tool names. A
-toolset that couldn't start under its new name is reported on standard error, since the rename
-itself is done. A refusal is printed with the daemon's reason. With no daemon running (the command
-can take the data root's lock), it doesn't use the RPC and does the offline rename instead.
+`rename` prints the old and the new name as the daemon stored them (`RenameToolsetResponse.old` and
+`toolset.name`, which can differ in case from the arguments), each glob of each agent that was
+rewritten, and says that running sessions keep the old tool names. A toolset that couldn't start
+under its new name is reported on standard error, since the rename itself is done. A refusal is
+printed with the daemon's reason. With no daemon running, it fails like the other commands that call
+the admin service.
 
 ### Plugin instances
 
@@ -199,14 +202,14 @@ pub trait InviteLinks: Send + Sync {
 }
 
 pub trait ToolsetAdmin: Send + Sync {          // async, through `async_trait`
-    async fn list(&self) -> Result<Vec<ToolsetView>, ToolsetManagerError>;
-    async fn get(&self, name: &str) -> Result<ToolsetView, ToolsetManagerError>;
-    async fn add(&self, name: &str, spec: &ToolsetSpec) -> Result<ToolsetView, ToolsetManagerError>;
+    async fn list(&self) -> Result<Vec<ToolsetView>, InstanceError>;
+    async fn get(&self, name: &str) -> Result<ToolsetView, InstanceError>;
+    async fn add(&self, name: &str, spec: &ToolsetSpec) -> Result<ToolsetView, InstanceError>;
     async fn update(&self, name: &str, spec: &ToolsetSpec, expected_updated_at: Option<Timestamp>)
-        -> Result<ToolsetView, ToolsetManagerError>;
-    async fn remove(&self, name: &str) -> Result<Removed, ToolsetManagerError>;
-    async fn rename(&self, old: &str, new: &str) -> Result<ToolsetRenamed, ToolsetManagerError>;
-}                                              // Implemented by `ToolsetManager`.
+        -> Result<ToolsetView, InstanceError>;
+    async fn remove(&self, name: &str) -> Result<String, InstanceError>;
+    async fn rename(&self, old: &str, new: &str) -> Result<ToolsetRenamed, InstanceError>;
+}                                              // Implemented by `InstanceManager<ToolsetInstanceHost>`.
 ```
 
 The built-in web channel implements `InviteLinks`, so links point at its public URL or the address
@@ -228,6 +231,6 @@ own kind (the plugin host channels, the toolset host and the manager toolsets), 
 toolset with the same name are restarted independently. `RestartPlugin` therefore restarts channel
 plugins and toolsets alike.
 
-`ToolsetManager` implements `ToolsetAdmin` method for method, and `serve` passes it in
+The toolset `InstanceManager` implements `ToolsetAdmin` method for method, and `serve` passes it in
 `AdminOptions::toolsets`. The admin service tests plug in a fake that keeps the toolsets in a map,
 so each RPC and status code is tested without a database or a host.

@@ -31,7 +31,8 @@ use std::time::Duration;
 
 use doozers_plugin_sdk::doozers_types::{
     Channel, ChannelEvent, ChannelInfo, ConversationId, ConversationKind, ConversationRef, Error,
-    EventId, InboundMessage, MessageId, NativeId, OutboundMessage, OutputMode, Result, SendTarget,
+    EventId, InboundMessage, InstanceField, MessageId, NativeId, OutboundMessage, OutputMode,
+    Result, SendTarget,
 };
 use doozers_plugin_sdk::{Blobs, ChannelPlugin, Configure, async_trait};
 use futures::stream::{self, BoxStream, StreamExt as _};
@@ -61,8 +62,33 @@ async fn main() -> ExitCode {
     ChannelPlugin::new("echo", env!("CARGO_PKG_VERSION"))
         .output(OutputMode::Blocks)
         .can_initiate(true)
+        .instance_fields(instance_fields())
         .run(Echo::configure)
         .await
+}
+
+/// The settings of an instance, as `Describe` declares them: the keys of [`Config`].
+fn instance_fields() -> Vec<InstanceField> {
+    vec![
+        InstanceField::string("namespace")
+            .label("Identity namespace")
+            .default_value("echo"),
+        InstanceField::boolean("echo")
+            .label("Echo messages back")
+            .help("Every sent message also comes back as an inbound message.")
+            .default_value(false),
+        InstanceField::string("echo_sender")
+            .label("Echo sender")
+            .help("Who the echoed messages are from.")
+            .default_value("echo-user"),
+        InstanceField::string_list("unavailable")
+            .label("Unavailable recipients")
+            .help("Recipients whose sends fail with `UNAVAILABLE`."),
+        InstanceField::string("token")
+            .label("Token")
+            .help("Unused: a secret setting, so tests can see where secrets go.")
+            .secret(),
+    ]
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +102,10 @@ struct Config {
     echo_sender: String,
     #[serde(default)]
     unavailable: Vec<String>,
+    /// Unused. Declared as a secret so tests can see where the core keeps secrets.
+    #[serde(default)]
+    #[allow(dead_code)]
+    token: Option<String>,
 }
 
 fn default_namespace() -> String {
@@ -394,6 +424,24 @@ mod tests {
         assert!(config.unavailable.is_empty());
         let err = serde_json::from_str::<Config>(r#"{"ecco": true}"#).unwrap_err();
         assert!(err.to_string().contains("unknown field `ecco`"), "{err}");
+    }
+
+    #[test]
+    fn the_declared_fields_are_the_configs_keys() {
+        use doozers_plugin_sdk::doozers_types::{
+            check_fields, example_settings, validate_settings,
+        };
+
+        let fields = instance_fields();
+        check_fields(&fields).unwrap();
+        // Every declared key is one `Config` accepts, and each default is `Config`'s.
+        let all = example_settings(&fields);
+        let config: Config = serde_json::from_value(all).unwrap();
+        assert_eq!(config.namespace, "echo");
+        assert!(!config.echo);
+        assert_eq!(config.echo_sender, "echo-user");
+        assert_eq!(validate_settings(&fields, &serde_json::json!({})), Ok(()));
+        assert!(validate_settings(&fields, &serde_json::json!({ "ecco": true })).is_err());
     }
 
     #[test]

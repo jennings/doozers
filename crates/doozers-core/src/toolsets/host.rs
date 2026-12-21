@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use doozers_types::{Error, Result};
+use doozers_types::{Error, Result, UserId};
 use futures::FutureExt as _;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinSet;
@@ -19,6 +19,9 @@ use crate::admin::{PluginControl, PluginRuntime};
 use crate::config::{Auth, InstanceName, Kind, ToolsetInstance, ToolsetTransport};
 use crate::registry::{Registry, RegistryError};
 
+/// Which toolset a supervisor runs: its owner (`None` for a global one) and its name.
+type Key = (Option<UserId>, InstanceName);
+
 /// The configured toolsets of a running core (PLAN section 7.5): each is registered at boot
 /// (offering its cached tools) and supervised, from its first start until it's replaced or
 /// removed ([`replace`](Self::replace), [`remove`](Self::remove)) or Doozers shuts down. Toolsets
@@ -27,8 +30,9 @@ use crate::registry::{Registry, RegistryError};
 pub struct ToolsetHost {
     shutdown: CancellationToken,
     tasks: Mutex<JoinSet<()>>,
-    started: Mutex<Vec<oneshot::Receiver<()>>>,
-    controls: Mutex<BTreeMap<InstanceName, Control>>,
+    /// The first starts that [`started`](Self::started) waits for, until it has been called.
+    started: Mutex<Option<Vec<oneshot::Receiver<()>>>>,
+    controls: Mutex<BTreeMap<Key, Control>>,
     dynamic: Dynamic,
 }
 
@@ -39,7 +43,7 @@ struct Dynamic {
     cache: ToolCache,
     /// The supervisors, by toolset name. Held for the whole of a change, so changes to the host
     /// can't interleave.
-    supervised: AsyncMutex<BTreeMap<InstanceName, Supervised>>,
+    supervised: AsyncMutex<BTreeMap<Key, Supervised>>,
 }
 
 impl fmt::Debug for Dynamic {
@@ -82,7 +86,7 @@ impl ToolsetHost {
         let host = Self {
             shutdown: CancellationToken::new(),
             tasks: Mutex::new(JoinSet::new()),
-            started: Mutex::new(Vec::new()),
+            started: Mutex::new(Some(Vec::new())),
             controls: Mutex::new(BTreeMap::new()),
             dynamic: Dynamic {
                 registry: registry.clone(),
@@ -93,9 +97,14 @@ impl ToolsetHost {
         };
         {
             let mut supervised = host.dynamic.supervised.lock().await;
-            for instance in registry.config().toolsets.values() {
+            for instance in registry
+                .config()
+                .toolsets
+                .values()
+                .chain(registry.config().user_toolsets.values())
+            {
                 match host.launch(&mut supervised, instance).await {
-                    Ok(started) => lock(&host.started).push(started),
+                    Ok(started) => host.expect_start(started),
                     Err(error) => {
                         warn!(toolset = %instance.name, %error, "cannot register the toolset");
                     }
@@ -111,10 +120,12 @@ impl ToolsetHost {
     /// succeeded or failed.
     async fn launch(
         &self,
-        supervised: &mut BTreeMap<InstanceName, Supervised>,
+        supervised: &mut BTreeMap<Key, Supervised>,
         instance: &ToolsetInstance,
     ) -> Result<oneshot::Receiver<()>, RegistryError> {
-        let stopped_old = match supervised.remove(&instance.name) {
+        let key = (instance.owner.clone(), instance.name.clone());
+        let owner = instance.owner.as_ref();
+        let stopped_old = match supervised.remove(&key) {
             Some(old) => {
                 old.stop().await;
                 true
@@ -137,20 +148,24 @@ impl ToolsetHost {
             stop.clone(),
         );
         let registered = registry
-            .register_toolset(&instance.name, managed.toolset)
+            .register_toolset_of(owner, &instance.name, managed.toolset)
             .await;
         if let Err(error) = registered {
             if stopped_old {
                 // The old supervisor is gone, so the old toolset must not stay offered.
-                lock(&self.controls).remove(&instance.name);
-                registry.unregister_toolset(&instance.name);
+                lock(&self.controls).remove(&key);
+                registry.unregister_toolset_of(owner, &instance.name);
             }
             return Err(error);
         }
-        lock(&self.controls).insert(instance.name.clone(), managed.control);
+        lock(&self.controls).insert(key.clone(), managed.control);
         let (started_tx, started_rx) = oneshot::channel();
         let (ended_tx, ended) = oneshot::channel();
-        let span = tracing::info_span!("toolset", name = %instance.name);
+        let span = tracing::info_span!(
+            "toolset",
+            name = %instance.prefix(),
+            user = instance.owner.as_ref().map(tracing::field::display),
+        );
         let supervisor = managed.supervisor.run(started_tx).instrument(span);
         {
             let mut tasks = lock(&self.tasks);
@@ -161,15 +176,22 @@ impl ToolsetHost {
                 let _ = ended_tx.send(());
             });
         }
-        supervised.insert(instance.name.clone(), Supervised { stop, ended });
+        supervised.insert(key, Supervised { stop, ended });
         Ok(started_rx)
     }
 
     /// Waits until every toolset's first start has succeeded or failed (a failed one keeps
     /// retrying in the background).
     pub async fn started(&self) {
-        let started = std::mem::take(&mut *lock(&self.started));
+        let started = lock(&self.started).take().unwrap_or_default();
         futures::future::join_all(started).await;
+    }
+
+    /// Has [`started`](Self::started) wait for `started`, if it hasn't been called yet.
+    fn expect_start(&self, started: oneshot::Receiver<()>) {
+        if let Some(waiting) = lock(&self.started).as_mut() {
+            waiting.push(started);
+        }
     }
 
     /// Stops every toolset: stdio servers are killed with their process groups, and remote
@@ -198,7 +220,12 @@ impl ToolsetHost {
         if self.shutdown.is_cancelled() {
             return Ok(());
         }
-        self.launch(&mut supervised, instance).await?;
+        let started = self.launch(&mut supervised, instance).await?;
+        // At startup, `started` waits for each stdio server's first start. A remote server's is
+        // never waited for, so a slow one can't hold Doozers up.
+        if matches!(instance.transport, ToolsetTransport::Stdio(_)) {
+            self.expect_start(started);
+        }
         info!(toolset = %instance.name, "toolset added");
         Ok(())
     }
@@ -231,13 +258,45 @@ impl ToolsetHost {
     /// lists it. The caller takes it out of the live configuration
     /// ([`LiveConfig::remove_toolset`](crate::config::LiveConfig::remove_toolset)).
     pub async fn remove(&self, name: &InstanceName) {
+        self.remove_of(None, name).await;
+    }
+
+    /// [`remove`](Self::remove) for the toolset `name` that `owner` owns (`None`: a global one).
+    pub async fn remove_of(&self, owner: Option<&UserId>, name: &InstanceName) {
+        let key = (owner.cloned(), name.clone());
         let mut supervised = self.dynamic.supervised.lock().await;
-        if let Some(old) = supervised.remove(name) {
+        if let Some(old) = supervised.remove(&key) {
             old.stop().await;
         }
-        lock(&self.controls).remove(name);
-        self.dynamic.registry.unregister_toolset(name);
-        info!(toolset = %name, "toolset removed");
+        lock(&self.controls).remove(&key);
+        self.dynamic.registry.unregister_toolset_of(owner, name);
+        info!(toolset = %name, user = ?owner, "toolset removed");
+    }
+
+    /// How the toolset `name` that `owner` owns (`None`: a global one) is doing, if the host
+    /// supervises it.
+    pub fn runtime_of(&self, owner: Option<&UserId>, name: &InstanceName) -> Option<PluginRuntime> {
+        let control = lock(&self.controls)
+            .get(&(owner.cloned(), name.clone()))
+            .cloned()?;
+        Some(plugin_runtime(name, control.report()))
+    }
+
+    /// Restarts the toolset `name` that `owner` owns (`None`: a global one) at once, as
+    /// [`PluginControl::restart`] does for a global one. `false` if the host doesn't supervise it.
+    pub fn restart_of(&self, owner: Option<&UserId>, name: &InstanceName) -> bool {
+        match lock(&self.controls).get(&(owner.cloned(), name.clone())) {
+            Some(control) => {
+                control.request_restart();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Deletes the tool-list cache entry of the removed toolset instance `id`.
+    pub fn forget(&self, id: doozers_store::InstanceId) {
+        self.dynamic.cache.remove(id);
     }
 }
 
@@ -246,9 +305,11 @@ impl ToolsetHost {
 /// once (a failed toolset gets a new try too).
 impl PluginControl for ToolsetHost {
     fn plugins(&self) -> Vec<PluginRuntime> {
+        // A user's toolsets are the owner's to see, on their own pages.
         lock(&self.controls)
             .iter()
-            .map(|(instance, control)| plugin_runtime(instance, control.report()))
+            .filter(|((owner, _), _)| owner.is_none())
+            .map(|((_, instance), control)| plugin_runtime(instance, control.report()))
             .collect()
     }
 
@@ -256,8 +317,11 @@ impl PluginControl for ToolsetHost {
         if kind != Kind::Toolset {
             return false;
         }
-        match lock(&self.controls).get(instance) {
-            Some(control) => {
+        match lock(&self.controls)
+            .iter()
+            .find(|((owner, name), _)| owner.is_none() && name.as_str() == instance)
+        {
+            Some((_, control)) => {
                 control.request_restart();
                 true
             }
@@ -303,7 +367,7 @@ async fn cached_tools(
             return Vec::new();
         }
     };
-    match cache.lookup(&instance.name, &source, &instance.config_hash) {
+    match cache.lookup(instance.id, &source, &instance.config_hash) {
         Some(tools) => {
             info!(toolset = %instance.name, tools = tools.len(), "offering the cached tools");
             tools
@@ -350,18 +414,12 @@ impl Connector for LaunchConnector {
                 // The digest of exactly the program launched.
                 let resolved = self.launcher.resolve(&instance.name, server)?;
                 let source = program_digest(&instance.name, resolved.program.clone()).await?;
-                let toolset = self
-                    .launcher
-                    .launch(&instance.name, server, &resolved)
-                    .await?;
+                let toolset = self.launcher.launch(instance, server, &resolved).await?;
                 (toolset, source, Some(resolved.program))
             }
             ToolsetTransport::Http(remote) => {
                 if let Some(Auth::UserOAuth(oauth)) = &remote.auth {
-                    let toolset = self
-                        .launcher
-                        .connect_oauth(&instance.name, remote, oauth)
-                        .await?;
+                    let toolset = self.launcher.connect_oauth(instance, remote, oauth).await?;
                     let server_version = toolset.server_version();
                     let toolset = Arc::new(toolset);
                     let watched = toolset.clone();

@@ -82,30 +82,41 @@ impl SessionHandle {
             tracing::warn!("the WhatsApp session didn't stop within {wait:?}");
         }
     }
+
+    /// Whether the session has ended already, so there is nothing left to stop.
+    fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
-/// Where `configure` leaves the [`SessionHandle`] for `main`. Cheap to clone.
+/// Where `configure` leaves the [`SessionHandle`]s for `main`. Cheap to clone.
+///
+/// A remote plugin configures one channel for each instance a core connects, so it holds one
+/// session for each channel that is still running.
 #[derive(Clone, Default)]
-pub(crate) struct SessionSlot(Arc<std::sync::Mutex<Option<SessionHandle>>>);
+pub(crate) struct SessionSlot(Arc<std::sync::Mutex<Vec<SessionHandle>>>);
 
 impl SessionSlot {
+    /// Keeps `handle`, and lets go of the sessions that have ended (a channel whose connection
+    /// closed).
     fn set(&self, handle: SessionHandle) {
-        *self
+        let mut sessions = self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|session| !session.is_finished());
+        sessions.push(handle);
     }
 
-    /// Stops the session `configure` started, if any, and waits for it up to `wait`.
+    /// Stops every session `configure` started, and waits for each up to `wait`.
     pub(crate) async fn shutdown(&self, wait: Duration) {
-        let handle = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(handle) = handle {
-            handle.shutdown(wait).await;
-        }
+        let sessions = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        futures::future::join_all(sessions.into_iter().map(|session| session.shutdown(wait))).await;
     }
 }
 

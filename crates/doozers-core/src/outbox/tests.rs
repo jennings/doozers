@@ -235,8 +235,9 @@ impl Harness {
         let conn = rusqlite::Connection::open(&self.db).unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, instance, target, recipient, kind, user_id, attempts, last_error,
-                    created_at, next_attempt_at, expires_at FROM outbox ORDER BY id",
+                "SELECT id, coalesce((SELECT name FROM instances WHERE id = instance_id), ''),
+                    target, recipient, kind, user_id, attempts, last_error, created_at,
+                    next_attempt_at, expires_at FROM outbox ORDER BY id",
             )
             .unwrap();
         stmt.query_map([], |r| {
@@ -714,7 +715,8 @@ async fn an_identity_of_several_stopped_instances_waits_for_its_channel() {
     harness.start().await;
     let item = Harness::to("irc:oftc:account:stephen", OutboxKind::Notice, "hello");
     harness.outbox.enqueue(item).await.unwrap();
-    assert_eq!(harness.rows()[0].instance, "libera,oftc");
+    // Either instance could send it, so the row belongs to neither.
+    assert_eq!(harness.rows()[0].instance, "");
     tokio::time::sleep(secs(5)).await;
     // `libera` comes up with another namespace; `oftc` then gets it.
     let mut libera = harness.register("libera", "irc:libera.chat", true);
@@ -816,4 +818,27 @@ fn until_rounds_up_to_the_millisecond() {
     assert_eq!(until(now, at(1_000_001)), Duration::from_millis(2));
     assert_eq!(until(now, now), Duration::ZERO);
     assert_eq!(until(at(5), now), Duration::ZERO);
+}
+
+#[test]
+fn a_global_channel_comes_before_the_users_own_of_the_same_namespace() {
+    let configured = |name: &str| Configured {
+        instance: InstanceName::from_key(name).unwrap(),
+        component: "discord".to_owned(),
+        channel: None,
+    };
+    // Sorted by name, a user's id puts their channel before the global one called `alerts`.
+    let channels = [configured("0abc:discord"), configured("alerts")];
+    let user = UserId::new("0abc").unwrap();
+    let identity = NativeId::new("discord:123").unwrap();
+    let Err((instances, _)) = route_identity(&identity, "stored", Some(&user), &channels) else {
+        panic!("no channel is registered, so the send waits");
+    };
+    assert_eq!(instances, "alerts,0abc:discord");
+    // Another user's channel is no candidate.
+    let other = UserId::new("0def").unwrap();
+    let Err((instances, _)) = route_identity(&identity, "stored", Some(&other), &channels) else {
+        panic!("no channel is registered, so the send waits");
+    };
+    assert_eq!(instances, "alerts");
 }

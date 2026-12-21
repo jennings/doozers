@@ -158,7 +158,9 @@ visibility, limits, all enforced inside the write transaction) is
   `data/`) holds the agent's memories. It is created on first use with mode 0600, and moves with the
   agent when it is removed or restored, is part of every backup, and is rewritten by an instance
   rename ([Storage](storage.md#memory-database), [Backups](backups.md),
-  [Instance rename](instance-rename.md)).
+  [Instance rename](instance-rename.md)). Forgetting a user deletes `memory.db` with the rest of
+  each agent the user owns, and doesn't move it to the trash
+  ([Storage](storage.md#forgetting-a-user)).
 - `users/<user>/USER.md` is the person-written profile, the only memory-related file left. People
   edit it, and the prompt loads it in a user's direct and job sessions; no tool reads or writes it.
 - Nothing reads or writes `MEMORY.md` any more, at any level. Existing files stay on disk and are
@@ -173,9 +175,9 @@ the journal mode of `[core] journal_mode` as for `doozers.db`, and keeps it open
 calls open the file once (one `OnceCell` per agent), and a failed open isn't remembered. A database
 nothing asks for is never opened, so an agent that never remembered anything has no `memory.db`
 until its first `get`. `close(agent)` drops the registry's handle so the writer checkpoints and the
-`-wal` and `-shm` files go away (removing an agent calls it before moving the directory). Callers
-therefore never keep a `MemoryStore` between calls or turns: each use gets a handle with `get` and
-drops it.
+`-wal` and `-shm` files go away (removing an agent calls it before moving the directory, and
+forgetting a user before deleting it). Callers therefore never keep a `MemoryStore` between calls or
+turns: each use gets a handle with `get` and drops it.
 
 ### Who sees what
 
@@ -194,19 +196,23 @@ drops it.
   it writes has no owner and is shared.
 - Shared memories (`shared = true`) are visible in every session of the agent, whoever wrote them.
 
-`memory::viewer(session, requester, users)` is for a tool call. With no requester (a config job) it
-gives `MemoryOwner::None` with `can_write_shared` true. Otherwise the owner scope is the session's,
-and `can_write_shared` is true when the requester is an admin (`UserDirectory::is_admin`: role
-`admin` and state `active`, in the users as they are at that call; the tools take them from
-`UserList`). A second admin writes shared memories like the first; a demoted or disabled one stops
-with the next call. In a direct or job session, a requester who isn't the session's user gets the
-error `not permitted for <requester>: this conversation's private memories belong to <user>`; any
+`memory::viewer(session, requester, agent_owner, users)` is for a tool call. With no requester (a
+config job) it gives `MemoryOwner::None` with `can_write_shared` true. Otherwise the owner scope is
+the session's, and `can_write_shared` is true when the requester is an admin
+(`UserDirectory::is_admin`: role `admin` and state `active`, in the users as they are at that call;
+the tools take them from `UserList`) or is `agent_owner`, the owner of a user agent
+(`AgentConfig::owner`; `None` for a global agent), in every session type. A second admin writes
+shared memories like the first; a demoted or disabled one stops with the next call. In a direct or
+job session, a requester who isn't the session's user gets the error
+`not permitted for <requester>: this conversation's private memories belong to <user>`; any
 participant may use a group's scope.
 
-`memory::prompt_viewer(session, users)` is for the prompt snapshot. No requester is known when the
-prompt is built (once per session), so it assumes the session's own user: the same owner scope, and
-`can_write_shared` true only in a direct or job session of an admin. In a group it is false: who may
-write shared memories there depends on who speaks, so the prompt treats them as read-only.
+`memory::prompt_viewer(session, agent_owner, users)` is for the prompt snapshot. No requester is
+known when the prompt is built (once per session), so it assumes the session's own user: the same
+owner scope, and `can_write_shared` true only in a direct or job session of an admin, or of the
+owner of a user agent. In a group it is false for a global agent: who may write shared memories
+there depends on who speaks, so the prompt treats them as read-only. In a group session of a user
+agent it is true, since only the owner takes turns with a user agent.
 
 **Known difference for config jobs.** The prompt can't tell a config job's session from a runtime
 job's, since both are the user's DM or a job session owned by them. A config job's prompt therefore
@@ -219,14 +225,15 @@ The rules are enforced in three places:
 | Rule                                                                                              | Enforced by                                                           |
 | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | Private memories are visible only to their owner scope, shared ones to all; an invisible id reads as unknown | Store (`MemoryViewer::sees`, checked before any permission) |
-| Creating, sharing, editing, un-sharing, or forgetting a shared memory needs `can_write_shared`    | Store, inside the write transaction (`Error::SharedWriteForbidden`); the memory database knows no users, so it trusts the flag the core set from the role |
+| Creating, sharing, editing, un-sharing, or forgetting a shared memory needs `can_write_shared`    | Store, inside the write transaction (`Error::SharedWriteForbidden`); the memory database knows no users, so it trusts the flag the core set from the role and the agent's owner |
 | A memory with no owner must be shared; un-sharing makes a memory private to the viewer who did it | Store                                                                 |
 | At most 1,000 characters per memory; the `memory_cap` limit on each scope's core memories         | Store, inside the write transaction                                   |
-| Which viewer a turn is: the requester against the session's user, shared writes for admins only | `memory::viewer`, used by the tools                            |
+| Which viewer a turn is: the requester against the session's user, shared writes for admins and a user agent's owner | `memory::viewer`, used by the tools |
 | What the prompt lists, and whether it shows a usage header for a scope                            | `memory::prompt_viewer` and `prompt::load_memory`                     |
 
-So a member or a group can't plant a shared memory (shared memories reach every prompt, including
-the tool-enabled DMs of admins), and a bug in a tool can't skip the check: the store refuses it.
+So a member or a group can't plant a shared memory in a global agent (shared memories reach every
+prompt, including the tool-enabled DMs of admins), and a bug in a tool can't skip the check: the
+store refuses it. A user agent's shared memories reach only its owner's prompts.
 
 ### The limits
 

@@ -7,12 +7,12 @@
 //! The page asks the agent's memory database ([`doozers_store::MemoryStore`], fetched from
 //! [`MemoryDbs`](crate::memory_dbs::MemoryDbs) for each request and not kept) as the signed-in
 //! user, with the same rules as the memory tools ([`user_viewer`]): their own private memories and
-//! the shared ones, and the right to write shared memories only for admins. The store enforces
-//! all of it; the forms only leave out what the store would refuse (the *shared* box for anyone but
-//! an admin). An admin also gets one section per group conversation that has memories, under that
-//! group's own viewer ([`group_viewer`]); every form of such a section names its group, and the
-//! handler checks the user is an admin before it builds that viewer, so nobody else can address a
-//! group.
+//! the shared ones, and the right to write shared memories only for admins and, in a user agent,
+//! its owner. The store enforces all of it; the forms only leave out what the store would refuse
+//! (the *shared* box for anyone who may not write shared memories). An admin also gets one section
+//! per group conversation that has memories, under that group's own viewer ([`group_viewer`]);
+//! every form of such a section names its group, and the handler checks the user is an admin before
+//! it builds that viewer, so nobody else can address a group.
 //!
 //! Unlike the other agent pages this one is not for admins only: it shows every signed-in user
 //! what they could ask the agent to recall anyway. A `GET` opens (and so creates) the agent's
@@ -35,15 +35,15 @@ use doozers_store::{
     Error as StoreError, MAX_MEMORY_CHARS, Memory, MemoryEdit, MemoryId, MemoryOwner, MemoryScope,
     MemoryStore, MemoryViewer, NewMemory,
 };
-use doozers_types::{ConversationId, Timestamp};
+use doozers_types::{ConversationId, Timestamp, UserId};
 use serde::Deserialize;
 use tracing::error;
 
 use super::admin::may_administer;
-use super::agents::AgentPages;
+use super::agents::{AgentPages, no_such_agent};
 use super::auth::{WebUser, check_csrf};
 use super::pages::{agent_label, error_page};
-use super::shell::{Nav, Shell};
+use super::shell::Shell;
 use super::times::{TimeView, Times};
 use crate::config::AgentConfig;
 use crate::http;
@@ -63,9 +63,12 @@ const MAX_GROUPS: usize = 20;
 const GROUP_FETCH: u32 = 10_000;
 
 /// The viewer of the user's own scope: their private memories and the shared ones, writing the
-/// shared ones only if they are an admin.
-pub(super) fn user_viewer(user: &WebUser) -> MemoryViewer {
-    MemoryViewer::new(MemoryOwner::User(user.user.clone()), may_administer(user))
+/// shared ones only if they are an admin or the owner of the user agent (`agent_owner`).
+pub(super) fn user_viewer(user: &WebUser, agent_owner: Option<&UserId>) -> MemoryViewer {
+    MemoryViewer::new(
+        MemoryOwner::User(user.user.clone()),
+        may_administer(user) || agent_owner == Some(&user.user),
+    )
 }
 
 /// The viewer of one group conversation's private memories, with an admin's right to write
@@ -224,8 +227,11 @@ struct MemoryPage {
     csrf: String,
     agent: String,
     label: String,
-    /// Whether to show the admin navigation (an admin) or just a way back to the chats.
-    admin: bool,
+    /// The address of the agent pages this one belongs to (`/admin/agents` or `/agents`).
+    base: &'static str,
+    /// Whether to link back to the agent's page, which only an admin or the owner of the agent
+    /// has; anyone else has just the chats.
+    back: bool,
     notice: Option<&'static str>,
     problem: Option<Problem>,
     query: String,
@@ -247,20 +253,22 @@ struct View {
     status: Option<StatusCode>,
 }
 
-/// The configured agent `agent`, or the 404 page.
-fn find_agent(pages: &AgentPages, agent: &str) -> Result<AgentConfig, Box<Response>> {
+/// The configured agent `agent` as `user` may open its memory page, or the 404 page: a global
+/// agent for any user (not in [`Section::Mine`](super::agents::Section), which is for the user's
+/// own), a user agent for its owner alone. For anyone else the agent might as well not exist.
+fn find_agent(
+    pages: &AgentPages,
+    user: &WebUser,
+    agent: &str,
+) -> Result<AgentConfig, Box<Response>> {
     let config = pages.manager.config().get();
     doozers_types::AgentId::new(agent)
         .ok()
         .and_then(|id| config.agents.get(&id))
+        .filter(|agent| agent.usable_by(&user.user))
+        .filter(|agent| !pages.section.is_mine() || !agent.is_global())
         .cloned()
-        .ok_or_else(|| {
-            Box::new(error_page(
-                StatusCode::NOT_FOUND,
-                "No such agent",
-                "There is no agent with that name.",
-            ))
-        })
+        .ok_or_else(|| Box::new(no_such_agent()))
 }
 
 /// The agent's memory database for this request.
@@ -300,7 +308,7 @@ pub(super) async fn page(
     Path(agent): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
@@ -355,7 +363,7 @@ async fn build(
 ) -> doozers_store::Result<MemoryPage> {
     let cap = agent.memory_cap as usize;
     let times = pages.app.times(&user.user);
-    let viewer = user_viewer(user);
+    let viewer = user_viewer(user, agent.owner.as_ref());
     let query = view.query.trim().to_owned();
     let searching = !query.is_empty();
     let limit = if searching { SEARCH_LIMIT } else { PAGE_SIZE };
@@ -439,11 +447,12 @@ async fn build(
 
     let config = pages.manager.config().get();
     Ok(MemoryPage {
-        shell: Shell::new(user, Nav::Agents),
+        shell: Shell::new(user, pages.section.nav()),
         csrf: user.csrf.clone(),
         agent: agent.id.to_string(),
         label: agent_label(&config, &agent.id),
-        admin: may_administer(user),
+        base: pages.section.base(),
+        back: may_administer(user) || pages.section.is_mine(),
         notice: view.notice,
         problem: view.problem,
         query,
@@ -474,10 +483,10 @@ pub(super) struct MemoryForm {
 }
 
 impl MemoryForm {
-    /// The viewer the form acts as: the user's own, or the named group's for an admin.
-    fn viewer(&self, user: &WebUser) -> Result<MemoryViewer, Box<Response>> {
+    /// The viewer the form acts as: the user's own in `agent`, or the named group's for an admin.
+    fn viewer(&self, user: &WebUser, agent: &AgentConfig) -> Result<MemoryViewer, Box<Response>> {
         if self.group_instance.is_empty() && self.group_conversation.is_empty() {
-            return Ok(user_viewer(user));
+            return Ok(user_viewer(user, agent.owner.as_ref()));
         }
         group_viewer(user, &self.group_instance, &self.group_conversation)
             .map_err(|err| Box::new(err.response()))
@@ -562,9 +571,10 @@ fn refusal(error: &StoreError) -> Option<Refusal> {
 }
 
 /// The 303 to the page, with `done` for its notice and the memory to scroll to.
-fn done(agent: &str, done: &str, id: Option<MemoryId>) -> Response {
+fn done(pages: &AgentPages, agent: &str, done: &str, id: Option<MemoryId>) -> Response {
     let anchor = id.map(|id| format!("#memory-{id}")).unwrap_or_default();
-    Redirect::to(&format!("/admin/agents/{agent}/memory?done={done}{anchor}")).into_response()
+    let base = pages.section.base();
+    Redirect::to(&format!("{base}/{agent}/memory?done={done}{anchor}")).into_response()
 }
 
 /// Answers a refused write: the page again with why, or the error page for a database failure.
@@ -605,11 +615,11 @@ pub(super) async fn add(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
-    let viewer = match form.viewer(&user) {
+    let viewer = match form.viewer(&user, &config) {
         Ok(viewer) => viewer,
         Err(response) => return *response,
     };
@@ -632,7 +642,7 @@ pub(super) async fn add(
         .add(&viewer, new, config.memory_cap as usize, Timestamp::now())
         .await
     {
-        Ok(memory) => done(&agent, "added", Some(memory.id)),
+        Ok(memory) => done(&pages, &agent, "added", Some(memory.id)),
         Err(err) => {
             refused(
                 &pages,
@@ -684,11 +694,11 @@ pub(super) async fn edit(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
-    let viewer = match form.viewer(&user) {
+    let viewer = match form.viewer(&user, &config) {
         Ok(viewer) => viewer,
         Err(response) => return *response,
     };
@@ -722,7 +732,7 @@ pub(super) async fn edit(
         )
         .await
     {
-        Ok(memory) => done(&agent, "saved", Some(memory.id)),
+        Ok(memory) => done(&pages, &agent, "saved", Some(memory.id)),
         Err(err) => {
             let mut response = refusal(&err);
             if let Some(Refusal { problem, .. }) = &mut response {
@@ -763,11 +773,11 @@ pub(super) async fn forget(
     if let Err(rejected) = check_csrf(&user, &headers, form.csrf.as_deref()) {
         return rejected.into_response();
     }
-    let config = match find_agent(&pages, &agent) {
+    let config = match find_agent(&pages, &user, &agent) {
         Ok(config) => config,
         Err(response) => return *response,
     };
-    let viewer = match form.viewer(&user) {
+    let viewer = match form.viewer(&user, &config) {
         Ok(viewer) => viewer,
         Err(response) => return *response,
     };
@@ -779,7 +789,7 @@ pub(super) async fn forget(
         Err(response) => return *response,
     };
     match store.forget(&viewer, id).await {
-        Ok(_) => done(&agent, "forgotten", None),
+        Ok(_) => done(&pages, &agent, "forgotten", None),
         Err(err) => refused(&pages, &user, &config, &err, View::default()).await,
     }
 }

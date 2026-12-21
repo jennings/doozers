@@ -14,6 +14,7 @@ use doozers_core::admin::{
     self, AdminListener, AdminOptions, AdminService, InstanceLock, PluginControl,
 };
 use doozers_core::config::Kind;
+use doozers_core::instances::InstanceStatus;
 use doozers_core::plugin_host::{PluginState, PluginStatus};
 use doozers_core::sessions::SystemClock;
 use doozers_plugin_sdk::doozers_types::Timestamp;
@@ -192,9 +193,10 @@ async fn the_admin_service_shows_and_restarts_a_running_plugin() {
 }
 
 #[tokio::test]
-async fn a_failure_that_wont_pass_waits_and_a_restart_retries() {
+async fn an_instance_whose_plugin_fails_to_start_is_supervised_and_a_restart_retries_at_once() {
     let home = Home::serving("[channel.echo]\nunsandboxed = true\n");
-    // No shared protocol (exit status 76): not retried until the binary changes.
+    // No shared protocol (exit status 76): the plugin can't be launched, so Doozers can't ask it
+    // what its settings are either.
     let script = home.root.plugins_dir().join("doozers-channel-echo");
     fs::write(
         &script,
@@ -203,17 +205,54 @@ async fn a_failure_that_wont_pass_waits_and_a_restart_retries() {
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let core = home.start_core().await;
-    let status = core.host.status("echo").unwrap();
-    assert_eq!(status.state, PluginState::Failed);
-    let error = status.last_error.unwrap();
-    assert!(error.contains("shares no protocol version"), "{error}");
-    assert_eq!(status.binary, Some(script.canonicalize().unwrap()));
+    // The instance isn't disabled: it is supervised, and says why it isn't up.
+    let view = core.channels.manager.get("echo").await.unwrap();
+    let InstanceStatus::Failed(reason) = &view.status else {
+        panic!("{:?}", view.status)
+    };
+    assert!(reason.contains("shares no protocol version"), "{reason}");
+    assert_eq!(core.host.status("echo").unwrap().state, PluginState::Failed);
     assert!(core.runtime.registry.channel("echo").is_none());
 
-    // The operator installs a working binary and asks for a restart (the admin service's
-    // `RestartPlugin`); without the request, the next binary check would find it.
+    // The operator installs a working binary and restarts the instance on its page.
     fs::remove_file(&script).unwrap();
     home.install_echo_as("echo");
+    let view = core.channels.manager.restart("echo").await.unwrap();
+    assert!(
+        !matches!(view.status, InstanceStatus::Disabled(_)),
+        "{view:?}"
+    );
+    wait_until(|| running_pid(&core)).await;
+    assert!(core.runtime.registry.channel("echo").is_some());
+    round_trip(&home, &core, "works", 1).await;
+    core.stop().await;
+}
+
+#[tokio::test]
+async fn a_failure_is_retried_with_backoff_and_a_restart_retries_at_once() {
+    let home = Home::serving("[channel.echo]\nunsandboxed = true\n");
+    home.install_echo_as("echo");
+    // The plugin can't create its `inject` directory, which fails `Configure`, and the same
+    // failure comes again until something changes.
+    let core = home.start_core().await;
+    core.stop().await;
+    let data = home.data_dir("echo");
+    fs::remove_dir_all(data.join("inject")).unwrap();
+    fs::write(data.join("inject"), "not a directory").unwrap();
+
+    let core = home.start_core().await;
+    let status = core.host.status("echo").unwrap();
+    assert!(
+        matches!(status.state, PluginState::BackingOff { .. }),
+        "{status:?}"
+    );
+    let error = status.last_error.unwrap();
+    assert!(error.contains("Configure failed"), "{error}");
+    assert!(core.runtime.registry.channel("echo").is_none());
+
+    // The operator fixes it and asks for a restart (the admin service's `RestartPlugin`), which
+    // doesn't wait for the backoff.
+    fs::remove_file(data.join("inject")).unwrap();
     assert!(core.host.restart(Kind::Channel, "echo"));
     wait_until(|| running_pid(&core)).await;
     assert!(core.runtime.registry.channel("echo").is_some());
@@ -223,11 +262,7 @@ async fn a_failure_that_wont_pass_waits_and_a_restart_retries() {
 
 #[tokio::test]
 async fn describe_answers_are_cached_for_status() {
-    // The namespace comes from the environment, which the config hash doesn't cover.
-    let mut home = Home::serving(
-        "[channel.echo]\nunsandboxed = true\nconfig = { namespace = { env = \"ECHO_NS\" } }\n",
-    );
-    home.set_env("ECHO_NS", "echo");
+    let home = Home::serving("[channel.echo]\nunsandboxed = true\n");
     home.install_echo_as("echo");
     let core = home.start_core().await;
     let PluginStatus {
@@ -239,16 +274,29 @@ async fn describe_answers_are_cached_for_status() {
     assert!(!describe_cached);
     assert_eq!(describe.version, env!("CARGO_PKG_VERSION"));
     core.stop().await;
-    let cached = home.root.cache_dir().join("describe/channel/echo.json");
+    // The entry is the instance's, by its id.
+    let cached = home.describe_cache_file("echo");
     let entry: serde_json::Value = serde_json::from_slice(&fs::read(cached).unwrap()).unwrap();
     assert_eq!(entry["describe"]["version"], env!("CARGO_PKG_VERSION"));
 
-    // The same binary and config fail to start now (the plugin refuses a namespace that isn't
-    // its own); status still shows what this binary reported.
-    home.set_env("ECHO_NS", "other");
+    // The first start ran the instance on its table and imported its settings. From the next
+    // start it runs on those, which are another configuration of the same binary, so its entry
+    // is rewritten once more.
+    let core = home.start_core().await;
+    wait_until(|| running_pid(&core)).await;
+    core.stop().await;
+
+    // The same binary and settings fail to start now (the plugin can't create its `inject`
+    // directory); status still shows what this binary reported.
+    let data = home.data_dir("echo");
+    fs::remove_dir_all(data.join("inject")).unwrap();
+    fs::write(data.join("inject"), "not a directory").unwrap();
     let core = home.start_core().await;
     let status = core.host.status("echo").unwrap();
-    assert_eq!(status.state, PluginState::Failed, "{status:?}");
+    assert!(
+        matches!(status.state, PluginState::BackingOff { .. }),
+        "{status:?}"
+    );
     assert_eq!(status.describe, Some(describe));
     assert!(status.describe_cached);
     core.stop().await;

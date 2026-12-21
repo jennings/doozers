@@ -22,7 +22,7 @@ use axum::middleware::{from_fn_with_state, map_response};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use doozers_store::{Role, UserData, UserState, WorkspaceOwner};
-use doozers_types::{Timestamp, UserId};
+use doozers_types::{AgentId, Kind, Timestamp, UserId};
 use serde::Deserialize;
 use tracing::error;
 
@@ -190,6 +190,16 @@ fn counted(count: u64, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
+/// What one instance of `kind` is called, singular and plural, on the page that confirms a removal.
+fn instance_noun(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::Provider => ("model provider", "model providers"),
+        Kind::Channel => ("channel", "channels"),
+        Kind::Toolset => ("MCP server", "MCP servers"),
+        Kind::Environment => ("environment", "environments"),
+    }
+}
+
 /// What a removal deletes, one sentence per kind of data the user has.
 fn deletes(preview: &ForgetPreview) -> Vec<String> {
     let UserData {
@@ -263,6 +273,38 @@ fn deletes(preview: &ForgetPreview) -> Vec<String> {
             if memories == 1 { "memory" } else { "memories" },
             agents.join(", ")
         ));
+    }
+    if !preview.agents.is_empty() {
+        let ids: Vec<&str> = preview.agents.iter().map(AgentId::as_str).collect();
+        let many = preview.agents.len() != 1;
+        lines.push(format!(
+            "{} they own, with everything in {}, including {} memories: {}.",
+            counted(preview.agents.len() as u64, "agent", "agents"),
+            if many { "them" } else { "it" },
+            if many { "their" } else { "its" },
+            ids.join(", ")
+        ));
+    }
+    for kind in [
+        Kind::Provider,
+        Kind::Channel,
+        Kind::Toolset,
+        Kind::Environment,
+    ] {
+        let names: Vec<&str> = preview
+            .instances
+            .iter()
+            .filter(|instance| instance.kind == kind)
+            .map(|instance| instance.name.as_str())
+            .collect();
+        if !names.is_empty() {
+            let (singular, plural) = instance_noun(kind);
+            lines.push(format!(
+                "{} they added, stopped and deleted with their settings and secrets: {}.",
+                counted(names.len() as u64, singular, plural),
+                names.join(", ")
+            ));
+        }
     }
     if preview.profile {
         lines.push(format!(
@@ -343,6 +385,28 @@ fn deletes(preview: &ForgetPreview) -> Vec<String> {
             counted(*ssh_keys, "SSH key", "SSH keys"),
             counted(preview.secrets as u64, "secret", "secrets"),
             preview.user.id
+        ));
+    }
+    if !preview.providers.is_empty() {
+        lines.push(format!(
+            "{} they set up, removed with their settings: {}.",
+            counted(
+                preview.providers.len() as u64,
+                "model provider",
+                "model providers"
+            ),
+            preview.providers.join(", ")
+        ));
+    }
+    if !preview.access_lists.is_empty() {
+        lines.push(format!(
+            "They are taken off the list of who may use {}: {}.",
+            counted(
+                preview.access_lists.len() as u64,
+                "global model provider",
+                "global model providers"
+            ),
+            preview.access_lists.join(", ")
         ));
     }
     if !preview.workspaces.is_empty() {
@@ -577,7 +641,7 @@ mod tests {
     use doozers_types::{AgentId, ConversationId, Timestamp, WorkspaceId};
 
     use super::*;
-    use crate::forget::AgentMemories;
+    use crate::forget::{AgentMemories, OwnedInstance};
     use crate::users::User;
 
     fn workspace() -> WorkspaceRecord {
@@ -639,7 +703,18 @@ mod tests {
                     memories: n,
                 },
             ],
+            agents: (0..n)
+                .map(|i| AgentId::new(format!("helper-{i}")).unwrap())
+                .collect(),
             secrets: n as usize,
+            instances: (0..n)
+                .map(|i| OwnedInstance {
+                    kind: Kind::Toolset,
+                    name: format!("notes-{i}"),
+                })
+                .collect(),
+            providers: (0..n).map(|i| format!("p-{i}")).collect(),
+            access_lists: (0..n).map(|i| format!("g-{i}")).collect(),
             profile: true,
             workspaces: (0..n).map(|_| workspace()).collect(),
             approvals: n as usize,
@@ -658,6 +733,9 @@ mod tests {
                 "In group chats, 1 message they sent is replaced with \"message removed\", and 1 \
                  summary covering them is deleted, to be written again.",
                 "2 private memories, in bunter (1), jeeves (1).",
+                "1 agent they own, with everything in it, including its memories: helper-0.",
+                "1 MCP server they added, stopped and deleted with their settings and secrets: \
+                 notes-0.",
                 "Their profile, USER.md, and everything else in the folder users/mia/.",
                 "1 channel identity and 1 pending link code.",
                 "Their way to sign in: their password, 1 passkey, 1 identity provider connection, \
@@ -667,6 +745,8 @@ mod tests {
                 "1 approval waiting for their answer, which is denied.",
                 "1 SSH key and 1 secret in the secret store under users/mia/, which include their \
                  SSH keys' private keys.",
+                "1 model provider they set up, removed with their settings: p-0.",
+                "They are taken off the list of who may use 1 global model provider: g-0.",
                 "1 workspace, with everything in it.",
             ]
         );
@@ -690,6 +770,10 @@ mod tests {
                 "In group chats, 2 messages they sent are replaced with \"message removed\", and \
                  2 summaries covering them are deleted, to be written again.",
                 "4 private memories, in bunter (2), jeeves (2).",
+                "2 agents they own, with everything in them, including their memories: helper-0, \
+                 helper-1.",
+                "2 MCP servers they added, stopped and deleted with their settings and secrets: \
+                 notes-0, notes-1.",
                 "Their profile, USER.md, and everything else in the folder users/mia/.",
                 "2 channel identities and 2 pending link codes.",
                 "Their way to sign in: their password, 2 passkeys, 2 identity provider \
@@ -699,6 +783,8 @@ mod tests {
                 "2 approvals waiting for their answer, which are denied.",
                 "2 SSH keys and 2 secrets in the secret store under users/mia/, which include \
                  their SSH keys' private keys.",
+                "2 model providers they set up, removed with their settings: p-0, p-1.",
+                "They are taken off the list of who may use 2 global model providers: g-0, g-1.",
                 "2 workspaces, with everything in them.",
             ]
         );

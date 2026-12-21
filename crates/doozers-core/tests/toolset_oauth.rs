@@ -1,9 +1,9 @@
-//! A stored remote toolset that signs each user in with OAuth, end to end: the manager stores it
-//! and its client secret, a user signs in against a fake authorization server (discovery, the
-//! authorization URL, the code exchange), the tokens land in the user's space of the secret store,
-//! the toolset lists each user's tools over their own connection and calls them with their access
-//! token, an expiring token is refreshed and the new one stored, and signing out and removing the
-//! toolset delete the tokens.
+//! A remote toolset instance that signs each user in with OAuth, end to end: the instance manager
+//! stores it and its client secret, a user signs in against a fake authorization server
+//! (discovery, the authorization URL, the code exchange), the tokens land in the user's space of
+//! the secret store, the toolset lists each user's tools over their own connection and calls them
+//! with their access token, an expiring token is refreshed and the new one stored, and signing out
+//! and removing the toolset delete the tokens.
 #![allow(missing_docs)]
 
 #[path = "support/mcp_server.rs"]
@@ -21,14 +21,16 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use doozers_core::admin::ToolsetAdmin;
 use doozers_core::config::{Builtins, Config, LoadOptions, ToolsetSpec};
+use doozers_core::instances::{InstanceManager, InstanceManagerOptions};
 use doozers_core::paths::DataRoot;
 use doozers_core::registry::Registry;
 use doozers_core::registry::ToolSnapshot;
 use doozers_core::secrets::{KeyFile, LocalSecrets, SecretPath, SecretProvider};
 use doozers_core::sessions::SystemClock;
-use doozers_core::toolsets::{ToolsetHost, ToolsetLauncher, ToolsetManager, ToolsetManagerOptions};
-use doozers_store::{BlobStore, Store};
+use doozers_core::toolsets::{SignIns, ToolsetHost, ToolsetInstanceHost, ToolsetLauncher};
+use doozers_store::{BlobStore, InstanceId, Store};
 use doozers_types::{AgentId, CallContext, ToolCall, ToolCallEvent, UserId};
 use futures::StreamExt as _;
 use rmcp::ServerHandler;
@@ -272,7 +274,8 @@ struct Doozers {
     _dir: tempfile::TempDir,
     registry: Arc<Registry>,
     secrets: Arc<dyn SecretProvider>,
-    manager: Arc<ToolsetManager>,
+    instances: Arc<InstanceManager<ToolsetInstanceHost>>,
+    sign_ins: Arc<SignIns>,
 }
 
 impl Doozers {
@@ -317,21 +320,30 @@ impl Doozers {
             blobs,
         );
         let host = Arc::new(ToolsetHost::start(launcher, &registry).await);
-        let manager = ToolsetManager::start(ToolsetManagerOptions {
+        let toolset_host = ToolsetInstanceHost::new(
+            registry.clone(),
+            host.clone(),
+            root.clone(),
+            secrets.clone(),
+        );
+        let instances = InstanceManager::start(InstanceManagerOptions {
             store,
             root,
             secrets: secrets.clone(),
             config: registry.live_config().clone(),
-            host,
+            host: toolset_host.clone(),
             agent_lock: Arc::default(),
         })
         .await
         .unwrap();
+        toolset_host.bind(&instances);
+        let sign_ins = SignIns::new(instances.clone(), registry.clone(), secrets.clone(), host);
         Self {
             _dir: dir,
             registry,
             secrets,
-            manager,
+            instances,
+            sign_ins,
         }
     }
 
@@ -369,13 +381,20 @@ impl Doozers {
             } },
         }))
         .unwrap();
-        self.manager.add("files", &spec).await.unwrap();
+        ToolsetAdmin::add(&*self.instances, "files", &spec)
+            .await
+            .unwrap();
+    }
+
+    /// The id of the instance `files`, which keys its secrets.
+    async fn id(&self) -> InstanceId {
+        self.instances.get("files").await.unwrap().id
     }
 
     /// Signs `user` in to `files`, as the browser would.
     async fn sign_in(&self, user: &UserId) {
         let url = self
-            .manager
+            .sign_ins
             .begin_sign_in("files", user, &|name: &str| {
                 format!("http://127.0.0.1:1/connections/{name}/callback")
             })
@@ -388,7 +407,7 @@ impl Doozers {
             .unwrap()
             .1
             .into_owned();
-        self.manager
+        self.sign_ins
             .finish_sign_in("files", user, &state, &code(user), None)
             .await
             .unwrap();
@@ -430,24 +449,25 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
     let (origin, issuer) = serve().await;
     let doozers = Doozers::start().await;
     let owner = UserId::new("owner").unwrap();
-    let token_path = "users/owner/toolsets/files/oauth-token";
 
     doozers.add_files(&origin).await;
+    let id = doozers.id().await;
+    let token_path = format!("users/owner/instances/{id}/oauth-token");
     assert_eq!(
         doozers
-            .secret("toolsets/files/oauth-client-secret")
+            .secret(&format!("instances/{id}/oauth.client_secret"))
             .await
             .as_deref(),
         Some(CLIENT_SECRET)
     );
-    let views = doozers.manager.sign_ins(&owner).await.unwrap();
+    let views = doozers.sign_ins.sign_ins(&owner).await.unwrap();
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].signed_in, None);
 
     // The sign-in starts with the authorization URL: PKCE, the client, the resource, the state.
     let callback = |name: &str| format!("http://127.0.0.1:1/connections/{name}/callback");
     let url = doozers
-        .manager
+        .sign_ins
         .begin_sign_in("files", &owner, &callback)
         .await
         .unwrap();
@@ -469,14 +489,14 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
     let bob = UserId::new("bob").unwrap();
     assert!(
         doozers
-            .manager
+            .sign_ins
             .finish_sign_in("files", &bob, &state, &code(&bob), None)
             .await
             .is_err()
     );
     assert!(
         doozers
-            .manager
+            .sign_ins
             .finish_sign_in("files", &owner, "nope", &code(&owner), None)
             .await
             .is_err()
@@ -484,22 +504,22 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
 
     // The browser comes back with the code: the tokens are stored, sealed, in the user's space.
     let name = doozers
-        .manager
+        .sign_ins
         .finish_sign_in("files", &owner, &state, &code(&owner), None)
         .await
         .unwrap();
     assert_eq!(name, "files");
-    let stored = doozers.secret(token_path).await.expect("tokens stored");
+    let stored = doozers.secret(&token_path).await.expect("tokens stored");
     assert!(stored.contains("access-1"), "{stored}");
     assert!(
-        doozers.manager.sign_ins(&owner).await.unwrap()[0]
+        doozers.sign_ins.sign_ins(&owner).await.unwrap()[0]
             .signed_in
             .is_some()
     );
     // The state is spent.
     assert!(
         doozers
-            .manager
+            .sign_ins
             .finish_sign_in("files", &owner, &state, &code(&owner), None)
             .await
             .is_err()
@@ -517,7 +537,7 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
         assert!(issued.seen.iter().all(|token| token.starts_with("access-")));
         assert_eq!(issued.seen.last().map(String::as_str), Some("access-2"));
     }
-    let stored = doozers.secret(token_path).await.unwrap();
+    let stored = doozers.secret(&token_path).await.unwrap();
     assert!(stored.contains("access-2"), "{stored}");
 
     // No fallback to another user's sign-in, and none for a turn with no user.
@@ -529,7 +549,7 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
     // Bob signs in. When the server then names another token endpoint, his tokens and the client
     // secret aren't sent there: his connection is refused.
     let url = doozers
-        .manager
+        .sign_ins
         .begin_sign_in("files", &bob, &callback)
         .await
         .unwrap();
@@ -541,7 +561,7 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
         .1
         .into_owned();
     doozers
-        .manager
+        .sign_ins
         .finish_sign_in("files", &bob, &state, &code(&bob), None)
         .await
         .unwrap();
@@ -551,17 +571,17 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
     assert_eq!(lock(&issuer).stolen, 0);
     assert!(
         doozers
-            .secret("users/bob/toolsets/files/oauth-token")
+            .secret(&format!("users/bob/instances/{id}/oauth-token"))
             .await
             .is_some()
     );
-    doozers.manager.sign_out("files", &bob).await.unwrap();
+    doozers.sign_ins.sign_out("files", &bob).await.unwrap();
 
     // Signing out deletes the tokens; removing the toolset deletes its client secret.
-    doozers.manager.sign_out("files", &owner).await.unwrap();
-    assert_eq!(doozers.secret(token_path).await, None);
+    doozers.sign_ins.sign_out("files", &owner).await.unwrap();
+    assert_eq!(doozers.secret(&token_path).await, None);
     assert_eq!(
-        doozers.manager.sign_ins(&owner).await.unwrap()[0].signed_in,
+        doozers.sign_ins.sign_ins(&owner).await.unwrap()[0].signed_in,
         None
     );
     // A user's waiting sign-ins are capped, and never push out another user's.
@@ -577,7 +597,7 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
     };
     let bobs = state_of(
         doozers
-            .manager
+            .sign_ins
             .begin_sign_in("files", &bob, &callback)
             .await
             .unwrap(),
@@ -585,14 +605,14 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
     let mut owners = Vec::new();
     for _ in 0..5 {
         let url = doozers
-            .manager
+            .sign_ins
             .begin_sign_in("files", &owner, &callback)
             .await
             .unwrap();
         owners.push(state_of(url));
     }
     let err = doozers
-        .manager
+        .sign_ins
         .finish_sign_in("files", &owner, &owners[0], &code(&owner), None)
         .await
         .unwrap_err();
@@ -601,21 +621,21 @@ async fn a_user_signs_in_and_their_tokens_are_used_refreshed_and_deleted() {
     // refused, and the sign-in dropped.
     for (callback_of, reason) in [("notes", "came back to the callback"), ("files", "expired")] {
         let err = doozers
-            .manager
+            .sign_ins
             .finish_sign_in(callback_of, &owner, &owners[1], &code(&owner), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");
     }
-    assert_eq!(doozers.secret(token_path).await, None);
+    assert_eq!(doozers.secret(&token_path).await, None);
     doozers
-        .manager
+        .sign_ins
         .finish_sign_in("files", &bob, &bobs, &code(&bob), None)
         .await
         .unwrap();
-    doozers.manager.sign_out("files", &bob).await.unwrap();
+    doozers.sign_ins.sign_out("files", &bob).await.unwrap();
 
-    doozers.manager.remove("files").await.unwrap();
+    doozers.instances.remove("files").await.unwrap();
     assert!(doozers.secrets.list(None).await.unwrap().is_empty());
 }
 

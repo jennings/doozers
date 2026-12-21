@@ -98,6 +98,10 @@ pub(crate) struct LaunchFailure {
     pub message: String,
     /// Whether relaunching with backoff may help.
     pub retryable: bool,
+    /// Whether only a restart request may help, whatever `retryable` says: the plugin is waiting
+    /// for something an admin sets (a remote plugin's credentials), and setting it restarts the
+    /// plugin. There is no backoff and no binary to watch.
+    pub until_restart: bool,
 }
 
 /// One plugin instance's launches, as supervision sees them.
@@ -114,6 +118,17 @@ pub(crate) trait Launch: Send + Sync {
     /// restarted, crashed, or failed a health check. Withdraws what `launch` registered if it
     /// must not outlive the plugin.
     async fn ended(&self) {}
+
+    /// The instance is being removed for good, not stopped to be started again: called before the
+    /// plugin that is up (or the next one, if a launch is in progress) is stopped, so that the
+    /// stop can say so.
+    fn forget(&self) {}
+
+    /// Whether a user owns the instance. A user's instance can have the name of a global one, and
+    /// restarting or looking up an instance by its name is about the global one.
+    fn owned(&self) -> bool {
+        false
+    }
 }
 
 /// A launched plugin, or a connected remote plugin, as supervision sees it.
@@ -163,11 +178,12 @@ impl Backoff {
     }
 }
 
-/// The supervised instances and their tasks.
+/// The supervised instances and their tasks, by key: what keys an instance's files (the instance's
+/// id, or the name of one that isn't stored).
 #[derive(Debug)]
 pub(crate) struct Supervision {
     cache: DescribeCache,
-    entries: Mutex<BTreeMap<InstanceName, Entry>>,
+    entries: Mutex<BTreeMap<String, Entry>>,
     stop: CancellationToken,
     tasks: TaskTracker,
 }
@@ -176,6 +192,21 @@ pub(crate) struct Supervision {
 struct Entry {
     status: Arc<Mutex<PluginStatus>>,
     restart: Arc<Notify>,
+    /// Stops this supervisor alone, and its plugin.
+    stop: CancellationToken,
+    /// Cancelled once its task has ended.
+    done: CancellationToken,
+    /// Its launches, to tell them the instance is being removed.
+    launch: LaunchHandle,
+}
+
+/// An instance's [`Launch`], which `Debug` can show.
+struct LaunchHandle(Arc<dyn Launch>);
+
+impl std::fmt::Debug for LaunchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Launch")
+    }
 }
 
 impl Supervision {
@@ -188,20 +219,33 @@ impl Supervision {
         }
     }
 
-    /// Starts supervising `instance` (of `component`, config hash `config_hash`), unless it is
-    /// supervised already or supervision has stopped. The receiver completes after the first
-    /// launch attempt, whatever its outcome (or when supervision stops first).
+    /// The `Describe` cache of the kind this supervises.
+    pub(crate) fn cache(&self) -> &DescribeCache {
+        &self.cache
+    }
+
+    /// Starts supervising `instance` (of `component`, config hash `config_hash`) under `key`,
+    /// unless supervision has stopped, logging under `label`. An instance supervised under the
+    /// key is replaced: its supervisor stops it, and the new one launches once it has gone. The
+    /// receiver completes after the first launch attempt, whatever its outcome (or when
+    /// supervision stops first, or the instance is replaced or removed first).
     pub(crate) fn supervise(
         &self,
+        key: String,
         instance: InstanceName,
+        label: &str,
         component: String,
         config_hash: ConfigHash,
         launch: Arc<dyn Launch>,
     ) -> oneshot::Receiver<()> {
         let (first, attempted) = oneshot::channel();
         let mut entries = lock(&self.entries);
-        if entries.contains_key(&instance) || self.stop.is_cancelled() {
+        if self.stop.is_cancelled() {
             return attempted;
+        }
+        let earlier = entries.remove(&key);
+        if let Some(earlier) = &earlier {
+            earlier.stop.cancel();
         }
         let status = Arc::new(Mutex::new(PluginStatus {
             kind: self.cache.kind(),
@@ -215,26 +259,34 @@ impl Supervision {
             describe_cached: false,
         }));
         let restart = Arc::new(Notify::new());
+        let stop = self.stop.child_token();
+        let done = CancellationToken::new();
         entries.insert(
-            instance.clone(),
+            key.clone(),
             Entry {
                 status: Arc::clone(&status),
                 restart: Arc::clone(&restart),
+                stop: stop.clone(),
+                done: done.clone(),
+                launch: LaunchHandle(Arc::clone(&launch)),
             },
         );
         // Launches log under their own `launch` span inside this one.
         let span = match self.cache.kind() {
-            Kind::Environment => tracing::info_span!("environment", name = %instance),
-            _ => tracing::info_span!("channel", name = %instance),
+            Kind::Environment => tracing::info_span!("environment", name = %label),
+            Kind::Provider => tracing::info_span!("provider", name = %label),
+            _ => tracing::info_span!("channel", name = %label),
         };
         let supervisor = Supervisor {
-            instance,
+            key,
             config_hash,
             launch,
             cache: self.cache.clone(),
             status,
             restart,
-            stop: self.stop.child_token(),
+            stop,
+            done,
+            after: earlier.map(|earlier| earlier.done),
         };
         self.tasks.spawn(supervisor.run(first).instrument(span));
         attempted
@@ -247,26 +299,61 @@ impl Supervision {
             .collect()
     }
 
+    /// The status of the instance named `instance`. A global instance's name is looked up among
+    /// the global instances: a user's instance can have the same name, and isn't found by it
+    /// ([`status_of`](Self::status_of) takes its key). A user's own name (`<owner>:<name>`) finds
+    /// its instance.
     pub(crate) fn status(&self, instance: &str) -> Option<PluginStatus> {
-        let entries = lock(&self.entries);
-        let entry = entries
-            .iter()
-            .find(|(name, _)| name.as_str() == instance)?
-            .1;
-        Some(lock(&entry.status).clone())
+        let asked_owned = is_owned_name(instance);
+        lock(&self.entries)
+            .values()
+            .filter(|entry| asked_owned || !entry.launch.0.owned())
+            .map(|entry| lock(&entry.status).clone())
+            .find(|status| status.instance.as_str() == instance)
     }
 
-    /// Asks the supervisor of `instance` to relaunch it now: stopping it if it runs, skipping
-    /// the backoff or the wait for a new binary otherwise. A request during a launch takes
-    /// effect once that launch is up. `false` if `instance` isn't supervised.
-    pub(crate) fn restart(&self, instance: &str) -> bool {
+    /// The status of the instance supervised under `key`.
+    pub(crate) fn status_of(&self, key: &str) -> Option<PluginStatus> {
         let entries = lock(&self.entries);
-        match entries.iter().find(|(name, _)| name.as_str() == instance) {
-            Some((_, entry)) => {
-                entry.restart.notify_one();
-                true
+        Some(lock(&entries.get(key)?.status).clone())
+    }
+
+    /// Asks the supervisor of the instance named `instance` to relaunch it now: stopping it if it
+    /// runs, skipping the backoff or the wait for a new binary otherwise. A global instance's name
+    /// is looked up among the global instances, since a user's instance can have the same name
+    /// ([`restart_key`](Self::restart_key) restarts that one by its key). A user's own name
+    /// (`<owner>:<name>`) restarts its instance. A request during a launch takes effect once that
+    /// launch is up. `false` if no such instance is supervised.
+    pub(crate) fn restart(&self, instance: &str) -> bool {
+        let asked_owned = is_owned_name(instance);
+        let entries = lock(&self.entries);
+        let found = entries
+            .values()
+            .filter(|entry| asked_owned || !entry.launch.0.owned())
+            .find(|entry| lock(&entry.status).instance.as_str() == instance);
+        found.map(|entry| entry.restart.notify_one()).is_some()
+    }
+
+    /// [`restart`](Self::restart) for the instance supervised under `key`.
+    pub(crate) fn restart_key(&self, key: &str) -> bool {
+        lock(&self.entries)
+            .get(key)
+            .map(|entry| entry.restart.notify_one())
+            .is_some()
+    }
+
+    /// Stops supervising the instance under `key`, which stops its plugin, and waits until it has
+    /// gone (or the launch in progress is abandoned, which kills the plugin's process group).
+    /// Does nothing for a key that isn't supervised. With `forget`, the instance is being removed
+    /// for good, and its plugin is told so as it stops ([`Launch::forget`]).
+    pub(crate) async fn remove(&self, key: &str, forget: bool) {
+        let removed = lock(&self.entries).remove(key);
+        if let Some(removed) = removed {
+            if forget {
+                removed.launch.0.forget();
             }
-            None => false,
+            removed.stop.cancel();
+            removed.done.cancelled().await;
         }
     }
 
@@ -290,13 +377,18 @@ enum Ended {
 
 /// The task supervising one instance.
 struct Supervisor {
-    instance: InstanceName,
+    /// What keys the instance's files, entry, and `Describe` cache.
+    key: String,
     config_hash: ConfigHash,
     launch: Arc<dyn Launch>,
     cache: DescribeCache,
     status: Arc<Mutex<PluginStatus>>,
     restart: Arc<Notify>,
     stop: CancellationToken,
+    /// Cancelled when this task has ended.
+    done: CancellationToken,
+    /// The `done` of the supervisor of the same key that this one replaces.
+    after: Option<CancellationToken>,
 }
 
 impl Supervisor {
@@ -309,7 +401,7 @@ impl Supervisor {
         let found = self.launch.binary().await;
         let cached = found
             .as_ref()
-            .and_then(|(_, hash)| self.cache.load(&self.instance, hash, &self.config_hash));
+            .and_then(|(_, hash)| self.cache.load(&self.key, hash, &self.config_hash));
         self.update(|status| {
             status.binary = found.as_ref().map(|(path, _)| path.clone());
             status.describe_cached = cached.is_some();
@@ -319,6 +411,17 @@ impl Supervisor {
     }
 
     async fn run(self, first: oneshot::Sender<()>) {
+        // Cancelled however this task ends, so what replaces it, or waits for its removal, goes on.
+        let _done = self.done.clone().drop_guard();
+        if let Some(earlier) = &self.after {
+            // The plugin of the supervisor this one replaces has to be gone before this one
+            // launches its own: they share a data directory and a pid file.
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => return self.stopped(),
+                () = earlier.cancelled() => {}
+            }
+        }
         let mut first = Some(first);
         let mut backoff = Backoff::new();
         let mut launches: u32 = 0;
@@ -354,6 +457,7 @@ impl Supervisor {
                             let failure = LaunchFailure {
                                 message: reason,
                                 retryable: true,
+                                until_restart: false,
                             };
                             (failure, true)
                         }
@@ -362,7 +466,13 @@ impl Supervisor {
                 Err(failure) => (failure, false),
             };
             self.update(|status| status.last_error = Some(failure.message.clone()));
-            let waited = if failure.retryable {
+            let waited = if failure.until_restart {
+                warn!(error = %failure.message, "the plugin isn't launched until it is restarted");
+                self.update(|status| status.state = PluginState::Failed);
+                let waited = self.wait(std::future::pending()).await;
+                backoff.reset();
+                waited
+            } else if failure.retryable {
                 let delay = backoff.next_delay();
                 if crashed {
                     warn!(error = %failure.message, retry_in = ?delay, "plugin down; relaunching after a delay");
@@ -400,9 +510,9 @@ impl Supervisor {
         let pid = plugin.pid();
         let describe = plugin.describe();
         if let (Some(describe), Some(binary)) = (&describe, &binary)
-            && let Err(error) =
-                self.cache
-                    .store(&self.instance, binary, &self.config_hash, describe)
+            && let Err(error) = self
+                .cache
+                .store(&self.key, binary, &self.config_hash, describe)
         {
             warn!(%error, "cannot write the Describe cache");
         }
@@ -499,6 +609,13 @@ fn later(delay: Duration) -> Timestamp {
 /// Locks a std mutex, ignoring poisoning: every update is a single assignment.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `name` is a user's instance's own name (`<owner>:<name>`, as
+/// [`InstanceName::is_owned`](crate::config::InstanceName::is_owned) says), which no global
+/// instance has.
+fn is_owned_name(name: &str) -> bool {
+    name.contains(':')
 }
 
 #[cfg(test)]

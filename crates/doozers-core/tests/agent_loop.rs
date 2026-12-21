@@ -224,8 +224,7 @@ async fn messages_are_answered_through_the_serve_wiring() {
     let name = |n: &str| InstanceName::new(n).unwrap();
     runtime
         .registry
-        .register_provider(&name("anthropic"), provider.clone())
-        .unwrap();
+        .register_provider(&name("anthropic"), provider.clone());
     runtime
         .registry
         .register_toolset(&name("met"), Arc::new(FakeToolset))

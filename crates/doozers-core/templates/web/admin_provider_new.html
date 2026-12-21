@@ -1,0 +1,20 @@
+{% extends "web/app.html" %}
+
+{% block title %}New provider - Model providers - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="{{ base }}">Model providers</a>
+<h1>New provider</h1>
+<p class="lede">Choose the plugin that talks to the model API. <code>openai</code> works with any OpenAI-compatible server, such as OpenAI, OpenRouter, or Ollama. You can add one provider for each server.</p>
+<div class="card">
+<ul>
+{%- for plugin in plugins %}
+{%- if let Some(reason) = plugin.unavailable %}
+<li><code>{{ plugin.name }}</code> <span class="warn-text">can't be used: {{ reason }}</span></li>
+{%- else %}
+<li><a href="{{ base }}/new?plugin={{ plugin.name }}"><code>{{ plugin.name }}</code></a></li>
+{%- endif %}
+{%- endfor %}
+</ul>
+</div>
+{% endblock %}

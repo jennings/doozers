@@ -7,7 +7,7 @@ use std::time::Duration;
 use croner::Cron;
 use croner::parser::{CronParser, Seconds, Year};
 use doozers_plugin_sdk::config::HumanDuration;
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use jiff::civil::Time;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,12 @@ pub struct AgentConfig {
     pub dir: PathBuf,
     /// The display name, if set.
     pub name: Option<String>,
+    /// The user who created the agent and is the only one who uses it. `None`: a global agent,
+    /// which every user uses and only an admin changes. A user agent has no `[[jobs]]`.
+    pub owner: Option<UserId>,
+    /// Whether an admin disabled the agent: nobody can chat with it, the router drops messages
+    /// for it, and it runs no jobs. Its files and memories are kept.
+    pub disabled: bool,
     /// The models, in order (PLAN section 6.10). Never empty; v1 uses the first.
     pub models: Vec<ModelRef>,
     /// The model that writes compaction summaries. `None`: use `models`.
@@ -61,6 +67,19 @@ pub struct AgentConfig {
     pub idle_reset: Option<Duration>,
     /// Config jobs (PLAN section 6.11), in file order.
     pub jobs: Vec<Job>,
+}
+
+impl AgentConfig {
+    /// Whether every user uses the agent: it has no [owner](Self::owner).
+    pub fn is_global(&self) -> bool {
+        self.owner.is_none()
+    }
+
+    /// Whether `user` may use the agent: a global agent is for every user, a user agent for its
+    /// owner alone.
+    pub fn usable_by(&self, user: &UserId) -> bool {
+        self.owner.as_ref().is_none_or(|owner| owner == user)
+    }
 }
 
 /// What happens to the requester's new messages while a turn runs (PLAN section 6.3).
@@ -198,6 +217,9 @@ pub fn parse_cron(pattern: &str) -> Result<Cron, String> {
 #[derive(Debug, Deserialize)]
 struct RawAgent {
     name: Option<String>,
+    owner: Option<String>,
+    #[serde(default)]
+    disabled: bool,
     models: Vec<ModelRef>,
     compaction_model: Option<ModelRef>,
     #[serde(default)]
@@ -233,17 +255,17 @@ struct RawJob {
     dm_excerpt: Option<u32>,
 }
 
-/// Loads `agent.toml` from `dir` for agent `id`. `providers` are the configured provider instances
-/// every model must name, and `environments` the configured environment instances. Also returns
-/// the keys Doozers doesn't recognize, which are ignored.
+/// Loads `agent.toml` from `dir` for agent `id`. `environments` are the configured environment
+/// instances. Also returns the keys Doozers doesn't recognize, which are ignored. A model's
+/// provider isn't checked: providers are stored in the database and change while Doozers runs, so
+/// an agent whose model names no provider loads, and its turns fail with the reason.
 pub(crate) fn load(
     id: &str,
     dir: &Path,
-    providers: &BTreeSet<&str>,
     environments: &BTreeSet<&str>,
 ) -> Result<(AgentConfig, Vec<UnknownKey>), ConfigError> {
     let source = super::read_file(&dir.join("agent.toml"))?;
-    parse(id, dir, &source, providers, environments)
+    parse(id, dir, &source, environments)
 }
 
 /// Validates `source` as the `agent.toml` in `dir` of agent `id`, as [`load`] does once it has
@@ -253,7 +275,6 @@ pub(crate) fn parse(
     id: &str,
     dir: &Path,
     source: &str,
-    providers: &BTreeSet<&str>,
     environments: &BTreeSet<&str>,
 ) -> Result<(AgentConfig, Vec<UnknownKey>), ConfigError> {
     let file = dir.join("agent.toml");
@@ -262,30 +283,11 @@ pub(crate) fn parse(
         |path: KeyPath, reason: String| ConfigError::at(&file, path, reason).located(&file, source);
     let root = KeyPath::root();
 
-    let check_model = |path: KeyPath, model: &ModelRef| {
-        if providers.contains(model.provider.as_str()) {
-            Ok(())
-        } else {
-            Err(err(
-                path,
-                format!(
-                    "no provider instance {:?} (`[provider.{0}]` in doozers.toml) for model {model}",
-                    model.provider.as_str()
-                ),
-            ))
-        }
-    };
     if raw.models.is_empty() {
         return Err(err(
             root.key("models"),
             "must list at least one model".into(),
         ));
-    }
-    for (i, model) in raw.models.iter().enumerate() {
-        check_model(root.key("models").index(i), model)?;
-    }
-    if let Some(model) = &raw.compaction_model {
-        check_model(root.key("compaction_model"), model)?;
     }
     let mut agent_environments = Vec::with_capacity(raw.environments.len());
     for (i, name) in raw.environments.iter().enumerate() {
@@ -334,6 +336,18 @@ pub(crate) fn parse(
         nonzero("approval_timeout", raw.approval_timeout)?.unwrap_or(DEFAULT_APPROVAL_TIMEOUT);
     let idle_reset = nonzero("idle_reset", raw.idle_reset)?;
 
+    let owner = raw
+        .owner
+        .as_deref()
+        .map(|owner| UserId::new(owner).map_err(|e| err(root.key("owner"), e.to_string())))
+        .transpose()?;
+    if owner.is_some() && !raw.jobs.is_empty() {
+        return Err(err(
+            root.key("jobs"),
+            "a user agent has no `[[jobs]]`: its owner schedules jobs in the web UI".into(),
+        ));
+    }
+
     let mut ids = BTreeSet::new();
     let mut jobs = Vec::with_capacity(raw.jobs.len());
     for (i, job) in raw.jobs.into_iter().enumerate() {
@@ -354,9 +368,6 @@ pub(crate) fn parse(
             .as_deref()
             .map(|text| ActiveHours::parse(text).map_err(|r| err("active_hours", r)))
             .transpose()?;
-        if let Some(model) = &job.model {
-            check_model(path.key("model"), model)?;
-        }
         let prompt = match (job.prompt, job.prompt_file) {
             (Some(_), Some(_)) => {
                 return Err(err(
@@ -399,6 +410,8 @@ pub(crate) fn parse(
         id: AgentId::new(id).map_err(|e| ConfigError::file(&file, e.to_string()))?,
         dir: dir.to_path_buf(),
         name: raw.name,
+        owner,
+        disabled: raw.disabled,
         models: raw.models,
         compaction_model: raw.compaction_model,
         tools: raw.tools,

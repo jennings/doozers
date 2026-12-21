@@ -1,7 +1,5 @@
-//! The renames done with Doozers stopped: `doozers channel rename`, `doozers environment rename`,
-//! `doozers provider rename`, and `doozers toolset rename` (when no daemon runs). One driver serves
-//! them all; the command gives the kind. It renames an instance in the database, the data
-//! directories, and the configuration (PLAN section 7.2).
+//! The renames done with Doozers stopped: `doozers environment rename`. It renames an instance in
+//! the database, the data directories, and the configuration (PLAN section 7.2).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -94,8 +92,8 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
     let rows = &report.rows;
     let mut text = format!("Renamed {} instance {old:?} to {new:?}.\n", report.kind);
     match report.kind {
-        // A toolset has no rows of its own.
-        Kind::Toolset => {}
+        // A provider, a channel, or a toolset is renamed in the web UI, never here.
+        Kind::Toolset | Kind::Provider | Kind::Channel => {}
         Kind::Environment => {
             let _ = writeln!(
                 text,
@@ -103,30 +101,8 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
                 rows.workspaces, rows.known_hosts
             );
         }
-        Kind::Channel | Kind::Provider => {
-            let _ = writeln!(
-                text,
-                "  database: {} sessions, {} inbox rows, {} outbox rows, {} workspaces, \
-                 {} usage rows, {} messages, {} jobs, {} archived chats, {} chat titles, {} routes",
-                rows.sessions,
-                rows.inbox,
-                rows.outbox,
-                rows.workspaces,
-                rows.usage,
-                rows.messages,
-                rows.jobs,
-                rows.archived_conversations,
-                rows.titles,
-                rows.routes
-            );
-        }
     }
-    if report.stored_toolset {
-        let _ = writeln!(
-            text,
-            "  database: the stored toolset {old:?} is now {new:?}"
-        );
-    } else if report.config_table {
+    if report.config_table {
         let _ = writeln!(
             text,
             "  doozers.toml: [{kind}.{old}] -> [{kind}.{new}]",
@@ -139,24 +115,14 @@ fn format_report(root: &DataRoot, old: &str, new: &str, report: &RenameReport) -
             report.kind
         );
     }
-    if report.legacy_routes > 0 {
+    if report.plugin_credentials {
         let _ = writeln!(
             text,
-            "  doozers.toml: {} [[routes]] rule(s) updated (Doozers no longer reads them once they \
-             are imported)",
-            report.legacy_routes
+            "  connection credentials: moved to {new:?} (the plugins row and its secrets)"
         );
     }
     for (path, changes) in &report.agent_files {
         let _ = writeln!(text, "  {}: {changes} reference(s) updated", relative(path));
-    }
-    for (path, memories) in &report.memory_dbs {
-        let _ = writeln!(
-            text,
-            "  {}: {memories} group memor{} moved to {new:?}",
-            relative(path),
-            if *memories == 1 { "y" } else { "ies" }
-        );
     }
     for (from, to) in &report.moved {
         let _ = writeln!(text, "  moved {} -> {}", relative(from), relative(to));
@@ -181,37 +147,26 @@ mod tests {
     #[test]
     fn the_report_names_every_change_relative_to_the_data_root() {
         let report = RenameReport {
-            kind: Kind::Channel,
+            kind: Kind::Environment,
             rows: RenamedRows {
-                sessions: 3,
-                inbox: 10,
-                outbox: 0,
                 workspaces: 2,
-                usage: 0,
-                known_hosts: 0,
-                messages: 0,
-                jobs: 1,
-                archived_conversations: 2,
-                titles: 3,
-                routes: 4,
+                known_hosts: 1,
+                ..RenamedRows::default()
             },
             config_table: true,
-            stored_toolset: false,
-            legacy_routes: 2,
+            plugin_credentials: false,
             agent_files: vec![(Path::new("/g/agents/jeeves/agent.toml").to_owned(), 1)],
             moved: vec![(
-                Path::new("/g/data/channel/libera").to_owned(),
-                Path::new("/g/data/channel/libera-chat").to_owned(),
+                Path::new("/g/data/environment/box").to_owned(),
+                Path::new("/g/data/environment/dev").to_owned(),
             )],
-            memory_dbs: vec![(Path::new("/g/agents/jeeves/memory.db").to_owned(), 5)],
         };
-        let text = format_report(&root(), "libera", "libera-chat", &report);
+        let text = format_report(&root(), "box", "dev", &report);
         let expected = [
-            "Renamed channel instance \"libera\" to \"libera-chat\".",
-            "  database: 3 sessions, 10 inbox rows, 0 outbox rows, 2 workspaces, 0 usage rows, 0 messages, 1 jobs, 2 archived chats, 3 chat titles, 4 routes",
-            "  doozers.toml: [channel.libera] -> [channel.libera-chat]",
-            "  doozers.toml: 2 [[routes]] rule(s) updated (Doozers no longer reads them once they are imported)",
-            "memory.db: 5 group memories moved to \"libera-chat\"",
+            "Renamed environment instance \"box\" to \"dev\".",
+            "  database: 2 workspaces, 1 known SSH hosts",
+            "  doozers.toml: [environment.box] -> [environment.dev]",
+            "  agents/jeeves/agent.toml: 1 reference(s) updated",
         ];
         for line in expected {
             assert!(text.contains(line), "{text}");
@@ -219,7 +174,7 @@ mod tests {
         let sep = std::path::MAIN_SEPARATOR;
         assert!(
             text.contains(&format!(
-                "  moved data{sep}channel{sep}libera -> data{sep}channel{sep}libera-chat"
+                "  moved data{sep}environment{sep}box -> data{sep}environment{sep}dev"
             )),
             "{text}"
         );
@@ -236,44 +191,20 @@ mod tests {
                 ..RenamedRows::default()
             },
             config_table: true,
-            stored_toolset: false,
-            legacy_routes: 0,
+            plugin_credentials: true,
             agent_files: Vec::new(),
             moved: Vec::new(),
-            memory_dbs: Vec::new(),
         };
         let text = format_report(&root(), "docker", "sandbox", &report);
+        assert!(
+            text.contains("  connection credentials: moved to \"sandbox\""),
+            "{text}"
+        );
         assert!(
             text.contains("  database: 3 workspaces, 2 known SSH hosts\n"),
             "{text}"
         );
         assert!(!text.contains("sessions"), "{text}");
-    }
-
-    #[test]
-    fn a_stored_toolset_is_reported_as_a_renamed_row() {
-        let report = RenameReport {
-            kind: Kind::Toolset,
-            rows: RenamedRows::default(),
-            config_table: false,
-            stored_toolset: true,
-            legacy_routes: 0,
-            agent_files: vec![(Path::new("/g/agents/jeeves/agent.toml").to_owned(), 2)],
-            moved: Vec::new(),
-            memory_dbs: Vec::new(),
-        };
-        let text = format_report(&root(), "notes", "memos", &report);
-        assert!(text.starts_with("Renamed toolset instance \"notes\" to \"memos\".\n"));
-        assert!(
-            text.contains("  database: the stored toolset \"notes\" is now \"memos\"\n"),
-            "{text}"
-        );
-        assert!(!text.contains("doozers.toml"), "{text}");
-        assert!(!text.contains("sessions"), "a toolset has no rows: {text}");
-        assert!(
-            text.contains("agent.toml: 2 reference(s) updated"),
-            "{text}"
-        );
     }
 
     #[test]
@@ -284,7 +215,7 @@ mod tests {
             old: "a".into(),
             new: "b".into(),
         };
-        let err = run(Some(&home), Kind::Channel, &args).unwrap_err();
+        let err = run(Some(&home), Kind::Environment, &args).unwrap_err();
         assert!(err.to_string().contains("no doozers.toml"), "{err}");
         assert!(!home.exists(), "a mistyped --home must not be created");
         let err = lock(Some(&home)).map(|_| ()).unwrap_err();

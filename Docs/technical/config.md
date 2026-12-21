@@ -1,7 +1,7 @@
 # Configuration
 
-`doozers_core::config` reads and validates `doozers.toml`, `secrets.toml`, and every
-`agents/<agent>/agent.toml` (PLAN sections 1.1, 7.7, and 11.2). The user-facing reference is
+`doozers_core::config` reads and validates `doozers.toml` and every `agents/<agent>/agent.toml`
+(PLAN sections 1.1, 7.7, and 11.2). The user-facing reference is
 [Configuration](../user/configuration.md).
 
 ## Loading
@@ -43,25 +43,31 @@ The steps:
    `DataRoot::secret_key_file()`, and may not be empty. It's the
    [secret store](secret-store.md#key-file)'s key file. `core.timezone` is looked up with
    `parse_timezone` and is `None` unless set: `message_timezone` uses it for users who set no time
-   zone ([Identity and routing](identity-and-routing.md#stored-users)).
-3. Load `secrets.toml` ([Secrets](#secrets)).
+   zone ([Identity and routing](identity-and-routing.md#stored-users)). `core.user_networks` is a
+   list of CIDR ranges, each parsed into a `net::Cidr` (an error at `core.user_networks[<index>]`),
+   and `CoreConfig::user_addresses()` makes the [address policy](address-policy.md) of instances
+   that users create from it.
+3. Set up the legacy sources of references ([Secrets](#secrets)): nothing is read yet.
 4. Check that instance names are unique within each kind, ignoring ASCII case (macOS file systems
    are case-insensitive by default, so `Libera` and `libera` would share a directory). A provider, a
    channel, an environment, and a toolset may share a name, because each kind has its own
-   directories. Then validate each instance into its typed form, resolving secret references.
-   Ignored toolset tables take no part. A toolset goes through `Ctx::toolset`, the same function
+   directories. Then validate each instance into its typed form, resolving the references that an
+   import or an environment reads ([Secrets](#secrets)). Ignored toolset tables take no part. A
+   toolset goes through `Ctx::toolset`, the same function
    [`validate_toolset`](#validating-one-toolset) uses.
 5. Load every agent: each directory in `agents/` not starting with `.` must have a valid name and an
-   `agent.toml`. Models are checked against the configured provider instances, and `environments`
-   against the configured environment instances.
+   `agent.toml`. `environments` are checked against the configured environment instances. Models
+   aren't checked against providers, which are stored in the database and change while Doozers runs:
+   an agent whose model names no provider loads, its page flags the model, and its turns fail with
+   the reason ([Registry](registry.md)).
 6. Keep `[[routes]]` as written (`Config::legacy_routes`, unvalidated). Routes are stored in the
    database and managed in the web UI; the one-time import of these rules, which validates them, is
    [Identity and Routing](identity-and-routing.md#routing).
 
 `Config::validate_agent(root, id, source)` runs step 5 for one agent that isn't on disk yet: the id
-as a directory name, then the same parser and checks as a loaded `agent.toml` (models against this
-configuration's provider instances, job prompt files in the agent's directory). It writes nothing;
-the web UI validates an agent it creates with it before writing the files
+as a directory name, then the same parser and checks as a loaded `agent.toml` (job prompt files in
+the agent's directory). It writes nothing; the web UI validates an agent it creates with it before
+writing the files
 ([Web channel](web-channel.md)).
 
 `Config` holds typed, validated values only: `InstanceName`, `AgentId`, `ModelRef`,
@@ -104,8 +110,10 @@ table (`[core]`, instance tables and their `sandbox` tables, `agent.toml` and it
 recognizes exactly what the `Raw*` structs declare. No configuration struct uses
 `deny_unknown_fields`. A table serde skips as a whole is one entry (`[cores]` is `cores`, not
 `cores.x`). Hand-checked tables report theirs through `Ctx::unknown`: the keys of an `auth` table
-next to its method, and of an `oauth` table. An `auth` table with no `bearer` or `oauth` is still an
-error: it isn't an unknown key, and ignoring it would leave a remote without credentials.
+next to its method, and of an `oauth` or `basic` table. An `auth` table with no `bearer`, `oauth`,
+or (for a toolset) `basic` is still an error for a remote toolset: it isn't an unknown key, and
+ignoring it would leave a remote without credentials. For a remote plugin it's an error only when
+the `auth` is imported ([Remote plugin credentials](#remote-plugin-credentials)).
 
 A misspelled key leaves its setting at the default. For a few settings the default is the less safe
 one: a misspelled `sandbox.network = false` leaves a channel's network open, and a misspelled `ask`
@@ -116,14 +124,16 @@ for these, and #103 tracks making such defaults secure.
 one-time import (`routes::import_rules`) logs each key a rule doesn't have as a warning with its
 full path (`routes[0].user`) and imports the rule without it.
 
-An instance's `config` table is opaque to loading. The built-in components check it when the
-registry builds them, and are lenient the same way: `AnthropicConfig::from_json`,
-`OpenAiConfig::from_json` (also in `models.<id>` tables) and `WebConfig::from_json` (`proxy`
-included) put unknown keys in their `unknown_keys` instead of failing. `Registry::from_config` turns
-them into `UnknownKey`s with full paths (`provider.anthropic.config.modle`), and logs each once at
-`warn`; they are not added to `Config::unknown_keys`, which only carries what loading the files
-found. Out-of-process plugins validate their own `config` in `Configure` and fail only their
-instance.
+An instance's `config` table is opaque to loading. The built-in components check it when they are
+built, and are lenient the same way: `AnthropicConfig::from_json`, `OpenAiConfig::from_json` (also
+in `models.<id>` tables) and `WebConfig::from_json` (`proxy` included) put unknown keys in their
+`unknown_keys` instead of failing. `Registry::from_config` turns the web channel's into
+`UnknownKey`s with full paths (`channel.web.config.public_ur`), and the provider import
+(`providers::import_tables`, once) turns a provider's (`provider.anthropic.config.modle`), and logs
+each once at `warn`; they are not added to `Config::unknown_keys`, which only carries what loading
+the files found. A provider's `config` is only the source of its import: afterwards the instance's
+settings are in the database ([Instances in the database](instances.md#importing-doozerstoml)).
+Out-of-process plugins validate their own `config` in `Configure` and fail only their instance.
 
 `doozers serve` logs the `UnknownKey`s found while loading once, right after the load, at `warn`;
 there is no status field for them. The configuration is read only at startup, so later changes (an
@@ -137,6 +147,38 @@ there, so a typo isn't stored silently.
 The hash of an instance's table (`ConfigHash`) covers the table as written, unknown keys included,
 so editing one only refreshes the toolset's cached tool list.
 
+## Plugins
+
+A `[<kind>.<name>]` table defines the plugin `<name>` (PLAN sections 7.1 and 11.2), and
+`Config::plugins()` lists them as `Plugin { kind, name, component, source, location }`. The list is
+the built-ins this core has (`Builtins::names`: the providers and channels in `LoadOptions`, plus
+the `mcp` toolset, which is always there) with each replaced by the table of the same name, if there
+is one, and every other table:
+
+| Kind        | Location                                                                  |
+| ----------- | ------------------------------------------------------------------------- |
+| Provider    | `BuiltIn`, `Binary(doozers-provider-<component>)`, or `Remote(address)`   |
+| Channel     | `BuiltIn`, `Binary(doozers-channel-<component>)`, or `Remote(address)`    |
+| Environment | `Binary(doozers-environment-<component>)`, or `Remote(address)`           |
+| Toolset     | `Command(command)` for each `[toolset.<name>]`, and `BuiltIn` for `mcp`   |
+
+A toolset instance of the `mcp` plugin adds no plugin. `Config` keeps the `Builtins` it was loaded
+with for this. Names are compared ignoring ASCII case, as the instance names already are. A table
+named like a built-in replaces its entry, except a stdio `[toolset.mcp]` table, which is refused:
+`mcp` is the plugin of every remote server.
+
+Providers, channels, and toolsets are stored in the database, and the table only defines the plugin:
+where it runs, its limits, and the `config` that the first start imports as the instance of the same
+name (`config` is ignored after that). Until environments are stored in the database too, an
+environment's table also carries the settings of its one instance, so the maps of instances below
+are how the rest of the core finds an environment's settings.
+
+`Config::channel_instances` lists the channel instances, one record (name, plugin, component) each.
+As loaded it has one per `[channel.<name>]` table, which is what the first start imports. When the
+channel host starts it replaces them with the stored instances, and keeps them current while Doozers
+runs ([Registry](registry.md#the-running-configuration)). Routes, the scheduler, and the plugin
+listing read this list, not the tables, so a channel added in the web UI is known to them at once.
+
 ## Instances
 
 Each instance kind has a raw struct with every core-owned key as an `Option`, so validation can tell
@@ -144,9 +186,9 @@ Each instance kind has a raw struct with every core-owned key as an `Option`, so
 
 | Type                | Shapes (enum)                                                    |
 | ------------------- | ---------------------------------------------------------------- |
-| `ProviderInstance`  | Built-in only (provider plugins are deferred)                    |
-| `ChannelInstance`   | `ChannelRuntime::{BuiltIn, Plugin(Launch), Remote(Remote)}`      |
-| `EnvironmentInstance` | `EnvironmentRuntime::{Plugin(Launch), Remote(Remote)}`         |
+| `ProviderInstance`  | `ProviderRuntime::{BuiltIn, Plugin(Launch), Remote(RemoteAddress)}`; a built-in's `config` is imported once, and a plugin has none, plus its `deadline` and `concurrency` |
+| `ChannelInstance`   | `ChannelRuntime::{BuiltIn, Plugin(Launch), Remote(RemoteAddress)}` |
+| `EnvironmentInstance` | `EnvironmentRuntime::{Plugin(Launch), Remote(RemoteAddress)}`  |
 | `ToolsetInstance`   | `ToolsetTransport::{Stdio(StdioServer), Http(Remote)}`           |
 
 Component resolution is `Builtins::resolve(kind, component)`: a name in the built-in list for that
@@ -180,12 +222,35 @@ A toolset has no component. `component` in a `[toolset.<name>]` table without `u
 no such key). Such a table used to run a first-party plugin binary named after the component, so the
 reason names that binary as the program to set in `command`.
 
+A remote channel, environment, or provider plugin is a `RemoteAddress { url, insecure }`: where the
+plugin is and nothing about how to authenticate. A remote toolset is a
+`Remote { url, auth, insecure }`, because its credentials are in its spec
+([Validating one toolset](#validating-one-toolset)).
+
 Remote URLs (`address`, `url`) are parsed with `url`, must be `http` or `https` with a host and no
 credentials, and plain `http` needs `insecure = true` unless the host is `localhost`, `127.0.0.0/8`,
 or `::1` (PLAN section 7.6).
 
 The `config` table becomes a `PluginConfig`, a JSON object for `Configure` (PLAN section 7.7). TOML
 datetimes become their TOML text; infinite and NaN floats, which JSON can't carry, are errors.
+
+## Remote plugin credentials
+
+The `auth` of a remote channel or environment table (`address` set) is not a setting any more: the
+credentials the core connects with are set in the web UI and stored by `doozers_core::plugins`
+([Plugin host](plugin-host.md#connection-credentials)). Loading still reads the table, but only to
+keep it for the one-time import. `Ctx::keep_legacy_auth` parses it like any `auth` (so its unknown
+keys are reported and its references resolved) and keeps the outcome in
+`Config::legacy_plugin_auth`, by kind and name, as a
+`LegacyAuth { key, auth: Result<Auth, String> }`. A table without `auth` has no entry. A problem in
+it (an `auth` with no method, a secret that doesn't exist) isn't a `ConfigError`: it is kept as the
+message, which names the key and never a credential. Only the import raises it, so once the import
+has run a leftover `auth` whose secret is gone can't stop startup. `auth` on a table with no
+`address` is still an error, as for any key that doesn't apply to its shape.
+
+`Plugins::open` imports `legacy_plugin_auth` on the first start, and lists what is left of it on
+every later start (`Plugins::ignored_auth`) for `doozers serve` to log
+([Secret store](secret-store.md#plugin-credentials)).
 
 ## Ignored toolset tables
 
@@ -206,9 +271,9 @@ file, not the position):
 doozers.toml: [toolset.github] is ignored: remote toolsets are managed in the web UI (Admin → MCP servers) or with doozers toolset set
 ```
 
-An ignored table's name isn't part of the unique-name check, and the `Config` doesn't have it, so a
-stored toolset may use the name. Nothing is migrated: the owner adds each remote server again in the
-web UI or with `doozers toolset set`.
+An ignored table's name isn't part of the unique-name check, and the `Config` doesn't have it, so an
+instance of the `mcp` plugin may use the name. Nothing is imported from it: the owner adds each
+remote server again on the MCP servers page or with `doozers toolset set`.
 
 ## Validating one toolset
 
@@ -217,29 +282,37 @@ that comes from elsewhere, such as a spec stored as JSON, against the configurat
 now. The pieces, all in `doozers_core::config`:
 
 - `ToolsetSpec`: one toolset as written, with the keys of a `[toolset.<name>]` table (`command`,
-  `args`, `env`, `url`, `auth`, `insecure`, `deadline`, `idle_stop`, `parallel`, `skills`,
+  `args`, `env`, `fields`, `url`, `auth`, `insecure`, `deadline`, `idle_stop`, `parallel`, `skills`,
   `sandbox`, `unsandboxed`). Loading deserializes each `[toolset.<name>]` table without `url` into
   it, and `ToolsetSpec::from_json` reads the same keys from JSON; it also serializes. Nothing is
-  checked beyond each value's type. Credentials stay unresolved: `env` and `auth` are raw values
-  holding plain strings or `{ secret = ... }` / `{ env = ... }` references, and its `Debug` leaves
-  them out. `sandbox` is a `SandboxSpec`.
+  checked beyond each value's type. `env` and `auth` are raw values that its `Debug` leaves out.
+  `sandbox` is a `SandboxSpec`.
 - `validate_toolset(name, &spec, &ToolsetContext) -> Result<ToolsetInstance, ToolsetError>`: the
   rules of `Ctx::toolset` (which keys fit a stdio or a remote toolset, `command`, `url`, `env`
   names, `auth`, durations, skill paths, grants against the data root and socket directory,
-  credentials resolved), then the checks that involve other instances: the name against every
-  toolset of the configuration (`toolset_named` finds the clash and `name_clash` words it, the
-  message `doozers.toml` gives; a provider or channel of the same name is another instance and
-  doesn't clash), and the binary directories (`check_binary_dirs`). `ToolsetContext::replacing`
-  names the toolset being edited or renamed: that one instance is left out of the name check and of
-  the other instances' grants and directories. `None` adds a toolset, so every existing toolset of
-  the name is a clash. The toolset's own name edits it. Its old name renames it: the new name must
-  be free, and a change only in case (`github` to `GitHub`) is allowed because the old instance is
-  left out.
-- `ToolsetContext { root, secrets, options, config, replacing }`: the data root (with its socket
-  directory), a `Secrets` loaded from `secrets.toml` by the caller (so a new secret needs no
-  restart), the `LoadOptions` (built-ins, the environment for `{ env = ... }` references and `PATH`,
-  the `doozers` binary), the `Config` whose other instances the toolset must fit with, and the
-  toolset being replaced, if any.
+  credentials taken as values, a reference being an error), then the checks that involve other
+  instances: the name against every toolset of the configuration (`toolset_named` finds the clash
+  and `name_clash` words it, the message `doozers.toml` gives; a provider or channel of the same
+  name is another instance and doesn't clash), and the binary directories (`check_binary_dirs`).
+  `ToolsetContext::replacing` names the toolset being edited or renamed: that one instance is left
+  out of the name check and of the other instances' grants and directories. `None` adds a toolset,
+  so every existing toolset of the name is a clash. The toolset's own name edits it. Its old name
+  renames it: the new name must be free, and a change only in case (`github` to `GitHub`) is allowed
+  because the old instance is left out.
+- `fields` (stdio only): a stdio MCP server has no `Describe`, so its table declares the settings an
+  instance has, as `ToolsetField`s keyed by environment variable name (`label`, `help`, `required`,
+  `default`, `secret`). `Ctx::fields` turns them into `doozers_types::InstanceField` strings
+  (`ToolsetInstance::fields`), refusing a name that isn't a variable name or that Doozers sets, a
+  secret with a default, and a required field with one. `Ctx::fill_fields` then drops a declared
+  variable whose value is blank (empty, or only whitespace: no value, as in
+  `doozers_types::validate_settings`), adds each default that `env` leaves out, and runs
+  `validate_settings` over the declared variables in `env`, so a required field with no value is an
+  error at `env.<NAME>`. The server gets the variables through its `env` like any other. A remote
+  toolset can't have `fields`.
+- `ToolsetContext { root, options, config, replacing }`: the data root (with its socket directory),
+  the `LoadOptions` (built-ins, `PATH`, the `doozers` binary), the `Config` whose other instances
+  the toolset must fit with, and the toolset being replaced, if any. It holds no secrets and no
+  environment: a credential in a spec is its value (`RemoteContext` in code).
 - `ToolsetError { key, reason }`: `key` is relative to the toolset's table (`env.TOKEN`,
   `sandbox.write[0]`, `skills[1]`), so a form can show the reason next to the field; it is the root
   when the problem is the name or a clash. `Ctx` raises `ConfigError`s at `toolset.<name>.<key>` in
@@ -256,31 +329,55 @@ instances that were already there (a binary that appeared in a granted directory
 not blamed on the toolset being validated, while loading `doozers.toml` still rejects them. `skills`
 overlapping a plugin data root (`data/<kind>/`) is checked for the toolset being validated only.
 
-`ToolsetManager` ([Toolsets](toolsets.md#stored-toolsets)) is the caller for toolsets stored in the
-database. It reads `secrets.toml` for every validation and adds its own rules. A name that a
-`[toolset.<name>]` table of `doozers.toml` uses is refused, and so is `new`, the address of the web
-form for a new toolset. A name only an [ignored table](#ignored-toolset-tables) has is free. A
-stored toolset is a remote server: a spec without `url` is refused as an `Invalid` at `url`, and an
-`auth.bearer` that isn't `{ secret = "<name>" }` at `auth.bearer`. Stdio toolsets of `doozers.toml`
-keep accepting every credential form in `env`.
+The toolset `InstanceManager` ([Toolsets](toolsets.md#toolset-instances)) is the caller for remote
+toolsets, which are instances of the `mcp` plugin. It builds each with `remote_toolset`, which takes
+the credentials as values, and adds its own rules: a spec without `url` is refused as an `Invalid`
+at `url`. A stdio `[toolset.<name>]` table is only a plugin (`ToolsetPlugin`): its instances are
+built by `ToolsetPlugin::instance`, and `Config::toolsets` holds the running instances.
 
 ## Secrets
 
-`secrets.toml` is optional. If it exists it must be a regular file with no group or other permission
-bits (`mode & 0o077 == 0`, checked on the file `fs::metadata` follows) and a flat table of strings;
-otherwise loading fails, even if nothing refers to it.
+Credentials are in the secret store ([Secret store](secret-store.md)), not in the configuration.
+`secrets.toml` and the `{ secret = "name" }` and `{ env = "NAME" }` references of `doozers.toml` are
+what is left of the way before it, in `config/legacy.rs`, and exist for the one-time imports and for
+the `config` of environments, which have no place in the store yet (issue #238). Loading fails
+because of them only for an environment's `config`. `secrets.toml` isn't checked for its mode, its
+syntax, or its existence, and is read (by `LegacySecrets`, once, the first time a reference asks)
+only to resolve a reference.
 
 A reference is an inline table with exactly one key, `secret` or `env`, whose value is a non-empty
-string. References are resolved in three places:
+string. The resolver (`Resolver`) is told a `Purpose` for each one it meets and remembers all of
+them (`Config::legacy_references`, in file order, which `serve` logs as warnings):
 
-- Anywhere in an instance's `config` table, including inside arrays. A one-key `secret`/`env` table
-  there is always a reference, so components can't use that shape as data.
-- Credentials: `auth.bearer`, `auth.oauth.client_secret`, and the values of a stdio toolset's `env`.
-  These also accept a literal string.
+- `Purpose::Import`: resolved. These are a provider's or a channel's `config`, a stdio toolset's
+  `env` entry that one of its `fields` declares, a remote plugin's `auth`, and the web channel's
+  `proxy.secret`. Each is read by the import of its table, which runs once. A channel's table is
+  read at every start until its instance has stopped awaiting its import, which happens when its
+  plugin has answered `Describe`.
+- `Purpose::Environment`: resolved at every start. This is an environment's `config`. A reference
+  that can't be resolved is a load error at its key, as before the references were retired, because
+  starting without a registry password only fails later, when an image is pulled.
+- `Purpose::Ignored`: not resolved, and the setting is left out. These are a stdio toolset's `env`
+  entry that no field declares, and any credential in the spec of a remote toolset (`remote_toolset`
+  takes no secrets and no environment).
 
-`{ env = ... }` reads the process environment through `LoadOptions::env`; an unset variable or a
-non-UTF-8 value is an error. A missing secret names the secrets file, and says when it doesn't
-exist.
+A reference of an import that has no value is not a load error. `PluginConfig::unresolved` lists it
+with its key and the reason (no such secret, an unset variable, a variable that isn't UTF-8, a
+reference that names nothing, or "no longer read"), a stdio `env` entry holds the reason in
+`TableEnv::value`, and a remote plugin's `auth` is a `Result` in `LegacyAuth`. The import that needs
+the value fails with that reason (`ImportError::Unresolved`) before it records anything, so the next
+start tries again and no secret is lost. A stdio toolset's import fails only for a reference in a
+secret field, because any other reference isn't imported whatever it resolves to. A channel that
+awaits its import and whose reference can't be resolved when its plugin answers keeps running on its
+table, and `complete_import` logs the reason. A table whose import has run is never asked, so a
+reference in it that can't be resolved any more only gets its warning.
+
+The warnings are logged after the channels have started, because only then is it known which
+channels still await their import (`Channels::awaiting_import`). `Config::legacy_warnings` makes
+them. A reference is still in use (`LegacyReference::in_use`) when it is an environment's or in the
+table of a channel that awaits, and its warning says to keep it. The warning for the `secrets.toml`
+that exists (`Config::legacy_secrets_file`) advises deleting it only when no channel awaits and no
+environment names a secret in it. Doozers never deletes it.
 
 Keeping values out of output:
 
@@ -303,7 +400,7 @@ Keeping values out of output:
   source line.
 
 `Config`'s `Debug` output is therefore safe to log. Literal strings in a `config` table are not
-secrets as far as Doozers knows; the user guide tells operators to use references for credentials.
+secrets as far as Doozers knows; the user guide tells operators to enter credentials in the web UI.
 
 ## Sandbox grants
 
@@ -414,8 +511,10 @@ computed independently from this table, guard the algorithm; changing it needs a
 | Cron        | `croner`                   | five fields only (seconds and years disallowed)     |
 | Identities  | `Identity::new`            | `<namespace>:<id>`; the namespace may contain `:`, so matching compares the whole string |
 
-`parse_duration` and `parse_size` (and the serde types `HumanDuration` and `ByteSize`) live in
-`doozers_plugin_sdk::config`, so plugins parse their own `config` tables the same way.
+`parse_duration` and `parse_size` live in `doozers_types`, and the serde types `HumanDuration` and
+`ByteSize` built on them in `doozers_plugin_sdk::config` (which re-exports the two functions), so
+plugins parse their own `config` tables the same way. The `byte_size` and `duration` instance fields
+([Protocols](protocols.md)) accept what they accept.
 
 ## v1 choices
 

@@ -1,8 +1,9 @@
 //! `sessions`: one conversation's history with one agent (PLAN 6.2).
 
-use doozers_types::{AgentId, ConversationId, Timestamp, UserId};
+use doozers_types::{AgentId, ConversationId, Kind, Timestamp, UserId};
 use rusqlite::{Connection, Row, params};
 
+use crate::instances::{ensure_id, live_id};
 use crate::time::to_millis;
 use crate::{Error, Result, Store, get_opt_time, get_time, parse_id, query_all, query_opt, row_id};
 
@@ -98,11 +99,16 @@ pub struct SessionSummary {
     pub messages: u64,
 }
 
-const SELECT: &str = "SELECT s.id, s.agent, s.kind, s.channel, s.conversation, s.user_id,
-        s.started_at, s.ended_at,
+const SELECT: &str = concat!(
+    "SELECT s.id, s.agent, s.kind,
+        (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = s.channel_instance_id) AS channel,
+        s.conversation, s.user_id, s.started_at, s.ended_at,
         (SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1)
             AS last_message_at
-    FROM sessions s";
+    FROM sessions s"
+);
 
 fn from_row(row: &Row<'_>) -> Result<Session> {
     Ok(Session {
@@ -130,13 +136,16 @@ pub(crate) fn get(conn: &Connection, id: SessionId) -> Result<Option<Session>> {
 }
 
 fn find_open(conn: &Connection, key: &SessionKey) -> Result<Option<Session>> {
+    let Some(channel) = live_id(conn, Kind::Channel, &key.channel)? else {
+        return Ok(None);
+    };
     let mut stmt = conn.prepare_cached(&format!(
-        "{SELECT} WHERE s.agent = ?1 AND s.channel = ?2 AND s.conversation = ?3
+        "{SELECT} WHERE s.agent = ?1 AND s.channel_instance_id = ?2 AND s.conversation = ?3
             AND s.ended_at IS NULL"
     ))?;
     query_opt(
         &mut stmt,
-        params![key.agent.as_str(), key.channel, key.conversation.as_str()],
+        params![key.agent.as_str(), channel, key.conversation.as_str()],
         from_row,
     )
 }
@@ -149,14 +158,17 @@ fn insert(
     user: Option<&UserId>,
     now: Timestamp,
 ) -> Result<Session> {
+    let channel = place
+        .map(|(channel, _)| ensure_id(conn, Kind::Channel, channel))
+        .transpose()?;
     conn.prepare_cached(
-        "INSERT INTO sessions (agent, kind, channel, conversation, user_id, started_at)
+        "INSERT INTO sessions (agent, kind, channel_instance_id, conversation, user_id, started_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
     .execute(params![
         agent.as_str(),
         kind.as_str(),
-        place.map(|p| p.0),
+        channel,
         place.map(|p| p.1),
         user.map(UserId::as_str),
         to_millis(now),
@@ -264,8 +276,12 @@ impl Store {
         self.read(move |conn| {
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT * FROM ({SELECT} WHERE s.agent = ?1 AND s.kind = 'direct'
-                    AND s.user_id = ?2 AND s.channel IN (SELECT value FROM json_each(?3))) q
-                 ORDER BY coalesce(q.last_message_at, q.started_at) DESC, q.id DESC LIMIT 1"
+                    AND s.user_id = ?2 AND s.channel_instance_id IN
+                        (SELECT i.id FROM json_each(?3) j
+                         JOIN instances i ON i.kind = 'channel' AND i.deleted_at IS NULL
+                                         AND {name} = j.value COLLATE NOCASE)) q
+                 ORDER BY coalesce(q.last_message_at, q.started_at) DESC, q.id DESC LIMIT 1",
+                name = crate::instances::qualified_name_sql!("i"),
             ))?;
             query_opt(
                 &mut stmt,

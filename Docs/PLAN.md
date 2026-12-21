@@ -81,18 +81,18 @@ many tools from one process.
 
 ### 3.1 Users and roles
 
-- The operator writes the startup settings and the programs Doozers runs in `doozers.toml`, and the
-  credentials in `secrets.toml`. Users, agents, routes, and the rest are managed by Doozers and
-  changed by admins in the web UI (section 11.2).
+- The operator writes the startup settings and the programs Doozers runs in `doozers.toml`.
+  Credentials are in the secret store, set in the web UI (section 7.7). Users, agents, routes, and
+  the rest are managed by Doozers and changed by admins in the web UI (section 11.2).
 - Every person who talks to an agent is a user, with exactly one role. An admin adds users in the
   web UI. A user is a row of the `users` table (section 11.4).
 - There are two roles. All admins are equal; a role is changed by an admin, and no role is
   configured.
 
-  | Role     | Agents | Tools                | Manages Doozers                                      |
-  | -------- | ------ | -------------------- | ---------------------------------------------------- |
-  | `admin`  | all    | all the agent allows | yes: the admin pages, shared memories, SSH key admin |
-  | `member` | all    | all the agent allows | no                                                   |
+  | Role     | Agents         | Tools                | Manages Doozers                                      |
+  | -------- | -------------- | -------------------- | ---------------------------------------------------- |
+  | `admin`  | global and own | all the agent allows | yes: the admin pages, shared memories, SSH key admin |
+  | `member` | global and own | all the agent allows | no                                                   |
 
   "Manages Doozers" means the web admin pages (status, plugins, agents, routes, MCP servers,
   workspaces, all users' SSH keys, known SSH hosts) and the admin RPCs behind them, writing shared
@@ -105,7 +105,13 @@ many tools from one process.
   run as that user until they become runtime jobs.
 - The last active admin can't be removed, disabled, or demoted. The store refuses it in the
   transaction of the change, so concurrent changes can't leave none.
-- Agents are global. Per-user data: identity links, profile, per-agent memory, sessions.
+- An agent is global or a user's. A global agent is for every user, and only admins create and
+  change it. A user agent has an `owner` in `agent.toml`: only its owner uses it, and its owner
+  creates, edits, and removes it in the web UI. Admins list and edit every agent, change an agent's
+  owner, disable it (`disabled = true`: no chats, no routed messages, no jobs, files and memories
+  kept), and remove any agent, but they use an agent only if it is global or theirs. Agent ids share
+  one namespace across the install. Per-user data: identity links, profile, per-agent memory,
+  sessions.
 
 A tool call is allowed only if the agent's allowlist allows it. Every turn has exactly one requester
 (section 6.3).
@@ -143,6 +149,19 @@ Messages from identities with no link never reach an agent. What happens instead
 | `pairing` (default) | Reply once with a one-time pairing code, valid for 1 hour                 |
 | `disabled`          | Drop silently (logged)                                                    |
 | `open`              | Create a user (role `member`) and link the identity |
+
+A channel instance a user owns (section 7.2) accepts only its owner's identities, and it has no
+`unknown_senders` policy and no pairing. A message from anyone else, another user's identity or no
+one's, is dropped and logged, and the sender gets no answer. `/link` still works there, so the owner
+can link an identity to a channel that has none of theirs yet. Only the owner's link code works
+there: a code of another user, sent through someone else's channel, is a wrong code.
+
+An identity linked through a user's own channel counts on that channel only. The owner picks how the
+channel decides who a sender is (an IRC server of their own, a mailbox they can write into), so such
+an identity is not one of the user's identities and is never shared. It is stored with the channel
+instance, it acts as the owner there and nowhere else, the owner's shared identities work there too,
+and it is deleted with the channel or the user. So a member can't claim another person's identity on
+a channel the admin runs, and can still use a network only they use.
 
 Pairing: an admin approves a code with `doozers pair approve <code> --user <user>` or on the web
 admin pages, linking the identity to an existing user. `--new-user <user> [--role <role>]` instead
@@ -252,11 +271,14 @@ For each kind there is:
 3. An adapter in the core that implements the trait for an out-of-process component: `Remote*`
    adapters over gRPC for providers and channels, and an MCP client adapter for toolsets (section
    7.10).
-4. A plugin SDK (`doozers-plugin-sdk`) that serves a channel implementation as a plugin binary.
+4. A plugin SDK (`doozers-plugin-sdk`) that serves a channel, environment, or provider
+   implementation as a plugin binary.
 
 v1 doesn't promise that one component can ship either built-in or as a plugin; each component is one
-or the other. Provider plugins are deferred: both v1 providers are built in, and Ollama uses the
-OpenAI-compatible client. The `Provider` trait stays, so provider plugins can be added later.
+or the other. Both v1 providers are built in, and Ollama uses the OpenAI-compatible client. A
+`[provider.<name>]` table whose component isn't built in defines a provider plugin instead: the core
+adapts it to the `Provider` trait (`RemoteProvider`), and its instances are kept and run like those
+of any provider (sections 7.2, 8.4, and 11.2).
 
 ### 4.2 v1 packaging
 
@@ -271,6 +293,7 @@ OpenAI-compatible client. The `Provider` trait stays, so provider plugins can be
 | WhatsApp channel                      | `doozers-channel-whatsapp`             | Protocol library, crash isolation      |
 | Discord channel                       | `doozers-channel-discord`              | Long-lived connection, crash isolation |
 | Toolsets                              | MCP servers, one per instance          | Any MCP server works unchanged         |
+| Other providers                       | `doozers-provider-<component>`         | A model API with no built-in client    |
 
 Built-in components run unsandboxed in the core process. Sandboxing applies to plugins only.
 
@@ -474,14 +497,23 @@ matches every conversation.
 
 The web UI lists the routes in order and adds, edits, removes, and moves them; a change applies to
 the next inbound message, with no restart. Each change is validated like configuration: the channel
-instance and the agent must exist, and a route that no message could ever reach is refused, either
-because an earlier route matches everything it does (a duplicate is the same case) or because the
-change would put a route before one it would hide. Refusing was chosen over a warning because such a
-route is nearly always a mistake, and moving routes one place at a time always passes through valid
-lists. A route that stopped working anyway, say because its agent directory was deleted, or one
-imported from `doozers.toml` (which never checked), is kept and flagged on the page and in the log
-at startup. A web chat started with a chosen agent goes to that agent ahead of every route (section
-8.7).
+instance and the agent must exist and the agent must be global (a route is global, so it may not
+name a user's agent), and a route that no message could ever reach is refused, either because an
+earlier route matches everything it does (a duplicate is the same case) or because the change would
+put a route before one it would hide. Refusing was chosen over a warning because such a route is
+nearly always a mistake, and moving routes one place at a time always passes through valid lists. A
+route that stopped working anyway, say because its agent directory was deleted, or one imported from
+`doozers.toml` (which never checked), is kept and flagged on the page and in the log at startup. A
+web chat started with a chosen agent goes to that agent ahead of every route (section 8.7). Only the
+agent's owner reaches a user agent, from a web chat or any other way: the router drops another
+user's message to it, and a turn for another requester fails.
+
+A channel instance a user owns (section 7.2) has a route list of its own, which its owner edits on
+the channel's page: each route names a global agent or one of the owner's, and the same checks apply
+among the channel's routes. The two lists never mix. A route with no `channel` serves the global
+channels only, so a global route never matches a user's channel, and an admin's route can't name
+one. The router's session key calls a user's channel `<owner>:<name>`, so a user's `libera` and the
+global `libera` have sessions of their own. Removing the channel, or the user, deletes its routes.
 
 Transition: `doozers.toml` used to hold the routes as `[[routes]]`. The first start that finds no
 import recorded in the database imports them, in order, after the same checks (an invalid rule stops
@@ -601,6 +633,12 @@ way.
 - Core tools (`memory_add`, `memory_edit`, `memory_forget`, `memory_recall`, `memory_search`,
   `load_skill`, `schedule`, `send_attachment`) use bare, reserved names. They can't collide with
   plugin tools.
+- A user's toolset instance gives `my_<instance>__<tool>`, and only the owner's agents are offered
+  it. A tool name is split at the first `__`, and a `_` in the part before it marks a user's
+  instance, because instance names never contain one: a global instance named `my` gives `my__x`,
+  and a user's instance named `x` gives `my_x__y`. Skills of a user's instance are named
+  `my_<instance>__<skill>`. Two users' instances of the same name give the same tool name, and each
+  agent is offered only its owner's.
 - Tools and skills are always listed in sorted order, so the prompt prefix is stable for caching.
 
 ### 6.6 Skills
@@ -690,13 +728,15 @@ scope.
   It's scoped to the current context: in a DM, that user's DM sessions with this agent; in a group,
   that group's transcript. Embedding search is not in v1.
 
-Shared memories reach every prompt, including the tool-enabled DMs of admins, so a member or a group
-must not be able to plant instructions in one. Creating a shared memory, marking one shared, and
-editing or forgetting one are therefore accepted only in turns whose requester is an admin, and in
-config job turns, since an admin set those jobs up; anyone else gets an error and their private
-memories are unaffected. Un-sharing a memory makes it private to the person who un-shared it. In a
-group, any participant can use the group's private memories. Who speaks varies per turn, so the
-group's prompt treats shared memories as not writable and shows no usage for them. In a DM or job
+Shared memories reach every prompt of a global agent, including the tool-enabled DMs of admins, so a
+member or a group must not be able to plant instructions in one. Creating a shared memory, marking
+one shared, and editing or forgetting one are therefore accepted only in turns whose requester is an
+admin, and in config job turns, since an admin set those jobs up; anyone else gets an error and
+their private memories are unaffected. The exception is a user agent (section 3.1): only its owner
+takes turns with it, so the owner may write its shared memories in every session type. Un-sharing a
+memory makes it private to the person who un-shared it. In a group, any participant can use the
+group's private memories. Who speaks varies per turn, so the group's prompt treats shared memories
+as not writable, and shows no usage for them, unless the agent is a user agent. In a DM or job
 session, a requester other than the session's user can't use its private memories.
 
 A config job has no requester, so there is nobody whose private memories it could use: its tools see
@@ -739,6 +779,26 @@ models = ["anthropic/claude-sonnet-4-5", "openrouter/anthropic/claude-sonnet-4.5
 compaction_model = "ollama/qwen3:8b"   # optional; defaults to models
 # Jobs can pick their own model (section 6.11).
 ```
+
+A provider instance is stored in the database and an admin changes it while Doozers runs (section
+11.2), so a model can name a provider that doesn't exist or isn't running. The agent still loads:
+its page flags the model, and a turn on it fails with the reason ("there is no provider `x`: add it
+on the Model providers page", or "the provider `x` is disabled: …").
+
+A user can own provider instances too (section 11.2). Their agents write them `my:<name>/<model>`,
+split at the first `/` with the leading `my:` marking a user's instance, so `my:ollama/qwen3:8b`
+keeps the `:` of its model id. Only the owner's agents may use one: a global agent that names `my:`
+is refused when it is created or edited, and a user agent whose `my:` provider is missing or
+disabled, or whose owner is disabled, is flagged and fails its turns with the reason. A user's
+provider is a different instance from a global one of the same name, and it can reach only public
+HTTPS addresses. Members manage theirs on their own Model providers page.
+
+Who may use a global provider in their own agents is its access, set on the admin's page: every user
+(the default) or listed users. Access limits a user's agents only. Global agents use any global
+provider, whoever talks to them, and a user's own providers have no access. A user who isn't listed
+is flagged and fails turns the way a missing provider does, with a reason that says an admin limited
+it. Removing a user deletes their provider instances and secrets and takes them off every access
+list.
 
 Fallback rules are reopened (_Deferred, D63_). Current design:
 
@@ -806,6 +866,18 @@ its channel instance (`SendRequest.conversation_id`, which works on channels tha
 A first-party toolset is a stdio MCP server configured with `command` like any other: toolsets have
 no component and no plugin binary name.
 
+Each `[<kind>.<name>]` table in `doozers.toml` defines the plugin `<name>`. Its `component` defaults
+to the table name and is a built-in or the binary `doozers-<kind>-<component>`, and a table can
+reuse a built-in under another name (`[provider.ollama] component = "openai"`). The table also holds
+the plugin's `address` and `insecure` when it is remote, its `sandbox` grants, and its limits. The
+built-ins are available under their own names with no table: the providers `anthropic` and `openai`
+(OpenAI-compatible), the channel `web`, and the toolset `mcp` (a remote MCP server). The admin
+Plugins page lists every plugin with its kind, its component or address, and its connection state.
+Until channels are stored in the database too, a channel's table still carries the settings of its
+one instance (`config`). A provider's or toolset's table only defines the plugin: its instances are
+rows of the database (section 11.2), and a provider's `config` and a stdio toolset's `env` are
+imported once.
+
 For gRPC plugins, the core checks that the kind in `Describe` matches the `<type>` in the binary
 name, and refuses the plugin otherwise.
 
@@ -816,24 +888,41 @@ with its own config and sandbox grants. RPCs carry no instance id. Instance conf
 section 11.2.
 
 An instance name is how you refer to an instance of a plugin: in its config, commands, routes, tool
-prefixes, and the web UI. It isn't a permanent id, and `doozers <kind> rename` changes it. Sessions,
-the inbox, group memories, and the plugin's data directory are stored under the name. Providers,
-channels, environments, and toolsets have separate namespaces: one of each can be named `aperture`,
-and the kinds keep their rows, directories, pid files, and sandbox specs apart. A name is unique
-within its kind, ignoring case, so a case-insensitive file system never gives two instances of a
-kind one directory. Renaming one in its config alone would orphan all of that, so
-`doozers <kind> rename <old> <new>` does it (`channel`, `environment`, `provider`, or `toolset`),
-with the core stopped: it migrates the database rows, renames the directories, and renames the
-instance's config (in the current layout, the `[<kind>.<old>]` table in `doozers.toml`, section
-11.2). The command's kind says which instance is renamed; it only touches that kind's rows,
-directories, and table. `doozers toolset rename` also works with the core running, for a toolset
-stored in the database. Doozers doesn't check for a rename done in the config alone: the renamed
-instance starts with no data, and the old name's rows and directories stay where they are, unused.
-The command finishes such a hand-rename only before the renamed instance has started: launching it
-creates `data/<kind>/<new>/`, and then `<new>` has data and the command refuses. Renaming a
-provider, channel, or environment that has no `component` key keeps its component by writing
-`component = "<old>"`, since the component defaults to the instance name. A toolset has no
-component. Renaming an environment also rewrites the name in each agent's `environments` list.
+prefixes, and the web UI. It isn't a permanent id, and renaming changes it. Every instance has a row
+in the `instances` table, with an id that is never reused, and the database refers to the instance
+by that id: sessions, the inbox, usage, routes, and the rest keep their rows when the name changes,
+and so do the group memories in the agents' memory databases. A removed instance keeps its row as a
+tombstone, so its history keeps its key and its name is free again. Providers, channels,
+environments, and toolsets have separate namespaces: one of each can be named `aperture`, and the
+kinds keep their rows, directories, pid files, and sandbox specs apart. A name is unique within its
+kind, ignoring case, so a case-insensitive file system never gives two instances of a kind one
+directory.
+
+A provider, a channel, and a toolset are renamed in the web UI, while Doozers runs. The manager
+renames the row and, for a provider, rewrites the models of the agents that name it, and for a
+toolset the tool globs, with an undo. A channel's files are keyed by its id (`data/channel/<id>/`,
+its pid file, its sandbox spec), and a toolset's (its data directory and its cache), so a rename
+moves nothing and a channel rename rewrites no agent: the plugin stops and starts again under the
+new name, and the router's list of routes is read again. A provider has no directory, since its row
+and its secrets belong to its id. `doozers toolset rename <old> <new>` does the same through the
+running core. The web channel is the one instance of the built-in plugin `web`, and it can't be
+added, removed, or renamed.
+
+A user can own channel instances too, of any channel plugin but `web`. A user's channel is a
+different instance from a global one of the same name, and it accepts only its owner's identities
+and routes only by its own routes (sections 3.2 and 6.1). Its secrets are in the user's space of the
+secret store. A disabled user's channels don't connect, and removing the user deletes them.
+
+An environment is renamed with `doozers environment rename <old> <new>`, with the core stopped: it
+renames the instance in the database, renames the directories (`data/environment/<name>/`), and
+renames the instance's config (the `[environment.<old>]` table in `doozers.toml`, section 11.2). The
+command only touches the environment's instance, directories, and table. Doozers doesn't check for a
+rename done in the config alone: the renamed instance starts with no data, and the old name's rows
+and directories stay where they are, unused. The command finishes such a hand-rename only before the
+renamed instance has started: launching it creates `data/environment/<new>/`, and then `<new>` has
+data and the command refuses. Renaming an environment that has no `component` key keeps its
+component by writing `component = "<old>"`, since the component defaults to the instance name.
+Renaming an environment also rewrites the name in each agent's `environments` list.
 
 ### 7.3 Discovery and enablement
 
@@ -917,13 +1006,25 @@ clean up:
 | Health      | `grpc.health.v1` check every 30 s.                                                      |
 | Crash       | Restart with exponential backoff from 1 s, capped at 5 min; reset after 10 min healthy. |
 | Idle        | Toolsets may stop after `idle_stop` minutes (off by default) and relaunch on next call. |
-| Added       | An instance added to config starts without restarting `doozers` (reload: _Deferred, D28_). |
+| Added       | A channel added in the web UI starts, and one changed or removed stops or restarts, without restarting `doozers` (the others: _Deferred, D28_). |
+| Restart     | An admin restarts one channel instance, or every instance of a plugin, in the web UI.    |
 | Stop        | `Shutdown` with a deadline, then SIGTERM, then SIGKILL.                                 |
 
 ### 7.6 Remote plugins
 
 User-run plugins reached over TCP, with optional TLS and a bearer token or OAuth client credentials.
+The credentials are not in `doozers.toml`. They are set on the plugin's page in the web UI: the
+method, the bearer token, or the OAuth client id, token URL, scopes, and client secret. The settings
+are a `plugins` row (section 11.4) and the secret values are in the secret store, at
+`plugins/<kind>/<name>/bearer-token` and `plugins/<kind>/<name>/oauth-client-secret`. Values are
+write-only: a page says whether one is set and never shows it, and a blank field keeps it.
 
+- A remote plugin with no credentials yet isn't connected, and its status says "needs connection
+  credentials". A change to its credentials reconnects it at once.
+- On the first start, each remote table's `auth` is imported once: its secret values are resolved
+  from `secrets.toml` or the environment and put in the store, and, when upgrading an existing
+  install, a table without `auth` imports as "no authentication". After that `auth` is ignored, with
+  a warning at every start.
 - Plain TCP to a non-loopback address is refused unless the instance sets `insecure = true`. TLS
   also authenticates the plugin to the core; without it, anyone on the path could inject messages or
   tool results.
@@ -940,31 +1041,69 @@ User-run plugins reached over TCP, with optional TLS and a bearer token or OAuth
   `DOOZERS_<KIND>_<NAME>_TOKEN` or `token_file` (refused if group or others can read it), and
   `serve` won't start without one unless `--no-auth` says to accept anyone. OAuth verification isn't
   part of it: a plugin that wants it calls `serve_remote` itself.
-- The plugin's own settings (a Discord bot token, an IRC server) come from the instance's `config`
-  in the core's `doozers.toml`, as for a launched plugin (section 7.7), so they cross the network to
-  the plugin. A remote plugin builds its channel from the first `Configure` it gets and refuses a
-  different config until it restarts. Reading plugin settings on the plugin's own machine, so that a
-  secret never leaves it, is deferred.
-- Environment plugins are the exception to the last bullet. A remote environment plugin reads its
-  own settings from the `[config]` table of its `--config` file, and the core refuses `config`
-  together with `address` for an environment instance (the SDK also refuses a non-empty `config` in
-  `Configure`). Its settings are mostly credentials for something on the plugin's own host, such as
-  a container engine or registry logins, so they stay there instead of crossing the network.
+- The plugin's own settings (a Discord bot token, an IRC server) belong to each channel instance
+  (section 7.7), so they cross the network to the plugin in that instance's `Configure`. Reading
+  plugin settings on the plugin's own machine, so that a secret never leaves it, is deferred.
+- A remote channel plugin serves many instances. The core opens one connection per instance, and
+  each connection has its own `Configure`, event stream, and blobs. The SDK builds one channel from
+  each connection's `Configure`, and closing the connection drops it. A plugin without an instance
+  (a `Describe` to build a form) is a connection that configures nothing, so it makes no state and
+  doesn't disturb the running ones. One instance's backlog can't hold up another's, and one can't
+  fetch another's blobs.
+- A remote instance's state outlives its connections. `ConfigureRequest.instance_key` is a random
+  key of the instance's own, the same on every connection and never another instance's. The core
+  generates 128 bits when it creates the instance's row (`instances.instance_key`), and a rename
+  keeps it. It isn't the instance's name, which people change, or a database id, which two cores
+  sharing a plugin server would both have. The SDK opens the instance's spool, blobs, and data
+  directory in `<data>/instances/<hex(sha256(key))>/` when `Configure` arrives, so the next
+  connection finds the files the channel left and sends the events the core hadn't acked again. The
+  core stores events by id, so a repeat is dropped. A connection that sends no key gets a directory
+  that is deleted with it.
+- One connection holds a key at a time, and the newest wins. A `Configure` for a key another
+  connection holds closes the older one, which the core would see as stale or half open, and waits
+  for its channel to be dropped and its tasks to stop before it opens the directory. So an instance
+  has one channel, one login to its network, and one pump on its spool.
+- The state is deleted when the core removes the instance (`ShutdownRequest.forget`, which the core
+  sends if it can reach the plugin) and when nothing has used it for 30 days, which covers an
+  instance removed while the plugin was unreachable.
+- Isolation between instances of a remote plugin is the plugin's. One remote plugin server holds
+  every connected instance's settings, secrets included, in memory. Only the plugin's code and its
+  operator keep users apart, so plugins whose users don't trust each other are launched, one process
+  and data directory per instance.
+- Environment plugins are the exception to the bullets about remote channels. A remote environment
+  plugin reads its own settings from the `[config]` table of its `--config` file, and the core
+  refuses `config` together with `address` for an environment instance (the SDK also refuses a
+  non-empty `config` in `Configure`). Its settings are mostly credentials for something on the
+  plugin's own host, such as a container engine or registry logins, so they stay there instead of
+  crossing the network.
 
 ### 7.7 Configuration and secrets
 
 - The core sends the instance's `config` table (section 11.2) to the plugin, as JSON, in
   `Configure`. The plugin validates it and returns an error naming the bad key; the core logs it and
-  doesn't start the instance. Built-ins validate their own config types the same way. (A config
-  schema published in `Describe`, for a registry or a config UI, is deferred.)
-- Secrets live in `<root>/secrets.toml` and are referenced from config as `{ secret = "name" }`, or
-  come from the environment with `{ env = "NAME" }`. The core resolves references before
-  `Configure`; plugins receive plain values and never read either source.
-- The core refuses to start if `secrets.toml` is readable by group or others.
-- The local secret store (`doozers_core::secrets`) replaces `secrets.toml` in steps: values sealed
-  with AES-256-GCM in `doozers.db`, under a data key wrapped by the key in `<root>/secret.key`,
-  behind a `SecretProvider` trait that Vault and `doozers-secret-*` plugins will also implement
-  (#29).
+  doesn't start the instance. Built-ins validate their own config types the same way. Before that,
+  the core checks the config against the fields the plugin declares in `Describe` (section 8.2).
+- Credentials live in the secret store and are set in the web UI. `secrets.toml` and the
+  `{ secret = "name" }` and `{ env = "NAME" }` references of `doozers.toml` are retired. They are
+  resolved for the one-time import of the tables that have them (providers, channels, stdio toolset
+  fields, remote plugins' `auth`, the web channel's proxy secret), and at every start for the
+  `config` of environments, which have no place in the store yet (#238). Everywhere else, and after
+  an import, they are ignored with a warning naming the key. A channel's table is imported once its
+  plugin has answered `Describe`, so its references stay in use until then, and no warning advises
+  removing them or `secrets.toml` while any channel awaits. A reference that can't be resolved fails
+  the import that needs it before it records anything (a channel that awaits keeps running on its
+  table), and one in an environment's `config` fails loading, so no secret is lost. `secrets.toml`
+  is read only when a reference needs it, is not checked for its mode, and is never deleted. Plugins
+  receive plain values.
+- The local secret store (`doozers_core::secrets`): values sealed with AES-256-GCM in `doozers.db`,
+  under a data key wrapped by the key in `<root>/secret.key`, behind a `SecretProvider` trait that
+  Vault and `doozers-secret-*` plugins will also implement (#29).
+- A remote plugin's connection credentials (section 7.6) are secrets at `plugins/<kind>/<name>/…`,
+  set in the web UI. The shared secret of the web channel's trusted-proxy TCP listener is the secret
+  at `web/proxy-secret`, set on the Trusted proxy page.
+- A secret setting of an instance stored in the database (an API key, a header value) is a secret at
+  `instances/<id>/<field>`, set in the web UI. Its value is write-only: a form says only that one is
+  stored, a blank field keeps it, and removing the instance deletes it.
 - Validation errors, logs, and `doozers status` never show a value at a secret path; they show the
   path and `<redacted>`.
 
@@ -1002,23 +1141,50 @@ Toolsets are MCP servers, and the core contains the MCP client (`rmcp`). There i
 Doozers-specific toolset protocol: any MCP server works as a toolset unchanged, and a first-party
 toolset is a stdio MCP server written with `rmcp` and configured with `command` like any other.
 
-Each toolset instance is one MCP server. Where it is configured depends on whether Doozers runs it:
+Each toolset instance is one MCP server: a row of the `instances` table (section 7.2) of a toolset
+plugin. Admins make, edit, rename, and remove them in the web UI (Admin → MCP servers) and the admin
+RPCs while Doozers runs, and members do the same for their own on You → MCP servers. There are two
+toolset plugins:
 
-- Stdio: a `[toolset.<instance>]` table of `doozers.toml`, written by the operator: a required
-  `command` (an absolute path or a name on the operator's `PATH`) with `args` and `env`, launched by
-  the core through the sandbox trampoline (section 12), one sandbox per server.
-- Remote: a streamable HTTP `url`, with `auth = { bearer = { secret = ... } }`, stored in the
-  database and managed in the web UI (Admin → MCP servers), the admin RPCs, and `doozers toolset`
-  (section 8.7), while Doozers runs. The deprecated HTTP+SSE transport is not supported, and `rmcp`
-  no longer ships a client for it. Remote servers run elsewhere and aren't sandboxed by the core.
+- A stdio plugin: a `[toolset.<name>]` table of `doozers.toml`, written by the operator: a required
+  `command` (an absolute path or a name on the operator's `PATH`) with `args` and `env`, the sandbox
+  grants and limits, and `fields`, the settings an instance fills in (each becomes an environment
+  variable of the server). The table creates no instance. Each instance of the plugin launches its
+  own process through the sandbox trampoline (section 12), one sandbox per instance, with the
+  table's `env` and the instance's values of the fields.
+- `mcp`, built in: a remote server, a streamable HTTP `url` with no authentication, a bearer token,
+  basic authentication, or OAuth, where each user signs in with their own account. The deprecated
+  HTTP+SSE transport is not supported, and `rmcp` no longer ships a client for it. Remote servers
+  run elsewhere and aren't sandboxed by the core.
 
 A web login must not be able to choose a program for Doozers to run on the host, its arguments, its
 environment, or its sandbox grants: installing and running code on the host is an operator act, and
-connecting to a remote server is not. So a stored toolset can only be remote, and a
-`[toolset.<instance>]` table with `url` in `doozers.toml` is ignored, with a warning at every start;
-nothing is migrated from it, and a stored toolset may use its name.
+connecting to a remote server is not. So an instance sets only the fields its plugin declares, and
+the program is the table's. A `[toolset.<name>]` table with `url` in `doozers.toml` is ignored, with
+a warning at every start.
+
+The first start imports each stdio table as the global instance `<name>` of the plugin `<name>`, so
+the tool names don't change, and gives it the secret `env` entries that a field of the same name
+declares. The remote servers that earlier versions stored in the database become instances of `mcp`
+with the same names and ids, and their credentials and users' OAuth tokens move to the instance's
+id. A stored server whose name an instance already has stays where it was and is listed on the MCP
+servers page until its name is free.
 
 The instance name is the tool prefix: a toolset named `github` gives `github__create_issue`.
+Everything an instance keeps (its data directory, its tool-list cache, its secrets, and each user's
+OAuth tokens) is keyed by its id, so a rename changes the prefix, rewrites the agents' `tools` and
+`ask` globs, and moves nothing.
+
+A member can have toolset instances of their own: an instance of `mcp` with any authentication
+method, or of a stdio plugin with its own values for the plugin's fields. They add them on You → MCP
+servers, and the owner's agent forms have a box for each. A user's instance is used by the user's
+own agents only, and its tools are named `my_<name>__<tool>` (section 6.5). The name only has to be
+unique among the user's own toolset instances. A connection the core makes for one follows the user
+address limits (a public address over HTTPS, plus `[core] user_networks`), a member can't offer
+skill directories on the host, and a disabled user's instances don't connect. Removing a user
+deletes their instances and secrets, which sit in the user's own space of the secret store
+(`users/<user>/instances/<id>/…`). A user's OAuth server is signed in by the owner alone, on
+Connections, where it is listed as `my_<name>`.
 
 How MCP maps onto Doozers:
 
@@ -1100,20 +1266,62 @@ message DescribeResponse {
   string name = 2;               // <name> from doozers-<type>-<name>
   string version = 3;            // the plugin's own version
   SandboxGrants requested_grants = 5; // section 12.4; advisory, shown in `doozers status`, never applied
+  repeated InstanceField instance_fields = 6; // the settings an instance has (see below)
+  bool declares_instance_fields = 7;          // announces that instance_fields is filled in
   oneof capabilities {
     doozers.provider.v1.ProviderCapabilities provider = 10;
     doozers.channel.v1.ChannelCapabilities channel = 11;
   }
 }
 
+message InstanceField {
+  string key = 1;                 // a name in the instance's config, or a dotted path ("imap.host")
+  string label = 2;               // for a form
+  string help = 3;
+  InstanceFieldType type = 4;     // STRING, INTEGER, BOOLEAN, ENUM, STRING_LIST
+  bool required = 5;              // a required field has no default
+  string default_json = 6;        // empty for none; a secret has none
+  bool secret = 7;                // a string only
+  repeated string choices = 8;    // for ENUM
+}
+
 message ConfigureRequest {
   string instance = 1;    // instance name, for logs and messages
   string config_json = 2; // secrets already resolved
+  bytes instance_key = 3; // remote channels: the instance's own random key, the same on every
+                          // connection of it (section 7.6); empty from a core that sends none
 }
 message ConfigureResponse {
   string identity_namespace = 1; // channels only, e.g. "whatsapp", "irc:libera.chat" (section 3.2)
 }
+message ShutdownRequest {
+  bool forget = 1;        // remote channels: the instance was removed, so delete its state (7.6)
+}
 ```
+
+`instance_fields` lists the settings an instance of the plugin has. Instances are created in the web
+UI (the plan for runtime instances is issue #219), so a form is built from the list.
+
+- A field has a key, a label, help text, a type (string, integer, boolean, enum with `choices`, list
+  of strings, byte size, duration, or string map), whether it's required, a default, whether it's a
+  secret, and whether it's multiline. A secret is a string or a string map with no default. A
+  required field has no default. A byte size is a whole number of bytes or text such as `"50 MiB"`,
+  and a duration is text such as `"1h30m"`, as in `doozers.toml` (section 11.2).
+- A blank value (`null`, or a string of only whitespace) means the setting is unset: it fails
+  `required`, isn't type-checked, and is left out of the config the plugin gets.
+- A receiver reads a type it doesn't know as unchecked: the field is kept and can be required, but
+  its value isn't type-checked.
+- A key is a name in the instance's config object, or a dotted path to a name in nested objects
+  (`imap.host`), so a plugin keeps a config table that groups settings.
+- `declares_instance_fields` announces the list, though a non-empty list counts as declared without
+  it. Without either the core doesn't check the settings, as for a plugin built before the field
+  existed. With the announcement and an empty list, any setting is refused.
+- The core checks that a list is well formed, then that the settings have every required field, that
+  each value has its field's type, and that every key is a field. Its errors name keys and never
+  values. The plugin's own validation in `Configure` still runs after that, for what a field can't
+  say.
+- Built-in components and stdio toolsets declare the same fields in Rust and in `doozers.toml`
+  (section 11.2), since they have no `Describe`.
 
 ### 8.3 Blobs
 
@@ -1159,8 +1367,10 @@ message ReleaseBlobResponse {}
 
 ### 8.4 Provider
 
-Not built in v1: provider plugins are deferred, and both v1 providers are built in. This is the
-intended shape for when they're added; adding it later is additive within `v1` (section 7.8).
+A provider plugin serves `ProviderService` next to `PluginService`. Each instance has its own
+process or connection (section 7.2), and its settings are the ones its `Describe` declares
+(`instance_fields`, section 8.2). `ConfigureResponse.identity_namespace` is empty. The core calls
+`ListModels` whenever it needs the models, and `Complete` once per request.
 
 ```proto
 package doozers.provider.v1;
@@ -1175,6 +1385,15 @@ message ProviderCapabilities {
   bool reasoning = 2;
 }
 
+message ModelInfo {
+  string id = 1;
+  optional string display_name = 2;
+  optional uint32 context_window = 3;
+  optional uint32 max_output_tokens = 4;
+  repeated string media_types = 5;
+  bool reasoning = 6;
+}
+
 message CompleteRequest {
   string model = 1;
   repeated doozers.types.v1.Block system = 2;
@@ -1185,7 +1404,7 @@ message CompleteRequest {
 
 message CompleteResponse {
   oneof event {
-    BlockStart block_start = 1;
+    BlockStart block_start = 1;        // index, kind, and for a tool use its id and name
     TextDelta text_delta = 2;
     ToolInputDelta tool_input_delta = 3;
     ReasoningDelta reasoning_delta = 4;
@@ -1195,6 +1414,21 @@ message CompleteResponse {
   }
 }
 ```
+
+- The events are those of the `Provider` trait (section 4.4) and keep its order: a block is a
+  `BlockStart`, deltas for its index, and a `BlockStop` with the whole block, and the `Stop` comes
+  last.
+- Media in the request are blobs (section 8.3). The core uploads each distinct blob with `PutBlob`
+  before `Complete`, puts the returned handles in the blocks, and the plugin keeps them until the
+  call ends, which is also when the stream is dropped.
+- Failures are statuses. `UNAVAILABLE` is a failure that may pass on its own, whether `Complete`
+  fails to start or the stream ends in it. The core treats `CANCELLED`, `DEADLINE_EXCEEDED`, and
+  `UNKNOWN` the same, since a plugin that restarts mid-call gives it those. A plugin's own other
+  failures are `INTERNAL`, and `INVALID_ARGUMENT` and `NOT_FOUND` are the request's fault. None of
+  those three is retryable.
+- Dropping the call cancels the completion. The core calls `ListModels` and each `Complete` with a
+  deadline, and limits how many `Complete` calls an instance has open (the plugin table's `deadline`
+  and `concurrency`).
 
 ### 8.5 Channel
 
@@ -1315,17 +1549,19 @@ agent replaces the old one in the running configuration: chats started afterward
 session already running keeps the tools and `system` it started with (section 6.3). Removing an
 agent moves `agents/<agent>/` to `trash/agents/<agent>-<UTC time>/` (nothing is deleted, and the
 trash is neither read nor backed up), takes the agent out of the running configuration, stops its
-config jobs, and deletes its runtime jobs. It is refused while a stored route names the agent (the
-page lists the routes) or while the agent is working (a chat turn running or messages queued, or a
-job run in progress); the agent is taken out of the running configuration before its files move and
-checked again, and put back if work appears or the move fails. Its sessions, messages, and usage
-stay in the database, inert; creating an agent with the same id again reattaches them. Web chats can
-be started with a chosen agent, which routes them to it ahead of the stored routes. Who sees which
-agent file is one per-viewer check: an admin sees all of them, and `memory.db` is listed by size,
-not contents. Memories have their own page per agent (`/admin/agents/<agent>/memory`), under the
-visibility rules of section 6.7: each signed-in user sees and edits their own private memories and
-the shared ones (writing shared ones only as an admin), and an admin also sees and edits each group
-conversation's memories there.
+config jobs, and deletes its runtime jobs. It is refused while a stored route of the global channels
+names the agent (the page lists the routes) or while the agent is working (a chat turn running or
+messages queued, or a job run in progress). A route on a user's channel doesn't refuse it: it stays,
+and is shown as broken on the channel's routes page. The agent is taken out of the running
+configuration before its files move and checked again, and put back if work appears or the move
+fails. Its sessions, messages, and usage stay in the database, inert; creating an agent with the
+same id again reattaches them. Web chats can be started with a chosen agent, which routes them to it
+ahead of the stored routes. Who sees which agent file is one per-viewer check: an admin sees all of
+them, and `memory.db` is listed by size, not contents. Memories have their own page per agent
+(`/admin/agents/<agent>/memory`), under the visibility rules of section 6.7: each signed-in user
+sees and edits their own private memories and the shared ones (writing shared ones only as an admin,
+or as the owner of a user agent), and an admin also sees and edits each group conversation's
+memories there.
 
 The route pages (list, add, edit, remove, and reorder the routes of section 6.1) are admin-only
 admin pages too, also without RPCs: they call the core's route management in-process, and a change
@@ -1421,7 +1657,7 @@ Everything lives under `DOOZERS_HOME`, default `~/.doozers`.
 ```text
 ~/.doozers/
   doozers.toml                  # startup settings (operator-written; section 11.2)
-  secrets.toml                  # mode 0600 (human-written)
+  secrets.toml                  # retired: read only for imports and environments' references (7.7)
   secret.key                    # mode 0600: the local secret store's key file (section 7.7)
   agents/<agent>/               # section 11.3
   users/<user>/                 # section 11.3
@@ -1469,27 +1705,48 @@ Doozers creates and edits them:
 - Routes from channel identities to users and agents: identity links (section 3.2) and routing rules
   (section 6.1). Routing rules are the first of these built: they're stored in SQLite and edited in
   the web UI.
-- Remote MCP servers (toolsets with `url`): stored in SQLite and managed in the web UI, the admin
-  RPCs, and `doozers toolset` (section 7.10). A `[toolset.<instance>]` table with `url` in
-  `doozers.toml` is ignored with a warning at every start, and nothing is migrated from it.
-- Provider and channel instances that launch no program are headed for the web UI too, within the
-  limits `doozers.toml` sets; how they're managed there is not designed yet.
+- Toolset instances: rows of the `instances` table of a toolset plugin, a stdio `[toolset.<name>]`
+  table or the built-in `mcp` (a remote MCP server), managed in the web UI and the admin RPCs by the
+  instance manager (section 7.10). A stdio table only defines the plugin `<name>`. A
+  `[toolset.<name>]` table with `url` in `doozers.toml` is ignored with a warning at every start.
+- Provider instances: rows of the `instances` table, with their plugin and settings, managed in the
+  web UI by the instance manager, which toolsets reuse and channels will. A `[provider.<name>]`
+  table of `doozers.toml` only defines the plugin `<name>`. An instance whose plugin isn't in
+  `doozers.toml` or in the build, or whose settings stop validating, is disabled and shows why; its
+  values are kept. The OpenAI-compatible provider's `models` table of per-model settings stays in
+  the instance's settings beside the fields the plugin declares, and has its own section on the
+  form. Channel instances that launch no program are headed for the web UI too; how they're managed
+  there is not designed yet.
+- The credentials the core connects to a remote plugin with (a bearer token, or OAuth client
+  credentials): set on the plugin's page in the web UI and kept in the secret store (section 7.6).
 
 Where each kind of data is stored, in SQLite or in Markdown, JSONL, or other text files under
-`DOOZERS_HOME`, is decided as each is built. `secrets.toml` stays operator-written; a stored toolset
-names its bearer token's secret there (`{ secret = "<name>" }`), and where secrets for other
-settings managed in the web UI live is open.
+`DOOZERS_HOME`, is decided as each is built. The secrets of a stored instance are in the secret
+store, at `instances/<id>/<key>`, and set in the web UI.
 
-Transition: the current implementation still reads the provider and channel instances from
-`doozers.toml`. Each moves to storage Doozers manages as its web UI lands; the migration isn't
-designed, except for routes and the owner, which already moved. `[[routes]]` is imported once into
-the database and then ignored (section 6.1), and so is `[owner]` (section 1.1): the first start
-creates the owner as an `admin` user with the id `owner`, with its identities, default identity, and
-time zone, and records that it did (`users_imported`), and every later start ignores `[owner]` and
-logs a warning while the file still has it. An `[owner]` that is invalid stops the first start, and
-nothing is imported. A fresh install has no `[owner]` and records the import anyway, so an `[owner]`
-added later is ignored too. The first login (section 3.4) creates the first admin, so no bootstrap
-identity stays in `doozers.toml`. Remote toolsets moved with no migration (above).
+Transition: the current implementation still reads the environment instances from `doozers.toml`.
+Each moves to storage Doozers manages as its web UI lands; the migration isn't designed, except for
+providers, toolsets, channels, routes, and the owner, which already moved. The first start imports
+each `[provider.<name>]` table's `config` as the instance `<name>` of the plugin `<name>`, with its
+secrets in the secret store, and records that it did (`instances_imported`). A reference in the
+`config` outside the plugin's secret settings isn't imported. Every later start ignores `config` and
+logs a warning for each table that still has one. Each `[channel.<name>]` table is imported the same
+way, except that only its plugin can say which settings are secrets, so the instance is stored with
+no settings and marked as awaiting its import: it runs on the table's `config`, supervised like any
+instance, and its settings and secrets are imported when its plugin has answered `Describe`, whether
+or not it could be asked at the first start. `[[routes]]` is imported once into the database and
+then ignored (section 6.1), and so is `[owner]` (section 1.1): the first start creates the owner as
+an `admin` user with the id `owner`, with its identities, default identity, and time zone, and
+records that it did (`users_imported`), and every later start ignores `[owner]` and logs a warning
+while the file still has it. An `[owner]` that is invalid stops the first start, and nothing is
+imported. A fresh install has no `[owner]` and records the import anyway, so an `[owner]` added
+later is ignored too. The first login (section 3.4) creates the first admin, so no bootstrap
+identity stays in `doozers.toml`. Toolsets moved with an import (section 7.10), and so did the
+`auth` of the remote plugin tables: the first start puts each table's credentials in the secret
+store and a `plugins` row (when upgrading an existing install, a table without `auth` imports as "no
+authentication"; on a fresh one it has no credentials yet) and records that it did
+(`plugins_imported`), and every later start ignores `auth` and logs a warning for each one still in
+the file. An `auth` that can't be read stops the first start, and nothing is imported.
 
 The current layout has two kinds of TOML file: `doozers.toml` and `agents/<agent>/agent.toml`.
 Doozers may create and edit `agent.toml` files, for example for an agent created in the web UI.
@@ -1504,13 +1761,12 @@ timezone = "America/Los_Angeles"   # for users who set none; default: the system
 
 # Instances: [<kind>.<instance>]. A provider's or channel's `component` defaults to the instance
 # name. The core uses a built-in component with that name if there is one, else the plugin
-# doozers-<kind>-<component>.
+# doozers-<kind>-<component>. A provider's `config` is imported on the first start, then ignored.
 [provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
 
 [provider.openrouter]
 component = "openai"
-config = { base_url = "https://openrouter.ai/api/v1", api_key = { env = "OPENROUTER_API_KEY" } }
+config = { base_url = "https://openrouter.ai/api/v1" }
 
 [channel.web]
 
@@ -1533,7 +1789,7 @@ delete_after = "30d"                   # default
 sandbox = { unix = ["/run/user/1000/podman/podman.sock"] }   # network is off by default for environments
 config = { socket = "/run/user/1000/podman/podman.sock", network = "bridge" }
 
-# Stdio toolsets only: remote MCP servers are stored in the database (section 7.10).
+# A stdio toolset defines a plugin; its instances are made in the web UI (section 7.10).
 [toolset.files]                        # stdio MCP server, launched under its own sandbox
 command = "/opt/homebrew/bin/mcp-server-filesystem"
 args = ["/Users/stephen/Documents"]
@@ -1541,13 +1797,16 @@ sandbox = { read = ["/Users/stephen/Documents"] }
 idle_stop = "30m"
 ```
 
-Keys at the instance level belong to the core: `component` (providers, channels, and environments),
-`address`, `auth`, `insecure`, `sandbox`, `unknown_senders`, `deadline`, `idle_stop`, `max_blob`,
-`unsandboxed`, for environments `description`, `stop_after`, and `delete_after`, and for toolsets
-`command` (required), `args`, `env`, `skills`, `parallel`. Only the `config` table goes to a
-provider, channel, or launched environment component. A `[toolset.<instance>]` table with `url` is
-ignored whatever else it holds, and each start logs a warning naming it. `component` in any other
-`[toolset.<instance>]` table is an error.
+Each `[<kind>.<name>]` table defines the plugin `<name>` (section 7.1), and the built-ins (the
+providers `anthropic` and `openai`, the channel `web`, the toolset `mcp`) need no table. Keys at the
+instance level belong to the core: `component` (providers, channels, and environments), `address`,
+`insecure`, `sandbox`, `unknown_senders`, `deadline`, `idle_stop`, `max_blob`, `unsandboxed`, for
+environments `description`, `stop_after`, and `delete_after`, and for toolsets `command` (required),
+`args`, `env`, `fields`, `skills`, `parallel`. Only the `config` table goes to a provider, channel,
+or launched environment component. A `[toolset.<instance>]` table with `url` is ignored whatever
+else it holds, and each start logs a warning naming it. `component` in any other
+`[toolset.<instance>]` table is an error. `auth` of a remote channel or environment is read once,
+for the import above, and ignored afterwards.
 
 A key in `doozers.toml` or `agent.toml` that the core doesn't know is ignored with a startup
 warning, wherever it is (`sandbox` tables, the web channel's `proxy` table, and `[[routes]]` rules
@@ -1575,8 +1834,8 @@ prompt_file = "morning.md"
 deliver_to = "stephen"
 ```
 
-Reload (reopened: _Deferred, D28_): the core watches these files and `secrets.toml`. After changes
-settle (500 ms), it parses and validates the whole config.
+Reload (reopened: _Deferred, D28_): the core watches these files. After changes settle (500 ms), it
+parses and validates the whole config.
 
 - Invalid: keep running the previous config, log the error, and report it in `doozers status`.
 - Valid: apply the difference. Agents apply to the next turn (routes already change at runtime in
@@ -1605,6 +1864,10 @@ users/<user>/
   It is its own SQLite database, not a table of `doozers.db`. Memory files from earlier versions
   (`MEMORY.md`, `users/<user>/MEMORY.md`, `groups/<instance>/<conversation>/MEMORY.md`) are not
   read, written, or migrated.
+- `agent.toml` may set `owner`, the id of the user whose agent it is (without it the agent is
+  global), and `disabled = true`, which switches the agent off for everyone (section 3.1). An
+  agent's directory, `memory.db` included, belongs to its owner: removing a user deletes their
+  agents' directories outright, not into `trash/agents/` (section 11.4).
 - Conversation ids are percent-encoded in paths (`#giles` becomes `%23giles`).
 
 ### 11.4 SQLite
@@ -1634,6 +1897,7 @@ is `FULL`. Main tables:
 | `usage`        | Section 11.7                                                           |
 | `web_sessions` | Web login sessions                                                     |
 | `routes`       | The ordered routing rules (section 6.1), and a marker that `doozers.toml`'s `[[routes]]` were imported |
+| `plugins`      | How the core connects to each remote plugin (section 7.6): kind, name, and the settings it owns as JSON; the credentials are in the secret store. With a marker that the `auth` of `doozers.toml` was imported |
 | `workspaces`   | Environment workspaces (section 8.8): the core-assigned id, environment instance, owner (agent, channel instance, conversation, and for a direct conversation its user, or an isolated job session), options, state, last use, and when and why one was deleted |
 | `search`       | FTS5 index over `messages`, maintained by triggers (section 6.7)        |
 
@@ -1648,11 +1912,13 @@ Per-user operations:
   deletes the user's row last, and each step does nothing when its work is done, so a removal that
   stops halfway is finished by removing the user again. It covers every table and file that holds
   the user's data:
-  - Deleted: DM sessions and their summaries, their private memories in each agent's `memory.db`,
-    `users/<user>/` (`USER.md`), identity links, link codes, web sessions, runtime jobs, pending
-    approvals, their `inbox` and `outbox` rows, their password, passkeys, OpenID Connect
-    connections, and invites, their SSH keys and everything else under `users/<user>/` in the secret
-    store, and their direct conversations' workspaces.
+  - Deleted: DM sessions and their summaries, the agents they own with their whole directories
+    (`agent.toml`, `SOUL.md`, skills, and `memory.db`, shared memories included) and their runtime
+    jobs, their private memories in each other agent's `memory.db`, `users/<user>/` (`USER.md`),
+    identity links, link codes, web sessions, runtime jobs, pending approvals, their `inbox` and
+    `outbox` rows, their password, passkeys, OpenID Connect connections, and invites, their SSH keys
+    and everything else under `users/<user>/` in the secret store, and their direct conversations'
+    workspaces.
   - In group sessions: the content of their messages is replaced with a tombstone, and summaries
     covering those messages are deleted and regenerated.
   - The `search` index is maintained by triggers, so their rows leave it with the messages.
@@ -1675,10 +1941,13 @@ swept.
 
 ### 11.6 Plugin state
 
-Each launched instance gets `data/<kind>/<instance>/`, passed as `DOOZERS_PLUGIN_DATA`. It's the
-plugin's only writable directory; its `TMPDIR` is inside it (section 7.4). It survives restarts and
-upgrades. The core never deletes it automatically. Remote plugins keep their own state. Instances of
-different kinds never share a directory, even with the same name.
+Each launched instance gets a data directory, passed as `DOOZERS_PLUGIN_DATA`: `data/<kind>/<name>/`
+for an environment or toolset, and `data/channel/<id>/` for a channel, which is keyed by the
+instance's id so a rename moves nothing. It's the plugin's only writable directory; its `TMPDIR` is
+inside it (section 7.4). It survives restarts and upgrades. The core never deletes it automatically,
+except that removing a channel instance in the web UI deletes its directory, with its pid file,
+sandbox spec, and cached `Describe`. Remote plugins keep their own state. Instances of different
+kinds never share a directory, even with the same name.
 
 ### 11.7 Usage
 

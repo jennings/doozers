@@ -1,31 +1,50 @@
-//! Router-level tests of the toolset pages over the test configuration (the channel `web`, the
-//! agents `jeeves` and `bunter`, and the stdio toolset `files` of `doozers.toml`), a real
-//! [`ToolsetManager`] whose remote servers never answer, and a fake admin service.
+//! Router-level tests of the MCP server pages and the Connections page over the test configuration
+//! (the channel `web`, the agents `jeeves` and `bunter`, and the stdio plugin `files` of
+//! `doozers.toml`), a real [`InstanceManager`] over the toolset host whose servers never answer,
+//! and a fake admin service.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 use doozers_proto::admin::v1 as pb;
-use doozers_types::ToolSpec;
+use doozers_store::InstanceId;
+use doozers_types::{Kind, ToolSpec};
+use serde_json::{Value, json};
 
 use super::admin::FakeAdmin;
 use super::agents::guest;
 use super::*;
 use crate::agents::{AgentManager, AgentManagerOptions};
-use crate::config::{Config, LoadOptions, ToolsetSpec};
+use crate::config::{Config, LoadOptions};
+use crate::instances::{InstanceManager, InstanceManagerOptions, InstanceStatus, Settings};
 use crate::registry::Registry;
 use crate::routes::Routes;
-use crate::toolsets::{
-    ToolsetHost, ToolsetLauncher, ToolsetManager, ToolsetManagerOptions, ToolsetSource, ToolsetView,
-};
+use crate::secrets::SecretPath;
+use crate::toolsets::{SignIns, ToolsetHost, ToolsetInstanceHost, ToolsetLauncher};
+
+type Manager = InstanceManager<ToolsetInstanceHost>;
 
 const XSS: &str = "<script>alert(1)</script>";
 
-/// A remote toolset that never answers: nothing listens on the port.
-const BOX: &str = r#"{ "url": "http://127.0.0.1:9/mcp" }"#;
+const ESCAPED: &str = "&#60;script&#62;alert(1)&#60;/script&#62;";
 
-pub(super) fn spec(json: &str) -> ToolsetSpec {
-    ToolsetSpec::from_json(json).unwrap_or_else(|e| panic!("{e}"))
+/// The fields the stdio plugin `files` has in the tests: a secret `TOKEN` the instance must have,
+/// a `MODE` with a default, and an optional `ORG`.
+pub(super) const FILES_FIELDS: &str = "[toolset.files.fields.TOKEN]\nlabel = \"Token\"\n\
+    secret = true\n[toolset.files.fields.MODE]\ndefault = \"fast\"\n\
+    [toolset.files.fields.ORG]\nrequired = false\n";
+
+/// The settings `values` as an add or an edit gives them.
+pub(super) fn settings(values: Value) -> Settings {
+    Settings {
+        values,
+        ..Settings::default()
+    }
+}
+
+/// The settings of a remote server that never answers: nothing listens on the port.
+pub(super) fn box_settings() -> Settings {
+    settings(json!({ "url": "http://127.0.0.1:9/mcp" }))
 }
 
 /// `pairs` as a form body.
@@ -33,37 +52,6 @@ fn encode(pairs: &[(&str, &str)]) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(pairs)
         .finish()
-}
-
-fn updated_at(view: &ToolsetView) -> Timestamp {
-    match view.source {
-        ToolsetSource::Stored { updated_at, .. } => updated_at,
-        ToolsetSource::File => panic!("{view:?} is not stored"),
-    }
-}
-
-/// The stored toolsets' names.
-async fn stored(env: &Env) -> Vec<String> {
-    env.store
-        .toolsets()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.name)
-        .collect()
-}
-
-/// The stored spec of `name`.
-async fn stored_spec(env: &Env, name: &str) -> ToolsetSpec {
-    let row = env
-        .store
-        .toolsets()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|row| row.name == name)
-        .unwrap_or_else(|| panic!("no stored toolset {name}"));
-    ToolsetSpec::from_json(&row.spec).unwrap()
 }
 
 /// What the fake admin service says about a toolset.
@@ -83,18 +71,21 @@ fn plugin(
     }
 }
 
-/// The toolset pages over a registry of their own, so a test can change `doozers.toml` first.
+/// The MCP server pages over a registry of their own, so a test can change `doozers.toml` first.
 pub(super) struct Toolsets {
+    /// The stored servers the page says were not imported: none unless a test sets some.
+    pub(super) not_imported: Vec<crate::toolsets::NotImported>,
     app: WebApp,
     registry: Arc<Registry>,
-    pub(super) manager: Arc<ToolsetManager>,
+    pub(super) manager: Arc<Manager>,
+    sign_ins: Arc<SignIns>,
     pub(super) secrets: Arc<dyn crate::secrets::SecretProvider>,
     admin: Arc<FakeAdmin>,
 }
 
 impl Env {
-    /// The toolset pages of this environment's configuration, plus an agent `wooster` that lists
-    /// tools of a toolset `box` and `core` (TOML) appended to `doozers.toml`.
+    /// The MCP server pages of this environment's configuration, plus an agent `wooster` that
+    /// lists tools of a server `box`, and `core` (TOML) appended to `doozers.toml`.
     pub(super) async fn toolsets(&self, core: &str) -> Toolsets {
         let root = self.root();
         let wooster = root.agents_dir().join("wooster");
@@ -127,20 +118,12 @@ impl Env {
             crate::scheduler::JobChanges::default(),
             self.shutdown.clone(),
         );
-        let secrets = crate::secrets::LocalSecrets::open(
-            self.store.clone(),
-            &crate::secrets::KeyFile::new(root, &root.secret_key_file()),
-            Arc::new(crate::sessions::SystemClock),
-        )
-        .await
-        .unwrap();
-        let secrets: Arc<dyn crate::secrets::SecretProvider> = Arc::new(secrets);
         let host = Arc::new(
             ToolsetHost::start(
                 ToolsetLauncher::new(
                     root.clone(),
                     root.secret_key_file(),
-                    secrets.clone(),
+                    self.secrets.clone(),
                     PathBuf::from("/nonexistent/doozers"),
                     Err("there is no sandbox in tests".to_owned()),
                     self.blobs.clone(),
@@ -149,22 +132,37 @@ impl Env {
             )
             .await,
         );
-        let manager = ToolsetManager::start(ToolsetManagerOptions {
+        let instances = ToolsetInstanceHost::new(
+            registry.clone(),
+            host.clone(),
+            root.clone(),
+            self.secrets.clone(),
+        );
+        let manager = InstanceManager::start(InstanceManagerOptions {
             store: self.store.clone(),
             root: root.clone(),
-            secrets: secrets.clone(),
+            secrets: self.secrets.clone(),
             config: registry.live_config().clone(),
-            host,
+            host: instances.clone(),
             agent_lock: Arc::default(),
         })
         .await
         .unwrap();
+        instances.bind(&manager);
+        let sign_ins = SignIns::new(
+            manager.clone(),
+            registry.clone(),
+            self.secrets.clone(),
+            host,
+        );
         Toolsets {
             app,
             registry,
             manager,
-            secrets,
+            sign_ins,
+            secrets: self.secrets.clone(),
             admin: Arc::new(FakeAdmin::default()),
+            not_imported: Vec::new(),
         }
     }
 }
@@ -172,7 +170,7 @@ impl Env {
 impl Toolsets {
     pub(super) fn router(&self, user: Option<WebUser>) -> axum::Router {
         let builder = self.app.install(RouterBuilder::new());
-        let builder = self.app.install_connections(builder, self.manager.clone());
+        let builder = self.app.install_connections(builder, self.sign_ins.clone());
         let app = self
             .app
             .install_toolsets(
@@ -180,6 +178,7 @@ impl Toolsets {
                 self.manager.clone(),
                 self.admin.clone(),
                 self.registry.clone(),
+                self.not_imported.clone(),
             )
             .build();
         match user {
@@ -196,19 +195,23 @@ impl Toolsets {
         path: &str,
         pairs: Option<&[(&str, &str)]>,
     ) -> (StatusCode, String, Option<String>) {
+        self.send_as(owner(), method, path, pairs).await
+    }
+
+    /// [`Self::send`] as `user`.
+    pub(super) async fn send_as(
+        &self,
+        user: WebUser,
+        method: Method,
+        path: &str,
+        pairs: Option<&[(&str, &str)]>,
+    ) -> (StatusCode, String, Option<String>) {
         let form = pairs.map(|pairs| {
             let mut all = vec![("csrf", CSRF)];
             all.extend_from_slice(pairs);
             encode(&all)
         });
-        let response = call(
-            self.router(Some(owner())),
-            method,
-            path,
-            &[],
-            form.as_deref(),
-        )
-        .await;
+        let response = call(self.router(Some(user)), method, path, &[], form.as_deref()).await;
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store", "{path}");
         let status = response.status();
         let location = response
@@ -218,12 +221,12 @@ impl Toolsets {
         (status, body_text(response).await, location)
     }
 
-    async fn get(&self, path: &str) -> (StatusCode, String) {
+    pub(super) async fn get(&self, path: &str) -> (StatusCode, String) {
         let (status, html, _) = self.send(Method::GET, path, None).await;
         (status, html)
     }
 
-    async fn post(
+    pub(super) async fn post(
         &self,
         path: &str,
         pairs: &[(&str, &str)],
@@ -231,8 +234,16 @@ impl Toolsets {
         self.send(Method::POST, path, Some(pairs)).await
     }
 
-    /// The agent form, which has a box for each toolset in the running configuration.
-    async fn agent_form(&self, env: &Env) -> String {
+    /// `method path` of the agent pages as `user`, over this registry, whose agent forms have a box
+    /// for each toolset in the running configuration. The status, body, and `Location`.
+    pub(super) async fn agents_as(
+        &self,
+        env: &Env,
+        user: WebUser,
+        method: Method,
+        path: &str,
+        pairs: Option<&[(&str, &str)]>,
+    ) -> (StatusCode, String, Option<String>) {
         let manager = Arc::new(AgentManager::new(AgentManagerOptions {
             registry: self.registry.clone(),
             store: env.store.clone(),
@@ -250,16 +261,59 @@ impl Toolsets {
             .app
             .install_agents(self.app.install(RouterBuilder::new()), manager)
             .build()
-            .layer(Extension(owner()));
-        let response = call(app, Method::GET, "/admin/agents/new", &[], None).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        body_text(response).await
+            .layer(Extension(user));
+        let form = pairs.map(|pairs| {
+            let mut all = vec![("csrf", CSRF)];
+            all.extend_from_slice(pairs);
+            encode(&all)
+        });
+        let response = call(app, method, path, &[], form.as_deref()).await;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .map(|l| l.to_str().unwrap().to_owned());
+        (status, body_text(response).await, location)
     }
 
-    /// The bearer token stored for the toolset `name`.
-    async fn token(&self, name: &str) -> Option<String> {
-        let path =
-            crate::secrets::SecretPath::new(format!("toolsets/{name}/bearer-token")).unwrap();
+    /// The admin's new agent form.
+    pub(super) async fn agent_form(&self, env: &Env) -> String {
+        let (status, html, _) = self
+            .agents_as(env, owner(), Method::GET, "/admin/agents/new", None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        html
+    }
+
+    /// Makes `users` the users of the registry, who are members: the instances a user owns run
+    /// only while the user exists.
+    pub(super) fn set_members(&self, users: &[&str]) {
+        self.registry.users().set(
+            users
+                .iter()
+                .map(|id| crate::users::User::member(id, &[&format!("web:{id}")]))
+                .collect(),
+        );
+    }
+
+    /// The names of the instances, sorted.
+    pub(super) async fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .manager
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|view| view.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The secret stored for the field `key` of the instance `name`.
+    async fn secret(&self, name: &str, key: &str) -> Option<String> {
+        let id = self.manager.get(name).await.unwrap().id;
+        let path = SecretPath::new(format!("instances/{id}/{}", key.to_ascii_lowercase())).unwrap();
         self.secrets
             .get(&path)
             .await
@@ -267,24 +321,48 @@ impl Toolsets {
             .map(|secret| secret.expose().to_owned())
     }
 
+    /// Whether the running configuration has the toolset `name`.
+    fn runs(&self, name: &str) -> bool {
+        self.registry
+            .config()
+            .toolsets
+            .keys()
+            .any(|n| n.as_str() == name)
+    }
+
+    /// The `updated_at` of the instance `name`, as its form carries it.
+    async fn updated_at(&self, name: &str) -> String {
+        self.manager.get(name).await.unwrap().updated_at.to_string()
+    }
+
+    pub(super) async fn add_box(&self, name: &str) {
+        self.manager.add("mcp", name, box_settings()).await.unwrap();
+    }
+
     fn set_plugins(&self, plugins: Vec<pb::PluginInstance>) {
         self.admin.status.lock().unwrap().plugins = plugins;
     }
 }
 
-/// A form that adds the toolset `name`, a remote server that never answers.
+/// A form that adds the `mcp` instance `name`, a remote server that never answers.
 fn remote_form(name: &str) -> Vec<(&str, &str)> {
-    vec![("name", name), ("url", "http://127.0.0.1:9/mcp")]
+    vec![
+        ("plugin", "mcp"),
+        ("name", name),
+        ("f.url", "http://127.0.0.1:9/mcp"),
+    ]
 }
 
 #[tokio::test]
 async fn only_an_admin_gets_the_toolset_pages() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
+    t.add_box("box").await;
+    let before = t.manager.get("box").await.unwrap();
     let cases = [
         (Method::GET, "/admin/mcp-servers"),
         (Method::GET, "/admin/mcp-servers/new"),
+        (Method::GET, "/admin/mcp-servers/new?plugin=mcp"),
         (Method::GET, "/admin/mcp-servers/box"),
         (Method::GET, "/admin/mcp-servers/box/edit"),
         (Method::GET, "/admin/mcp-servers/box/remove"),
@@ -297,9 +375,10 @@ async fn only_an_admin_gets_the_toolset_pages() {
     ];
     let body = encode(&[
         ("csrf", CSRF),
+        ("plugin", "mcp"),
         ("name", "other"),
-        ("url", "http://127.0.0.1:9/other"),
-        ("deadline", "2m"),
+        ("f.url", "http://127.0.0.1:9/other"),
+        ("new", "chest"),
     ]);
     for (method, path) in cases {
         for (user, expected) in [
@@ -318,22 +397,23 @@ async fn only_an_admin_gets_the_toolset_pages() {
             assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         }
     }
-    assert_eq!(stored(&env).await, ["box"]);
-    assert_eq!(stored_spec(&env, "box").await, spec(BOX));
-    assert!(t.admin.restarted().is_empty());
+    assert_eq!(t.names().await, ["box"]);
+    assert_eq!(t.manager.get("box").await.unwrap(), before);
 }
 
 #[tokio::test]
 async fn every_change_needs_the_csrf_token() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
-    t.set_plugins(vec![plugin("box", pb::PluginState::Running, 0, None)]);
-    let updated = updated_at(&t.manager.get("box").await.unwrap()).to_string();
+    t.add_box("box").await;
+    let before = t.manager.get("box").await.unwrap();
+    let updated = t.updated_at("box").await;
     let form = encode(&[
+        ("plugin", "mcp"),
         ("name", "other"),
         ("updated_at", updated.as_str()),
-        ("url", "http://127.0.0.1:9/other"),
+        ("f.url", "http://127.0.0.1:9/other"),
+        ("new", "chest"),
     ]);
     for path in [
         "/admin/mcp-servers",
@@ -363,9 +443,8 @@ async fn every_change_needs_the_csrf_token() {
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         }
     }
-    assert_eq!(stored(&env).await, ["box"]);
-    assert_eq!(stored_spec(&env, "box").await, spec(BOX));
-    assert!(t.admin.restarted().is_empty());
+    assert_eq!(t.names().await, ["box"]);
+    assert_eq!(t.manager.get("box").await.unwrap(), before);
     // The token may come in the header instead of the form, like the other pages.
     let response = call(
         t.router(Some(owner())),
@@ -376,7 +455,6 @@ async fn every_change_needs_the_csrf_token() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(t.admin.restarted(), ["toolset/box"]);
     let response = call(
         t.router(Some(owner())),
         Method::POST,
@@ -386,25 +464,41 @@ async fn every_change_needs_the_csrf_token() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(stored(&env).await.is_empty());
+    assert!(t.names().await.is_empty());
 }
 
 #[tokio::test]
-async fn the_list_shows_state_tools_and_errors_and_doozers_toml_toolsets_read_only() {
+async fn the_list_shows_both_kinds_with_state_tools_errors_and_why_one_is_disabled() {
     let env = env().await;
-    let t = env.toolsets("").await;
-    let (_, html) = t.get("/admin/mcp-servers").await;
-    assert!(html.contains(r#"id="toolset-files""#), "{html}");
-    t.manager.add("box", &spec(BOX)).await.unwrap();
-    t.manager
-        .add(
-            "remote",
-            &spec(r#"{ "url": "https://mcp.example.com/mcp" }"#),
+    // A row of a plugin that doesn't exist, as after its table is removed from `doozers.toml`.
+    env.store
+        .instance_create(
+            Kind::Toolset,
+            "gone",
+            "gone-plugin",
+            &json!({ "TOKEN": "x" }),
+            Timestamp::now(),
         )
         .await
         .unwrap();
+    let t = env.toolsets(FILES_FIELDS).await;
+    let (_, html) = t.get("/admin/mcp-servers").await;
+    assert!(html.contains(r#"id="toolset-gone""#), "{html}");
+    t.add_box("box").await;
+    t.manager
+        .add(
+            "mcp",
+            "remote",
+            settings(json!({ "url": "https://mcp.example.com/mcp" })),
+        )
+        .await
+        .unwrap();
+    t.manager
+        .add("files", "work", settings(json!({ "TOKEN": "t-work" })))
+        .await
+        .unwrap();
     t.set_plugins(vec![
-        plugin("files", pb::PluginState::Running, 4, None),
+        plugin("work", pb::PluginState::Running, 4, None),
         plugin(
             "box",
             pb::PluginState::Failed,
@@ -416,324 +510,428 @@ async fn the_list_shows_state_tools_and_errors_and_doozers_toml_toolsets_read_on
     let (status, html) = t.get("/admin/mcp-servers").await;
     assert_eq!(status, StatusCode::OK);
     for expected in [
-        r#"<a href="/admin/mcp-servers" aria-current="page">MCP servers</a>"#,
+        r#"<a href="/admin/mcp-servers" aria-current="page">MCP servers<span class="sr-only"> (shared by all users)</span></a>"#,
         r#"<a class="button button-primary" href="/admin/mcp-servers/new">New MCP server</a>"#,
         r#"<a href="/admin/mcp-servers/box">box</a>"#,
-        "<code>http://127.0.0.1:9/mcp</code>",
-        // The stdio toolset of doozers.toml, as it runs.
-        r#"<td data-label="Runs as" class="secondary m-meta">command</td>"#,
-        "<code>/x</code>",
-        r#"<td data-label="Runs as" class="secondary m-meta">remote URL</td>"#,
-        "<code>https://mcp.example.com/mcp</code>",
+        r#"<a href="/admin/mcp-servers/work">work</a>"#,
+        // The plugin of each instance: the built-in, and the table of doozers.toml.
+        r#"<td data-label="Plugin" class="secondary m-meta"><code>mcp</code></td>"#,
+        r#"<td data-label="Plugin" class="secondary m-meta"><code>files</code></td>"#,
         r#"<td data-label="State" class="m-aside"><span class="pill pill-bad">failed</span></td>"#,
         r#"<td data-label="State" class="m-aside"><span class="pill pill-ok">running</span></td>"#,
         r#"<td data-label="State" class="m-aside"><span class="pill pill-ok">idle</span></td>"#,
         r#"<td data-label="Tools" class="secondary m-meta m-label">4</td>"#,
         r#"<td data-label="Tools" class="secondary m-meta m-label">2</td>"#,
-        "cannot connect &#60;script&#62;alert(1)&#60;/script&#62;",
+        &format!("cannot connect {ESCAPED}"),
+        // An instance that doesn't run says why.
+        r#"<span class="pill pill-warn">disabled</span>"#,
+        "no toolset plugin `gone-plugin`",
         r#"href="/admin/mcp-servers/box/edit""#,
         r#"href="/admin/mcp-servers/box/remove""#,
-        r#"href="/admin/mcp-servers/remote/edit""#,
+        r#"href="/admin/mcp-servers/work/edit""#,
         // Each row's actions name the server.
         r#"aria-label="Edit box">Edit</a>"#,
         r#"aria-label="Remove box">Remove</a>"#,
-        r#"aria-label="Edit remote">Edit</a>"#,
-        r#"aria-label="Remove remote">Remove</a>"#,
+        r#"aria-label="Edit work">Edit</a>"#,
+        r#"aria-label="Remove work">Remove</a>"#,
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
     assert!(!html.contains(XSS), "{html}");
-    // The names come in order, and the toolset of `doozers.toml` is listed but can't be changed.
-    let at = |name: &str| {
-        html.find(&format!(r#"<a href="/admin/mcp-servers/{name}">"#))
-            .unwrap()
-    };
-    assert!(
-        at("box") < at("files") && at("files") < at("remote"),
-        "{html}"
-    );
-    assert!(
-        html.contains(r#"<span class="meta">doozers.toml</span>"#),
-        "{html}"
-    );
-    assert!(html.contains("Edit it in doozers.toml"), "{html}");
-    assert!(!html.contains("/admin/mcp-servers/files/edit"), "{html}");
-    assert!(!html.contains("/admin/mcp-servers/files/remove"), "{html}");
+    // Neither the stdio plugin nor the built-in is listed as an instance.
+    assert!(!html.contains(r#"id="toolset-files""#), "{html}");
+    assert!(!html.contains(r#"id="toolset-mcp""#), "{html}");
 }
 
 #[tokio::test]
-async fn creating_a_toolset_stores_it_starts_it_and_gives_agents_a_box_for_it() {
+async fn the_new_page_lets_the_admin_pick_the_plugin_and_shows_the_mcp_form() {
     let env = env().await;
-    let t = env.toolsets("").await;
+    let t = env.toolsets(FILES_FIELDS).await;
     let (status, html) = t.get("/admin/mcp-servers/new").await;
     assert_eq!(status, StatusCode::OK);
-    // Examples are in the help text. A placeholder would look like a value already filled in.
-    assert!(!html.contains("placeholder="), "{html}");
-    for example in ["https://example.com/mcp", "repo read:org"] {
-        assert!(
-            html.contains(&format!("such as <code>{example}</code>")),
-            "{example}\n{html}"
-        );
-    }
     for expected in [
-        r#"<form class="card form form-wide" method="post" action="/admin/mcp-servers">"#,
-        &format!(r#"name="csrf" value="{CSRF}""#),
-        r#"id="url" name="url""#,
-        r#"<option value="none" selected>No authentication</option>"#,
-        r#"<option value="token">Bearer token</option>"#,
-        r#"<label for="bearer_token">Bearer token</label>"#,
-        r#"<input type="password" id="bearer_token" name="bearer_token" autocomplete="off""#,
-        "Leave it empty if the app has no secret.",
-        // Hidden until the URL is plain http.
-        r#"<label class="check" id="insecure-field" hidden><input type="checkbox" name="insecure"> Allow insecure connections</label>"#,
-        r#"name="deadline""#,
-        r#"name="parallel""#,
-        r#"name="skills""#,
-        "/static/mcp-server-form-",
-        // The script hides the fields the authentication choice doesn't use. Without it they all
-        // show, and nothing is hidden by the server.
-        "/static/choice-fields-",
-        r#"<div class="field" data-show-when="auth=token">"#,
-        r#"<div class="field-row" data-show-when="auth=oauth">"#,
-        r#"<div class="field" data-show-when="auth=oauth">"#,
+        r#"<form class="card form" method="get" action="/admin/mcp-servers/new">"#,
+        r#"<select id="plugin" name="plugin">"#,
+        // The built-in is the default.
+        r#"<option value="mcp" selected>mcp</option>"#,
+        r#"<option value="files">files</option>"#,
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
-    // The form has nothing for a server Doozers would run.
-    for absent in [
-        r#"name="transport""#,
-        r#"name="command""#,
-        r#"name="args""#,
-        "env_name_",
-        r#"name="network""#,
-        r#"name="unsandboxed""#,
-        r#"value="env""#,
+
+    // The form of the built-in plugin: its fields, a write-only box for each secret, and nothing
+    // that looks like a value already filled in.
+    let (status, html) = t.get("/admin/mcp-servers/new?plugin=mcp").await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        r#"<form class="card form form-wide" method="post" action="/admin/mcp-servers">"#,
+        &format!(r#"name="csrf" value="{CSRF}""#),
+        r#"name="plugin" value="mcp""#,
+        r#"id="name" name="name""#,
+        r#"id="field-url" name="f.url""#,
+        r#"<select id="field-auth_method" name="f.auth_method">"#,
+        r#"<option value="none">No authentication</option>"#,
+        r#"<option value="bearer">Bearer token</option>"#,
+        r#"<option value="basic">Basic: user name and password</option>"#,
+        r#"<option value="oauth">OAuth: each user signs in</option>"#,
+        r#"<input type="password" id="field-bearer_token" name="f.bearer_token" autocomplete="off">"#,
+        r#"<input type="password" id="field-basic-password" name="f.basic.password" autocomplete="off">"#,
+        r#"<input type="password" id="field-oauth-client_secret" name="f.oauth.client_secret" autocomplete="off">"#,
+        r#"name="f.oauth.scopes""#,
+        r#"name="f.insecure""#,
+        r#"name="f.deadline""#,
+        r#"name="f.parallel""#,
+        r#"name="f.skills""#,
+        "It can't be <code>new</code>.",
     ] {
-        assert!(!html.contains(absent), "{absent}\n{html}");
+        assert!(html.contains(expected), "{expected}\n{html}");
     }
+    // A blank choice is the plugin's default, which the help text names.
+    assert!(
+        html.contains(r#"<option value="" selected>Default</option>"#),
+        "{html}"
+    );
+
+    // The form of a stdio plugin has the plugin's own fields.
+    let (status, html) = t.get("/admin/mcp-servers/new?plugin=files").await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        r#"name="plugin" value="files""#,
+        r#"<label for="field-TOKEN">Token</label>"#,
+        r#"<input type="password" id="field-TOKEN" name="f.TOKEN" autocomplete="off" required>"#,
+        r#"name="f.MODE" value="" class="mono" placeholder="fast""#,
+        r#"name="f.ORG""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(!html.contains("f.url"), "{html}");
+
+    // A plugin that isn't there has no form.
+    let (status, html) = t.get("/admin/mcp-servers/new?plugin=nothing").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("no toolset plugin `nothing`"), "{html}");
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[("plugin", "nothing"), ("name", "box")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("no toolset plugin `nothing`"), "{html}");
+    assert!(t.names().await.is_empty());
+}
+
+#[tokio::test]
+async fn creating_an_mcp_server_stores_it_starts_it_and_gives_agents_a_box_for_it() {
+    let env = env().await;
+    let t = env.toolsets("").await;
     assert!(!t.agent_form(&env).await.contains("box__*"));
 
     let (status, _, location) = t
         .post(
             "/admin/mcp-servers",
             &[
+                ("plugin", "mcp"),
                 ("name", "box"),
-                ("url", "http://mcp.example.com/mcp"),
-                ("insecure", "on"),
-                ("auth", "token"),
-                ("bearer_token", "s3cr3t-value"),
-                ("deadline", "90s"),
-                ("parallel", "on"),
-                ("skills", "/srv/skills\r\n\r\n"),
+                ("f.url", "http://mcp.example.com/mcp"),
+                ("f.insecure", "true"),
+                ("f.auth_method", "bearer"),
+                ("f.bearer_token", "s3cr3t-value"),
+                ("f.deadline", "90s"),
+                ("f.parallel", "true"),
+                ("f.skills", "/srv/skills\r\n\r\n"),
             ],
         )
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some("/admin/mcp-servers/box"));
+    let view = t.manager.get("box").await.unwrap();
+    assert_eq!(view.plugin, "mcp");
     assert_eq!(
-        stored_spec(&env, "box").await,
-        spec(
-            r#"{ "url": "http://mcp.example.com/mcp", "insecure": true,
-                 "auth": { "bearer": { "secret": "toolsets/box/bearer-token" } },
-                 "deadline": "90s", "parallel": true, "skills": ["/srv/skills"] }"#
-        )
+        view.settings,
+        json!({
+            "url": "http://mcp.example.com/mcp",
+            "insecure": true,
+            "auth_method": "bearer",
+            "deadline": "90s",
+            "parallel": true,
+            "skills": ["/srv/skills"],
+        })
     );
-    assert_eq!(t.token("box").await.as_deref(), Some("s3cr3t-value"));
+    // The token isn't in the settings: it is in the secret store, at the instance's own path.
+    assert_eq!(
+        t.secret("box", "bearer_token").await.as_deref(),
+        Some("s3cr3t-value")
+    );
     // It is running: in the live configuration, so the agent form offers its box at once.
-    assert!(
-        t.registry
-            .config()
-            .toolsets
-            .keys()
-            .any(|n| n.as_str() == "box")
-    );
+    assert!(t.runs("box"));
     assert!(t.agent_form(&env).await.contains("box__*"));
 
-    // Without a token, only the URL is stored: a token typed with no token chosen is left out,
-    // and so is "Allow insecure connections" for a URL that isn't plain http.
+    // Without authentication, only the URL is stored.
     let (status, _, _) = t
         .post(
             "/admin/mcp-servers",
             &[
+                ("plugin", "mcp"),
                 ("name", "remote"),
-                ("url", "https://mcp.example.com/mcp"),
-                ("insecure", "on"),
-                ("auth", "none"),
-                ("bearer_token", "ignored"),
+                ("f.url", "https://mcp.example.com/mcp"),
             ],
         )
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(
-        stored_spec(&env, "remote").await,
-        spec(r#"{ "url": "https://mcp.example.com/mcp" }"#)
+        t.manager.get("remote").await.unwrap().settings,
+        json!({ "url": "https://mcp.example.com/mcp" })
     );
-    assert_eq!(t.token("remote").await, None);
+    assert_eq!(t.secret("remote", "bearer_token").await, None);
 }
 
-/// The form's script stops submitting the fields the authentication choice doesn't use, and the
-/// server ignores them anyway, so a post from a browser without the script (or a stale form) can't
-/// store a credential the chosen method doesn't use.
 #[tokio::test]
-async fn credentials_the_chosen_authentication_does_not_use_are_ignored() {
+async fn two_instances_of_one_stdio_plugin_have_each_their_own_values_and_secrets() {
+    let env = env().await;
+    let t = env.toolsets(FILES_FIELDS).await;
+    for (name, extra) in [
+        ("work", vec![("f.TOKEN", "t-work"), ("f.ORG", "acme")]),
+        ("home", vec![("f.TOKEN", "t-home"), ("f.MODE", "slow")]),
+    ] {
+        let mut form = vec![("plugin", "files"), ("name", name)];
+        form.extend(extra);
+        let (status, html, location) = t.post("/admin/mcp-servers", &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{name}: {html}");
+        assert_eq!(
+            location.as_deref(),
+            Some(format!("/admin/mcp-servers/{name}").as_str())
+        );
+    }
+    assert_eq!(t.names().await, ["home", "work"]);
+    let (work, home) = (
+        t.manager.get("work").await.unwrap(),
+        t.manager.get("home").await.unwrap(),
+    );
+    assert_ne!(work.id, home.id);
+    assert!(work.status == InstanceStatus::Running && home.status == InstanceStatus::Running);
+    // Each has its own values. The secret is in the secret store, not in the settings.
+    assert_eq!(work.settings, json!({ "ORG": "acme" }));
+    assert_eq!(home.settings, json!({ "MODE": "slow" }));
+    assert_eq!(t.secret("work", "TOKEN").await.as_deref(), Some("t-work"));
+    assert_eq!(t.secret("home", "TOKEN").await.as_deref(), Some("t-home"));
+    // Both run, each under its own name.
+    assert!(t.runs("work") && t.runs("home"));
+
+    // Each page shows its own values and says a secret is stored without showing it.
+    let (_, html) = t.get("/admin/mcp-servers/work").await;
+    for expected in [
+        "<h1>work</h1>",
+        "<dt>Plugin</dt>\n<dd><code>files</code></dd>",
+        "<dt>Token</dt>\n<dd><code>stored</code></dd>",
+        "<dt>ORG</dt>\n<dd><code>acme</code></dd>",
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    let (_, other) = t.get("/admin/mcp-servers/home").await;
+    assert!(other.contains("<code>slow</code>"), "{other}");
+    assert!(!other.contains("acme"), "{other}");
+    for html in [&html, &other] {
+        assert!(
+            !html.contains("t-work") && !html.contains("t-home"),
+            "{html}"
+        );
+    }
+
+    // A required field the instance leaves blank is refused at the field, and nothing is stored.
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[("plugin", "files"), ("name", "bare"), ("f.ORG", "kept")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains(r#"role="alert">TOKEN: "#), "{html}");
+    assert!(html.contains(r#"name="f.ORG" value="kept""#), "{html}");
+    assert_eq!(t.names().await, ["home", "work"]);
+
+    // Editing one leaves the other alone. A blank secret keeps the stored value.
+    let (_, html) = t.get("/admin/mcp-servers/work/edit").await;
+    for expected in [
+        r#"name="plugin" value="files""#,
+        r#"name="f.ORG" value="acme""#,
+        r#"placeholder="stored; leave blank to keep it""#,
+        r#"<code class="field-value">work</code>"#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(!html.contains("t-work"), "{html}");
+    let updated = t.updated_at("work").await;
+    let (status, _, _) = t
+        .post(
+            "/admin/mcp-servers/work/edit",
+            &[
+                ("plugin", "files"),
+                ("updated_at", updated.as_str()),
+                ("f.ORG", "globex"),
+                ("f.TOKEN", ""),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        t.manager.get("work").await.unwrap().settings,
+        json!({ "ORG": "globex" })
+    );
+    assert_eq!(t.secret("work", "TOKEN").await.as_deref(), Some("t-work"));
+    assert_eq!(t.manager.get("home").await.unwrap(), home);
+    assert_eq!(t.secret("home", "TOKEN").await.as_deref(), Some("t-home"));
+    // A typed secret replaces it, for that instance only.
+    let updated = t.updated_at("work").await;
+    let (status, _, _) = t
+        .post(
+            "/admin/mcp-servers/work/edit",
+            &[
+                ("updated_at", updated.as_str()),
+                ("f.ORG", "globex"),
+                ("f.TOKEN", "t-new"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(t.secret("work", "TOKEN").await.as_deref(), Some("t-new"));
+    assert_eq!(t.secret("home", "TOKEN").await.as_deref(), Some("t-home"));
+
+    // Removing one deletes its secret and leaves the other running.
+    let (status, _, _) = t.post("/admin/mcp-servers/work/remove", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(t.names().await, ["home"]);
+    assert!(t.runs("home") && !t.runs("work"));
+    let path = SecretPath::new(format!("instances/{}/token", work.id)).unwrap();
+    assert!(t.secrets.get(&path).await.unwrap().is_none());
+    assert_eq!(t.secret("home", "TOKEN").await.as_deref(), Some("t-home"));
+}
+
+#[tokio::test]
+async fn an_authentication_method_without_its_credential_is_refused_at_the_field() {
     let env = env().await;
     let t = env.toolsets("").await;
-    let oauth_fields = [
-        ("oauth_client_id", "client-1"),
-        ("oauth_client_secret", "client-secret"),
-        ("oauth_scopes", "repo"),
-    ];
-    for (name, auth, extra, expected) in [
+    let url = "https://mcp.example.com/mcp";
+    for (method, extra, field, error) in [
         (
             "bearer",
-            "token",
-            [("bearer_token", "tok-1")]
-                .into_iter()
-                .chain(oauth_fields)
-                .collect::<Vec<_>>(),
-            r#"{ "url": "https://mcp.example.com/mcp",
-                 "auth": { "bearer": { "secret": "toolsets/bearer/bearer-token" } } }"#,
+            vec![("f.oauth.client_id", "client-1")],
+            "bearer_token",
+            "enter the token",
         ),
         (
-            "oauth",
-            "oauth",
-            [("bearer_token", "tok-2")]
-                .into_iter()
-                .chain(oauth_fields)
-                .collect(),
-            r#"{ "url": "https://mcp.example.com/mcp",
-                 "auth": { "oauth": { "client_id": "client-1",
-                   "client_secret": { "secret": "toolsets/oauth/oauth-client-secret" },
-                   "scopes": ["repo"] } } }"#,
+            "basic",
+            vec![("f.basic.username", "alice")],
+            "basic.password",
+            "enter the password",
         ),
         (
-            "none",
-            "none",
-            [("bearer_token", "tok-3")]
-                .into_iter()
-                .chain(oauth_fields)
-                .collect(),
-            r#"{ "url": "https://mcp.example.com/mcp" }"#,
+            "basic",
+            vec![("f.basic.password", "pw-typed-77")],
+            "basic.username",
+            "enter the user name",
+        ),
+        (
+            "basic",
+            vec![
+                ("f.basic.username", "a:b"),
+                ("f.basic.password", "pw-typed-77"),
+            ],
+            "basic.username",
+            "colon",
         ),
     ] {
         let mut form = vec![
-            ("name", name),
-            ("url", "https://mcp.example.com/mcp"),
-            ("auth", auth),
+            ("plugin", "mcp"),
+            ("name", "bad"),
+            ("f.url", url),
+            ("f.auth_method", method),
         ];
         form.extend(extra);
         let (status, html, _) = t.post("/admin/mcp-servers", &form).await;
-        assert_eq!(status, StatusCode::SEE_OTHER, "{name}: {html}");
-        assert_eq!(stored_spec(&env, name).await, spec(expected), "{name}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {field}");
+        assert!(html.contains(error), "{error}\n{html}");
+        assert!(
+            html.contains(&format!(r#"<p class="warn-text">{field}: "#))
+                || html.contains(&format!(r#"role="alert">{field}: "#)),
+            "{field}\n{html}"
+        );
+        // What was typed comes back, except a secret.
+        assert!(
+            html.contains(&format!(r#"<option value="{method}" selected>"#)),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(r#"name="f.url" value="{url}""#)),
+            "{html}"
+        );
+        assert!(!html.contains("pw-typed-77"), "{html}");
     }
-    // Only the credential of the chosen method is stored.
-    assert_eq!(t.token("bearer").await.as_deref(), Some("tok-1"));
-    assert_eq!(t.token("oauth").await, None);
-    assert_eq!(t.token("none").await, None);
-
-    // Choosing a method and leaving out what it needs is refused: a hidden field isn't a default.
-    let (status, html, _) = t
-        .post(
-            "/admin/mcp-servers",
-            &[
-                ("name", "empty"),
-                ("url", "https://mcp.example.com/mcp"),
-                ("auth", "token"),
-                ("oauth_client_id", "client-1"),
-            ],
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(html.contains("auth.bearer: enter the token"), "{html}");
-}
-
-#[tokio::test]
-async fn a_server_doozers_would_run_is_refused_at_its_key() {
-    let env = env().await;
-    let t = env.toolsets("").await;
-    // A post shaped like a stdio server: the form has no such settings, so it has no URL.
-    let (status, html, _) = t
-        .post(
-            "/admin/mcp-servers",
-            &[
-                ("name", "shell"),
-                ("transport", "command"),
-                ("command", "/bin/sh"),
-                ("args", "-c\nid"),
-                ("unsandboxed", "on"),
-            ],
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        html.contains(r#"role="alert">url: a stored toolset is a remote server"#),
-        "{html}"
-    );
-    assert!(html.contains("[toolset.&#60;name&#62;]"), "{html}");
-    assert!(stored(&env).await.is_empty());
+    assert!(t.names().await.is_empty());
 }
 
 #[tokio::test]
 async fn an_invalid_form_keeps_its_values_and_names_the_key() {
     let env = env().await;
     let t = env.toolsets("").await;
-    // A bearer token chosen, and none typed.
     let (status, html, _) = t
         .post(
             "/admin/mcp-servers",
             &[
+                ("plugin", "mcp"),
                 ("name", "box"),
-                ("url", "https://mcp.example.com/mcp"),
-                ("auth", "token"),
-                ("bearer_token", ""),
-                ("deadline", "90s"),
-                ("parallel", "on"),
-                ("skills", "/keep/me\n/and/me"),
+                ("f.url", "https://mcp.example.com/mcp"),
+                ("f.auth_method", "oauth"),
+                ("f.oauth.scopes", "repo\nread:org"),
+                ("f.deadline", "soon"),
+                ("f.parallel", "true"),
+                ("f.skills", "/keep/me\n/and/me"),
             ],
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     for expected in [
-        r#"role="alert">auth.bearer: enter the token"#,
+        "deadline: ",
         r#"id="name" name="name" value="box""#,
-        r#"id="url" name="url" value="https://mcp.example.com/mcp""#,
-        r#"<option value="token" selected>"#,
-        r#"id="deadline" name="deadline" value="90s""#,
-        r#"name="parallel" checked"#,
+        r#"id="field-url" name="f.url" value="https://mcp.example.com/mcp""#,
+        r#"<option value="oauth" selected>"#,
+        r#"name="f.deadline" value="soon""#,
+        r#"<option value="true" selected>"#,
         "/keep/me\n/and/me</textarea>",
+        "repo\nread:org</textarea>",
         &format!(r#"name="csrf" value="{CSRF}""#),
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
-    // A value that isn't a duration, a URL that isn't one, and plain http to another machine.
-    for (field, value, error) in [
-        ("deadline", "soon", "deadline: invalid duration"),
-        ("url", "not a url", "url: "),
-        ("url", "http://mcp.example.com/mcp", "url: "),
+    // A URL that isn't one, and plain http to another machine. A token typed into a form that is
+    // refused isn't shown again.
+    for (url, error) in [
+        ("not a url", "url: "),
+        ("http://mcp.example.com/mcp", "url: "),
     ] {
-        let mut form = remote_form("box");
-        form.retain(|(key, _)| *key != field);
-        form.push((field, value));
-        // A token typed into a form that is refused isn't shown again.
-        form.extend([("auth", "token"), ("bearer_token", "typed-token-31")]);
-        let (status, html, _) = t.post("/admin/mcp-servers", &form).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        let (status, html, _) = t
+            .post(
+                "/admin/mcp-servers",
+                &[
+                    ("plugin", "mcp"),
+                    ("name", "box"),
+                    ("f.url", url),
+                    ("f.auth_method", "bearer"),
+                    ("f.bearer_token", "typed-token-31"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}");
         assert!(html.contains(error), "{error}\n{html}");
         assert!(!html.contains("typed-token-31"), "{html}");
         assert!(
-            html.contains(&format!(r#"name="{field}" value="{value}""#)),
+            html.contains(&format!(r#"name="f.url" value="{url}""#)),
             "{html}"
         );
     }
     // Nothing was stored or started.
-    assert!(stored(&env).await.is_empty());
-    assert!(
-        !t.registry
-            .config()
-            .toolsets
-            .keys()
-            .any(|n| n.as_str() == "box")
-    );
+    assert!(t.names().await.is_empty());
+    assert!(!t.runs("box"));
 }
 
 #[tokio::test]
@@ -742,31 +940,30 @@ async fn a_taken_name_is_a_conflict_and_a_bad_name_is_not() {
     let t = env.toolsets("").await;
     let (status, _, _) = t.post("/admin/mcp-servers", &remote_form("box")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    // A stored toolset has the name (ignoring case), and so does a toolset of `doozers.toml`.
-    for (name, error) in [
-        ("box", "there is already a toolset with that name"),
-        ("BOX", "there is already a toolset with that name"),
-        ("files", "the name is taken by"),
-    ] {
+    // The name is taken, ignoring case.
+    for name in ["box", "BOX"] {
         let (status, html, _) = t.post("/admin/mcp-servers", &remote_form(name)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{name}");
-        assert!(html.contains(error), "{error}\n{html}");
+        assert!(
+            html.contains("there is already an instance with that name"),
+            "{html}"
+        );
         assert!(
             html.contains(&format!(r#"id="name" name="name" value="{name}""#)),
             "{html}"
         );
     }
     // A name that can't be one is an invalid value; so is the address of the form.
-    for name in ["", "two words", "new", "NEW"] {
+    for name in ["", "two words", "new", "NEW", "a__b"] {
         let (status, _, _) = t.post("/admin/mcp-servers", &remote_form(name)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}");
     }
-    assert_eq!(stored(&env).await, ["box"]);
+    assert_eq!(t.names().await, ["box"]);
 
     // The channel `web` is another kind of instance, so its name is free for a toolset.
     let (status, _, _) = t.post("/admin/mcp-servers", &remote_form("web")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(stored(&env).await, ["box", "web"]);
+    assert_eq!(t.names().await, ["box", "web"]);
 }
 
 #[tokio::test]
@@ -775,12 +972,13 @@ async fn editing_replaces_the_settings_and_a_stale_edit_is_refused() {
     let t = env.toolsets("").await;
     t.manager
         .add(
+            "mcp",
             "box",
-            &spec(r#"{ "url": "http://127.0.0.1:9/v1", "deadline": "30m" }"#),
+            settings(json!({ "url": "http://127.0.0.1:9/v1", "deadline": "30m" })),
         )
         .await
         .unwrap();
-    let loaded = updated_at(&t.manager.get("box").await.unwrap()).to_string();
+    let loaded = t.updated_at("box").await;
 
     let (status, html) = t.get("/admin/mcp-servers/box/edit").await;
     assert_eq!(status, StatusCode::OK);
@@ -788,14 +986,10 @@ async fn editing_replaces_the_settings_and_a_stale_edit_is_refused() {
         "<h1>Edit box</h1>",
         r#"action="/admin/mcp-servers/box/edit""#,
         &format!(r#"name="updated_at" value="{loaded}""#),
-        r#"name="url" value="http://127.0.0.1:9/v1""#,
-        r#"name="deadline" value="30m""#,
+        r#"name="f.url" value="http://127.0.0.1:9/v1""#,
+        r#"name="f.deadline" value="30m""#,
         r#"<code class="field-value">box</code>"#,
-        // The URL is plain http, so the box shows.
-        r#"<label class="check" id="insecure-field"><input type="checkbox" name="insecure">"#,
-        "/static/choice-fields-",
-        r#"data-show-when="auth=token""#,
-        r#"data-show-when="auth=oauth""#,
+        r#"<a href="/admin/mcp-servers/box/rename">Rename the MCP server</a>"#,
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
@@ -805,103 +999,69 @@ async fn editing_replaces_the_settings_and_a_stale_edit_is_refused() {
     async fn edit(t: &Toolsets, url: &str, updated: &str) -> (StatusCode, String, Option<String>) {
         t.post(
             "/admin/mcp-servers/box/edit",
-            &[("updated_at", updated), ("url", url), ("deadline", "10m")],
+            &[
+                ("updated_at", updated),
+                ("f.url", url),
+                ("f.deadline", "10m"),
+            ],
         )
         .await
     }
     let (status, _, location) = edit(&t, "http://127.0.0.1:9/v2", &loaded).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some("/admin/mcp-servers/box"));
-    let v2 = spec(r#"{ "url": "http://127.0.0.1:9/v2", "deadline": "10m" }"#);
-    assert_eq!(stored_spec(&env, "box").await, v2);
-    assert_ne!(
-        updated_at(&t.manager.get("box").await.unwrap()).to_string(),
-        loaded
-    );
+    let v2 = json!({ "url": "http://127.0.0.1:9/v2", "deadline": "10m" });
+    assert_eq!(t.manager.get("box").await.unwrap().settings, v2);
+    assert_ne!(t.updated_at("box").await, loaded);
 
     // The form was loaded before that change, so this one is refused, with the values typed and
     // a way to reload.
     let (status, html, _) = edit(&t, "http://127.0.0.1:9/v3", &loaded).await;
     assert_eq!(status, StatusCode::CONFLICT);
     for expected in [
-        "the toolset was changed since it was loaded",
+        "the instance was changed since it was loaded",
         r#"<a href="/admin/mcp-servers/box/edit">Reload the current values</a>"#,
-        r#"name="url" value="http://127.0.0.1:9/v3""#,
+        r#"name="f.url" value="http://127.0.0.1:9/v3""#,
         &format!(r#"name="updated_at" value="{loaded}""#),
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
-    assert_eq!(stored_spec(&env, "box").await, v2);
+    assert_eq!(t.manager.get("box").await.unwrap().settings, v2);
 
-    // An invalid edit is shown again with its key (400), and changes nothing.
-    let now = updated_at(&t.manager.get("box").await.unwrap()).to_string();
+    // An invalid edit is shown again with its key (400), and changes nothing. So is an
+    // `updated_at` that isn't a time.
+    let now = t.updated_at("box").await;
     let (status, html, _) = t
         .post(
             "/admin/mcp-servers/box/edit",
             &[
                 ("updated_at", now.as_str()),
-                ("url", "http://127.0.0.1:9/v2"),
-                ("deadline", "never"),
+                ("f.url", "http://127.0.0.1:9/v2"),
+                ("f.deadline", "never"),
             ],
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(html.contains("deadline: invalid duration"), "{html}");
-    assert!(html.contains(r#"name="deadline" value="never""#), "{html}");
-    assert_eq!(stored_spec(&env, "box").await, v2);
-    // A toolset that isn't there is a 404.
+    assert!(html.contains("deadline: "), "{html}");
+    assert!(
+        html.contains(r#"name="f.deadline" value="never""#),
+        "{html}"
+    );
+    let (status, html, _) = edit(&t, "http://127.0.0.1:9/v2", "yesterday").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("a time: reload the form"), "{html}");
+    assert_eq!(t.manager.get("box").await.unwrap().settings, v2);
+    // An instance that isn't there is a 404.
     let (status, _) = t.get("/admin/mcp-servers/nothing/edit").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn a_toolset_of_doozers_toml_can_only_be_looked_at() {
+async fn removing_lists_the_agents_that_mention_the_server_then_removes_it() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.set_plugins(vec![plugin("files", pb::PluginState::Running, 2, None)]);
-    let (status, html) = t.get("/admin/mcp-servers/files").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("configured in doozers.toml"), "{html}");
-    assert!(html.contains("<dd>command</dd>"), "{html}");
-    assert!(
-        html.contains(r#"action="/admin/mcp-servers/files/restart""#),
-        "{html}"
-    );
-    assert!(!html.contains("/admin/mcp-servers/files/edit"), "{html}");
-    assert!(!html.contains("/admin/mcp-servers/files/remove"), "{html}");
-    for path in [
-        "/admin/mcp-servers/files/edit",
-        "/admin/mcp-servers/files/remove",
-    ] {
-        let (status, html) = t.get(path).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{path}");
-        assert!(html.contains("only be changed there"), "{html}");
-    }
-    for path in [
-        "/admin/mcp-servers/files/edit",
-        "/admin/mcp-servers/files/remove",
-    ] {
-        let (status, html, _) = t
-            .post(path, &[("url", "https://mcp.example.com/mcp")])
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{path}");
-        assert!(html.contains("only be changed there"), "{html}");
-    }
-    assert!(
-        t.registry
-            .config()
-            .toolsets
-            .keys()
-            .any(|n| n.as_str() == "files")
-    );
-}
-
-#[tokio::test]
-async fn removing_lists_the_agents_that_mention_the_toolset_then_removes_it() {
-    let env = env().await;
-    let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
-    t.manager.add("other", &spec(BOX)).await.unwrap();
+    t.add_box("box").await;
+    t.add_box("other").await;
     assert!(t.agent_form(&env).await.contains("box__*"));
 
     let (status, html) = t.get("/admin/mcp-servers/box/remove").await;
@@ -920,27 +1080,21 @@ async fn removing_lists_the_agents_that_mention_the_toolset_then_removes_it() {
         !html.contains("jeeves") && !html.contains("bunter"),
         "{html}"
     );
-    // A toolset no agent mentions says so. Looking at the page removes nothing.
+    // A server no agent mentions says so. Looking at the page removes nothing.
     let (_, html) = t.get("/admin/mcp-servers/other/remove").await;
     assert!(
         html.contains("No agent's tools or ask-first list mentions"),
         "{html}"
     );
-    assert_eq!(stored(&env).await, ["box", "other"]);
+    assert_eq!(t.names().await, ["box", "other"]);
 
     let (status, _, location) = t.post("/admin/mcp-servers/box/remove", &[]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some("/admin/mcp-servers"));
-    assert_eq!(stored(&env).await, ["other"]);
-    assert!(
-        !t.registry
-            .config()
-            .toolsets
-            .keys()
-            .any(|n| n.as_str() == "box")
-    );
+    assert_eq!(t.names().await, ["other"]);
+    assert!(!t.runs("box"));
     assert!(!t.agent_form(&env).await.contains("box__*"));
-    // The agent's settings are left alone, and the toolset is gone.
+    // The agent's settings are left alone, and the server is gone.
     assert!(
         t.registry
             .config()
@@ -958,30 +1112,37 @@ async fn removing_lists_the_agents_that_mention_the_toolset_then_removes_it() {
 async fn values_are_escaped() {
     let env = env().await;
     let t = env.toolsets("").await;
-    let escaped = "&#60;script&#62;alert(1)&#60;/script&#62;";
     // On the form that shows an error.
     let (status, html, _) = t
         .post(
             "/admin/mcp-servers",
             &[
+                ("plugin", "mcp"),
                 ("name", XSS),
-                ("url", XSS),
-                ("auth", "token"),
-                ("bearer_token", XSS),
-                ("deadline", XSS),
-                ("skills", XSS),
+                ("f.url", XSS),
+                ("f.auth_method", "bearer"),
+                ("f.bearer_token", XSS),
+                ("f.deadline", XSS),
+                ("f.skills", XSS),
             ],
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(html.contains(escaped), "{html}");
+    assert!(html.contains(ESCAPED), "{html}");
     assert!(!html.contains(XSS), "{html}");
 
-    // On every page of a stored toolset.
-    let spec = spec(&format!(
-        r#"{{ "url": "http://127.0.0.1:9/mcp", "skills": ["/srv/{XSS}"] }}"#
-    ));
-    t.manager.add("box", &spec).await.unwrap();
+    // On every page of a stored instance.
+    t.manager
+        .add(
+            "mcp",
+            "box",
+            settings(json!({
+                "url": "http://127.0.0.1:9/mcp",
+                "skills": [format!("/srv/{XSS}")],
+            })),
+        )
+        .await
+        .unwrap();
     t.set_plugins(vec![plugin(
         "box",
         pb::PluginState::Failed,
@@ -993,7 +1154,7 @@ async fn values_are_escaped() {
         vec![ToolSpec {
             name: "read".into(),
             description: format!("Reads {XSS}"),
-            input_schema: serde_json::json!({ "type": "object" }),
+            input_schema: json!({ "type": "object" }),
         }],
     );
     for path in [
@@ -1006,104 +1167,151 @@ async fn values_are_escaped() {
         assert_eq!(status, StatusCode::OK, "{path}");
         assert!(!html.contains(XSS), "{path}\n{html}");
         if path != "/admin/mcp-servers/box/remove" {
-            assert!(html.contains(escaped), "{path}\n{html}");
+            assert!(html.contains(ESCAPED), "{path}\n{html}");
         }
     }
 }
 
 #[tokio::test]
-async fn a_token_never_appears_in_the_html() {
+async fn a_secret_never_appears_in_the_html_and_a_blank_box_keeps_it() {
     let env = env().await;
-    // A token stored as text, which only an older database can hold: startup moves it into the
-    // secret store.
-    env.store
-        .toolset_insert(
-            "plain",
-            r#"{ "url": "https://mcp.example.com/plain", "auth": { "bearer": "plain-bearer-777" } }"#,
-            Timestamp::now(),
-        )
-        .await
-        .unwrap();
     let t = env.toolsets("").await;
-    assert_eq!(t.token("plain").await.as_deref(), Some("plain-bearer-777"));
-    assert_eq!(t.manager.get("plain").await.unwrap().failure, None);
-    let tokens = ["tok-9f8e7d", "plain-bearer-777"];
-    let (status, _, _) = t
-        .post(
-            "/admin/mcp-servers",
-            &[
-                ("name", "remote"),
-                ("url", "https://mcp.example.com/mcp"),
-                ("auth", "token"),
-                ("bearer_token", "tok-9f8e7d"),
+    let url = "https://mcp.example.com/mcp";
+    for (name, extra) in [
+        (
+            "remote",
+            vec![
+                ("f.auth_method", "bearer"),
+                ("f.bearer_token", "tok-9f8e7d"),
             ],
-        )
-        .await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-
+        ),
+        (
+            "wiki",
+            vec![
+                ("f.auth_method", "basic"),
+                ("f.basic.username", " alice "),
+                ("f.basic.password", "pw:9f8e7d"),
+            ],
+        ),
+        (
+            "notes",
+            vec![
+                ("f.auth_method", "oauth"),
+                ("f.oauth.client_id", "doozers"),
+                ("f.oauth.client_secret", "client-secret-42"),
+            ],
+        ),
+    ] {
+        let mut form = vec![("plugin", "mcp"), ("name", name), ("f.url", url)];
+        form.extend(extra);
+        let (status, html, _) = t.post("/admin/mcp-servers", &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{name}: {html}");
+    }
+    assert_eq!(
+        t.manager.get("wiki").await.unwrap().settings,
+        json!({ "url": url, "auth_method": "basic", "basic": { "username": "alice" } })
+    );
+    let secrets = ["tok-9f8e7d", "pw:9f8e7d", "client-secret-42"];
     let mut pages = vec!["/admin/mcp-servers".to_owned()];
-    for name in ["remote", "plain"] {
+    for name in ["remote", "wiki", "notes"] {
         pages.push(format!("/admin/mcp-servers/{name}"));
         pages.push(format!("/admin/mcp-servers/{name}/edit"));
         pages.push(format!("/admin/mcp-servers/{name}/remove"));
     }
+    pages.push("/connections".to_owned());
     for path in &pages {
         let (status, html) = t.get(path).await;
         assert_eq!(status, StatusCode::OK, "{path}");
-        for token in tokens {
-            assert!(!html.contains(token), "{path} shows {token}\n{html}");
+        for secret in secrets {
+            assert!(!html.contains(secret), "{path} shows {secret}\n{html}");
         }
     }
     // The pages say there is one.
     let (_, html) = t.get("/admin/mcp-servers/remote").await;
-    assert!(html.contains("bearer token (stored)"), "{html}");
+    assert!(
+        html.contains("<dt>Bearer token</dt>\n<dd><code>stored</code></dd>"),
+        "{html}"
+    );
+    let (_, html) = t.get("/admin/mcp-servers/wiki").await;
+    for expected in [
+        "<dt>User name</dt>\n<dd><code>alice</code></dd>",
+        "<dt>Password</dt>\n<dd><code>stored</code></dd>",
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
     let (_, html) = t.get("/admin/mcp-servers/remote/edit").await;
     for expected in [
-        r#"<option value="token" selected>"#,
+        r#"<option value="bearer" selected>"#,
         r#"placeholder="stored; leave blank to keep it""#,
-        r#"name="bearer_stored" value="1""#,
+        "A value is stored. Doozers never shows it again",
     ] {
         assert!(html.contains(expected), "{expected}\n{html}");
     }
 
-    // Saving with the field blank keeps the token; typing one replaces it.
-    for (typed, kept) in [("", "plain-bearer-777"), ("new-token-55", "new-token-55")] {
-        let updated = updated_at(&t.manager.get("plain").await.unwrap()).to_string();
-        let (status, _, _) = t
+    // Saving with the box blank keeps the secret; typing one replaces it.
+    for (typed, kept) in [("", "tok-9f8e7d"), ("new-token-55", "new-token-55")] {
+        let updated = t.updated_at("remote").await;
+        let (status, html, _) = t
             .post(
-                "/admin/mcp-servers/plain/edit",
+                "/admin/mcp-servers/remote/edit",
                 &[
                     ("updated_at", updated.as_str()),
-                    ("url", "https://mcp.example.com/plain"),
-                    ("auth", "token"),
-                    ("bearer_stored", "1"),
-                    ("bearer_token", typed),
+                    ("f.url", url),
+                    ("f.auth_method", "bearer"),
+                    ("f.bearer_token", typed),
                 ],
             )
             .await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(t.token("plain").await.as_deref(), Some(kept));
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        assert_eq!(
+            t.secret("remote", "bearer_token").await.as_deref(),
+            Some(kept)
+        );
     }
-    assert_eq!(
-        stored_spec(&env, "plain").await,
-        spec(
-            r#"{ "url": "https://mcp.example.com/plain",
-                 "auth": { "bearer": { "secret": "toolsets/plain/bearer-token" } } }"#
+    // A secret the admin ticks "remove" for is deleted.
+    let updated = t.updated_at("notes").await;
+    let (_, html) = t.get("/admin/mcp-servers/notes/edit").await;
+    assert!(
+        html.contains(r#"name="clear.oauth.client_secret""#),
+        "{html}"
+    );
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers/notes/edit",
+            &[
+                ("updated_at", updated.as_str()),
+                ("f.url", url),
+                ("f.auth_method", "oauth"),
+                ("f.oauth.client_id", "doozers"),
+                ("clear.oauth.client_secret", "on"),
+            ],
         )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(t.secret("notes", "oauth.client_secret").await, None);
+    // The other instances' secrets stay.
+    assert_eq!(
+        t.secret("wiki", "basic.password").await.as_deref(),
+        Some("pw:9f8e7d")
     );
 }
 
 #[tokio::test]
-async fn the_toolset_page_shows_settings_state_and_tools_and_restarts() {
+async fn the_server_page_shows_settings_state_and_tools_and_restarts() {
     let env = env().await;
     let t = env.toolsets("").await;
     t.manager
         .add(
+            "mcp",
             "box",
-            &spec(
-                r#"{ "url": "http://127.0.0.1:9/mcp", "auth": { "bearer": "s3cr3t-value" },
-                     "deadline": "90s", "parallel": true, "skills": ["/srv/skills"] }"#,
-            ),
+            settings(json!({
+                "url": "http://127.0.0.1:9/mcp",
+                "auth_method": "bearer",
+                "bearer_token": "s3cr3t-value",
+                "deadline": "90s",
+                "parallel": true,
+                "skills": ["/srv/skills"],
+            })),
         )
         .await
         .unwrap();
@@ -1114,12 +1322,12 @@ async fn the_toolset_page_shows_settings_state_and_tools_and_restarts() {
             ToolSpec {
                 name: "read".into(),
                 description: "Read a <b>file</b>.".into(),
-                input_schema: serde_json::json!({ "type": "object" }),
+                input_schema: json!({ "type": "object" }),
             },
             ToolSpec {
                 name: "write".into(),
                 description: "Write a file.".into(),
-                input_schema: serde_json::json!({ "type": "object" }),
+                input_schema: json!({ "type": "object" }),
             },
         ],
     );
@@ -1127,12 +1335,12 @@ async fn the_toolset_page_shows_settings_state_and_tools_and_restarts() {
     assert_eq!(status, StatusCode::OK);
     for expected in [
         "<h1>box</h1>",
+        "<dt>Plugin</dt>\n<dd><code>mcp</code></dd>",
         r#"<dd><span class="pill pill-ok">running</span>"#,
-        "<dd>remote URL</dd>",
-        "<code>http://127.0.0.1:9/mcp</code>",
-        "<code>bearer token (stored)</code>",
+        "<dt>URL</dt>\n<dd><code>http://127.0.0.1:9/mcp</code></dd>",
+        "<dt>Bearer token</dt>\n<dd><code>stored</code></dd>",
         "<code>90s</code>",
-        "<code>allowed</code>",
+        "<code>true</code>",
         "<code>/srv/skills</code>",
         "<dt>Added</dt>",
         "<dt>Changed</dt>",
@@ -1140,6 +1348,7 @@ async fn the_toolset_page_shows_settings_state_and_tools_and_restarts() {
         "Read a &#60;b&#62;file&#60;/b&#62;.",
         "<code>box__write</code>",
         r#"href="/admin/mcp-servers/box/edit""#,
+        r#"href="/admin/mcp-servers/box/rename""#,
         r#"href="/admin/mcp-servers/box/remove""#,
         r#"action="/admin/mcp-servers/box/restart""#,
         &format!(r#"name="csrf" value="{CSRF}""#),
@@ -1148,122 +1357,355 @@ async fn the_toolset_page_shows_settings_state_and_tools_and_restarts() {
     }
     assert!(!html.contains("<b>file</b>"), "{html}");
     assert!(!html.contains("s3cr3t-value"), "{html}");
+    // No sign-in callback: the server doesn't use OAuth.
+    assert!(!html.contains("Sign-in callback"), "{html}");
 
-    // Restart asks the admin service, then comes back here.
-    let (status, _, location) = t.post("/admin/mcp-servers/box/restart", &[]).await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(location.as_deref(), Some("/admin/mcp-servers/box"));
-    assert_eq!(t.admin.restarted(), ["toolset/box"]);
-    // The name may be in any case, and the service gets the toolset's own.
-    let (status, _, location) = t.post("/admin/mcp-servers/BOX/restart", &[]).await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(location.as_deref(), Some("/admin/mcp-servers/box"));
-    assert_eq!(t.admin.restarted(), ["toolset/box", "toolset/box"]);
-    // A toolset that is gone is a 404 that the service never hears of.
+    // Restart starts it over, then comes back here. The name may be in any case.
+    let before = t.manager.get("box").await.unwrap();
+    for name in ["box", "BOX"] {
+        let (status, _, location) = t
+            .post(&format!("/admin/mcp-servers/{name}/restart"), &[])
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{name}");
+        assert_eq!(location.as_deref(), Some("/admin/mcp-servers/box"));
+    }
+    let after = t.manager.get("box").await.unwrap();
+    assert_eq!(
+        (after.settings, after.status),
+        (before.settings, before.status)
+    );
+    assert!(t.runs("box"));
+    // An instance that is gone is a 404.
     let (status, html, _) = t.post("/admin/mcp-servers/nothing/restart", &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(html.contains("No such MCP server"), "{html}");
     let (status, _) = t.get("/admin/mcp-servers/nothing").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(t.admin.restarted(), ["toolset/box", "toolset/box"]);
-    // The service's refusal is shown, and a toolset the service doesn't supervise has no restart
-    // button.
-    t.set_plugins(Vec::new());
-    let (status, html, _) = t.post("/admin/mcp-servers/box/restart", &[]).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(html.contains("there is no plugin instance"), "{html}");
-    let (_, html) = t.get("/admin/mcp-servers/box").await;
-    assert!(!html.contains("/admin/mcp-servers/box/restart"), "{html}");
-    assert!(html.contains("<code>box__read</code>"), "{html}");
 }
 
 #[tokio::test]
-async fn restart_refuses_a_name_that_is_not_a_toolset() {
+async fn an_oauth_server_page_shows_the_callback_to_register_with_a_copy_button() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
-    // `web` is a channel instance that the service supervises, but not a toolset.
-    t.set_plugins(vec![
-        plugin("box", pb::PluginState::Running, 0, None),
-        pb::PluginInstance {
-            kind: pb::InstanceKind::Channel.into(),
-            ..plugin("web", pb::PluginState::Running, 0, None)
-        },
-    ]);
-    let (status, html, location) = t.post("/admin/mcp-servers/web/restart", &[]).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(html.contains("No such MCP server"), "{html}");
-    assert_eq!(location, None);
-    assert!(t.admin.restarted().is_empty());
+    t.manager
+        .add(
+            "mcp",
+            "notes",
+            settings(json!({
+                "url": "http://127.0.0.1:9/mcp",
+                "auth_method": "oauth",
+                "oauth": { "client_id": "doozers", "scopes": ["repo", "read:org"] },
+            })),
+        )
+        .await
+        .unwrap();
+    let (status, html) = t.get("/admin/mcp-servers/notes").await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        "<dt>Sign-in callback</dt>",
+        r#"<div class="input-group">"#,
+        r#"<input id="callback" class="mono" readonly value=""#,
+        "/connections/notes/callback\">",
+        r#"data-copy-from="callback""#,
+        "/static/copy-button-",
+        "<code>repo, read:org</code>",
+        r#"<a href="/connections">Connections</a>"#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+}
+
+/// The form's script hides the settings of the other authentication methods, so the browser
+/// doesn't submit them. The manager drops them anyway, and deletes their secrets, so a post from
+/// a browser without the script (or a stale form) can't keep a credential the chosen method
+/// doesn't use.
+#[tokio::test]
+async fn credentials_the_chosen_authentication_does_not_use_are_dropped_and_deleted() {
+    let env = env().await;
+    let t = env.toolsets("").await;
+    let url = "https://mcp.example.com/mcp";
+    let all = [
+        ("f.bearer_token", "tok-1"),
+        ("f.basic.username", "alice"),
+        ("f.basic.password", "pw-1"),
+        ("f.oauth.client_id", "client-1"),
+        ("f.oauth.client_secret", "cs-1"),
+        ("f.oauth.scopes", "repo"),
+    ];
+    for (name, method) in [
+        ("bearer", "bearer"),
+        ("basic", "basic"),
+        ("oauth", "oauth"),
+        ("none", "none"),
+    ] {
+        let mut form = vec![
+            ("plugin", "mcp"),
+            ("name", name),
+            ("f.url", url),
+            ("f.auth_method", method),
+        ];
+        form.extend(all);
+        let (status, html, _) = t.post("/admin/mcp-servers", &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{name}: {html}");
+    }
+    let settings = |name: &str| {
+        let t = &t;
+        let name = name.to_owned();
+        async move { t.manager.get(&name).await.unwrap().settings }
+    };
+    assert_eq!(
+        settings("bearer").await,
+        json!({ "url": url, "auth_method": "bearer" })
+    );
+    assert_eq!(
+        settings("basic").await,
+        json!({ "url": url, "auth_method": "basic", "basic": { "username": "alice" } })
+    );
+    assert_eq!(
+        settings("oauth").await,
+        json!({ "url": url, "auth_method": "oauth",
+                "oauth": { "client_id": "client-1", "scopes": ["repo"] } })
+    );
+    assert_eq!(
+        settings("none").await,
+        json!({ "url": url, "auth_method": "none" })
+    );
+    // Only the chosen method's secret is stored.
+    for (name, bearer, basic, oauth) in [
+        ("bearer", Some("tok-1"), None, None),
+        ("basic", None, Some("pw-1"), None),
+        ("oauth", None, None, Some("cs-1")),
+        ("none", None, None, None),
+    ] {
+        assert_eq!(t.secret(name, "bearer_token").await.as_deref(), bearer);
+        assert_eq!(t.secret(name, "basic.password").await.as_deref(), basic);
+        assert_eq!(
+            t.secret(name, "oauth.client_secret").await.as_deref(),
+            oauth
+        );
+    }
+
+    // Choosing another method on an edit deletes the old method's secret.
+    let updated = t.updated_at("bearer").await;
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers/bearer/edit",
+            &[
+                ("updated_at", updated.as_str()),
+                ("f.url", url),
+                ("f.auth_method", "basic"),
+                ("f.basic.username", "bob"),
+                ("f.basic.password", "pw-2"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(t.secret("bearer", "bearer_token").await, None);
+    assert_eq!(
+        t.secret("bearer", "basic.password").await.as_deref(),
+        Some("pw-2")
+    );
+
+    // The form shows a method's settings only while it is chosen.
+    let (_, html) = t.get("/admin/mcp-servers/bearer/edit").await;
+    for expected in [
+        r#"data-show-when="field-auth_method=basic""#,
+        r#"data-show-when="field-auth_method=bearer""#,
+        r#"data-show-when="field-auth_method=oauth""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    assert!(html.contains("choice-fields-"), "{html}");
 }
 
 #[tokio::test]
-async fn a_stored_toolset_that_failed_shows_why_and_can_be_fixed() {
+async fn a_post_that_describes_a_program_to_run_is_refused_and_stores_nothing() {
     let env = env().await;
-    // A secret the stored toolset needs isn't in `secrets.toml` when it starts, so it stays where
-    // it was and the toolset is failed.
+    let t = env.toolsets("").await;
+    // The form of `mcp` has no program to run: such keys are not settings, and there is no URL.
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[
+                ("plugin", "mcp"),
+                ("name", "shell"),
+                ("command", "/bin/sh"),
+                ("args", "-c\nid"),
+                ("f.command", "/bin/sh"),
+                ("unsandboxed", "on"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("url: is required"), "{html}");
+    // A program is a plugin of `doozers.toml`: a name that is none can't be chosen.
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[
+                ("plugin", "shell"),
+                ("name", "shell"),
+                ("f.command", "/bin/sh"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(html.contains("no toolset plugin `shell`"), "{html}");
+    assert!(t.names().await.is_empty());
+}
+
+#[tokio::test]
+async fn another_server_needs_the_basic_password_typed_again() {
+    let env = env().await;
+    let t = env.toolsets("").await;
+    let url = "https://mcp.example.com/mcp";
+    let (status, html, _) = t
+        .post(
+            "/admin/mcp-servers",
+            &[
+                ("plugin", "mcp"),
+                ("name", "wiki"),
+                ("f.url", url),
+                ("f.auth_method", "basic"),
+                ("f.basic.username", " alice "),
+                ("f.basic.password", "pw:9f8e7d"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(
+        t.secret("wiki", "basic.password").await.as_deref(),
+        Some("pw:9f8e7d")
+    );
+
+    let edit = |user: &'static str, url: &'static str, password: &'static str| {
+        let t = &t;
+        async move {
+            let updated = t.updated_at("wiki").await;
+            t.post(
+                "/admin/mcp-servers/wiki/edit",
+                &[
+                    ("updated_at", updated.as_str()),
+                    ("f.url", url),
+                    ("f.auth_method", "basic"),
+                    ("f.basic.username", user),
+                    ("f.basic.password", password),
+                ],
+            )
+            .await
+        }
+    };
+    // The same server, another path, another user name: a blank password keeps the stored one.
+    let (status, html, _) = edit("bob", "https://mcp.example.com/v2/mcp", "").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(
+        t.secret("wiki", "basic.password").await.as_deref(),
+        Some("pw:9f8e7d")
+    );
+    // Another scheme, host, or port takes the password typed again.
+    for other in [
+        "https://evil.example/mcp",
+        "http://mcp.example.com/mcp",
+        "https://mcp.example.com:8443/mcp",
+    ] {
+        let (status, html, _) = edit("bob", other, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{other}");
+        assert!(
+            html.contains("basic.password: the URL now points at another server"),
+            "{other}\n{html}"
+        );
+    }
+    assert_eq!(
+        t.secret("wiki", "basic.password").await.as_deref(),
+        Some("pw:9f8e7d")
+    );
+    let (status, html, _) = edit("bob", "https://other.example/mcp", "pw-new-55").await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+    assert_eq!(
+        t.secret("wiki", "basic.password").await.as_deref(),
+        Some("pw-new-55")
+    );
+}
+
+#[tokio::test]
+async fn a_stored_server_that_was_not_imported_is_listed_with_why() {
+    let env = env().await;
+    let mut t = env.toolsets("").await;
+    let (_, html) = t.get("/admin/mcp-servers").await;
+    assert!(!html.contains("Not imported"), "{html}");
+
+    t.not_imported = vec![crate::toolsets::NotImported {
+        name: "files".to_owned(),
+        reason: "an instance is already called `files`. Rename it".to_owned(),
+    }];
+    let (status, html) = t.get("/admin/mcp-servers").await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        "Not imported",
+        r#"id="not-imported-files""#,
+        "an instance is already called `files`. Rename it",
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_instance_says_why_and_can_be_restarted_renamed_and_removed() {
+    let env = env().await;
+    // A row of a plugin that doesn't exist, as after its table is removed from `doozers.toml`.
     env.store
-        .toolset_insert(
-            "broken",
-            r#"{ "url": "https://mcp.example.com/mcp", "auth": { "bearer": { "secret": "late" } } }"#,
+        .instance_create(
+            Kind::Toolset,
+            "gone",
+            "gone-plugin",
+            &json!({ "ORG": "acme" }),
             Timestamp::now(),
         )
         .await
         .unwrap();
     let t = env.toolsets("").await;
-    let (status, html) = t.get("/admin/mcp-servers").await;
-    assert_eq!(status, StatusCode::OK);
+    let view = t.manager.get("gone").await.unwrap();
     assert!(
-        html.contains(r#"<a href="/admin/mcp-servers/broken">broken</a>"#),
-        "{html}"
+        matches!(view.status, InstanceStatus::Disabled(_)),
+        "{view:?}"
     );
-    assert!(html.contains("auth.bearer: must be"), "{html}");
-    let (_, html) = t.get("/admin/mcp-servers/broken").await;
-    assert!(html.contains("Last error"), "{html}");
 
-    // Saving the form with a token starts it.
-    let updated = updated_at(&t.manager.get("broken").await.unwrap()).to_string();
-    let (status, _, _) = t
-        .post(
-            "/admin/mcp-servers/broken/edit",
-            &[
-                ("updated_at", updated.as_str()),
-                ("url", "https://mcp.example.com/mcp"),
-                ("auth", "token"),
-                ("bearer_token", "fixed"),
-            ],
-        )
+    let (status, html) = t.get("/admin/mcp-servers/gone").await;
+    assert_eq!(status, StatusCode::OK);
+    for expected in [
+        "This MCP server isn't running: ",
+        "no toolset plugin `gone-plugin`",
+        r#"<span class="pill pill-warn">disabled</span>"#,
+        // The values it keeps, as stored.
+        "<code>acme</code>",
+        r#"action="/admin/mcp-servers/gone/restart""#,
+        r#"href="/admin/mcp-servers/gone/rename""#,
+        r#"href="/admin/mcp-servers/gone/remove""#,
+    ] {
+        assert!(html.contains(expected), "{expected}\n{html}");
+    }
+    // No fields to build the form from.
+    let (status, html) = t.get("/admin/mcp-servers/gone/edit").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(html.contains("until its plugin is back"), "{html}");
+
+    // Restarting says why it still doesn't run.
+    let (status, _, location) = t.post("/admin/mcp-servers/gone/restart", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/admin/mcp-servers/gone"));
+    // It can be renamed (nothing mentions it) and removed.
+    let (status, html) = t.get("/admin/mcp-servers/gone/rename?new=left").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("so no agent changes"), "{html}");
+    let (status, _, location) = t
+        .post("/admin/mcp-servers/gone/rename", &[("new", "left")])
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(
-        t.registry
-            .config()
-            .toolsets
-            .keys()
-            .any(|n| n.as_str() == "broken")
-    );
-    let view = t.manager.get("broken").await.unwrap();
-    assert_eq!(view.failure, None);
-}
-
-#[tokio::test]
-async fn a_stored_spec_that_cannot_be_read_gets_an_empty_form_and_can_be_removed() {
-    let env = env().await;
-    env.store
-        .toolset_insert("odd", r#"{ "deadline": 5 }"#, Timestamp::now())
-        .await
-        .unwrap();
-    let t = env.toolsets("").await;
-    let (status, html) = t.get("/admin/mcp-servers/odd/edit").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("the stored spec can"), "{html}");
-    assert!(html.contains("Fill in the form to replace it."), "{html}");
-    let (status, html) = t.get("/admin/mcp-servers/odd").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("the stored spec can"), "{html}");
-    let (status, _, _) = t.post("/admin/mcp-servers/odd/remove", &[]).await;
+    assert_eq!(location.as_deref(), Some("/admin/mcp-servers/left"));
+    assert_eq!(t.names().await, ["left"]);
+    let (status, _, _) = t.post("/admin/mcp-servers/left/remove", &[]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(stored(&env).await.is_empty());
+    assert!(t.names().await.is_empty());
 }
 
 /// The text of the test agent `wooster`'s `agent.toml`.
@@ -1275,7 +1717,7 @@ fn wooster(env: &Env) -> String {
 async fn renaming_previews_the_agents_whose_globs_change_then_renames() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
+    t.add_box("box").await;
     let before = wooster(&env);
 
     // The page links to the form, which asks for the name and says what happens to sessions.
@@ -1295,16 +1737,14 @@ async fn renaming_previews_the_agents_whose_globs_change_then_renames() {
     }
     assert!(!html.contains("What changes"), "{html}");
 
-    // With a name, the agents whose globs change, and the button. Nothing changes yet.
+    // With a name, the globs that change in each agent, and the button. Nothing changes yet.
     let (status, html) = t.get("/admin/mcp-servers/box/rename?new=chest").await;
     assert_eq!(status, StatusCode::OK);
     for expected in [
         "What changes",
         r#"<a href="/admin/agents/wooster/edit">wooster</a>"#,
-        "<code>box__*</code>",
-        "<code>chest__*</code>",
-        "<code>box__delete_*</code>",
-        "<code>chest__delete_*</code>",
+        "tools: <code>box__*</code> becomes <code>chest__*</code>",
+        "ask: <code>box__delete_*</code> becomes <code>chest__delete_*</code>",
         r#"action="/admin/mcp-servers/box/rename""#,
         r#"name="new" value="chest""#,
         &format!(r#"name="csrf" value="{CSRF}""#),
@@ -1315,11 +1755,11 @@ async fn renaming_previews_the_agents_whose_globs_change_then_renames() {
         !html.contains("jeeves") && !html.contains("bunter"),
         "{html}"
     );
-    assert_eq!(stored(&env).await, ["box"]);
+    assert_eq!(t.names().await, ["box"]);
     assert_eq!(wooster(&env), before);
 
-    // A toolset no agent mentions says so.
-    t.manager.add("other", &spec(BOX)).await.unwrap();
+    // A server no agent mentions says so.
+    t.add_box("other").await;
     let (status, html) = t.get("/admin/mcp-servers/other/rename?new=lone").await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("so no agent changes"), "{html}");
@@ -1330,13 +1770,14 @@ async fn renaming_previews_the_agents_whose_globs_change_then_renames() {
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some("/admin/mcp-servers/chest"));
-    assert_eq!(stored(&env).await, ["chest", "other"]);
+    assert_eq!(t.names().await, ["chest", "other"]);
     let after = wooster(&env);
     assert!(
         after.contains("chest__*") && after.contains("chest__delete_*"),
         "{after}"
     );
     assert!(!after.contains("box__"), "{after}");
+    assert!(t.runs("chest") && !t.runs("box"));
     let (status, _) = t.get("/admin/mcp-servers/chest").await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = t.get("/admin/mcp-servers/box").await;
@@ -1353,7 +1794,7 @@ async fn renaming_previews_the_agents_whose_globs_change_then_renames() {
 async fn a_glob_that_would_stop_matching_refuses_the_rename_and_changes_nothing() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
+    t.add_box("box").await;
     let file = env.root().agents_dir().join("wooster").join("agent.toml");
     std::fs::write(
         &file,
@@ -1373,18 +1814,18 @@ async fn a_glob_that_would_stop_matching_refuses_the_rename_and_changes_nothing(
         }
         assert!(!html.contains("What changes"), "{html}");
     }
-    assert_eq!(stored(&env).await, ["box"]);
+    assert_eq!(t.names().await, ["box"]);
     assert_eq!(wooster(&env), before);
 }
 
-/// A file the manager can't read isn't the owner's name or glob to fix: the check fails, the page
+/// A file the manager can't read isn't the admin's name or glob to fix: the check fails, the page
 /// says which step and why with a 500, and nothing changed. Undoing a step that failed is shown by
 /// a unit test of the page in `toolsets.rs`, because it can't be provoked from here.
 #[tokio::test]
 async fn an_agent_file_that_cannot_be_read_fails_the_rename_and_changes_nothing() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
+    t.add_box("box").await;
     let file = env.root().agents_dir().join("wooster").join("agent.toml");
     let before = wooster(&env);
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1413,7 +1854,7 @@ async fn an_agent_file_that_cannot_be_read_fails_the_rename_and_changes_nothing(
         assert!(!html.contains("What changes"), "{html}");
         assert!(!html.contains("partly done"), "{html}");
     }
-    assert_eq!(stored(&env).await, ["box"]);
+    assert_eq!(t.names().await, ["box"]);
     assert_eq!(wooster(&env), before);
 }
 
@@ -1421,12 +1862,12 @@ async fn an_agent_file_that_cannot_be_read_fails_the_rename_and_changes_nothing(
 async fn a_name_that_cannot_be_used_comes_back_on_the_form() {
     let env = env().await;
     let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
-    t.manager.add("chest", &spec(BOX)).await.unwrap();
+    t.add_box("box").await;
+    t.add_box("chest").await;
     let before = wooster(&env);
 
-    // Taken by another stored toolset, or by one of doozers.toml: 409.
-    for taken in ["chest", "CHEST", "files"] {
+    // Taken by another instance, ignoring case: 409.
+    for taken in ["chest", "CHEST"] {
         let (status, html, _) = t
             .post("/admin/mcp-servers/box/rename", &[("new", taken)])
             .await;
@@ -1440,20 +1881,19 @@ async fn a_name_that_cannot_be_used_comes_back_on_the_form() {
             .await;
         assert_eq!(status, StatusCode::CONFLICT, "{taken}");
     }
-    // Not a name: 400.
-    let (status, _, _) = t
-        .post("/admin/mcp-servers/box/rename", &[("new", "has space")])
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Not a name, or the address of the form: 400.
+    for bad in ["has space", "new", "box"] {
+        let (status, _, _) = t
+            .post("/admin/mcp-servers/box/rename", &[("new", bad)])
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
     // What was typed is escaped, in the form and in the reason.
     let (status, html, _) = t
         .post("/admin/mcp-servers/box/rename", &[("new", XSS)])
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        html.contains("&#60;script&#62;alert(1)&#60;/script&#62;"),
-        "{html}"
-    );
+    assert!(html.contains(ESCAPED), "{html}");
     assert!(!html.contains(XSS), "{html}");
     let query: String = url::form_urlencoded::byte_serialize(XSS.as_bytes()).collect();
     let (status, html) = t
@@ -1466,47 +1906,29 @@ async fn a_name_that_cannot_be_used_comes_back_on_the_form() {
         .post("/admin/mcp-servers/box/rename", &[("new", " ")])
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(stored(&env).await, ["box", "chest"]);
+    assert_eq!(t.names().await, ["box", "chest"]);
     assert_eq!(wooster(&env), before);
 }
 
-#[tokio::test]
-async fn a_toolset_of_doozers_toml_cannot_be_renamed() {
-    let env = env().await;
-    let t = env.toolsets("").await;
-    t.manager.add("box", &spec(BOX)).await.unwrap();
-    let (_, html) = t.get("/admin/mcp-servers/files").await;
-    assert!(!html.contains("/admin/mcp-servers/files/rename"), "{html}");
-    let (status, html) = t.get("/admin/mcp-servers/files/rename?new=chest").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(html.contains("only be changed there"), "{html}");
-    let (status, html, _) = t
-        .post("/admin/mcp-servers/files/rename", &[("new", "chest")])
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(html.contains("only be changed there"), "{html}");
-    assert_eq!(stored(&env).await, ["box"]);
-    assert!(
-        t.registry
-            .config()
-            .toolsets
-            .keys()
-            .any(|n| n.as_str() == "files")
-    );
-}
-
+/// The Connections page lists the instances that sign each user in, and only those.
 #[tokio::test]
 async fn the_connections_page_signs_the_user_in_and_out() {
     let env = env().await;
     let t = env.toolsets("").await;
     t.manager
         .add(
+            "mcp",
             "notes",
-            &spec(r#"{ "url": "http://127.0.0.1:9/mcp", "auth": { "oauth": { "client_id": "doozers" } } }"#),
+            settings(json!({
+                "url": "http://127.0.0.1:9/mcp",
+                "auth_method": "oauth",
+                "oauth": { "client_id": "doozers" },
+            })),
         )
         .await
         .unwrap();
-    t.manager.add("box", &spec(BOX)).await.unwrap();
+    t.add_box("box").await;
+    let id: InstanceId = t.manager.get("notes").await.unwrap().id;
 
     // Only the server that signs users in is listed, with a link that starts the sign-in.
     let (status, html) = t.get("/connections").await;
@@ -1526,16 +1948,10 @@ async fn the_connections_page_signs_the_user_in_and_out() {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }
     assert!(!html.contains("box"), "{html}");
-    // Its page shows the callback to register with the server.
-    let (_, html) = t.get("/admin/mcp-servers/notes").await;
-    assert!(
-        html.contains("/connections/notes/callback</code>"),
-        "{html}"
-    );
-    assert!(html.contains("OAuth: each user signs in"), "{html}");
 
-    // Signed in: the page says so, and offers a sign-out that needs the CSRF token.
-    let path = crate::secrets::SecretPath::new("users/owner/toolsets/notes/oauth-token").unwrap();
+    // Signed in: the page says so, and offers a sign-out that needs the CSRF token. The tokens
+    // are the user's own, in their space of the secret store, by the instance's id.
+    let path = SecretPath::new(format!("users/owner/instances/{id}/oauth-token")).unwrap();
     t.secrets
         .put(&path, &crate::config::Secret::new("{}"), None)
         .await
@@ -1576,4 +1992,40 @@ async fn the_connections_page_signs_the_user_in_and_out() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(html.contains("expired"), "{html}");
     assert!(t.secrets.get(&path).await.unwrap().is_none());
+    // A server that doesn't exist, or doesn't sign users in, can't be signed in to or out of.
+    let (status, _) = t
+        .get(&format!("/connections/nothing/sign-in?csrf={CSRF}"))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = t
+        .get(&format!("/connections/box/sign-in?csrf={CSRF}"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn a_disabled_oauth_server_is_not_available_on_the_connections_page() {
+    let env = env().await;
+    // A server whose settings no longer validate: it signs users in, but can't run.
+    env.store
+        .instance_create(
+            Kind::Toolset,
+            "notes",
+            "mcp",
+            &json!({ "auth_method": "oauth" }),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    let t = env.toolsets("").await;
+    let view = t.manager.get("notes").await.unwrap();
+    assert!(
+        matches!(view.status, InstanceStatus::Disabled(_)),
+        "{view:?}"
+    );
+    let (status, html) = t.get("/connections").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Not available"), "{html}");
+    assert!(html.contains("url: "), "{html}");
+    assert!(!html.contains("/connections/notes/sign-in"), "{html}");
 }

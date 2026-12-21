@@ -8,20 +8,30 @@ use crate::paths::PathsError;
 use crate::skills::{self, SkillSet, SkillSource};
 
 impl Registry {
-    /// The skill sources for `agent`, lowest precedence first: every configured toolset's
-    /// `skills` directories (by instance name, then in listed order; their skills are named
-    /// `<instance>__<skill>`), then `<root>/skills/`, then `agents/<agent>/skills/`. Local skills
-    /// are bare, so only an agent skill can override a global one.
+    /// The skill sources for `agent`, lowest precedence first: every global toolset's `skills`
+    /// directories (by instance name, then in listed order; their skills are named
+    /// `<instance>__<skill>`), those of the toolsets the agent's owner owns (`my_<instance>__`,
+    /// for a user's agent only), then `<root>/skills/`, then `agents/<agent>/skills/`. Local
+    /// skills are bare, so only an agent skill can override a global one.
     ///
     /// # Errors
     ///
     /// [`PathsError::InvalidName`] if `agent` isn't a valid directory name.
     pub fn skill_sources(&self, agent: &AgentId) -> Result<Vec<SkillSource>, PathsError> {
         let config = self.config();
-        let toolsets = config.toolsets.values().flat_map(|toolset| {
+        let owner = config
+            .agents
+            .get(agent)
+            .and_then(|agent| agent.owner.as_ref());
+        let owned = config
+            .user_toolsets
+            .iter()
+            .filter(|((user, _), _)| Some(user) == owner)
+            .map(|(_, toolset)| toolset);
+        let toolsets = config.toolsets.values().chain(owned).flat_map(|toolset| {
             toolset.skills.iter().map(|dir| SkillSource {
                 dir: dir.clone(),
-                prefix: Some(toolset.name.to_string()),
+                prefix: Some(toolset.prefix()),
             })
         });
         let local = skills::agent_sources(&self.root, agent.as_str())?;

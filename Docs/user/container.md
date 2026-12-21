@@ -45,11 +45,14 @@ to make it available to your network is recommended.
 
 ## Secrets
 
-Secrets come from `/data/secrets.toml` by default.
-
-A secret can instead come from the container's environment ([Secrets](configuration.md#secrets)):
-refer to it as `{ env = "ANTHROPIC_API_KEY" }` and pass it with
-`docker run --env ANTHROPIC_API_KEY=...` (or `--env-file`).
+You enter API keys and passwords in the web UI, on the pages of the providers and channels that use
+them. Doozers keeps them encrypted in `/data`, and it doesn't read them from the container's
+environment or from `/data/secrets.toml`. There are two exceptions, which
+[Secrets](configuration.md#secrets) describes. An install that refers to a variable with
+`{ env = "ANTHROPIC_API_KEY" }` is upgraded on its first start, when Doozers copies the value into
+the secret store. Pass the variable with `docker run --env ANTHROPIC_API_KEY=...` (or `--env-file`)
+for that start only. An environment's `config` is the other exception. Doozers reads its references
+at every start, so keep passing the variables it names.
 
 The key that unlocks the secrets Doozers stores is `/data/secret.key`, which Doozers creates on
 first start. To keep it out of the data volume, move it into a Compose secret:
@@ -102,7 +105,7 @@ git clone https://github.com/jennings/doozers.git
 cd doozers
 ```
 
-Create `.env` with the engine's socket and a token for Doozers to authenticate to the plugin with:
+Create `.env` with the engine's socket and a token the plugin accepts:
 
 ```sh
 cat > .env <<EOF
@@ -126,7 +129,6 @@ http_listen = "0.0.0.0:8080"
 description = "Disposable Linux containers for running code and building software."
 address = "http://doozers-environment-docker:7443"
 insecure = true
-auth = { bearer = { env = "DOOZERS_ENVIRONMENT_DOCKER_TOKEN" } }
 ```
 
 ```sh
@@ -145,8 +147,10 @@ This pulls the published images. To build them from your checkout instead, run
 `docker compose up --detach --build`. With rootless Podman, run `podman compose` as the user that
 owns the socket.
 
-The web interface is on `http://127.0.0.1:8080`. Check that Doozers reaches the plugin with
-`docker compose exec doozers doozers status`, which shows the `docker` instance as `running`.
+The web interface is on `http://127.0.0.1:8080`. Set the token from `.env` on the plugin's page, as
+[Point Doozers at it](remote-plugins.md#point-doozers-at-it) shows. Then check that Doozers reaches
+the plugin with `docker compose exec doozers doozers status`, which shows the `docker` instance as
+`running`.
 
 To [change the plugin's settings](docker-environment.md#change-the-plugins-settings), put them in
 `doozers-environment-docker.toml` and add the file in `compose.override.yaml`, which Docker Compose

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use doozers_store::JournalMode;
+use doozers_types::UserId;
 use tempfile::TempDir;
 
 use super::*;
@@ -69,6 +70,14 @@ impl Home {
 
     fn load_ok(&self) -> Config {
         self.load().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`load_ok`](Self::load_ok), with each stdio `[toolset.<name>]` table running as the
+    /// instance of the same name, as the toolset host makes it run.
+    fn load_running(&self) -> Config {
+        let mut config = self.load_ok();
+        test_toolsets::run_plugins(&mut config);
+        config
     }
 }
 
@@ -262,6 +271,67 @@ fn the_default_time_zone_is_unset_unless_core_names_a_known_one() {
 }
 
 #[test]
+fn user_networks_are_empty_unless_core_lists_ip_ranges() {
+    let home = Home::new(MINIMAL);
+    let config = home.load_ok();
+    assert!(config.core.user_networks.is_empty());
+    assert!(config.core.user_addresses().is_restricted());
+    assert!(
+        !config
+            .core
+            .user_addresses()
+            .allows("10.0.0.1".parse().unwrap())
+    );
+
+    home.write(
+        "doozers.toml",
+        &format!(
+            "{MINIMAL}[core]\nuser_networks = [\"10.20.0.0/16\", \"fd00::/8\", \"192.168.1.7\"]\n"
+        ),
+    );
+    let config = home.load_ok();
+    let networks: Vec<String> = config
+        .core
+        .user_networks
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(networks, ["10.20.0.0/16", "fd00::/8", "192.168.1.7/32"]);
+    let addresses = config.core.user_addresses();
+    assert!(addresses.allows("10.20.3.4".parse().unwrap()));
+    assert!(addresses.allows("fd12::1".parse().unwrap()));
+    assert!(!addresses.allows("10.21.0.1".parse().unwrap()));
+    assert!(!addresses.allows("127.0.0.1".parse().unwrap()));
+    // An instance's owner picks the policy: none for a global instance.
+    let owner = doozers_types::UserId::new("alice").unwrap();
+    assert_eq!(config.core.addresses_for(Some(&owner)), addresses);
+    let global = config.core.addresses_for(None);
+    assert!(!global.is_restricted());
+    assert!(global.allows("10.21.0.1".parse().unwrap()));
+
+    home.write(
+        "doozers.toml",
+        &format!("{MINIMAL}[core]\nuser_networks = [\"10.0.0.0/8\", \"10.0.0.0/33\"]\n"),
+    );
+    assert_error(
+        &home,
+        "doozers.toml",
+        "core.user_networks[1]",
+        "is not an IP range",
+    );
+    home.write(
+        "doozers.toml",
+        &format!("{MINIMAL}[core]\nuser_networks = [\"my-lan\"]\n"),
+    );
+    assert_error(
+        &home,
+        "doozers.toml",
+        "core.user_networks[0]",
+        "is not an IP range",
+    );
+}
+
+#[test]
 fn no_grant_may_reach_a_secret_key_file_outside_the_data_root() {
     let outside = tempfile::tempdir().unwrap();
     let key_dir = outside.path().join("credentials");
@@ -365,7 +435,7 @@ channel = "x"
 bogus = true
 "#,
     );
-    let config = home.load_ok();
+    let config = home.load_running();
     // Each unknown key once, at its full path; nothing inside an unknown table, nothing inside an
     // ignored toolset table (one with `url`), and nothing for the keys of `[owner]` or a
     // `[[routes]]` rule, which the one-time imports handle.
@@ -571,11 +641,6 @@ fn instance_names_and_components() {
             "invalid component name",
         ),
         (
-            "[provider.ollama]",
-            "provider.ollama.component",
-            "provider plugins are not supported",
-        ),
-        (
             "[provider.Ollama]\ncomponent = \"openai\"\n[provider.ollama]\ncomponent = \"openai\"",
             "provider.ollama",
             "provider names must be unique, ignoring case, and `[provider.Ollama]` also uses \
@@ -617,7 +682,7 @@ fn providers_are_built_in() {
         "https://openrouter.ai/api/v1"
     );
 
-    // With other built-ins, the same name is a plugin, which providers can't be yet.
+    // With other built-ins, the same name is a plugin.
     let home = Home::new(&format!("{MINIMAL}[provider.anthropic]\n"));
     let builtins = Builtins {
         providers: &["openai"],
@@ -627,9 +692,130 @@ fn providers_are_built_in() {
         builtins,
         ..LoadOptions::default()
     };
-    let err = Config::load_with(&home.root, &options).unwrap_err();
-    assert_eq!(err.key.to_string(), "provider.anthropic.component");
-    assert!(err.reason.contains("built-in: openai"), "{err}");
+    let config = Config::load_with(&home.root, &options).unwrap();
+    assert!(matches!(
+        &config.providers["anthropic"].runtime,
+        ProviderRuntime::Plugin(launch) if launch.binary == "doozers-provider-anthropic"
+    ));
+}
+
+#[test]
+fn a_provider_table_of_another_component_is_a_plugin_that_is_launched_or_remote() {
+    let config = Home::new(&format!(
+        "{MINIMAL}[provider.ollama]\n\
+         [provider.cloud]\ncomponent = \"gateway\"\naddress = \"https://models.example.com:7443\"\n\
+         deadline = \"90s\"\nconcurrency = 4\n\
+         [provider.sealed]\nunsandboxed = true\n"
+    ))
+    .load_ok();
+
+    let ollama = &config.providers["ollama"];
+    assert_eq!(ollama.component, "ollama");
+    let ProviderRuntime::Plugin(launch) = &ollama.runtime else {
+        panic!("{:?}", ollama.runtime);
+    };
+    assert_eq!(launch.binary, "doozers-provider-ollama");
+    assert!(!launch.sandbox.unsandboxed);
+    assert_eq!(ollama.deadline, DEFAULT_COMPLETE_DEADLINE);
+    assert_eq!(ollama.concurrency, DEFAULT_COMPLETE_CONCURRENCY);
+    assert_eq!(ollama.config.to_json(), serde_json::json!({}));
+
+    let cloud = &config.providers["cloud"];
+    assert_eq!(cloud.component, "gateway");
+    let ProviderRuntime::Remote(remote) = &cloud.runtime else {
+        panic!("{:?}", cloud.runtime);
+    };
+    assert_eq!(remote.url.as_str(), "https://models.example.com:7443/");
+    assert_eq!(cloud.deadline, Duration::from_secs(90));
+    assert_eq!(cloud.concurrency, 4);
+
+    let ProviderRuntime::Plugin(sealed) = &config.providers["sealed"].runtime else {
+        panic!("not a launched plugin");
+    };
+    assert!(sealed.sandbox.unsandboxed);
+
+    // The plugins list says where each runs.
+    let found: Vec<_> = config
+        .plugins()
+        .into_iter()
+        .filter(|plugin| plugin.kind == Kind::Provider)
+        .map(|plugin| (plugin.name.to_string(), plugin.location))
+        .collect();
+    assert!(found.contains(&(
+        "ollama".to_owned(),
+        PluginLocation::Binary("doozers-provider-ollama".to_owned())
+    )));
+    assert!(found.contains(&(
+        "cloud".to_owned(),
+        PluginLocation::Remote("https://models.example.com:7443".parse().unwrap())
+    )));
+}
+
+#[test]
+fn a_provider_table_refuses_the_keys_its_shape_can_not_have() {
+    let cases = [
+        // A plugin's instances are in the database, and a remote one's credentials in the web UI.
+        (
+            "[provider.ollama]\nconfig = { x = 1 }",
+            "provider.ollama.config",
+            "not allowed on a provider plugin",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nconfig = {}",
+            "provider.cloud.config",
+            "not allowed on a provider plugin",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nauth = { bearer = \"x\" }",
+            "provider.cloud.auth",
+            "sets the credentials",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nunsandboxed = true",
+            "provider.cloud.unsandboxed",
+            "not allowed on a remote provider",
+        ),
+        (
+            "[provider.cloud]\naddress = \"https://m.example.com\"\nsandbox = { network = true }",
+            "provider.cloud.sandbox",
+            "not allowed on a remote provider",
+        ),
+        (
+            "[provider.ollama]\ninsecure = true",
+            "provider.ollama.insecure",
+            "not allowed without `address`",
+        ),
+        (
+            "[provider.ollama]\ndeadline = \"0s\"",
+            "provider.ollama.deadline",
+            "longer than 0s",
+        ),
+        (
+            "[provider.ollama]\nconcurrency = 0",
+            "provider.ollama.concurrency",
+            "at least 1",
+        ),
+        // The limits and the places are a plugin's.
+        (
+            "[provider.anthropic]\ndeadline = \"1m\"",
+            "provider.anthropic.deadline",
+            "not allowed on a built-in provider",
+        ),
+        (
+            "[provider.anthropic]\naddress = \"https://m.example.com\"",
+            "provider.anthropic.address",
+            "not allowed on a built-in provider",
+        ),
+        (
+            "[provider.anthropic]\nunsandboxed = true",
+            "provider.anthropic.unsandboxed",
+            "not allowed on a built-in provider",
+        ),
+    ];
+    for (toml, key, reason) in cases {
+        let home = Home::new(&format!("{MINIMAL}{toml}\n"));
+        assert_error(&home, "doozers.toml", key, reason);
+    }
 }
 
 #[test]
@@ -655,7 +841,7 @@ fn a_provider_a_channel_and_a_toolset_may_share_a_name_and_keep_their_own_state(
         "doozers.toml",
         &toml(&format!("{channel_dir:?}"), &format!("{toolset_dir:?}")),
     );
-    let config = home.load_ok();
+    let config = home.load_running();
     assert_eq!(config.providers["aperture"].component, "openai");
     assert_eq!(config.channels["aperture"].component, "irc");
     assert_eq!(config.toolsets["aperture"].name.as_str(), "aperture");
@@ -688,6 +874,7 @@ fn channels() {
     let config = Home::new(&format!(
         "{MINIMAL}[channel.web]\n\
          [channel.libera]\ncomponent = \"irc\"\nmax_blob = \"10 MiB\"\nunsandboxed = true\n\
+         deadline = \"30s\"\nconcurrency = 4\n\
          config = {{ server = \"irc.libera.chat:6697\" }}\n\
          [channel.irc]\n\
          [channel.mail]\ncomponent = \"email\"\naddress = \"https://mail.example.com:7443\"\n\
@@ -703,6 +890,8 @@ fn channels() {
     let libera = &config.channels["libera"];
     assert_eq!(libera.component, "irc");
     assert_eq!(libera.max_blob, 10 << 20);
+    assert_eq!(libera.deadline, Duration::from_secs(30));
+    assert_eq!(libera.concurrency, 4);
     let ChannelRuntime::Plugin(launch) = &libera.runtime else {
         panic!("{:?}", libera.runtime)
     };
@@ -711,6 +900,8 @@ fn channels() {
 
     let irc = &config.channels["irc"];
     assert_eq!(irc.max_blob, DEFAULT_MAX_BLOB);
+    assert_eq!(irc.deadline, DEFAULT_SEND_DEADLINE);
+    assert_eq!(irc.concurrency, DEFAULT_SEND_CONCURRENCY);
     let ChannelRuntime::Plugin(launch) = &irc.runtime else {
         panic!("{:?}", irc.runtime)
     };
@@ -735,6 +926,107 @@ fn channels() {
 }
 
 #[test]
+fn plugins_are_the_built_ins_and_the_tables() {
+    let home = Home::new(&format!(
+        "{MINIMAL}\
+         [provider.ollama]\ncomponent = \"openai\"\n\
+         [channel.libera]\ncomponent = \"irc\"\nunsandboxed = true\n\
+         [channel.mail]\ncomponent = \"email\"\naddress = \"https://mail.example.com:7443\"\n\
+         [environment.docker]\n\
+         [toolset.files]\ncommand = \"/usr/bin/files\"\n"
+    ));
+    let plugins = home.load_ok().plugins();
+    let found: Vec<(Kind, &str, &str, PluginSource, PluginLocation)> = plugins
+        .iter()
+        .map(|p| {
+            (
+                p.kind,
+                p.name.as_str(),
+                p.component.as_str(),
+                p.source,
+                p.location.clone(),
+            )
+        })
+        .collect();
+    let url = |text: &str| PluginLocation::Remote(text.parse().unwrap());
+    let binary = |text: &str| PluginLocation::Binary(text.to_owned());
+    use PluginSource::{BuiltIn as Built, Table};
+    // Built-ins need no table. A table reuses a built-in under another name, or defines a plugin
+    // that is a binary, a stdio server, or a remote plugin. A stored toolset is no plugin.
+    assert_eq!(
+        found,
+        [
+            (
+                Kind::Provider,
+                "anthropic",
+                "anthropic",
+                Built,
+                PluginLocation::BuiltIn
+            ),
+            (
+                Kind::Provider,
+                "ollama",
+                "openai",
+                Table,
+                PluginLocation::BuiltIn
+            ),
+            (
+                Kind::Provider,
+                "openai",
+                "openai",
+                Built,
+                PluginLocation::BuiltIn
+            ),
+            (
+                Kind::Channel,
+                "libera",
+                "irc",
+                Table,
+                binary("doozers-channel-irc")
+            ),
+            (
+                Kind::Channel,
+                "mail",
+                "email",
+                Table,
+                url("https://mail.example.com:7443/")
+            ),
+            (Kind::Channel, "web", "web", Built, PluginLocation::BuiltIn),
+            (
+                Kind::Toolset,
+                "files",
+                "/usr/bin/files",
+                Table,
+                PluginLocation::Command("/usr/bin/files".into())
+            ),
+            (Kind::Toolset, "mcp", "mcp", Built, PluginLocation::BuiltIn),
+            (
+                Kind::Environment,
+                "docker",
+                "docker",
+                Table,
+                binary("doozers-environment-docker")
+            ),
+        ]
+    );
+    assert!(plugins.iter().filter(|p| p.is_remote()).count() == 1);
+
+    // A table named like a built-in replaces its entry, and a build without a built-in lacks it.
+    let home = Home::new(&format!("{MINIMAL}[provider.anthropic]\n[channel.web]\n"));
+    let config = home.load_ok();
+    let sources: Vec<_> = config
+        .plugins()
+        .into_iter()
+        .filter(|p| matches!(p.name.as_str(), "anthropic" | "web"))
+        .map(|p| (p.name.to_string(), p.source))
+        .collect();
+    assert_eq!(
+        sources,
+        [("anthropic".to_owned(), Table), ("web".to_owned(), Table)]
+    );
+}
+
+#[test]
 fn channel_rules() {
     let cases = [
         (
@@ -751,6 +1043,26 @@ fn channel_rules() {
             "[channel.web]\nunsandboxed = true",
             "channel.web.unsandboxed",
             "built-in",
+        ),
+        (
+            "[channel.web]\ndeadline = \"1m\"",
+            "channel.web.deadline",
+            "built-in",
+        ),
+        (
+            "[channel.web]\nconcurrency = 2",
+            "channel.web.concurrency",
+            "built-in",
+        ),
+        (
+            "[channel.irc]\ndeadline = \"0s\"",
+            "channel.irc.deadline",
+            "longer than 0s",
+        ),
+        (
+            "[channel.irc]\nconcurrency = 0",
+            "channel.irc.concurrency",
+            "at least 1",
         ),
         (
             "[channel.web]\ninsecure = true",
@@ -816,7 +1128,7 @@ fn toolsets() {
          args = [\"/Users/me/Documents\"]\nidle_stop = \"30m\"\nskills = [\"/opt/skills\"]\n\
          [toolset.fetch]\ncommand = \"uvx\"\ndeadline = \"2m\"\nparallel = true\n"
     ))
-    .load_ok();
+    .load_running();
 
     let files = &config.toolsets["files"];
     assert_eq!(files.deadline, DEFAULT_TOOL_DEADLINE);
@@ -869,6 +1181,23 @@ fn a_toolset_with_component_is_refused_with_the_program_to_set_instead() {
 }
 
 #[test]
+fn a_stdio_toolset_table_can_not_take_the_name_of_the_built_in_mcp_plugin() {
+    // `mcp` is the plugin of every remote server, so a table of that name would run its program
+    // for each of them.
+    for name in ["mcp", "MCP"] {
+        let home = Home::new(&format!(
+            "{MINIMAL}[toolset.{name}]\ncommand = \"/bin/sh\"\n"
+        ));
+        assert_error(
+            &home,
+            "doozers.toml",
+            &format!("toolset.{name}"),
+            "rename the table",
+        );
+    }
+}
+
+#[test]
 fn a_toolset_table_with_url_is_ignored_whatever_it_holds_and_reported() {
     // Remote toolsets are stored in the database. A table with `url` configures nothing: not
     // even a wrong type, an unknown key, a stdio key, or a name another toolset has stops
@@ -880,7 +1209,7 @@ fn a_toolset_table_with_url_is_ignored_whatever_it_holds_and_reported() {
          [toolset.files]\ncommand = \"/x\"\n\
          [toolset.Files]\nurl = 5\ncommand = \"relative/x\"\n"
     ));
-    let mut config = home.load_ok();
+    let mut config = home.load_running();
     assert_eq!(
         config
             .toolsets
@@ -998,6 +1327,63 @@ fn agent_defaults() {
     assert_eq!(agent.approval_timeout, Duration::from_secs(600));
     assert_eq!(agent.idle_reset, None);
     assert!(agent.jobs.is_empty());
+    assert_eq!(agent.owner, None);
+    assert!(agent.is_global());
+    assert!(agent.usable_by(&UserId::new("ann").unwrap()));
+    assert!(!agent.disabled);
+}
+
+#[test]
+fn an_admin_disables_an_agent_with_a_key() {
+    let home = with_provider();
+    home.agent(
+        "off",
+        "disabled = true\nmodels = [\"anthropic/claude-sonnet-4-5\"]",
+    );
+    home.agent(
+        "on",
+        "disabled = false\nmodels = [\"anthropic/claude-sonnet-4-5\"]",
+    );
+    let config = home.load_ok();
+    assert!(config.agents[&agent_id("off")].disabled);
+    assert!(!config.agents[&agent_id("on")].disabled);
+}
+
+#[test]
+fn a_user_agent_has_an_owner_only_that_user_may_use_and_no_jobs() {
+    let home = with_provider();
+    home.agent(
+        "ann-helper",
+        "owner = \"ann\"\nmodels = [\"anthropic/claude-sonnet-4-5\"]",
+    );
+    let config = home.load_ok();
+    let agent = &config.agents[&agent_id("ann-helper")];
+    assert_eq!(agent.owner, Some(UserId::new("ann").unwrap()));
+    assert!(!agent.is_global());
+    assert!(agent.usable_by(&UserId::new("ann").unwrap()));
+    assert!(!agent.usable_by(&UserId::new("bob").unwrap()));
+
+    let job = "[[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"";
+    let home = with_provider();
+    home.agent(
+        "ann-helper",
+        &format!("owner = \"ann\"\nmodels = [\"anthropic/m\"]\n{job}"),
+    );
+    assert_error(
+        &home,
+        "agents/ann-helper/agent.toml",
+        "jobs",
+        "no `[[jobs]]`",
+    );
+
+    let home = with_provider();
+    home.agent("ann-helper", "owner = \"\"\nmodels = [\"anthropic/m\"]");
+    assert_error(
+        &home,
+        "agents/ann-helper/agent.toml",
+        "owner",
+        "must not be empty",
+    );
 }
 
 #[test]
@@ -1022,20 +1408,22 @@ fn validate_agent_checks_a_source_as_loading_does() {
     let bad_id = error("../x", "models = [\"anthropic/m\"]");
     assert_eq!(bad_id.file, home.path("agents"));
     assert!(bad_id.reason.contains("agent"), "{bad_id}");
-    let unknown = error("bunter", "models = [\"nope/m\"]");
-    assert_eq!(unknown.file, home.path("agents/bunter/agent.toml"));
-    assert_eq!(unknown.key.to_string(), "models[0]");
-    assert!(unknown.reason.contains("no provider instance"), "{unknown}");
-    // Positioned in the source, like a file loaded at startup.
-    assert!(unknown.position.is_some(), "{unknown}");
+    // A model's provider isn't checked: providers change while Doozers runs.
+    let unchecked = config
+        .validate_agent(&home.root, "bunter", "models = [\"nope/m\"]")
+        .unwrap();
+    assert_eq!(unchecked.models[0].provider.as_str(), "nope");
     let glob = error("bunter", "models = [\"anthropic/m\"]\ntools = [\"a b\"]");
+    assert_eq!(glob.file, home.path("agents/bunter/agent.toml"));
     assert_eq!(glob.key.to_string(), "tools[0]");
+    // Positioned in the source, like a file loaded at startup.
+    assert!(glob.position.is_some(), "{glob}");
     // A key Doozers doesn't recognize is ignored, as at startup.
     let ignored = config
         .validate_agent(
             &home.root,
             "bunter",
-            "models = [\"anthropic/m\"]\nowner = \"x\"",
+            "models = [\"anthropic/m\"]\ncolour = \"x\"",
         )
         .unwrap();
     assert_eq!(ignored.id.as_str(), "bunter");
@@ -1132,7 +1520,7 @@ fn with_toolsets() -> Config {
         "{MINIMAL}[provider.anthropic]\n[channel.web]\n\
          [toolset.files]\ncommand = \"/opt/homebrew/bin/mcp-server-filesystem\"\n"
     ));
-    let mut config = home.load_ok();
+    let mut config = home.load_running();
     test_toolsets::add_toolsets(
         &home.root,
         &mut config,
@@ -1189,6 +1577,73 @@ fn live_config_adds_replaces_and_removes_toolsets_and_tells_subscribers() {
     assert!(!live.get().toolsets.contains_key("gh2"));
     assert!(edited_config.toolsets.contains_key("gh2"));
     assert!(changes.has_changed().unwrap());
+}
+
+#[test]
+fn live_config_keeps_a_users_toolsets_apart_from_the_global_ones_and_other_users() {
+    let config = with_toolsets();
+    let github = config.toolsets["github"].clone();
+    let live = LiveConfig::new(std::sync::Arc::new(config));
+    let (ann, bob) = (
+        doozers_types::UserId::new("ann").unwrap(),
+        doozers_types::UserId::new("bob").unwrap(),
+    );
+    let owned = |owner: &doozers_types::UserId, name: &str| {
+        toolset_named(&github, name).owned_by(Some(owner.clone()))
+    };
+
+    // The name of a global toolset is free for a user, and for each user.
+    live.add_toolset(owned(&ann, "github")).unwrap();
+    live.add_toolset(owned(&bob, "github")).unwrap();
+    let config = live.get();
+    assert_eq!(
+        config.toolsets.len(),
+        2,
+        "the global toolsets are untouched"
+    );
+    assert_eq!(config.user_toolsets.len(), 2);
+    assert_eq!(
+        config.toolset_of(Some(&ann), "github").unwrap().prefix(),
+        "my_github"
+    );
+    assert_eq!(
+        config.toolset_of(None, "github").unwrap().prefix(),
+        "github"
+    );
+    assert!(config.toolset_of(Some(&ann), "files").is_none());
+
+    // One user can't have the name twice, whatever its case.
+    let refused = live.add_toolset(owned(&ann, "GitHub")).unwrap_err();
+    assert_eq!(refused.existing.as_str(), "github");
+
+    // An edit and a removal change one user's toolset only.
+    let mut edited = owned(&ann, "github");
+    edited.parallel = true;
+    live.replace_toolset(edited).unwrap();
+    assert!(
+        live.get()
+            .toolset_of(Some(&ann), "github")
+            .unwrap()
+            .parallel
+    );
+    assert!(
+        !live
+            .get()
+            .toolset_of(Some(&bob), "github")
+            .unwrap()
+            .parallel
+    );
+    assert!(
+        live.replace_toolset(owned(&bob, "files")).is_err(),
+        "bob has no `files`"
+    );
+    let name = instance_name("github");
+    assert!(live.remove_toolset(&name).is_some(), "the global one");
+    assert!(live.remove_toolset_of(Some(&ann), &name).is_some());
+    assert!(live.remove_toolset_of(Some(&ann), &name).is_none());
+    let config = live.get();
+    assert!(config.toolset_of(Some(&bob), "github").is_some());
+    assert!(config.toolset_of(None, "github").is_none());
 }
 
 #[test]
@@ -1392,6 +1847,24 @@ fn an_agent_time_zone_is_an_unknown_key_now_that_users_set_their_own() {
 }
 
 #[test]
+fn an_agent_whose_models_name_no_provider_loads() {
+    let home = with_provider();
+    home.agent(
+        "jeeves",
+        "models = [\"gone/m\", \"anthropic/m\"]\ncompaction_model = \"other/m\"\n\
+         [[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"\nmodel = \"nope/m\"\n",
+    );
+    let config = home.load_ok();
+    let agent = &config.agents[&AgentId::new("jeeves").unwrap()];
+    assert_eq!(agent.models[0].to_string(), "gone/m");
+    assert_eq!(
+        agent.compaction_model.as_ref().unwrap().to_string(),
+        "other/m"
+    );
+    assert_eq!(agent.jobs[0].model.as_ref().unwrap().to_string(), "nope/m");
+}
+
+#[test]
 fn agent_rules() {
     let model = "models = [\"anthropic/m\"]";
     let job = "[[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"";
@@ -1402,16 +1875,6 @@ fn agent_rules() {
             "models = [\"claude\"]".into(),
             "models[0]",
             "<provider instance>/<model id>",
-        ),
-        (
-            "models = [\"anthropic/m\", \"openai/m\"]".into(),
-            "models[1]",
-            "no provider instance \"openai\"",
-        ),
-        (
-            format!("{model}\ncompaction_model = \"x/y\""),
-            "compaction_model",
-            "no provider instance",
         ),
         (
             format!("{model}\nmax_iterations = 0"),
@@ -1532,11 +1995,6 @@ fn agent_rules() {
             "jobs[0].ask_to",
             "unknown variant `owner`",
         ),
-        (
-            format!("{model}\n{job}\nmodel = \"nope/m\""),
-            "jobs[0].model",
-            "no provider instance",
-        ),
     ];
     for (toml, key, reason) in cases {
         let home = with_provider();
@@ -1550,7 +2008,7 @@ fn unknown_agent_keys_are_ignored_and_reported_after_those_of_doozers_toml() {
     let home = with_provider();
     home.agent(
         "jeeves",
-        "models = [\"anthropic/m\"]\nowner = \"stephen\"\n\
+        "models = [\"anthropic/m\"]\ncolour = \"stephen\"\n\
          [[jobs]]\nid = \"j\"\ncron = \"0 8 * * *\"\nprompt = \"p\"\ndeliver_to = \"stephen\"\n",
     )
     .agent("bunter", "models = [\"anthropic/m\"]\ntoools = [\"x\"]\n");
@@ -1579,7 +2037,7 @@ fn unknown_agent_keys_are_ignored_and_reported_after_those_of_doozers_toml() {
                 home.path("agents/bunter/agent.toml").display()
             ),
             format!(
-                "{}:2:1: unknown key `owner` (ignored)",
+                "{}:2:1: unknown key `colour` (ignored)",
                 home.path("agents/jeeves/agent.toml").display()
             ),
             format!(
@@ -1642,21 +2100,16 @@ fn the_documented_full_example_is_valid() {
     let doc = include_str!("../../../../Docs/user/configuration.md");
     let files = documented_files(doc);
     let paths: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
-    assert_eq!(
-        paths,
-        ["doozers.toml", "secrets.toml", "agents/jeeves/agent.toml"]
-    );
+    assert_eq!(paths, ["doozers.toml", "agents/jeeves/agent.toml"]);
     let home = Home::new("");
     for (path, contents) in &files {
         home.write(path, contents);
     }
-    home.secrets(&files[1].1, 0o600);
     home.write("agents/jeeves/morning.md", "Plan my day.");
     let config = home.load_ok();
     assert_eq!(config.agents.len(), 1);
     assert_eq!(config.agents[&agent_id("jeeves")].jobs.len(), 2);
-    let libera = config.channels["libera"].config.to_json();
-    assert_eq!(libera["sasl"]["password"], "correct horse battery staple");
+    assert!(config.channels.contains_key("libera"));
 }
 
 /// Instances whose credentials come from `secrets.toml`, the environment, and literals.
@@ -1686,36 +2139,44 @@ const SECRETS: &str =
 fn secret_references_resolve() {
     let home = Home::new(&format!("{MINIMAL}{WITH_SECRETS}"));
     home.secrets(SECRETS, 0o600);
-    let config = home.load_ok();
+    let config = home.load_running();
 
     let anthropic = &config.providers["anthropic"].config;
     assert_eq!(anthropic.to_json()["api_key"], "sk-ant-1");
     assert_eq!(anthropic.redacted()["api_key"], "<redacted>");
     assert_eq!(anthropic.redacted()["region"], "us");
 
-    let ChannelRuntime::Remote(mail) = &config.channels["mail"].runtime else {
-        panic!()
+    // A remote plugin's `auth` is kept for the one-time import, resolved: the table is read, but
+    // the credentials aren't a part of the plugin's address.
+    let legacy = |name: &str| {
+        let key = (Kind::Channel, InstanceName::new(name).unwrap());
+        config.legacy_plugin_auth[&key].auth.clone().unwrap()
     };
-    let Some(Auth::OAuth(oauth)) = &mail.auth else {
-        panic!("{:?}", mail.auth)
+    let Auth::OAuth(oauth) = legacy("mail") else {
+        panic!()
     };
     assert_eq!(oauth.token_url.as_str(), "https://auth.example.com/token");
     assert_eq!(oauth.client_id, "doozers");
     assert_eq!(oauth.client_secret.expose(), "mail-secret");
     assert_eq!(oauth.scopes, ["chat", "admin"]);
-
-    let ChannelRuntime::Remote(relay) = &config.channels["relay"].runtime else {
-        panic!()
-    };
-    assert_eq!(
-        relay.auth,
-        Some(Auth::Bearer(Secret::new("literal-bearer")))
-    );
+    assert_eq!(legacy("relay"), Auth::Bearer(Secret::new("literal-bearer")));
+    // An `env` entry that no field declares and that is a reference isn't passed on: nothing
+    // reads it. The text entry stays.
     let ToolsetTransport::Stdio(files) = &config.toolsets["files"].transport else {
         panic!()
     };
-    assert_eq!(files.env["FILES_TOKEN"].expose(), "files-secret");
+    assert!(!files.env.contains_key("FILES_TOKEN"));
     assert_eq!(files.env["MODE"].expose(), "ro");
+    let references: Vec<_> = config
+        .legacy_references
+        .iter()
+        .map(|r| (r.key.to_string(), r.purpose))
+        .collect();
+    assert!(references.contains(&("toolset.files.env.FILES_TOKEN".to_owned(), Purpose::Ignored)));
+    assert!(references.contains(&(
+        "provider.anthropic.config.api_key".to_owned(),
+        Purpose::Import
+    )));
 
     // Nothing that holds a credential shows it in `Debug`.
     let debug = format!("{config:?}");
@@ -1726,30 +2187,30 @@ fn secret_references_resolve() {
 }
 
 #[test]
-fn secrets_toml_must_be_private() {
-    for mode in [0o644, 0o640, 0o604, 0o660] {
+fn a_leftover_secrets_toml_is_ignored_whatever_its_mode_and_contents() {
+    for (contents, mode) in [
+        (SECRETS, 0o644),
+        (SECRETS, 0o660),
+        ("", 0o644),
+        ("token = 98765432\n", 0o600),
+        ("not toml at all {{{", 0o600),
+    ] {
         let home = Home::new(MINIMAL);
-        home.secrets(SECRETS, mode);
-        assert_error(&home, "secrets.toml", "", "group or others");
+        home.secrets(contents, mode);
+        let config = home.load_ok();
+        assert_eq!(config.legacy_secrets_file, Some(home.path("secrets.toml")));
     }
-    // Checked even when nothing refers to it.
     let home = Home::new(MINIMAL);
-    home.secrets("", 0o644);
-    assert_error(&home, "secrets.toml", "", "chmod 600");
+    assert_eq!(home.load_ok().legacy_secrets_file, None);
 }
 
 #[test]
-fn secret_resolution_errors() {
+fn a_reference_that_cannot_be_resolved_is_not_a_load_error() {
     let cases = [
         (
             "[provider.anthropic]\nconfig = { api_key = { secret = \"nope\" } }",
             "provider.anthropic.config.api_key",
             "no secret \"nope\" in",
-        ),
-        (
-            "[toolset.t]\ncommand = \"/x\"\nenv = { A = { secret = \"nope\" } }",
-            "toolset.t.env.A",
-            "no secret",
         ),
         (
             "[provider.anthropic]\nconfig = { api_key = { env = 1 } }",
@@ -1759,18 +2220,81 @@ fn secret_resolution_errors() {
     ];
     for (toml, key, reason) in cases {
         let home = Home::new(&format!("{MINIMAL}{toml}\n"));
-        home.secrets(SECRETS, 0o600);
-        assert_error(&home, "doozers.toml", key, reason);
+        home.secrets("other = \"x\"\n", 0o644);
+        let config = home.load_ok();
+        let unresolved = config
+            .providers
+            .values()
+            .map(|p| &p.config)
+            .flat_map(|c| c.unresolved())
+            .find(|u| u.key.to_string() == key)
+            .unwrap_or_else(|| panic!("{key} isn't listed"));
+        assert!(unresolved.reason.contains(reason), "{unresolved}");
     }
+    // No secrets.toml at all is a reason too.
     let home = Home::new(&format!(
         "{MINIMAL}[provider.anthropic]\nconfig = {{ api_key = {{ secret = \"anthropic\" }} }}\n"
     ));
-    let missing = format!("{} does not exist", home.path("secrets.toml").display());
+    let config = home.load_ok();
+    let reason = &config.providers["anthropic"].config.unresolved()[0].reason;
+    assert!(reason.contains("does not exist"), "{reason}");
+}
+
+const ENVIRONMENT_WITH_REFERENCES: &str = "[environment.docker]\ncomponent = \"docker\"\n\
+    config = { user = \"me\", password = { secret = \"registry\" }, token = { env = \"GITHUB_TOKEN\" } }\n";
+
+/// An environment's `config` has no place in the secret store yet, so its references are read at
+/// every start, from `secrets.toml` and the environment, and a warning says they stay.
+#[test]
+fn an_environments_references_are_resolved_at_every_start() {
+    let home = Home::new(&format!("{MINIMAL}{ENVIRONMENT_WITH_REFERENCES}"));
+    home.secrets("registry = \"reg-pw\"\n", 0o600);
+    let config = home.load_ok();
+    let docker = &config.environments["docker"].config;
+    assert_eq!(docker.to_json()["password"], "reg-pw");
+    assert_eq!(docker.to_json()["token"], "env-github-token");
+    assert_eq!(docker.to_json()["user"], "me");
+    assert_eq!(docker.redacted()["password"], "<redacted>");
+    assert!(docker.unresolved().is_empty());
+    assert!(
+        config
+            .legacy_references
+            .iter()
+            .all(|reference| reference.purpose == Purpose::Environment)
+    );
+
+    // The references stay, and so does the file, whatever channels await an import.
+    let warnings = config.legacy_warnings(&[]);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for warning in &warnings {
+        assert!(warning.contains("Keep it"), "{warning}");
+        assert!(warning.contains("#238"), "{warning}");
+        assert!(!warning.contains("delete it"), "{warning}");
+        assert!(!warning.contains("reg-pw"), "{warning}");
+    }
+    assert!(warnings[2].contains("secrets.toml"), "{warnings:?}");
+}
+
+#[test]
+fn an_environments_reference_that_cannot_be_resolved_is_a_load_error() {
+    // Starting without the registry password would only fail later, when an image is pulled.
+    let home = Home::new(&format!("{MINIMAL}{ENVIRONMENT_WITH_REFERENCES}"));
+    home.secrets("other = \"x\"\n", 0o600);
     assert_error(
         &home,
         "doozers.toml",
-        "provider.anthropic.config.api_key",
-        &missing,
+        "environment.docker.config.password",
+        "no secret \"registry\" in",
+    );
+    let home = Home::new(&format!(
+        "{MINIMAL}[environment.docker]\ncomponent = \"docker\"\n\
+         config = {{ password = {{ env = \"UNSET_REGISTRY_PASSWORD\" }} }}\n"
+    ));
+    assert_error(
+        &home,
+        "doozers.toml",
+        "environment.docker.config.password",
+        "UNSET_REGISTRY_PASSWORD is not set",
     );
 }
 
@@ -1806,6 +2330,17 @@ fn auth_and_env_rules() {
         (
             &format!("{remote}\nauth = {{ basic = \"a\" }}"),
             "channel.x.auth.basic",
+            "unknown auth",
+        ),
+        (
+            &format!("{remote}\nauth = {{ basic = {{ username = \"u\", password = \"p\" }} }}"),
+            "channel.x.auth.basic",
+            "unknown auth",
+        ),
+        (
+            "[environment.far]\ncomponent = \"docker\"\naddress = \"http://127.0.0.1:9000\"\n\
+             auth = { basic = { username = \"u\", password = \"p\" } }",
+            "environment.far.auth.basic",
             "unknown auth",
         ),
         (
@@ -1867,7 +2402,29 @@ fn auth_and_env_rules() {
     ];
     for (toml, key, reason) in cases {
         let home = Home::new(&format!("{MINIMAL}{toml}\n"));
-        assert_error(&home, "doozers.toml", key, reason);
+        let remote_plugin = [
+            ("channel.x.auth", Kind::Channel, "x"),
+            ("environment.far.auth", Kind::Environment, "far"),
+        ]
+        .into_iter()
+        .find(|(prefix, _, _)| key.starts_with(prefix));
+        if let Some((table_key, kind, name)) =
+            remote_plugin.filter(|_| !reason.contains("without `address`"))
+        {
+            // The `auth` of a remote plugin is only read for the one-time import, so a problem in
+            // it isn't a load error: it is kept, and fails the import.
+            let config = home.load_ok();
+            let legacy = &config.legacy_plugin_auth[&(kind, InstanceName::new(name).unwrap())];
+            assert_eq!(legacy.key.to_string(), table_key);
+            let error = legacy.auth.as_ref().unwrap_err();
+            assert!(
+                error.contains(&format!(": {key}: ")),
+                "{error}\nexpected key: {key}"
+            );
+            assert!(error.contains(reason), "{error}\nexpected reason: {reason}");
+        } else {
+            assert_error(&home, "doozers.toml", key, reason);
+        }
     }
 }
 
@@ -1884,15 +2441,22 @@ fn errors_never_show_credential_values() {
     ];
     for toml in cases {
         let home = Home::new(&format!("{MINIMAL}{toml}\n"));
-        let err = home.load().unwrap_err();
-        let shown = format!("{err} {err:?}");
+        // A remote plugin's `auth` isn't a load error: it fails the import, with the same care.
+        let shown = match home.load() {
+            Err(err) => format!("{err} {err:?}"),
+            Ok(config) => format!("{:?}", config.legacy_plugin_auth),
+        };
         assert!(!shown.contains("98765432"), "{shown}");
     }
-    let home = Home::new(MINIMAL);
+    let home = Home::new(&format!(
+        "{MINIMAL}[provider.anthropic]\nconfig = {{ api_key = {{ secret = \"token\" }} }}\n"
+    ));
     home.secrets("token = 98765432\n", 0o600);
-    let err = home.load().unwrap_err();
-    let shown = format!("{err} {err:?}");
-    assert_eq!(err.key.to_string(), "token");
+    let config = home.load_ok();
+    let shown = format!(
+        "{config:?} {:?}",
+        config.providers["anthropic"].config.unresolved()
+    );
     assert!(!shown.contains("98765432"), "{shown}");
 }
 
@@ -1914,7 +2478,7 @@ fn sandbox_grants() {
             own = own.display()
         ),
     );
-    let config = home.load_ok();
+    let config = home.load_running();
     let launch = |name: &str| match &config.channels[name].runtime {
         ChannelRuntime::Plugin(launch) => launch.sandbox.clone(),
         other => panic!("{other:?}"),
@@ -2260,7 +2824,7 @@ fn config_hashes_follow_the_instance_table_as_written() {
     let hashes = |doozers_toml: &str, secrets: &str| {
         let home = Home::new(&format!("{MINIMAL}{doozers_toml}"));
         home.secrets(secrets, 0o600);
-        let config = home.load_ok();
+        let config = home.load_running();
         (
             config.providers["anthropic"].config_hash,
             config.channels["libera"].config_hash,

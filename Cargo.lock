@@ -1708,6 +1708,7 @@ dependencies = [
  "doozers-core",
  "doozers-plugin-sdk",
  "doozers-proto",
+ "doozers-store",
  "futures",
  "hyper-util",
  "libc",
@@ -1961,6 +1962,24 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "doozers-provider-echo"
+version = "0.1.0"
+dependencies = [
+ "doozers-core",
+ "doozers-plugin-sdk",
+ "doozers-store",
+ "doozers-types",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -110,9 +110,9 @@ async fn a_rejected_config_is_scrubbed_and_not_retryable() {
 }
 
 #[tokio::test]
-async fn an_unknown_config_key_fails_configure() {
+async fn an_unknown_config_key_is_refused_before_configure() {
     let home = Home::new(
-        "[channel.echo]\nunsandboxed = true\nconfig = { bogus = 1 }\n",
+        "[channel.echo]\nunsandboxed = true\nconfig = { bogus = 1, echo = \"yes\" }\n",
         &[],
     );
     home.install_echo_as("echo");
@@ -121,15 +121,49 @@ async fn an_unknown_config_key_fails_configure() {
         .launch_channel(&home.channel("echo"))
         .await
         .unwrap_err();
+    // The core checked the settings against the fields the plugin declared: `Configure` wasn't
+    // called, so the plugin's own error for the unknown key never happened.
     assert!(
         matches!(
             &error,
-            LaunchError::Rpc { call: "Configure", code: tonic::Code::InvalidArgument, message }
-                if message.contains("bogus")
+            LaunchError::Settings { problems }
+                if problems == &[
+                    "echo: must be true or false".to_owned(),
+                    "bogus: is not a setting of this plugin".to_owned(),
+                ]
         ),
         "{error}"
     );
     assert!(!error.is_retryable());
+    assert!(!home.root.pid_file(Kind::Channel, "echo").unwrap().exists());
+    assert!(
+        !home.data_dir("echo").join("inject").exists(),
+        "the plugin was configured"
+    );
+}
+
+#[tokio::test]
+async fn the_plugin_declares_its_settings_in_describe() {
+    let home = Home::new("[channel.echo]\nunsandboxed = true\n", &[]);
+    home.install_echo_as("echo");
+    let plugin = home
+        .launcher(no_trampoline())
+        .launch_channel(&home.channel("echo"))
+        .await
+        .unwrap();
+    assert!(plugin.describe.declares_instance_fields);
+    let keys: Vec<&str> = plugin
+        .describe
+        .instance_fields
+        .iter()
+        .map(|field| field.key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        ["namespace", "echo", "echo_sender", "unavailable", "token"]
+    );
+    let status = plugin.stop(STOP_GRACE).await.unwrap();
+    assert!(status.success(), "{status}");
 }
 
 #[tokio::test]

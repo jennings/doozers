@@ -8,7 +8,7 @@ use std::sync::Arc;
 use doozers_plugin_sdk::convert::{status_to_proto, timestamp_to_proto};
 use doozers_proto::admin::v1 as pb;
 use doozers_proto::plugin::v1::SandboxGrants;
-use doozers_types::Timestamp;
+use doozers_types::{ChannelStatus, Timestamp};
 
 use crate::config::{
     ChannelRuntime, Config, EnvironmentRuntime, InstanceName, Kind, NetworkGrant, Sandbox,
@@ -28,15 +28,23 @@ pub trait PluginControl: Send + Sync {
     /// or the wait for a new binary. `false` if it isn't supervised: an instance of another kind
     /// with the same name is not it.
     fn restart(&self, kind: Kind, instance: &str) -> bool;
+
+    /// Relaunches (or reconnects) every instance of the plugin `plugin` of `kind` now: what a
+    /// change to the plugin's connection credentials does. `false` if the control supervises none.
+    /// For a kind whose instances are named like their plugin (environments, toolsets) it is
+    /// [`restart`](Self::restart); a control for a kind with instances of its own overrides it.
+    fn restart_plugin(&self, kind: Kind, plugin: &str) -> bool {
+        self.restart(kind, plugin)
+    }
 }
 
 /// Several [`PluginControl`]s as one: `serve` has a plugin host for channel and environment
-/// plugins, a toolset host for toolsets, and the toolset manager for the stored toolsets that
-/// failed, and the admin service takes a single control.
+/// plugins, a toolset host for toolsets, and the toolset instance host for the instances that are
+/// disabled, and the admin service takes a single control.
 ///
 /// `plugins()` is every control's instances, in the order of the controls (so `ListPlugins` gives a
 /// configured instance the report of the first control that has one: a name can also be reported
-/// by a later control, as a stored toolset that lost its name to a `doozers.toml` toolset is).
+/// by a later control, as a disabled toolset instance is).
 /// `restart` goes to the first control that accepts the kind and instance: each control restarts
 /// only the kind it supervises, so a same-named instance of another kind is left alone.
 pub struct MergedControl {
@@ -62,6 +70,15 @@ impl PluginControl for MergedControl {
         self.controls
             .iter()
             .any(|control| control.restart(kind, instance))
+    }
+
+    fn restart_plugin(&self, kind: Kind, plugin: &str) -> bool {
+        // Every control restarts what it has: a plugin's instances may be in more than one.
+        let mut restarted = false;
+        for control in &self.controls {
+            restarted |= control.restart_plugin(kind, plugin);
+        }
+        restarted
     }
 }
 
@@ -128,18 +145,20 @@ pub(super) struct Configured<'a> {
 }
 
 /// Every configured instance that runs as a plugin, sorted by kind and then name. v1 providers are
-/// all built in, and built-in channels run in the core, so neither is listed.
+/// all built in, and built-in channels run in the core, so neither is listed. A channel instance is
+/// listed where its plugin's table says it runs, and not at all while that table is missing.
 pub(super) fn configured(config: &Config) -> Vec<Configured<'_>> {
-    let channels = config.channels.values().filter_map(|c| {
-        let (location, sandbox) = match &c.runtime {
+    let channels = config.channel_instances.values().filter_map(|instance| {
+        let table = config.channels.get(&instance.plugin)?;
+        let (location, sandbox) = match &table.runtime {
             ChannelRuntime::Plugin(launch) => (launch.binary.clone(), Some(&launch.sandbox)),
             ChannelRuntime::Remote(remote) => (remote.url.to_string(), None),
             ChannelRuntime::BuiltIn => return None,
         };
         Some(Configured {
-            instance: &c.name,
+            instance: &instance.name,
             kind: Kind::Channel,
-            component: &c.component,
+            component: &instance.component,
             location,
             sandbox,
         })
@@ -177,9 +196,9 @@ pub(super) fn configured(config: &Config) -> Vec<Configured<'_>> {
 /// channel statuses recorded since startup, and what supervision reports in `runtimes`. A
 /// configured instance takes the first report with its kind and name, so the report of the host
 /// that supervises it comes before one a later control makes for the same name. What is left is a
-/// report for an instance the configuration doesn't have, or for a name that another toolset
-/// already took: a stored toolset that failed validation (`ToolsetManager`), listed after the
-/// configured instances as the kind the report says (a toolset) with just what the report says.
+/// report for an instance the configuration doesn't have, such as a toolset instance that is
+/// disabled (`ToolsetInstanceHost`): it is listed after the configured instances as the kind the
+/// report says (a toolset) with just what the report says.
 pub(super) fn plugin_instances(
     config: &Config,
     host: &Result<HostReport, String>,
@@ -199,9 +218,9 @@ pub(super) fn plugin_instances(
                 ..pb::PluginInstance::default()
             };
             if c.kind == Kind::Channel {
-                instance.channel_status = statuses
-                    .get(c.instance)
-                    .and_then(|record| status_to_proto(record.status.clone()).ok());
+                instance.channel_status = statuses.get(c.instance).and_then(|record| {
+                    status_to_proto(listed_status(c.instance, record.status.clone())).ok()
+                });
             }
             let first = runtimes.iter_mut().find(|r| {
                 r.as_ref()
@@ -225,6 +244,22 @@ pub(super) fn plugin_instances(
         instance
     }));
     instances
+}
+
+/// A channel's status as `Status` and `ListPlugins` show it. The pair code, QR code or address of a
+/// user's channel that needs linking are for its owner alone, so the operator is only told that the
+/// owner must link it. What a user's channel reported when it failed can carry an address its owner
+/// keeps private, so the operator is only told that it isn't working.
+fn listed_status(instance: &InstanceName, status: ChannelStatus) -> ChannelStatus {
+    match status {
+        ChannelStatus::NeedsAuth { .. } if instance.is_owned() => ChannelStatus::Error {
+            message: "waiting for its owner to link it".to_owned(),
+        },
+        ChannelStatus::Error { .. } if instance.is_owned() => ChannelStatus::Error {
+            message: "not working; its owner can see why".to_owned(),
+        },
+        other => other,
+    }
 }
 
 /// The kind as the admin protocol names it.
@@ -259,7 +294,9 @@ fn apply_runtime(instance: &mut pb::PluginInstance, runtime: PluginRuntime) {
         instance.location = binary.display().to_string();
     }
     instance.restarts = runtime.restarts;
-    instance.last_error = runtime.last_error;
+    // What a user's program or server said when it failed can carry an address its owner keeps
+    // private, so the operator only sees the state.
+    instance.last_error = runtime.last_error.filter(|_| !runtime.instance.is_owned());
     instance.version = runtime.version;
     instance.requested_grants = runtime.requested_grants;
     instance.tool_count = runtime.tool_count;

@@ -46,10 +46,12 @@ struct Home {
 }
 
 impl Home {
-    fn new() -> Self {
+    async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = DataRoot::new(dir.path(), Path::new("/tmp")).unwrap();
-        let memory_dbs = MemoryDbs::new(root.clone(), JournalMode::Wal);
+        root.create_layout().unwrap();
+        let store = Store::open(root.database_file()).await.unwrap();
+        let memory_dbs = MemoryDbs::new(root.clone(), JournalMode::Wal, store);
         let home = Self {
             dir,
             root,
@@ -309,7 +311,7 @@ fn assert_snapshot(name: &str, actual: &str) {
 /// of the prompt), `USER.md`, and an allowlist that picks some toolset and core tools.
 #[tokio::test]
 async fn full_agent_in_a_direct_session() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "name = \"Jeeves\"\nmodels = [\"anthropic/claude-sonnet-4-5\"]\n\
@@ -383,7 +385,7 @@ async fn full_agent_in_a_direct_session() {
 /// `memory_recall`.
 #[tokio::test]
 async fn minimal_agent_in_a_direct_session() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/bare/agent.toml",
         "models = [\"anthropic/claude-haiku-4-5\"]\n",
@@ -395,7 +397,7 @@ async fn minimal_agent_in_a_direct_session() {
 /// An isolated job run with every tool allowed and a core memory over a lowered cap.
 #[tokio::test]
 async fn wildcard_agent_in_a_job_session() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/scout/agent.toml",
         "models = [\"anthropic/claude-haiku-4-5\"]\ntools = [\"*\"]\nmemory_cap = 40\n",
@@ -419,7 +421,7 @@ async fn wildcard_agent_in_a_job_session() {
 /// Assembling twice from the same files and memories gives the same prefix, byte for byte.
 #[tokio::test]
 async fn assembly_is_stable() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"*\"]\n",
@@ -443,7 +445,7 @@ async fn assembly_is_stable() {
 /// Without `load_skill` the model can't read a skill, so no skills are listed.
 #[tokio::test]
 async fn skills_are_listed_only_with_load_skill() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"github__*\", \"memory*\"]\n",
@@ -459,7 +461,7 @@ async fn skills_are_listed_only_with_load_skill() {
 /// The memory intro points to `memory_recall` only when the session offers it.
 #[tokio::test]
 async fn recall_is_mentioned_only_when_the_session_offers_it() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/with/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"memory_recall\"]\n",
@@ -479,7 +481,7 @@ async fn recall_is_mentioned_only_when_the_session_offers_it() {
 /// order. Memories that aren't core, and other users' and groups' private ones, stay out.
 #[tokio::test]
 async fn shared_memories_come_before_the_sessions_own_and_only_core_ones_appear() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"*\"]\n",
@@ -539,7 +541,7 @@ async fn shared_memories_come_before_the_sessions_own_and_only_core_ones_appear(
 /// Who may write shared memories depends on who speaks, so the shared ones carry no usage header.
 #[tokio::test]
 async fn a_group_session_shows_the_groups_core_memories_only() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"*\"]\n",
@@ -599,7 +601,7 @@ async fn a_group_session_shows_the_groups_core_memories_only() {
 /// them) and the guest's own with one. Without shared memories the section is left out.
 #[tokio::test]
 async fn a_guest_dm_shows_shared_memories_read_only_and_its_own() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"*\"]\n",
@@ -652,7 +654,7 @@ async fn a_guest_dm_shows_shared_memories_read_only_and_its_own() {
 /// no memory section at all when there are none.
 #[tokio::test]
 async fn a_session_without_a_user_shows_shared_memories_only() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"*\"]\n",
@@ -686,7 +688,7 @@ async fn a_session_without_a_user_shows_shared_memories_only() {
 /// characters against it, and memories that aren't core don't count.
 #[tokio::test]
 async fn each_scope_counts_its_core_characters_against_memory_cap() {
-    let home = Home::new();
+    let home = Home::new().await;
     home.write(
         "agents/jeeves/agent.toml",
         "models = [\"anthropic/a\"]\ntools = [\"*\"]\nmemory_cap = 100\n",

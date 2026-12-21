@@ -22,24 +22,24 @@ use doozers_proto::channel::v1::{
     self as pb, EventAck, EventsRequest, EventsResponse, events_request,
 };
 use doozers_proto::plugin::v1::{
-    BlobChunk, GetBlobRequest, GetBlobResponse, PutBlobRequest, ReleaseBlobRequest, blob_chunk,
-    describe_response,
+    BlobChunk, GetBlobRequest, GetBlobResponse, ReleaseBlobRequest, blob_chunk, describe_response,
 };
 use doozers_proto::types::v1::BlobRef;
-use doozers_store::{BlobMeta, BlobReader, BlobStore};
+use doozers_store::{BlobMeta, BlobStore};
 use doozers_types::{
     Channel, ChannelEvent, ChannelInfo, Error, EventId, InboundMessage, MediaRef, MessageId,
     OutboundMessage, Result, Timestamp,
 };
 use futures::channel::mpsc;
 use futures::stream::{self, BoxStream, Stream, StreamExt as _};
-use tokio::io::AsyncReadExt as _;
 use tokio_util::io::StreamReader;
 use tonic::{Code, Status, Streaming};
 use tracing::{Instrument as _, debug, info, warn};
 
-use super::{LaunchedPlugin, PluginConnection, RemotePlugin, Secrets};
-use crate::config::InstanceName;
+use tokio::sync::Semaphore;
+
+use super::{LaunchedPlugin, PluginConnection, RemotePlugin, Secrets, upload};
+use crate::config::{DEFAULT_SEND_CONCURRENCY, DEFAULT_SEND_DEADLINE, InstanceName};
 
 /// How long a `GetBlob` call may wait for its response, and a transfer for each chunk, before
 /// the core gives up on it (and leaves the event unacked, to come again).
@@ -47,6 +47,35 @@ pub const BLOB_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a `ReleaseBlob` call may take.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The limits on the calls one channel instance makes to its plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelLimits {
+    /// The largest attachment fetched from the plugin, in bytes.
+    pub max_blob: u64,
+    /// How long one call to send a message (its attachments included) may take.
+    pub send_deadline: Duration,
+    /// How many calls to send a message run at once.
+    pub send_concurrency: usize,
+}
+
+impl ChannelLimits {
+    /// The default send deadline and concurrency ([`DEFAULT_SEND_DEADLINE`],
+    /// [`DEFAULT_SEND_CONCURRENCY`]) and attachments of at most `max_blob` bytes.
+    pub fn new(max_blob: u64) -> Self {
+        Self {
+            max_blob,
+            send_deadline: DEFAULT_SEND_DEADLINE,
+            send_concurrency: DEFAULT_SEND_CONCURRENCY as usize,
+        }
+    }
+}
+
+impl From<u64> for ChannelLimits {
+    fn from(max_blob: u64) -> Self {
+        Self::new(max_blob)
+    }
+}
 
 /// A launched plugin's channel service as a [`Channel`]. One per launch: a restarted plugin gets
 /// a new one.
@@ -70,6 +99,9 @@ struct Shared {
     connection: PluginConnection,
     blobs: BlobStore,
     max_blob: u64,
+    send_deadline: Duration,
+    /// Permits for the calls to send a message that may run at once.
+    sends: Semaphore,
     secrets: Secrets,
     span: tracing::Span,
     /// The ack half of the newest `Events` stream.
@@ -100,7 +132,11 @@ impl RemoteChannel {
     ///
     /// [`Error::InvalidRequest`] if `Describe` has no channel capabilities or no valid output
     /// mode (the launch checks both already).
-    pub fn new(plugin: &LaunchedPlugin, blobs: BlobStore, max_blob: u64) -> Result<Self> {
+    pub fn new(
+        plugin: &LaunchedPlugin,
+        blobs: BlobStore,
+        limits: impl Into<ChannelLimits>,
+    ) -> Result<Self> {
         let parts = Parts {
             instance: &plugin.instance,
             connection: &plugin.connection,
@@ -109,7 +145,7 @@ impl RemoteChannel {
             secrets: Secrets::new(Arc::clone(&plugin.secrets)),
             span: &plugin.span,
         };
-        Self::from_parts(&parts, blobs, max_blob)
+        Self::from_parts(&parts, blobs, limits)
     }
 
     /// [`RemoteChannel::new`] for a remote plugin.
@@ -117,7 +153,11 @@ impl RemoteChannel {
     /// # Errors
     ///
     /// As for [`RemoteChannel::new`].
-    pub fn from_remote(plugin: &RemotePlugin, blobs: BlobStore, max_blob: u64) -> Result<Self> {
+    pub fn from_remote(
+        plugin: &RemotePlugin,
+        blobs: BlobStore,
+        limits: impl Into<ChannelLimits>,
+    ) -> Result<Self> {
         let parts = Parts {
             instance: &plugin.instance,
             connection: &plugin.connection,
@@ -126,11 +166,16 @@ impl RemoteChannel {
             secrets: plugin.secrets.clone(),
             span: &plugin.span,
         };
-        Self::from_parts(&parts, blobs, max_blob)
+        Self::from_parts(&parts, blobs, limits)
     }
 
     /// [`RemoteChannel::new`] from parts.
-    pub(super) fn from_parts(parts: &Parts<'_>, blobs: BlobStore, max_blob: u64) -> Result<Self> {
+    pub(super) fn from_parts(
+        parts: &Parts<'_>,
+        blobs: BlobStore,
+        limits: impl Into<ChannelLimits>,
+    ) -> Result<Self> {
+        let limits = limits.into();
         let Some(describe_response::Capabilities::Channel(capabilities)) =
             &parts.describe.capabilities
         else {
@@ -148,7 +193,9 @@ impl RemoteChannel {
             instance: parts.instance.clone(),
             connection: parts.connection.clone(),
             blobs,
-            max_blob,
+            max_blob: limits.max_blob,
+            send_deadline: limits.send_deadline,
+            sends: Semaphore::new(limits.send_concurrency.max(1)),
             secrets: parts.secrets.clone(),
             span: parts.span.clone(),
             acks: Mutex::new(None),
@@ -210,20 +257,38 @@ impl Channel for RemoteChannel {
 
     async fn send(&self, mut msg: OutboundMessage) -> Result<MessageId> {
         let shared = &self.shared;
-        let attachments = std::mem::take(&mut msg.attachments);
-        let mut request = outbound_to_proto(msg)?;
-        for media in attachments {
-            request.attachments.push(shared.put_blob(media).await?);
-        }
-        let response = shared
-            .connection
-            .channel()
-            .send(request)
-            .instrument(shared.span.clone())
+        // The instance's own limit, so one that is slow doesn't take the others' sends.
+        let _permit = shared
+            .sends
+            .acquire()
             .await
-            .map_err(|status| shared.rpc_error("Send", &status))?;
-        MessageId::new(response.into_inner().message_id)
-            .map_err(|_| Error::other("the plugin's Send returned an empty message id"))
+            .map_err(|_| Error::unavailable("the plugin's channel is closed"))?;
+        let call = async {
+            let attachments = std::mem::take(&mut msg.attachments);
+            let mut request = outbound_to_proto(msg)?;
+            for media in attachments {
+                request.attachments.push(shared.put_blob(media).await?);
+            }
+            let response = shared
+                .connection
+                .channel()
+                .send(request)
+                .instrument(shared.span.clone())
+                .await
+                .map_err(|status| shared.rpc_error("Send", &status))?;
+            MessageId::new(response.into_inner().message_id)
+                .map_err(|_| Error::other("the plugin's Send returned an empty message id"))
+        };
+        // A call that doesn't end in time is unavailable, like one cut off by a restart: the
+        // outbox sends it again.
+        tokio::time::timeout(shared.send_deadline, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::unavailable(format!(
+                    "Send: no answer within {:?}",
+                    shared.send_deadline
+                )))
+            })
     }
 }
 
@@ -241,23 +306,10 @@ impl Shared {
         self.secrets.scrub(text)
     }
 
-    /// A failed call as a component error, its message scrubbed: `UNAVAILABLE` stays
-    /// [`Error::Unavailable`] (the outbox retries it), and so do `CANCELLED`, `UNKNOWN`, and
-    /// `DEADLINE_EXCEEDED`, which a call gets when the plugin dies or drains for a restart
-    /// mid-call. `UNKNOWN` is also what the SDK sends for a plugin's own generic errors
-    /// (`Error::Other`, via `status_from_error`), so those are retryable too. `INVALID_ARGUMENT`
-    /// is [`Error::InvalidRequest`], `NOT_FOUND` is [`Error::NotFound`].
+    /// A failed call as a component error, its message scrubbed ([`upload::rpc_error`]): the
+    /// outbox retries an unavailable one.
     fn rpc_error(&self, call: &str, status: &Status) -> Error {
-        let message = self.scrub(status.message());
-        match status.code() {
-            Code::Unavailable => Error::unavailable(format!("{call}: {message}")),
-            code @ (Code::Cancelled | Code::Unknown | Code::DeadlineExceeded) => {
-                Error::unavailable(format!("{call} failed: {code:?}: {message}"))
-            }
-            Code::InvalidArgument => Error::InvalidRequest(format!("{call}: {message}")),
-            Code::NotFound => Error::NotFound(format!("{call}: {message}")),
-            code => Error::other(format!("{call} failed: {code:?}: {message}")),
-        }
+        upload::rpc_error(&self.secrets, call, status)
     }
 
     /// Queues `handles` for release.
@@ -457,78 +509,18 @@ impl Shared {
         get_blob_failed(&self.secrets, status)
     }
 
-    /// Uploads one outbound attachment with `PutBlob` and returns the plugin's handle. The
-    /// header carries the core's id (the content's SHA-256), so a plugin can check the bytes.
+    /// Uploads one outbound attachment with `PutBlob` and returns the plugin's handle
+    /// ([`upload::put_blob`]).
     async fn put_blob(&self, media: MediaRef) -> Result<BlobRef> {
-        let blob = self
-            .blobs
-            .get(&media.id)
-            .await
-            .map_err(|e| Error::other(format!("cannot read attachment {}: {e}", media.id)))?
-            .ok_or_else(|| Error::NotFound(format!("attachment {} is not stored", media.id)))?;
-        let header = PutBlobRequest {
-            chunk: Some(BlobChunk {
-                part: Some(blob_chunk::Part::Header(BlobRef {
-                    id: media.id.to_string(),
-                    media_type: media.media_type,
-                    size: blob.media.size,
-                    name: media.name,
-                })),
-            }),
-        };
-        let read_error = Arc::new(Mutex::new(None));
-        let requests = stream::once(async move { header })
-            .chain(put_chunks(blob.reader, Arc::clone(&read_error)));
-        let response = self
-            .connection
-            .plugin()
-            .put_blob(requests)
-            .instrument(self.span.clone())
-            .await;
-        // A read failure (a damaged blob) cut the upload short; it is the real cause.
-        if let Some(error) = lock(&read_error).take() {
-            return Err(Error::other(format!(
-                "cannot read attachment {}: {error}",
-                media.id
-            )));
-        }
-        response
-            .map_err(|status| self.rpc_error("PutBlob", &status))?
-            .into_inner()
-            .blob
-            .ok_or_else(|| Error::other("the plugin's PutBlob returned no handle"))
+        upload::put_blob(
+            &self.connection,
+            &self.blobs,
+            &self.secrets,
+            &self.span,
+            media,
+        )
+        .await
     }
-}
-
-/// `blob`'s data as `PutBlob` chunks of at most [`MAX_BLOB_CHUNK_SIZE`] bytes. A read error ends
-/// the stream early (so the plugin refuses the short upload) and is kept in `error`.
-fn put_chunks(
-    reader: BlobReader,
-    error: Arc<Mutex<Option<io::Error>>>,
-) -> impl Stream<Item = PutBlobRequest> + Send + 'static {
-    stream::unfold(Some(reader), move |reader| {
-        let error = Arc::clone(&error);
-        async move {
-            let mut reader = reader?;
-            let mut data = Vec::with_capacity(MAX_BLOB_CHUNK_SIZE);
-            let limit = u64::try_from(MAX_BLOB_CHUNK_SIZE).expect("fits in u64");
-            match (&mut reader).take(limit).read_to_end(&mut data).await {
-                Ok(0) => None,
-                Ok(_) => Some((
-                    PutBlobRequest {
-                        chunk: Some(BlobChunk {
-                            part: Some(blob_chunk::Part::Data(data)),
-                        }),
-                    },
-                    Some(reader),
-                )),
-                Err(e) => {
-                    *lock(&error) = Some(e);
-                    None
-                }
-            }
-        }
-    })
 }
 
 /// Why an attachment wasn't stored.

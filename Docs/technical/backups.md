@@ -101,13 +101,13 @@ plain file, and for a live WAL database that is the wrong thing to copy. So the 
    staged file is never archived as itself wherever the backup directory is. It's where each
    snapshot goes, as an empty 0600 file first (the same trick as the snapshot's own files, so the
    mode is private).
-3. For each database, in name order, it opens
-   `MemoryStore::open(path, OpenOptions::new() .keep_journal_mode().readers(1))` and calls
-   `vacuum_into` into the staged file. The journal mode is whatever the file is in, so the daemon's
-   choice (`[core] journal_mode`) is never undone by a backup. In WAL mode `VACUUM INTO` runs on a
-   read connection and doesn't block the writer, so a daemon with the database open keeps writing;
-   in a rollback mode the writes queue for the copy, as for `doozers.db`. Another handle on the file
-   (the daemon's) is fine, and closing this one doesn't delete the WAL while the other is open.
+3. For each database, in name order, it calls `MemoryStore::snapshot(path, staged)`, which opens the
+   file as it is and runs `VACUUM INTO` into the staged file. The journal mode is whatever the file
+   is in, so the daemon's choice (`[core] journal_mode`) is never undone by a backup. In WAL mode
+   `VACUUM INTO` runs on a read connection and doesn't block the writer, so a daemon with the
+   database open keeps writing; in a rollback mode the writes queue for the copy, as for
+   `doozers.db`. Another handle on the file (the daemon's) is fine, and closing this one doesn't
+   delete the WAL while the other is open.
 
 When the walk reaches the live `memory.db`, `Walk::file` appends the staged snapshot under the live
 name (`agents/<agent>/memory.db`, mode 0600), so the tar stays in name order and a restore puts
@@ -121,8 +121,11 @@ listed the directories is not in the backup (the walk leaves any `memory.db` wit
 rather than copy it raw), and a symbolic link is skipped with the walk's warning like any other
 link, so a linked `memory.db` has to be backed up by hand.
 
-`MemoryStore::open` migrates the file to the binary's memory schema, so a database that is behind is
-migrated by being snapshotted.
+The memory databases are snapshotted before `doozers.db`: they hold ids of its `instances`, which
+only grow, so a `doozers.db` snapshot taken later has every instance a memory snapshot refers to.
+`MemoryStore::snapshot` doesn't migrate the file, so the snapshot has the schema version the
+database has. Opening a memory database as a `MemoryStore` needs the `doozers.db` its group owners'
+instance ids come from, which a backup doesn't have to read.
 
 ## The `Backup` RPC
 
@@ -173,10 +176,8 @@ The snapshot also holds the memory databases, taken the same way as for `doozers
 hook is synchronous and runs on a thread of Tokio's blocking pool, where `MemoryStore` (async) is
 driven with `Handle::block_on`; the memory databases are separate files, so nothing waits on
 `doozers.db`'s migration connection. A memory database that can't be snapshotted fails the hook like
-any other failure, so the upgrade doesn't start. Opening a memory database for the snapshot migrates
-it to the binary's memory schema first (`MemoryStore::open` always does), so after a release that
-changes the memory schema this hook's copy of a database that was behind is already migrated; it is
-the `doozers.db` snapshot that is the old schema.
+any other failure, so the upgrade doesn't start. The snapshot doesn't migrate a memory database, so
+this hook's copy of one that was behind has the old memory schema, like the `doozers.db` snapshot.
 
 After a successful snapshot, `prune_pre_migration` keeps the newest `KEEP_PRE_MIGRATION` (5)
 pre-migration snapshots and deletes the files of older stems. Only names the module makes

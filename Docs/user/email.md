@@ -7,27 +7,21 @@ new mail and answers by SMTP, in the same thread.
 
 Give Doozers a mailbox of its own. It reads every new message in the folder it watches.
 
-[Install the plugin](configuration.md#instances) and add an instance:
+[Install the plugin](configuration.md#instances), with its table `[channel.mail]` and
+`component = "email"` in `doozers.toml`:
 
 ```toml
 [channel.mail]
 component = "email"
-
-[channel.mail.config]
-address = "giles@example.com"
-name = "Giles"
-authserv_id = "mx.example.com"
-
-[channel.mail.config.imap]
-host = "imap.example.com"
-user = "giles@example.com"
-password = { secret = "mail" }
-
-[channel.mail.config.smtp]
-host = "smtp.example.com"
-user = "giles@example.com"
-password = { secret = "mail" }
 ```
+
+Then add the channel on the [Channels page](web.md#adding-a-channel): choose the plugin `email`,
+name it, and fill in the form. The form's fields are the settings in the table below, with the same
+names (`imap.host`, `smtp.user`, and so on). Doozers keeps the two passwords in its secret store.
+
+An install upgraded from a version that kept these settings in the table's `config` keeps working.
+The first time Doozers starts, it creates a channel from each table that has a `config`, and then
+ignores `config`. [Secrets](configuration.md#secrets) has the details.
 
 Email senders are identities of the form `email:<address>`. Every email instance shares this
 namespace, so your identity `email:me@example.com` covers all of them. The domain of an address
@@ -39,6 +33,18 @@ from the address to add. The message must pass the
 [check of who can write to Doozers](#who-can-write-to-doozers), like any other. Doozers replies by
 email when it has added the identity. An install upgraded from a version without users keeps the
 identities of [`[owner]`](configuration.md#owner), which Doozers imported once.
+
+### Adding a mailbox as a member
+
+You don't need an admin to use a mailbox of your own. Once an admin has defined the `email` plugin,
+add the channel on **Channels** in the **You** group of the sidebar, as
+[Your channels](web.md#your-channels) describes, with your own mailbox's settings. Only your own
+address can write to it. Doozers drops mail from any other address, even if your mail server vouches
+for it, and no page shows the passwords again.
+
+Add your address on the **Identities** page as above, then open the channel, choose **Routes**, and
+add a route that names your agent. An address you link through your own mailbox counts on that
+mailbox only.
 
 ## Settings
 
@@ -52,7 +58,7 @@ identities of [`[owner]`](configuration.md#owner), which Doozers imported once.
 | `imap.port`          | by `tls`     | 993 for `implicit`, 143 otherwise                                |
 | `imap.tls`           | `"implicit"` | `"implicit"` (TLS from the start), `"starttls"`, or `"none"`     |
 | `imap.user`          | (required)   | The IMAP user name                                               |
-| `imap.password`      | (required)   | The IMAP password; use a secret reference                        |
+| `imap.password`      | (required)   | The IMAP password, a secret                                      |
 | `imap.mailbox`       | `"INBOX"`    | The folder to watch                                              |
 | `imap.idle`          | `true`       | Wait for new mail with IMAP IDLE when the server offers it       |
 | `imap.idle_timeout`  | `"10m"`      | Restart IDLE this often (at most `"29m"`)                        |

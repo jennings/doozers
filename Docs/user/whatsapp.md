@@ -24,17 +24,21 @@ account, nothing you type there reaches the agent, including the "Message yourse
 
 ## Setting up
 
-Add the channel to `doozers.toml`:
+Define the plugin in `doozers.toml`:
 
 ```toml
 [channel.whatsapp]
 component = "whatsapp"
 ```
 
+Then add the channel on the [Channels page](web.md#adding-a-channel) of the web UI: choose the
+plugin `whatsapp`, name it, and save. Every [setting](#settings) is optional, so the form can stay
+as it is.
+
 Your own WhatsApp number is your [identity](#identities).
 
-Start Doozers and [link the account](#linking). Then send a message from your WhatsApp to Doozers'
-number, and [pick an agent for the chat](#conversations).
+[Link the account](#linking). Then send a message from your WhatsApp to Doozers' number, and
+[pick an agent for the chat](#conversations).
 
 ## Settings
 
@@ -67,7 +71,9 @@ name the key, e.g. `invalid config: phone_number: starts with 0`.
 ## Linking
 
 While no device is linked, the web chat's [admin page](web.md#linking-a-channel) shows a code to
-link with. `doozers status` shows the same code as text.
+link with. `doozers status` shows the same code as text. For a channel you added yourself, the code
+is on the channel's page under **Channels** in the **You** group, which reloads itself while it
+waits.
 
 ### With a QR code
 
@@ -94,8 +100,9 @@ The code is good for about three minutes. WhatsApp may also send a notification 
 The status turns to `connected`, and the phone lists the new device under **Linked devices** with
 the name from `device_name`.
 
-The plugin keeps its session in `data/channel/<instance>/whatsapp.db`. It isn't included in
-[backups](backups.md), so link the device again after a restore.
+The plugin keeps its session in `data/channel/<id>/whatsapp.db`, where `<id>` is the number of the
+channel instance, shown as **Id** on the channel's page on the [Channels page](web.md#channels). It
+isn't included in [backups](backups.md), so link the device again after a restore.
 **Anyone who can read that file can act as the linked device.**
 
 An earlier release kept the session in `data/plugins/<instance>/`. Doozers doesn't move it, so link
@@ -133,6 +140,20 @@ A message from an identity that no user has is dropped, except `/link` and a cod
 
 WhatsApp messages are end-to-end encrypted, so a sender can't be forged and every message counts as
 verified.
+
+## Use your own number as a member
+
+You don't need an admin to link a number of your own. Once an admin has defined the `whatsapp`
+plugin, add the channel on **Channels** in the **You** group of the sidebar, as
+[Your channels](web.md#your-channels) describes, and [link the account](#linking) from the channel's
+page. Only you can use it. It answers your identity and drops messages from every other number.
+
+The linked session lives on the machine that runs Doozers, as for any channel, so whoever runs
+Doozers can use the number. Use a number you can afford to lose, as the warning at the top says.
+
+Make a code on the **Identities** page for `whatsapp`, and send `/link` and the code to the number
+from your phone. Only your own code works there, and the number you link counts on this channel
+only. Then open the channel, choose **Routes**, and add a route that names your agent.
 
 ## Conversations
 

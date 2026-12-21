@@ -48,7 +48,7 @@ message DescribeRequest {
 }
 
 message DescribeResponse {
-  // 4: config schema, deferred (plugins validate in Configure).
+  // 4: an earlier config schema, replaced by instance_fields.
   // 12: toolset capabilities (toolsets are MCP servers).
   reserved 4, 12;
 
@@ -60,12 +60,76 @@ message DescribeResponse {
   string version = 3;
   // Sandbox grants the plugin would like. Advisory only: shown in doozers status, never applied.
   SandboxGrants requested_grants = 5;
+  // The settings an instance of the plugin has, for the forms that create instances and for the
+  // core to check an instance's settings against before Configure. A non-empty list counts as
+  // declared, whether or not declares_instance_fields is set.
+  repeated InstanceField instance_fields = 6;
+  // Announces that the plugin declares its instance settings in instance_fields. An empty list
+  // then means the plugin has no settings, and the core refuses any setting an instance has. When
+  // it isn't set and the list is empty (a plugin that predates instance_fields), the plugin says
+  // nothing: the core sends the settings as they are and the plugin's own validation in Configure
+  // is all there is.
+  bool declares_instance_fields = 7;
   // What the kind service can do. Set to the variant matching kind.
   oneof capabilities {
     doozers.provider.v1.ProviderCapabilities provider = 10;
     doozers.channel.v1.ChannelCapabilities channel = 11;
     doozers.environment.v1.EnvironmentCapabilities environment = 13;
   }
+}
+
+// One setting of a plugin instance. A key is a name in the instance's config JSON object, or a
+// dotted path to a name inside nested objects ("imap.host" is host in the object imap).
+message InstanceField {
+  // The key. Unique among the plugin's fields, and no key is a prefix of another at a dot ("imap"
+  // and "imap.host" can't both be fields).
+  string key = 1;
+  // A short name for a form, e.g. "Server password".
+  string label = 2;
+  // One or two sentences saying what the setting does and what to enter. May be empty.
+  string help = 3;
+  // What the value is.
+  InstanceFieldType type = 4;
+  // Whether an instance must set it. A required field has no default.
+  bool required = 5;
+  // The value used when the instance doesn't set the field, as JSON of the field's type, or empty
+  // for none. A secret field has none.
+  string default_json = 6;
+  // Whether the value is a credential: the core keeps it out of logs and never shows it again
+  // once set. Only a string or a string map field can be a secret.
+  bool secret = 7;
+  // The values an enum field accepts, in the order a form lists them. Empty for other types.
+  repeated string choices = 8;
+  // Whether a string value can span lines (a PEM certificate), so a form offers a text area. Only
+  // a string field can be.
+  bool multiline = 9;
+  // What a form shows for each of an enum field's choices, in the same order, when the value isn't
+  // what a person would read. Empty: the form shows the values. Otherwise one per choice.
+  repeated string choice_labels = 10;
+}
+
+// The type of an instance field's value.
+enum InstanceFieldType {
+  INSTANCE_FIELD_TYPE_UNSPECIFIED = 0;
+  // A JSON string.
+  INSTANCE_FIELD_TYPE_STRING = 1;
+  // A JSON integer, 64 bits signed.
+  INSTANCE_FIELD_TYPE_INTEGER = 2;
+  // A JSON boolean.
+  INSTANCE_FIELD_TYPE_BOOLEAN = 3;
+  // A JSON string that is one of the field's choices.
+  INSTANCE_FIELD_TYPE_ENUM = 4;
+  // A JSON array of strings.
+  INSTANCE_FIELD_TYPE_STRING_LIST = 5;
+  // A number of bytes: a non-negative JSON integer, or a JSON string with a unit, such as
+  // "50 MiB" (B, KiB, MiB, GiB, with an optional space).
+  INSTANCE_FIELD_TYPE_BYTE_SIZE = 6;
+  // A length of time: a JSON string of integers with units, such as "30s" or "1h30m" (ms, s, m,
+  // h, d).
+  INSTANCE_FIELD_TYPE_DURATION = 7;
+  // A JSON object whose values are strings, with keys the plugin doesn't know in advance, such as
+  // HTTP headers.
+  INSTANCE_FIELD_TYPE_STRING_MAP = 8;
 }
 
 // Sandbox grants, in the shape of an instance's sandbox table in doozers.toml (PLAN section 12.4).
@@ -87,6 +151,14 @@ message ConfigureRequest {
   string instance = 1;
   // The instance's config table as a JSON object, secrets already resolved.
   string config_json = 2;
+  // Channels over a remote connection only: an opaque key that is the same on every connection of
+  // one instance, random, and never another instance's, which the plugin may keep the instance's
+  // state under. It isn't the instance name (which people change) or a database id (which two
+  // cores sharing a plugin server would both have). A plugin that sees a second connection
+  // configured with a key it holds a connection for serves the newer one; the older is closed.
+  // Empty from a core that predates the key, and for a launched plugin, which has a data
+  // directory of its own.
+  bytes instance_key = 3;
 }
 
 message ConfigureResponse {
@@ -95,7 +167,13 @@ message ConfigureResponse {
   string identity_namespace = 1;
 }
 
-message ShutdownRequest {}
+message ShutdownRequest {
+  // Remote channels only: the instance is being removed for good, so the plugin may delete the
+  // state it keeps under the connection's instance_key. Best effort: a core that can't connect
+  // when it removes an instance sends nothing, and the plugin deletes state nobody has used for
+  // a long time on its own.
+  bool forget = 1;
+}
 
 message ShutdownResponse {}
 

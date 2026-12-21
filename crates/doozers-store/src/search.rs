@@ -5,9 +5,10 @@
 //! cascade from a session), so nothing here writes it. Tool inputs and results, reasoning, and
 //! media aren't indexed.
 
-use doozers_types::{AgentId, ConversationId, Role, Timestamp, UserId};
+use doozers_types::{AgentId, ConversationId, Kind, Role, Timestamp, UserId};
 use rusqlite::params;
 
+use crate::instances::live_id;
 use crate::messages::{StoredMessageId, parse_role};
 use crate::sessions::{SessionId, SessionKind};
 use crate::{Result, Store, get_time, parse_id, query_all};
@@ -110,8 +111,18 @@ impl Store {
             return Ok(Vec::new());
         };
         self.read(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT m.id, m.session_id, m.seq, m.role, m.created_at, s.channel,
+            let channel = match &scope.channel {
+                Some(name) => match live_id(conn, Kind::Channel, name)? {
+                    Some(id) => Some(id),
+                    None => return Ok(Vec::new()),
+                },
+                None => None,
+            };
+            let mut stmt = conn.prepare_cached(concat!(
+                "SELECT m.id, m.session_id, m.seq, m.role, m.created_at,
+                        (SELECT ",
+                crate::instances::qualified_name_sql!("i"),
+                " FROM instances i WHERE i.id = s.channel_instance_id),
                         s.conversation, snippet(search, 0, ?8, ?9, ?10, ?11)
                  FROM search
                  JOIN messages m ON m.id = search.rowid
@@ -120,17 +131,17 @@ impl Store {
                    AND s.agent = ?2
                    AND (?3 IS NULL OR s.kind = ?3)
                    AND (?4 IS NULL OR s.user_id = ?4)
-                   AND (?5 IS NULL OR s.channel = ?5)
+                   AND (?5 IS NULL OR s.channel_instance_id = ?5)
                    AND (?6 IS NULL OR s.conversation = ?6)
                  ORDER BY rank, m.id DESC
-                 LIMIT ?7",
-            )?;
+                 LIMIT ?7"
+            ))?;
             let params = params![
                 query,
                 scope.agent.as_str(),
                 scope.kind.map(SessionKind::as_str),
                 scope.user.as_ref().map(UserId::as_str),
-                scope.channel,
+                channel,
                 scope.conversation.as_ref().map(ConversationId::as_str),
                 limit,
                 SNIPPET_START,

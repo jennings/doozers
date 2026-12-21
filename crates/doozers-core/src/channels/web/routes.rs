@@ -225,10 +225,12 @@ async fn render_form(
 ) -> Response {
     let config = pages.routes.config().get();
     let mut channels = vec![("".to_owned(), "Any channel".to_owned())];
+    // A user's channel has routes of its own, made by its owner: an admin's can't name it.
     channels.extend(
         config
-            .channels
+            .channel_instances
             .keys()
+            .filter(|c| !c.is_owned())
             .map(|c| (c.to_string(), c.to_string())),
     );
     let kinds = vec![
@@ -240,11 +242,13 @@ async fn render_form(
     if form.agent.is_empty() {
         agents.push((String::new(), "Choose an agent".to_owned()));
     }
+    // A route serves every user, so it may name only a global agent.
     agents.extend(
         config
             .agents
-            .keys()
-            .map(|id| (id.to_string(), agent_label(&config, id))),
+            .values()
+            .filter(|agent| agent.is_global())
+            .map(|agent| (agent.id.to_string(), agent_label(&config, &agent.id))),
     );
     let befores = if editing.is_some() {
         Vec::new()

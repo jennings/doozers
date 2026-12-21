@@ -215,13 +215,13 @@ run killed with the process is settled by `recover` at the next start.
 
 ## Renames
 
-`workspaces.environment` is the environment instance and `workspaces.channel` the channel of a
-conversation's owner, so `doozers environment rename` and `doozers channel rename` move them with
-the other rows ([Instance rename](instance-rename.md)); a renamed instance keeps its workspaces, in
-every state, so a pending cleanup still finds its plugin. The owner's user (`workspaces.user_id`)
-isn't an instance name, so a rename leaves it as it is and the renamed channel's conversations keep
-their per-user workspaces. There is no agent rename to cover: the agent in an owner is the agent's
-id.
+`workspaces.environment_instance_id` is the environment instance and
+`workspaces.channel_instance_id` the channel of a conversation's owner. A rename of either is one
+update of the instance's row ([Instance rename](instance-rename.md)), so a renamed instance keeps
+its workspaces, in every state, and a pending cleanup still finds its plugin. The owner's user
+(`workspaces.user_id`) isn't an instance, so a rename leaves it as it is and the renamed channel's
+conversations keep their per-user workspaces. There is no agent rename to cover: the agent in an
+owner is the agent's id.
 
 ## Workspace tools
 

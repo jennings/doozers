@@ -42,6 +42,12 @@
 //! `[owner]` import. [`Users::remove_identity`] and [`Users::set_default_identity`] are the
 //! user's own changes. Each replaces the snapshot.
 //!
+//! A `/link` sent through a user's own channel links the identity on that channel alone. The
+//! owner chooses how their channel decides who a sender is (an IRC server, a mailbox), so the
+//! identity acts as the owner there and is none of their identities: nothing else resolves it.
+//! [`UserDirectory::resolve_on_channel`] reads it, [`UserDirectory::resolve`] and
+//! [`UserDirectory::has_identity`] don't, and the channel's removal deletes it.
+//!
 //! # Import
 //!
 //! `doozers.toml`'s `[owner]` is imported once, by [`Users::open`], when the import has never run
@@ -61,8 +67,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use doozers_store::{
-    ImportedUser, InviteKind, LinkRedeemed, NewIdentity, NewUser, Role, Store, StoredUser,
-    UserPreferences, UserState, Verification, canonical_identity,
+    ChannelIdentity, ImportedUser, InstanceId, InviteKind, LinkRedeemed, NewIdentity, NewUser,
+    Role, Store, StoredUser, UserPreferences, UserState, Verification, canonical_identity,
 };
 use doozers_types::{InboundMessage, NativeId, Timestamp, UserId};
 use jiff::tz::TimeZone;
@@ -70,7 +76,7 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, watch};
 use tracing::{info, warn};
 
-use crate::config::{Config, Identity, parse_timezone};
+use crate::config::{Config, Identity, InstanceName, parse_timezone};
 use crate::time_format::{DateFormat, TimeFormat};
 use crate::{identity, language_tag};
 
@@ -176,10 +182,15 @@ pub struct UserDirectory {
     by_id: HashMap<UserId, usize>,
     /// The index of each identity's user, by [`identity_key`].
     by_identity: HashMap<String, usize>,
+    /// The identities linked through a user's own channel, by the channel's name
+    /// (`<owner>:<name>`) and then [`identity_key`]: the index of the user they act as, on that
+    /// channel only. [`resolve`](Self::resolve) and [`has_identity`](Self::has_identity) never see
+    /// them.
+    by_channel: HashMap<String, HashMap<String, usize>>,
 }
 
 impl UserDirectory {
-    fn new(users: Vec<User>) -> Self {
+    fn new(users: Vec<User>, channel_identities: Vec<ChannelIdentity>) -> Self {
         let mut by_id = HashMap::with_capacity(users.len());
         let mut by_identity = HashMap::new();
         for (index, user) in users.iter().enumerate() {
@@ -188,10 +199,20 @@ impl UserDirectory {
                 by_identity.insert(identity_key(identity.identity.as_str()), index);
             }
         }
+        let mut by_channel: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        for linked in channel_identities {
+            if let Some(&index) = by_id.get(&linked.user) {
+                by_channel
+                    .entry(linked.channel)
+                    .or_default()
+                    .insert(identity_key(&linked.identity), index);
+            }
+        }
         Self {
             users,
             by_id,
             by_identity,
+            by_channel,
         }
     }
 
@@ -240,6 +261,29 @@ impl UserDirectory {
             .sender_ids()
             .find_map(|id| self.resolve(namespace, id))
     }
+
+    /// The user the message's sender is on the channel `channel`.
+    ///
+    /// On a global channel that is [`resolve_sender`](Self::resolve_sender). On a user's own
+    /// channel the identities linked through it come first (they act as its owner on this channel
+    /// and nowhere else), and then everyone's shared identities, as on a global channel. A
+    /// message through a user's channel is for its owner alone, so the identities another user
+    /// linked through theirs are never read here.
+    pub fn resolve_on_channel(
+        &self,
+        channel: &InstanceName,
+        namespace: &str,
+        message: &InboundMessage,
+    ) -> Option<&User> {
+        if let Some(linked) = self.by_channel.get(channel.as_str())
+            && let Some(&index) = message
+                .sender_ids()
+                .find_map(|id| linked.get(&identity_key(&format!("{namespace}:{id}"))))
+        {
+            return Some(&self.users[index]);
+        }
+        self.resolve_sender(namespace, message)
+    }
 }
 
 /// The key identities are compared by: the joined identity in its
@@ -268,8 +312,19 @@ impl Default for UserList {
 impl UserList {
     /// Starts with `users`.
     pub fn new(users: Vec<User>) -> Self {
+        Self::with_channel_identities(users, Vec::new())
+    }
+
+    /// Starts with `users` and the identities linked through users' own channels.
+    pub fn with_channel_identities(
+        users: Vec<User>,
+        channel_identities: Vec<ChannelIdentity>,
+    ) -> Self {
         Self {
-            current: Arc::new(RwLock::new(Arc::new(UserDirectory::new(users)))),
+            current: Arc::new(RwLock::new(Arc::new(UserDirectory::new(
+                users,
+                channel_identities,
+            )))),
             changes: Arc::new(watch::Sender::new(0)),
         }
     }
@@ -282,11 +337,17 @@ impl UserList {
             .clone()
     }
 
-    /// Replaces the users; messages resolved after this returns use them, and the receivers of
-    /// [`subscribe`](Self::subscribe) are woken.
+    /// Replaces the users, and nothing is linked through any user's channel; messages resolved
+    /// after this returns use them, and the receivers of [`subscribe`](Self::subscribe) are
+    /// woken.
     pub fn set(&self, users: Vec<User>) {
+        self.replace(users, Vec::new());
+    }
+
+    /// [`set`](Self::set) with the identities linked through users' own channels.
+    pub fn replace(&self, users: Vec<User>, channel_identities: Vec<ChannelIdentity>) {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) =
-            Arc::new(UserDirectory::new(users));
+            Arc::new(UserDirectory::new(users, channel_identities));
         self.changes
             .send_modify(|version| *version = version.wrapping_add(1));
     }
@@ -721,7 +782,8 @@ impl Users {
         self.list.clone()
     }
 
-    /// Reads the stored users and makes them the list the router uses.
+    /// Reads the stored users and the identities linked through users' own channels, and makes
+    /// them the list the router uses.
     async fn load(&self) -> Result<(), UsersError> {
         let users = self
             .store
@@ -730,13 +792,65 @@ impl Users {
             .into_iter()
             .map(to_user)
             .collect::<Result<Vec<_>, _>>()?;
-        self.list.set(users);
+        let channel_identities = self.store.user_channel_identities().await?;
+        self.list.replace(users, channel_identities);
         Ok(())
     }
 
     /// Replaces the snapshot after a write, as a change did.
     async fn publish(&self) -> Result<(), UserError> {
         Ok(self.load().await?)
+    }
+
+    /// Reads the snapshot again after something outside this object changed the stored
+    /// identities of a user's channel: the channel started under another name, or was removed
+    /// (which deletes what was linked through it).
+    ///
+    /// # Errors
+    ///
+    /// The database failed, or a stored user is malformed. The snapshot is as it was.
+    pub async fn reload(&self) -> Result<(), UsersError> {
+        let _changing = self.changing.lock().await;
+        self.load().await
+    }
+
+    /// The identities linked through the channel instance `channel`, by identity.
+    ///
+    /// # Errors
+    ///
+    /// The database failed.
+    pub async fn channel_links(
+        &self,
+        channel: InstanceId,
+    ) -> Result<Vec<ChannelIdentity>, UserError> {
+        self.store
+            .user_channel_identities_of(channel)
+            .await
+            .map_err(UserError::Store)
+    }
+
+    /// Revokes `identity` (`<namespace>:<native id>`) of the links made through the channel
+    /// instance `channel`, and replaces the snapshot, so its messages there stop being the
+    /// owner's from the next one on. Returns whether there was such a link.
+    ///
+    /// # Errors
+    ///
+    /// The database failed. Nothing changes.
+    pub async fn remove_channel_link(
+        &self,
+        channel: InstanceId,
+        identity: &str,
+    ) -> Result<bool, UserError> {
+        let _changing = self.changing.lock().await;
+        let removed = self
+            .store
+            .user_channel_identity_remove(channel, identity)
+            .await
+            .map_err(UserError::Store)?;
+        if removed {
+            self.publish().await?;
+        }
+        Ok(removed)
     }
 
     /// Creates an active user with `identities`, each verified at `now`. The caller picks a fresh
@@ -1055,7 +1169,10 @@ impl Users {
     /// a pending code for that namespace, links the identity to the code's user, verified as
     /// `link`, and returns the user; otherwise counts a wrong guess against the pending codes
     /// (at most `max_attempts` wrong codes kill a code) and returns `None`. The snapshot has the
-    /// identity before this returns, so the next message from it is the user's.
+    /// identity before this returns, so the next message from it is the user's. With `channel`,
+    /// a user's own channel the message came through, only that user's code counts and the
+    /// identity is linked on that channel alone ([`UserDirectory::resolve_on_channel`]): it
+    /// isn't one of the user's identities and no other channel sees it.
     ///
     /// # Errors
     ///
@@ -1068,12 +1185,20 @@ impl Users {
         code: &str,
         now: Timestamp,
         max_attempts: u32,
+        channel: Option<&InstanceName>,
     ) -> Result<Option<User>, UserError> {
         check_identity(namespace, native_id)?;
         let _changing = self.changing.lock().await;
         let redeemed = self
             .store
-            .user_link_code_redeem(namespace, native_id, code, now, max_attempts)
+            .user_link_code_redeem(
+                namespace,
+                native_id,
+                code,
+                now,
+                max_attempts,
+                channel.map(InstanceName::as_str),
+            )
             .await
             .map_err(|e| match e {
                 doozers_store::Error::IdentityTaken { identity } => {
@@ -2746,14 +2871,14 @@ mod tests {
         // A wrong code links nothing; the right one links and the snapshot has it.
         assert!(
             users
-                .redeem_link_code("whatsapp", "+15551234567", "WRONG222", at(1), 20)
+                .redeem_link_code("whatsapp", "+15551234567", "WRONG222", at(1), 20, None)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(!resolves(&list, "whatsapp", "+15551234567"));
         let ann = users
-            .redeem_link_code("whatsapp", "+15551234567", "ABCD2345", at(2), 20)
+            .redeem_link_code("whatsapp", "+15551234567", "ABCD2345", at(2), 20, None)
             .await
             .unwrap()
             .unwrap();
@@ -2761,7 +2886,7 @@ mod tests {
         assert!(resolves(&list, "whatsapp", "+15551234567"));
         // A sender that isn't an identity is invalid, and a taken one is refused.
         let err = users
-            .redeem_link_code("whatsapp", "a b", "ABCD2345", at(3), 20)
+            .redeem_link_code("whatsapp", "a b", "ABCD2345", at(3), 20, None)
             .await
             .unwrap_err();
         assert!(matches!(err, UserError::Invalid(_)), "{err}");
@@ -2770,7 +2895,7 @@ mod tests {
             .await
             .unwrap();
         let err = users
-            .redeem_link_code("whatsapp", "+15551234567", "EFGH6789", at(4), 20)
+            .redeem_link_code("whatsapp", "+15551234567", "EFGH6789", at(4), 20, None)
             .await
             .unwrap_err();
         assert!(matches!(err, UserError::IdentityTaken(_)), "{err}");

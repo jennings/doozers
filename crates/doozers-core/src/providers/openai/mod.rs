@@ -8,7 +8,9 @@ mod provider;
 mod request;
 mod stream;
 
-pub use config::{DEFAULT_BASE_URL, DEFAULT_IMAGE_TYPES, Dialect, ModelSettings, OpenAiConfig};
+pub use config::{
+    DEFAULT_BASE_URL, DEFAULT_IMAGE_TYPES, Dialect, ModelSettings, OpenAiConfig, instance_fields,
+};
 pub use provider::OpenAiProvider;
 
 /// The API family name in [`doozers_types::Opaque::api`] for data this provider produces and

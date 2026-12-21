@@ -1,5 +1,6 @@
 //! The `Describe` cache (PLAN section 7.9): what a plugin binary reported, so `doozers status` can
-//! show a plugin's capabilities and requested grants while it isn't running.
+//! show a plugin's capabilities, requested grants, and the instance settings it declares while it
+//! isn't running.
 //!
 //! One file per instance, `<root>/cache/describe/<kind>/<instance>.json`, rewritten at every
 //! launch. Its key is the binary's SHA-256, the version the plugin reported, and the instance's
@@ -11,11 +12,13 @@ use std::io;
 use std::path::PathBuf;
 
 use doozers_proto::plugin::v1::DescribeResponse;
+use doozers_types::InstanceField;
 use serde::{Deserialize, Serialize};
 
 use super::grpc::hex;
+use super::instance::declared_fields;
 use super::write_private;
-use crate::config::{ConfigHash, InstanceName, Kind};
+use crate::config::{ConfigHash, Kind};
 use crate::paths::DataRoot;
 
 /// What a plugin reported in `Describe`, for `doozers status`.
@@ -26,6 +29,11 @@ pub struct DescribeInfo {
     pub version: String,
     /// The sandbox grants it asked for. Advisory only: never applied.
     pub requested_grants: RequestedGrants,
+    /// The settings an instance of it has, for forms and for checking an instance's settings.
+    /// `None` for a plugin that doesn't declare them, which an entry written before they existed
+    /// also reads as.
+    #[serde(default)]
+    pub instance_fields: Option<Vec<InstanceField>>,
 }
 
 /// Sandbox grants a plugin asked for in `Describe` (PLAN section 12.4). Advisory only.
@@ -58,6 +66,8 @@ impl DescribeInfo {
                 write: grants.write,
                 unix: grants.unix,
             },
+            // The launch has refused malformed declarations.
+            instance_fields: declared_fields(describe).ok().flatten(),
         }
     }
 }
@@ -94,18 +104,26 @@ impl DescribeCache {
         self.kind
     }
 
-    fn file(&self, instance: &InstanceName) -> PathBuf {
-        self.dir.join(format!("{instance}.json"))
+    fn file(&self, instance: &(impl AsRef<str> + ?Sized)) -> PathBuf {
+        self.dir.join(format!("{}.json", instance.as_ref()))
     }
 
     /// What `instance` reported when it last ran the binary with SHA-256 `binary` under the
     /// config with hash `config`. `None` if it never did, or the file is unreadable.
     pub fn load(
         &self,
-        instance: &InstanceName,
+        instance: &(impl AsRef<str> + ?Sized),
         binary: &[u8; 32],
         config: &ConfigHash,
     ) -> Option<DescribeInfo> {
+        let entry = self.entry(instance)?;
+        (entry.binary_sha256 == hex(binary) && entry.config_hash == config.to_string())
+            .then_some(entry.describe)
+    }
+
+    /// The entry of `instance`, whatever it was recorded for. `None` if there is none, or the file
+    /// is unreadable.
+    fn entry(&self, instance: &(impl AsRef<str> + ?Sized)) -> Option<Entry> {
         let path = self.file(instance);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -115,15 +133,18 @@ impl DescribeCache {
                 return None;
             }
         };
-        let entry: Entry = match serde_json::from_slice(&bytes) {
-            Ok(entry) => entry,
+        match serde_json::from_slice(&bytes) {
+            Ok(entry) => Some(entry),
             Err(error) => {
                 tracing::debug!(path = %path.display(), %error, "ignoring a malformed Describe cache");
-                return None;
+                None
             }
-        };
-        (entry.binary_sha256 == hex(binary) && entry.config_hash == config.to_string())
-            .then_some(entry.describe)
+        }
+    }
+
+    /// What the plugin `plugin` last reported, whatever program (or address) it was then.
+    pub fn last_plugin(&self, plugin: &str) -> Option<DescribeInfo> {
+        self.entry(&plugin_key(plugin)).map(|entry| entry.describe)
     }
 
     /// Records what `instance` reported running the binary with SHA-256 `binary` under the
@@ -134,7 +155,7 @@ impl DescribeCache {
     /// Writing the file failed.
     pub fn store(
         &self,
-        instance: &InstanceName,
+        instance: &(impl AsRef<str> + ?Sized),
         binary: &[u8; 32],
         config: &ConfigHash,
         describe: &DescribeInfo,
@@ -147,14 +168,54 @@ impl DescribeCache {
         let json = serde_json::to_vec_pretty(&entry).map_err(io::Error::other)?;
         write_private(&self.file(instance), &json)
     }
+
+    /// What the plugin `plugin` reported when it was last asked what it is, if that was for the
+    /// program (or, for a remote plugin, the address) that `fingerprint` is the SHA-256 of. The
+    /// settings a plugin declares belong to the plugin, not to an instance, so a form for a new
+    /// instance can be built before there is one.
+    pub fn load_plugin(&self, plugin: &str, fingerprint: &[u8; 32]) -> Option<DescribeInfo> {
+        self.load(&plugin_key(plugin), fingerprint, &plugin_config_hash())
+    }
+
+    /// Records what the plugin `plugin` reported, for `fingerprint`, replacing its earlier entry.
+    ///
+    /// # Errors
+    ///
+    /// Writing the file failed.
+    pub fn store_plugin(
+        &self,
+        plugin: &str,
+        fingerprint: &[u8; 32],
+        describe: &DescribeInfo,
+    ) -> io::Result<()> {
+        self.store(
+            &plugin_key(plugin),
+            fingerprint,
+            &plugin_config_hash(),
+            describe,
+        )
+    }
+}
+
+/// The key of the entry for a plugin, which can't be the key of an instance: an instance's is its
+/// id, and a plugin's name isn't a number.
+fn plugin_key(plugin: &str) -> String {
+    format!("plugin-{plugin}")
+}
+
+/// The config hash recorded with a plugin's entry: a plugin has no config of its own.
+fn plugin_config_hash() -> ConfigHash {
+    ConfigHash::of(&toml::Table::new())
 }
 
 #[cfg(test)]
 mod tests {
+    use doozers_plugin_sdk::convert::fields::instance_field_to_proto;
     use doozers_proto::channel::v1::{ChannelCapabilities, OutputMode as PbOutputMode};
     use doozers_proto::plugin::v1::{PluginKind, SandboxGrants, describe_response};
 
     use super::*;
+    use crate::config::InstanceName;
 
     fn config_hash(text: &str) -> ConfigHash {
         ConfigHash::of(&text.parse::<toml::Table>().unwrap())
@@ -168,6 +229,7 @@ mod tests {
                 unix: vec!["/run/irc.sock".into()],
                 ..RequestedGrants::default()
             },
+            instance_fields: None,
         }
     }
 
@@ -190,6 +252,7 @@ mod tests {
                     can_initiate: true,
                 },
             )),
+            ..DescribeResponse::default()
         };
         assert_eq!(DescribeInfo::from_describe(&describe), info("2.1"));
         let mut bare = describe;
@@ -199,7 +262,87 @@ mod tests {
             DescribeInfo {
                 version: "2.1".into(),
                 requested_grants: RequestedGrants::default(),
+                instance_fields: None,
             }
+        );
+    }
+
+    fn fields() -> Vec<InstanceField> {
+        vec![
+            InstanceField::string("server")
+                .label("Server")
+                .help("The host.")
+                .required(),
+            InstanceField::choice("mode", ["plain", "external"])
+                .label("Mode")
+                .default_value("plain"),
+            InstanceField::string("password").label("Password").secret(),
+        ]
+    }
+
+    #[test]
+    fn declared_fields_become_part_of_the_info() {
+        let wire = fields().iter().map(instance_field_to_proto).collect();
+        let describe = DescribeResponse {
+            version: "2.1".into(),
+            instance_fields: wire,
+            declares_instance_fields: true,
+            ..DescribeResponse::default()
+        };
+        assert_eq!(
+            DescribeInfo::from_describe(&describe).instance_fields,
+            Some(fields())
+        );
+        // Declaring none is different from not declaring.
+        let mut none = describe.clone();
+        none.instance_fields.clear();
+        assert_eq!(
+            DescribeInfo::from_describe(&none).instance_fields,
+            Some(Vec::new())
+        );
+        // A list without the announcement still declares them, and no list and no announcement
+        // says nothing.
+        let mut unannounced = describe;
+        unannounced.declares_instance_fields = false;
+        assert_eq!(
+            DescribeInfo::from_describe(&unannounced).instance_fields,
+            Some(fields())
+        );
+        unannounced.instance_fields.clear();
+        assert_eq!(
+            DescribeInfo::from_describe(&unannounced).instance_fields,
+            None
+        );
+    }
+
+    #[test]
+    fn the_cache_keeps_the_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DataRoot::new(dir.path().join("home"), dir.path()).unwrap();
+        let cache = DescribeCache::new(&root, Kind::Channel);
+        let instance = InstanceName::new("libera").unwrap();
+        let (binary, config) = ([1; 32], config_hash("network = \"libera\""));
+        let mut with_fields = info("1.0");
+        with_fields.instance_fields = Some(fields());
+        cache
+            .store(&instance, &binary, &config, &with_fields)
+            .unwrap();
+        let loaded = cache.load(&instance, &binary, &config).unwrap();
+        assert_eq!(loaded.instance_fields, Some(fields()));
+        assert_eq!(loaded, with_fields);
+
+        // An entry written before fields existed has none.
+        let path = root.cache_dir().join("describe/channel/libera.json");
+        let mut entry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        entry["describe"]
+            .as_object_mut()
+            .unwrap()
+            .remove("instance_fields");
+        fs::write(&path, entry.to_string()).unwrap();
+        assert_eq!(
+            cache.load(&instance, &binary, &config).unwrap(),
+            info("1.0")
         );
     }
 
@@ -266,5 +409,26 @@ mod tests {
                 .join("describe/provider/aperture.json")
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_plugin_has_an_entry_for_its_program_apart_from_its_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DataRoot::new(dir.path().join("home"), dir.path()).unwrap();
+        let cache = DescribeCache::new(&root, Kind::Channel);
+        let (old, new) = ([1; 32], [2; 32]);
+
+        assert_eq!(cache.load_plugin("irc", &old), None);
+        cache.store_plugin("irc", &old, &info("1.0")).unwrap();
+        assert_eq!(cache.load_plugin("irc", &old), Some(info("1.0")));
+        // Another program is another answer, though the last one is kept for a plugin that can't
+        // be asked now.
+        assert_eq!(cache.load_plugin("irc", &new), None);
+        assert_eq!(cache.last_plugin("irc"), Some(info("1.0")));
+        assert_eq!(cache.last_plugin("discord"), None);
+        cache.store_plugin("irc", &new, &info("2.0")).unwrap();
+        assert_eq!(cache.last_plugin("irc"), Some(info("2.0")));
+        // An instance keyed by id is a file of its own.
+        assert_eq!(cache.load("7", &old, &config_hash("")), None);
     }
 }

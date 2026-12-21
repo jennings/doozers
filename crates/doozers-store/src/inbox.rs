@@ -6,10 +6,11 @@
 //! events, dropped messages, consumed commands) can be inserted as `done` and serve only as
 //! dedupe keys.
 
-use doozers_types::{EventId, Timestamp, UserId};
+use doozers_types::{EventId, Kind, Timestamp, UserId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
+use crate::instances::ensure_id;
 use crate::sessions::SessionId;
 use crate::time::to_millis;
 use crate::{Error, Result, Store, get_time, parse_id, query_all, query_opt, row_id};
@@ -94,8 +95,12 @@ pub struct InboxEntry {
     pub received_at: Timestamp,
 }
 
-pub(crate) const SELECT: &str =
-    "SELECT id, instance, event_id, session_id, user_id, payload, state, received_at FROM inbox";
+pub(crate) const SELECT: &str = concat!(
+    "SELECT id, (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = instance_id),
+        event_id, session_id, user_id, payload, state, received_at FROM inbox"
+);
 
 pub(crate) fn from_row(row: &Row<'_>) -> Result<InboxEntry> {
     Ok(InboxEntry {
@@ -152,15 +157,16 @@ impl Store {
         }
         let payload = serde_json::to_string(&event.payload)?;
         self.write(move |conn| {
+            let instance = ensure_id(conn, Kind::Channel, &event.instance)?;
             let inserted = conn
                 .prepare_cached(
                     "INSERT INTO inbox
-                        (instance, event_id, session_id, user_id, payload, state, received_at)
+                        (instance_id, event_id, session_id, user_id, payload, state, received_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT (instance, event_id) DO NOTHING",
+                     ON CONFLICT (instance_id, event_id) DO NOTHING",
                 )?
                 .execute(params![
-                    event.instance,
+                    instance,
                     event.event_id.as_str(),
                     event.session,
                     event.user.as_ref().map(UserId::as_str),

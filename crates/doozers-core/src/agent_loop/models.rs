@@ -11,7 +11,7 @@ use doozers_types::ModelInfo;
 use tracing::{info, warn};
 
 use super::lock;
-use crate::config::{Config, InstanceName};
+use crate::config::InstanceName;
 use crate::registry::ResolvedModel;
 
 /// How long listing a provider's models may take before the turn goes on without the answer.
@@ -29,10 +29,12 @@ enum Known {
     Failed(Instant),
 }
 
-/// The [`ModelInfo`] of each model, by provider instance and model id.
+/// The [`ModelInfo`] of each model, by provider instance, its registration, and model id. A
+/// provider instance that was changed or replaced is registered again, so what was listed from
+/// the old one isn't used for the new.
 #[derive(Debug, Default)]
 pub(super) struct ModelInfos {
-    known: Mutex<HashMap<(InstanceName, String), Known>>,
+    known: Mutex<HashMap<(InstanceName, u64, String), Known>>,
 }
 
 impl ModelInfos {
@@ -42,12 +44,12 @@ impl ModelInfos {
     /// the provider's own media rules alone decide what it sends, and compaction takes the
     /// context window from the provider instance's configuration, else assumes
     /// [`DEFAULT_CONTEXT_WINDOW`](super::compaction::DEFAULT_CONTEXT_WINDOW) (128,000 tokens).
-    pub(super) async fn get(
-        &self,
-        model: &ResolvedModel,
-        config: &Config,
-    ) -> Option<Arc<ModelInfo>> {
-        let key = (model.instance.clone(), model.model.clone());
+    pub(super) async fn get(&self, model: &ResolvedModel) -> Option<Arc<ModelInfo>> {
+        let key = (
+            model.instance.clone(),
+            model.generation,
+            model.model.clone(),
+        );
         match lock(&self.known).get(&key) {
             Some(Known::Listed(info)) => return info.clone(),
             Some(Known::Failed(retry)) if Instant::now() < *retry => return None,
@@ -66,11 +68,7 @@ impl ModelInfos {
                 Known::Listed(info)
             }
             Ok(Err(error)) => {
-                let error = error.to_string();
-                let error = match config.providers.get(&model.instance) {
-                    Some(instance) => instance.config.scrub(&error),
-                    None => error,
-                };
+                let error = model.scrub(&error.to_string());
                 warn!(provider = %model.instance, model = %model.model, %error, "cannot list the provider's models");
                 Known::Failed(Instant::now() + LIST_MODELS_RETRY)
             }

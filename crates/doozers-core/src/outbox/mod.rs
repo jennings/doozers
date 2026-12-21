@@ -256,8 +256,8 @@ impl Outbox {
     /// [`remove`](Self::remove).
     ///
     /// For an identity, the row records the channel instance it routes to now (logged when the
-    /// row is sent, dropped, or expires); the sender routes again at each attempt. A
-    /// conversation's row is sent through its instance.
+    /// row is sent, dropped, or expires), none if several could send it; the sender routes again
+    /// at each attempt. A conversation's row is sent through its instance.
     ///
     /// # Errors
     ///
@@ -280,9 +280,15 @@ impl Outbox {
         let channels = self.inner.channels();
         let (instance, target) = match &item.to {
             Destination::Identity(identity) => {
-                let instance = match route(identity.as_str(), &slots(&channels)) {
+                let instance = match route(identity.as_str(), &slots(&channels, item.user.as_ref()))
+                {
                     Route::Send { instance, .. } => instance.to_string(),
-                    Route::Wait { instances } => join(&instances),
+                    // No one instance owns the row until the channel that will is up, so a
+                    // row that several instances could send names none.
+                    Route::Wait { instances } => match instances.as_slice() {
+                        [only] => only.to_string(),
+                        _ => String::new(),
+                    },
                     Route::CannotInitiate { instance } => {
                         return Err(OutboxError::CannotInitiate {
                             instance: instance.clone(),
@@ -555,7 +561,7 @@ impl Inner {
         let channels = self.channels();
         let (instance, target) = match &row.target {
             OutboxTarget::Recipient(identity) => {
-                match route_identity(identity, &row.instance, &channels) {
+                match route_identity(identity, &row.instance, row.user.as_ref(), &channels) {
                     Ok(routed) => routed,
                     Err(failed) => return failed,
                 }
@@ -617,11 +623,12 @@ impl Inner {
         (instance, outcome)
     }
 
-    /// Every configured channel instance, sorted by name, with its registered channel.
+    /// Every configured channel instance, sorted by name, with its registered channel. A user's
+    /// is called `<owner>:<name>`.
     fn channels(&self) -> Vec<Configured> {
         self.registry
             .config()
-            .channels
+            .channel_instances
             .values()
             .map(|instance| Configured {
                 instance: instance.name.clone(),
@@ -641,12 +648,14 @@ struct Configured {
 
 /// Where an identity's row goes now: its instance and target. When it can't be sent now, the
 /// instance to log (`stored`, the row's, if routing found none) and what to do with the row.
+/// `user` is the user the row is for.
 fn route_identity(
     identity: &NativeId,
     stored: &str,
+    user: Option<&UserId>,
     channels: &[Configured],
 ) -> Result<(String, SendTarget), (String, Outcome)> {
-    match route(identity.as_str(), &slots(channels)) {
+    match route(identity.as_str(), &slots(channels, user)) {
         Route::Send {
             instance,
             recipient,
@@ -677,16 +686,28 @@ fn route_identity(
     }
 }
 
-/// The routing view of [`Inner::channels`].
-fn slots(channels: &[Configured]) -> Vec<Slot<'_>> {
-    channels
+/// The routing view of [`Inner::channels`] for a row for `user`: the global channels, then the
+/// user's own, each by name. Another user's channel never sends it, whoever the identity is. When
+/// a global channel and the user's own serve the same namespace, the global one sends, because
+/// [`route`] takes the first of equals.
+fn slots<'a>(channels: &'a [Configured], user: Option<&UserId>) -> Vec<Slot<'a>> {
+    let mut slots: Vec<_> = channels
         .iter()
+        .filter(|configured| {
+            configured
+                .instance
+                .owner()
+                .is_none_or(|owner| Some(&owner) == user)
+        })
         .map(|configured| Slot {
             instance: &configured.instance,
             component: &configured.component,
             info: configured.channel.as_deref().map(Channel::info),
         })
-        .collect()
+        .collect();
+    // Stable, so each group stays sorted by name.
+    slots.sort_by_key(|slot| slot.instance.is_owned());
+    slots
 }
 
 /// Instance names joined with `,`: the instances a row may go to, when several could.

@@ -8,7 +8,8 @@ use doozers_proto::channel::v1::{EventAck, send_request};
 use doozers_proto::plugin::v1::plugin_service_client::PluginServiceClient;
 use doozers_proto::plugin::v1::plugin_service_server::PluginServiceServer;
 use doozers_proto::plugin::v1::{
-    BlobChunk, ConfigureRequest, DescribeRequest, PutBlobRequest, ShutdownRequest, blob_chunk,
+    BlobChunk, ConfigureRequest, DescribeRequest, DescribeResponse, PutBlobRequest,
+    ShutdownRequest, blob_chunk,
 };
 use doozers_proto::types::v1::BlobRef;
 use doozers_types::{
@@ -119,17 +120,12 @@ async fn fixture_with(
 ) -> Fixture {
     let dirs = Arc::new(SdkDirs::open(data.path()).unwrap());
     let (health, health_service) = tonic_health::server::health_reporter();
-    let context = Context {
-        data_dir: data.path().to_owned(),
-        blobs: Blobs::new(Arc::clone(&dirs)),
-        dirs: Arc::clone(&dirs),
-        health,
-        shutdown: CancellationToken::new(),
-    };
+    let blobs = Blobs::new(Arc::clone(&dirs));
+    let shutdown = CancellationToken::new();
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let configure: Box<ConfigureFn> = {
+    let configure: Arc<ConfigureFn> = {
         let (seen, events_dir) = (Arc::clone(&seen), dirs.events.clone());
-        Box::new(move |ctx: Configure| {
+        Arc::new(move |ctx: Configure| {
             let (seen, events_dir) = (Arc::clone(&seen), events_dir.clone());
             Box::pin(async move {
                 #[derive(serde::Deserialize)]
@@ -160,20 +156,20 @@ async fn fixture_with(
             })
         })
     };
-    let spool = Spool::open(Arc::clone(&dirs), context.blobs.clone()).unwrap();
+    let spool = Spool::open(Arc::clone(&dirs), blobs.clone()).unwrap();
+    let opened = Opened {
+        data_dir: data.path().to_owned(),
+        blobs,
+        spool: Arc::new(spool),
+    };
     let (kind, routes) = ChannelPlugin::new("fake", "0.0.1")
         .can_initiate(can_initiate)
         .requested_grants(Grants {
             network_ports: vec!["tcp:443".into()],
             ..Grants::default()
         })
-        .services(configure, spool, &context);
-    let base = Base::new(
-        kind,
-        context.blobs.clone(),
-        on_shutdown,
-        context.shutdown.clone(),
-    );
+        .services(configure, Storage::Opened(opened), health, shutdown.clone());
+    let base = Base::new(kind, on_shutdown, shutdown.clone());
     let grpc = serve(
         Server::builder()
             .add_routes(routes)
@@ -184,7 +180,7 @@ async fn fixture_with(
     Fixture {
         data,
         seen,
-        shutdown: context.shutdown,
+        shutdown,
         plugin: PluginServiceClient::new(grpc.clone()),
         channel: ChannelServiceClient::new(grpc.clone()),
         health: HealthClient::new(grpc),
@@ -202,6 +198,7 @@ impl Fixture {
             .configure(ConfigureRequest {
                 instance: "home".into(),
                 config_json: config_json.into(),
+                ..ConfigureRequest::default()
             })
             .await?;
         Ok(response.into_inner().identity_namespace)
@@ -316,6 +313,72 @@ async fn describe_reports_the_channel_capabilities() {
     assert!(capabilities.can_initiate);
 }
 
+/// What a plugin built as `plugin` says in `Describe`.
+fn described(plugin: ChannelPlugin) -> DescribeResponse {
+    let data = tempfile::tempdir().unwrap();
+    let dirs = Arc::new(SdkDirs::open(data.path()).unwrap());
+    let (health, _service) = tonic_health::server::health_reporter();
+    let blobs = Blobs::new(Arc::clone(&dirs));
+    let configure = configure_fn(|_: Configure| async { Err::<Fake, _>(Error::other("unused")) });
+    let spool = Spool::open(dirs, blobs.clone()).unwrap();
+    let opened = Opened {
+        data_dir: data.path().to_owned(),
+        blobs,
+        spool: Arc::new(spool),
+    };
+    let (kind, _routes) = plugin.services(
+        configure,
+        Storage::Opened(opened),
+        health,
+        CancellationToken::new(),
+    );
+    kind.describe()
+}
+
+#[tokio::test]
+async fn describe_reports_the_declared_instance_fields() {
+    use doozers_proto::plugin::v1::InstanceFieldType;
+    use doozers_types::InstanceField;
+
+    let fields = vec![
+        InstanceField::string("server").label("Server").required(),
+        InstanceField::choice("mode", ["plain", "external"])
+            .label("Mode")
+            .help("How to log in.")
+            .default_value("plain"),
+        InstanceField::string("password").label("Password").secret(),
+    ];
+    let described = described(ChannelPlugin::new("fake", "0.0.1").instance_fields(fields));
+    assert!(described.declares_instance_fields);
+    let wire = &described.instance_fields;
+    assert_eq!(
+        wire.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
+        ["server", "mode", "password"]
+    );
+    assert!(wire[0].required);
+    assert_eq!(wire[1].r#type(), InstanceFieldType::Enum);
+    assert_eq!(wire[1].choices, ["plain", "external"]);
+    assert_eq!(wire[1].default_json, "\"plain\"");
+    assert_eq!(wire[1].help, "How to log in.");
+    assert!(wire[2].secret);
+
+    // Declaring an empty list says there are no settings, which isn't saying nothing.
+    let none = described_empty();
+    assert!(none.declares_instance_fields);
+    assert!(none.instance_fields.is_empty());
+}
+
+fn described_empty() -> DescribeResponse {
+    described(ChannelPlugin::new("fake", "0.0.1").instance_fields([]))
+}
+
+#[tokio::test]
+async fn describe_declares_nothing_by_default() {
+    let described = described(ChannelPlugin::new("fake", "0.0.1"));
+    assert!(!described.declares_instance_fields);
+    assert!(described.instance_fields.is_empty());
+}
+
 #[tokio::test]
 async fn nothing_is_served_before_configure() {
     let mut f = fixture().await;
@@ -372,24 +435,31 @@ async fn configure_builds_the_channel_once_and_reports_serving() {
         tonic_health::pb::health_check_response::ServingStatus::Serving
     );
 
-    // The same Configure again (a remote plugin's core reconnecting) gets the same answer;
-    // anything else is refused.
-    assert_eq!(f.configure("{}").await.unwrap(), "fake:home");
-    let status = f.configure(r#"{"namespace": "fake:x"}"#).await.unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    let status = f
-        .plugin
-        .configure(ConfigureRequest {
-            instance: "office".into(),
-            config_json: "{}".into(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
+    // A connection configures one channel: another Configure is refused, the same or not.
+    for (instance, config_json) in [
+        ("home", "{}"),
+        ("home", r#"{"namespace": "fake:x"}"#),
+        ("office", "{}"),
+    ] {
+        let status = f
+            .plugin
+            .configure(ConfigureRequest {
+                instance: instance.into(),
+                config_json: config_json.into(),
+                ..ConfigureRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "{instance} {config_json}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn a_remote_plugins_core_reconnecting_gets_the_unacked_events_again() {
+async fn a_remote_core_disconnecting_ends_its_events_stream() {
     let data = Arc::new(tempfile::tempdir().unwrap());
     let mut f = fixture_with(data, true, OnShutdown::Detach).await;
     f.configure("{}").await.unwrap();
@@ -397,19 +467,12 @@ async fn a_remote_plugins_core_reconnecting_gets_the_unacked_events_again() {
     f.emit(message("e1"));
     assert_eq!(next_event(&mut events).await, message("e1"));
 
-    // The core disconnects: its stream ends, and the plugin keeps running.
-    f.plugin.shutdown(ShutdownRequest {}).await.unwrap();
+    // The core disconnects: its stream ends, and the plugin keeps running. A core that connects
+    // again gets a new connection, with a component of its own (`tests/remote_instances.rs`).
+    f.plugin.shutdown(ShutdownRequest::default()).await.unwrap();
     let ended = tokio::time::timeout(WAIT, events.message()).await.unwrap();
     assert!(matches!(ended, Ok(None)), "{ended:?}");
     assert!(!f.shutdown.is_cancelled());
-
-    // It connects again: the same Configure, then the unacked event and new ones.
-    assert_eq!(f.configure("{}").await.unwrap(), "fake:home");
-    let (_acks, mut events) = f.open_events().await.unwrap();
-    assert_eq!(next_event(&mut events).await, message("e1"));
-    f.emit(message("e2"));
-    assert_eq!(next_event(&mut events).await, message("e2"));
-    assert_eq!(f.seen.lock().unwrap().senders.len(), 1, "one channel");
 }
 
 #[tokio::test]
@@ -523,7 +586,7 @@ async fn shutdown_ends_the_events_stream() {
     let mut f = fixture().await;
     f.configure("{}").await.unwrap();
     let (_acks, mut events) = f.open_events().await.unwrap();
-    f.plugin.shutdown(ShutdownRequest {}).await.unwrap();
+    f.plugin.shutdown(ShutdownRequest::default()).await.unwrap();
     let ended = tokio::time::timeout(WAIT, events.message()).await.unwrap();
     assert!(matches!(ended, Ok(None)), "{ended:?}");
 }

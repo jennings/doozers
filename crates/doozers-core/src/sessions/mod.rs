@@ -9,6 +9,7 @@
 //! become `unknown`, and each requester is told.
 
 mod driver;
+mod hold;
 mod inbound;
 mod recovery;
 mod turn;
@@ -35,6 +36,7 @@ use crate::registry::Registry;
 use crate::router::{LinkRequest, Routed, Router};
 use crate::workspaces::{DeleteReason, Recreation, WorkspaceOwner, Workspaces};
 
+pub use hold::HeldRunner;
 pub use inbound::ChannelStatusRecord;
 pub use turn::{JobTurn, Reply, Steering, Turn, TurnMessage, TurnOutcome, TurnRunner};
 
@@ -50,6 +52,9 @@ pub const INTERRUPTED_RESULT: &str = "interrupted";
 
 /// What startup recovery tells the requester of each turn a restart cut off (PLAN section 6.3).
 pub const INTERRUPTED_NOTICE: &str = "Interrupted by a restart; resend if needed.";
+
+/// How long [`Sessions::detach_channel`] waits for the pump to finish its event.
+pub const DETACH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The current time. [`SystemClock`] in the daemon; tests drive their own.
 pub trait Clock: Send + Sync {
@@ -199,12 +204,16 @@ impl Linker for NoLinks {
 }
 
 /// The per-agent settings the session code uses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentPolicy {
     /// What happens to the requester's new messages while a turn runs.
     pub busy_mode: BusyMode,
     /// End a session that has been quiet this long when the next message arrives.
     pub idle_reset: Option<Duration>,
+    /// The user the agent belongs to, who is the only one who uses it; `None` for a global agent.
+    pub owner: Option<UserId>,
+    /// Whether an admin disabled the agent: the router drops what is meant for it.
+    pub disabled: bool,
 }
 
 impl AgentPolicy {
@@ -213,7 +222,14 @@ impl AgentPolicy {
         Self {
             busy_mode: agent.busy_mode,
             idle_reset: agent.idle_reset,
+            owner: agent.owner.clone(),
+            disabled: agent.disabled,
         }
+    }
+
+    /// Whether `user` may use the agent: see [`AgentConfig::usable_by`].
+    pub fn usable_by(&self, user: &UserId) -> bool {
+        self.owner.as_ref().is_none_or(|owner| owner == user)
     }
 }
 
@@ -234,7 +250,7 @@ impl AgentPolicies for LiveConfig {
 /// A fixed set, for tests.
 impl AgentPolicies for HashMap<AgentId, AgentPolicy> {
     fn policy(&self, agent: &AgentId) -> Option<AgentPolicy> {
-        self.get(agent).copied()
+        self.get(agent).cloned()
     }
 }
 
@@ -340,17 +356,46 @@ impl Sessions {
         channel: Arc<dyn Channel>,
     ) {
         let stop = self.inner.shutdown.child_token();
-        if let Some(old) = lock(&self.inner.pumps).insert(instance.clone(), stop.clone()) {
-            old.cancel();
+        let finished = CancellationToken::new();
+        let pump = Pump {
+            stop: stop.clone(),
+            finished: finished.clone(),
+        };
+        if let Some(old) = lock(&self.inner.pumps).insert(instance.clone(), pump) {
+            old.stop.cancel();
         }
         recovery::send_pending_notices(&self.inner, instance.as_str(), channel.clone());
-        self.inner.tasks.spawn(inbound::pump(
-            self.inner.clone(),
-            instance,
-            component,
-            channel,
-            stop,
-        ));
+        let (inner, pump) = (self.inner.clone(), stop);
+        self.inner.tasks.spawn(async move {
+            inbound::pump(inner, instance, component, channel, pump).await;
+            finished.cancel();
+        });
+    }
+
+    /// Stops consuming the events of the channel instance `instance` and forgets its status: the
+    /// instance was removed, renamed, or disabled, or its plugin is about to be closed and opened
+    /// again with other settings. Returns once the pump has stopped, which is after the event it
+    /// was handling, so nothing is left stored and unacked by a pump that is still running when
+    /// the plugin goes away; a pump that doesn't stop within [`DETACH_TIMEOUT`] is left to stop by
+    /// itself (its channel call is hung). Does nothing for an instance that isn't attached.
+    pub async fn detach_channel(&self, instance: &str) {
+        let pump = {
+            let mut pumps = lock(&self.inner.pumps);
+            let key = pumps.keys().find(|name| name.as_str() == instance).cloned();
+            key.and_then(|key| pumps.remove(&key))
+        };
+        lock(&self.inner.statuses).retain(|name, _| name.as_str() != instance);
+        let Some(pump) = pump else {
+            return;
+        };
+        pump.stop.cancel();
+        let finished = tokio::time::timeout(DETACH_TIMEOUT, pump.finished.cancelled()).await;
+        if finished.is_err() {
+            tracing::warn!(
+                instance,
+                "a channel's event pump didn't stop within {DETACH_TIMEOUT:?}"
+            );
+        }
     }
 
     /// The latest status event of channel instance `instance`, if it sent one since startup.
@@ -545,6 +590,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// An attached channel's event pump.
+struct Pump {
+    /// Cancelled to stop it, which takes effect between events.
+    stop: CancellationToken,
+    /// Cancelled when the pump has returned.
+    finished: CancellationToken,
+}
+
 struct Inner {
     store: Store,
     router: Router,
@@ -560,8 +613,8 @@ struct Inner {
     live: Mutex<HashMap<SessionId, Live>>,
     /// Restart notices not delivered yet, by channel instance: sent when it's attached.
     notices: Mutex<HashMap<String, Vec<recovery::Notice>>>,
-    /// The stop token of each attached channel's pump.
-    pumps: Mutex<HashMap<InstanceName, CancellationToken>>,
+    /// The pump of each attached channel.
+    pumps: Mutex<HashMap<InstanceName, Pump>>,
     statuses: Mutex<BTreeMap<InstanceName, ChannelStatusRecord>>,
     /// Notified whenever a session leaves `live`.
     retired: Notify,

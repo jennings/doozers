@@ -175,7 +175,11 @@ fn row(
 ) -> JobRow {
     let tz = zone(app, job.creator.as_ref(), config);
     let configured = config.agents.contains_key(&job.agent);
-    let next_at = (configured && !job.disabled)
+    let enabled = config
+        .agents
+        .get(&job.agent)
+        .is_some_and(|agent| !agent.disabled);
+    let next_at = (configured && enabled && !job.disabled)
         .then(|| next_run(job, &tz, now))
         .flatten();
     let (prompt, prompt_file) = match &job.prompt {
@@ -283,7 +287,7 @@ async fn jobs_page(State(app): State<WebApp>, user: WebUser) -> Response {
     http::render(&JobsPage {
         shell: Shell::new(&user, Nav::Jobs),
         jobs: rows,
-        can_create: !agent_choices(&config).is_empty(),
+        can_create: !agent_choices(&config, &user.user).is_empty(),
         csrf: user.csrf.clone(),
     })
 }
@@ -426,7 +430,7 @@ fn render_form(
             "New job".to_owned(),
             "/jobs".to_owned(),
             "Schedule",
-            agent_choices(&config),
+            agent_choices(&config, &user.user),
             None,
         ),
         Target::Edit(job) => (
@@ -542,7 +546,7 @@ async fn create(
         render_form(&app, &user, &Target::New, &form, Some((status, error)))
     };
     let config = app.inner.agents.get();
-    let agent = match agent_choices(&config)
+    let agent = match agent_choices(&config, &user.user)
         .iter()
         .find(|choice| choice.id == form.agent)
         .and_then(|choice| AgentId::new(&choice.id).ok())
@@ -576,6 +580,19 @@ async fn create(
         Ok(value) => value,
         Err(err) => return internal_error("cannot write a job's spec", &err),
     };
+    // The agent as it is now, with changes to agents held back: an owner change that began
+    // after the check above must not leave a job its creator can't use.
+    let _agents = app.inner.agents.agent_lock().lock().await;
+    if !app
+        .inner
+        .agents
+        .get()
+        .agents
+        .get(&agent)
+        .is_some_and(|configured| configured.usable_by(&user.user))
+    {
+        return refuse(StatusCode::BAD_REQUEST, "Pick an agent.".to_owned());
+    }
     match store.job_create(agent, user.user.clone(), value, now).await {
         Ok(_) => {
             app.inner.jobs.notify();

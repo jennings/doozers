@@ -3,11 +3,12 @@
 //! with one channel instance and conversation id, whatever the agent, ended sessions included
 //! (`/new` keeps them, PLAN 6.2).
 
-use doozers_types::{AgentId, ConversationId, Timestamp, UserId};
+use doozers_types::{AgentId, ConversationId, Kind, Timestamp, UserId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::inbox::{self, InboxEntry};
-use crate::messages::from_row;
+use crate::instances::{InstanceId, live_id};
+use crate::messages::{MESSAGE_COLUMNS, from_row};
 use crate::time::to_millis;
 use crate::{Result, SessionId, Store, StoredMessage, get_time, parse_id, query_all};
 
@@ -83,14 +84,14 @@ pub enum ConversationAccess {
 /// Whether `user` has a session in the conversation.
 fn has_conversation(
     conn: &Connection,
-    channel: &str,
+    channel: InstanceId,
     conversation: &str,
     user: &str,
 ) -> Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM sessions
-             WHERE channel = ?1 AND conversation = ?2 AND user_id = ?3)",
+             WHERE channel_instance_id = ?1 AND conversation = ?2 AND user_id = ?3)",
         )?
         .query_row(params![channel, conversation, user], |row| row.get(0))?)
 }
@@ -110,14 +111,14 @@ const ACTIVITY_SELECT: &str = "SELECT s.conversation, min(s.started_at),
          FROM messages m
          WHERE m.id = (SELECT fm.id
                        FROM messages fm JOIN sessions f ON f.id = fm.session_id
-                       WHERE f.channel = ?1 AND f.conversation = s.conversation
+                       WHERE f.channel_instance_id = ?1 AND f.conversation = s.conversation
                          AND fm.role = 'user' AND fm.tool_use_id IS NULL
                          AND json_extract(fm.content, '$[0].type') = 'text'
                        ORDER BY f.id, fm.seq LIMIT 1)),
         (SELECT t.title FROM conversation_titles t
-         WHERE t.channel = ?1 AND t.conversation = s.conversation)
+         WHERE t.channel_instance_id = ?1 AND t.conversation = s.conversation)
      FROM sessions s
-     WHERE s.channel = ?1 AND s.user_id = ?2";
+     WHERE s.channel_instance_id = ?1 AND s.user_id = ?2";
 
 fn activity(row: &rusqlite::Row<'_>) -> Result<ConversationActivity> {
     Ok(ConversationActivity {
@@ -143,10 +144,14 @@ impl Store {
         let channel = channel.to_owned();
         let user = user.clone();
         self.read(move |conn| {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(Vec::new());
+            };
             let mut stmt = conn.prepare_cached(&format!(
                 "{ACTIVITY_SELECT}
                    AND EXISTS (SELECT 1 FROM archived_conversations a
-                               WHERE a.channel = s.channel AND a.conversation = s.conversation)
+                               WHERE a.channel_instance_id = s.channel_instance_id
+                                 AND a.conversation = s.conversation)
                        = ?3
                  GROUP BY s.conversation
                  ORDER BY active DESC, s.conversation
@@ -171,6 +176,9 @@ impl Store {
         let user = user.clone();
         let conversation = conversation.clone();
         self.read(move |conn| {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(None);
+            };
             let mut stmt = conn.prepare_cached(&format!(
                 "{ACTIVITY_SELECT} AND s.conversation = ?3 GROUP BY s.conversation"
             ))?;
@@ -220,10 +228,13 @@ impl Store {
             user.to_string(),
         );
         self.read(move |conn| {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(ConversationAccess::Unstarted);
+            };
             let (sessions, foreign): (i64, i64) = conn
                 .prepare_cached(
                     "SELECT count(*), coalesce(sum(user_id IS NOT ?3), 0) FROM sessions
-                     WHERE channel = ?1 AND conversation = ?2
+                     WHERE channel_instance_id = ?1 AND conversation = ?2
                        AND (?4 = 0 OR ended_at IS NULL)",
                 )?
                 .query_row(params![channel, conversation, user, open_only], |row| {
@@ -255,20 +266,26 @@ impl Store {
         let conversation = conversation.clone();
         let user = user.clone();
         self.read(move |conn| {
-            let mut stmt = conn.prepare_cached(
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(ConversationTranscript {
+                    messages: Vec::new(),
+                    waiting: Vec::new(),
+                });
+            };
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT * FROM (
-                    SELECT m.id, m.seq, m.role, m.content, m.meta, m.tool_use_id, m.session_id
+                    SELECT {MESSAGE_COLUMNS}, m.session_id
                     FROM messages m JOIN sessions s ON s.id = m.session_id
-                    WHERE s.channel = ?1 AND s.conversation = ?2 AND s.user_id = ?4
+                    WHERE s.channel_instance_id = ?1 AND s.conversation = ?2 AND s.user_id = ?4
                     ORDER BY m.session_id DESC, m.seq DESC LIMIT ?3)
-                 ORDER BY session_id, seq",
-            )?;
+                 ORDER BY session_id, seq"
+            ))?;
             let messages = query_all(
                 &mut stmt,
                 params![channel, conversation.as_str(), limit, user.as_str()],
                 |row| {
                     Ok(ConversationMessage {
-                        session: row.get(6)?,
+                        session: row.get(7)?,
                         message: from_row(row)?,
                     })
                 },
@@ -276,7 +293,7 @@ impl Store {
             let mut stmt = conn.prepare_cached(&format!(
                 "{} WHERE state IN ('queued', 'started') AND session_id IN
                     (SELECT id FROM sessions
-                     WHERE channel = ?1 AND conversation = ?2 AND user_id = ?3)
+                     WHERE channel_instance_id = ?1 AND conversation = ?2 AND user_id = ?3)
                  ORDER BY id",
                 inbox::SELECT
             ))?;
@@ -299,10 +316,13 @@ impl Store {
     ) -> Result<Option<Timestamp>> {
         let (channel, conversation) = (channel.to_owned(), conversation.to_string());
         self.read(move |conn| {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(None);
+            };
             let millis: Option<i64> = conn
                 .prepare_cached(
                     "SELECT archived_at FROM archived_conversations
-                     WHERE channel = ?1 AND conversation = ?2",
+                     WHERE channel_instance_id = ?1 AND conversation = ?2",
                 )?
                 .query_row(params![channel, conversation], |row| row.get(0))
                 .optional()?;
@@ -327,11 +347,15 @@ impl Store {
             user.to_string(),
         );
         self.write(move |conn| {
-            if !has_conversation(conn, &channel, &conversation, &user)? {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(false);
+            };
+            if !has_conversation(conn, channel, &conversation, &user)? {
                 return Ok(false);
             }
             conn.prepare_cached(
-                "INSERT INTO archived_conversations (channel, conversation, archived_at)
+                "INSERT INTO archived_conversations (channel_instance_id, conversation,
+                     archived_at)
                  VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
             )?
             .execute(params![channel, conversation, to_millis(now)])?;
@@ -355,12 +379,16 @@ impl Store {
             user.to_string(),
         );
         self.write(move |conn| {
-            if !has_conversation(conn, &channel, &conversation, &user)? {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(false);
+            };
+            if !has_conversation(conn, channel, &conversation, &user)? {
                 return Ok(false);
             }
             Ok(conn
                 .prepare_cached(
-                    "DELETE FROM archived_conversations WHERE channel = ?1 AND conversation = ?2",
+                    "DELETE FROM archived_conversations
+                     WHERE channel_instance_id = ?1 AND conversation = ?2",
                 )?
                 .execute(params![channel, conversation])?
                 > 0)
@@ -389,13 +417,16 @@ impl Store {
         );
         let title = title.map(str::to_owned);
         self.write(move |conn| {
-            if !has_conversation(conn, &channel, &conversation, &user)? {
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(false);
+            };
+            if !has_conversation(conn, channel, &conversation, &user)? {
                 return Ok(false);
             }
             match title {
                 Some(title) => conn
                     .prepare_cached(
-                        "INSERT INTO conversation_titles (channel, conversation, title)
+                        "INSERT INTO conversation_titles (channel_instance_id, conversation, title)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT DO UPDATE SET title = excluded.title",
                     )?
@@ -403,7 +434,7 @@ impl Store {
                 None => conn
                     .prepare_cached(
                         "DELETE FROM conversation_titles
-                         WHERE channel = ?1 AND conversation = ?2",
+                         WHERE channel_instance_id = ?1 AND conversation = ?2",
                     )?
                     .execute(params![channel, conversation])?,
             };
@@ -430,12 +461,15 @@ impl Store {
             user.to_string(),
         );
         self.write(move |conn| {
-            const SESSIONS: &str =
-                "SELECT id FROM sessions WHERE channel = ?1 AND conversation = ?2 AND user_id = ?3";
+            let Some(channel) = live_id(conn, Kind::Channel, &channel)? else {
+                return Ok(ConversationDeletion::NotFound);
+            };
+            const SESSIONS: &str = "SELECT id FROM sessions
+                 WHERE channel_instance_id = ?1 AND conversation = ?2 AND user_id = ?3";
             let keys = params![channel, conversation, user];
             let mut stmt = conn.prepare_cached(
                 "SELECT DISTINCT agent FROM sessions
-                 WHERE channel = ?1 AND conversation = ?2 AND user_id = ?3
+                 WHERE channel_instance_id = ?1 AND conversation = ?2 AND user_id = ?3
                  ORDER BY agent",
             )?;
             let agents = query_all(&mut stmt, keys, |row| parse_id(row.get(0)?, AgentId::new))?;
@@ -457,21 +491,24 @@ impl Store {
             .execute(keys)?;
             conn.prepare_cached(
                 "DELETE FROM outbox
-                 WHERE target = 'conversation' AND instance = ?1 AND recipient = ?2",
+                 WHERE target = 'conversation' AND instance_id = ?1 AND recipient = ?2",
             )?
             .execute(params![channel, conversation])?;
             conn.prepare_cached(
-                "DELETE FROM sessions WHERE channel = ?1 AND conversation = ?2 AND user_id = ?3",
+                "DELETE FROM sessions
+                 WHERE channel_instance_id = ?1 AND conversation = ?2 AND user_id = ?3",
             )?
             .execute(keys)?;
             let archived = conn
                 .prepare_cached(
-                    "DELETE FROM archived_conversations WHERE channel = ?1 AND conversation = ?2",
+                    "DELETE FROM archived_conversations
+                     WHERE channel_instance_id = ?1 AND conversation = ?2",
                 )?
                 .execute(params![channel, conversation])?
                 > 0;
             conn.prepare_cached(
-                "DELETE FROM conversation_titles WHERE channel = ?1 AND conversation = ?2",
+                "DELETE FROM conversation_titles
+                 WHERE channel_instance_id = ?1 AND conversation = ?2",
             )?
             .execute(params![channel, conversation])?;
             Ok(ConversationDeletion::Deleted { agents, archived })
@@ -1262,6 +1299,7 @@ mod tests {
             .record_usage(crate::UsageRecord {
                 at: at(9),
                 provider: "fake".into(),
+                provider_instance: None,
                 model: "m".into(),
                 agent: AgentId::new("jeeves").unwrap(),
                 user: Some(owner()),

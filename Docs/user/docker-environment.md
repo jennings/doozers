@@ -107,16 +107,17 @@ For rootless Podman, run it with `podman run` as the user that owns the socket. 
 SELinux, such as Fedora, also pass `--security-opt label=disable`, or the plugin can't open the
 socket. Add `--network doozers` to the command that starts Doozers too.
 
-In `doozers.toml`, the instance has the plugin's address and the token, stored as the secret
-`docker-remote` ([Secrets](configuration.md#secrets)):
+In `doozers.toml`, the instance has the plugin's address:
 
 ```toml
 [environment.docker]
 description = "Disposable Linux containers for running code and building software."
 address = "http://doozers-environment-docker:7443"
 insecure = true
-auth = { bearer = { secret = "docker-remote" } }
 ```
+
+Then [set the token on the plugin's page](remote-plugins.md#point-doozers-at-it) in the web
+interface.
 
 `insecure = true` allows plain HTTP, which stays on the `doozers` network. The plugin's messages are
 in `docker logs doozers-environment-docker`.
@@ -154,7 +155,6 @@ into the container. Then use an `https://` address and drop `insecure`:
 [environment.docker]
 description = "Disposable Linux containers for running code and building software."
 address = "https://builder.example.com:7443"
-auth = { bearer = { secret = "docker-remote" } }
 ```
 
 ### Run the plugin without a container
@@ -205,7 +205,8 @@ Every image needs `/bin/sh`. Commands run through it, and the plugin refuses an 
 
 The plugin pulls an image the first time a workspace needs it. Log in to Docker Hub, because
 anonymous pulls are rate limited and a limit makes a workspace fail to start. Create an access token
-in Docker Hub and add it for the registry:
+in Docker Hub, put it in `secrets.toml` in the data root as `dockerhub = "dckr_pat_..."`, and refer
+to it for the registry:
 
 ```toml
 [environment.docker.config.registries."docker.io"]
@@ -213,10 +214,11 @@ username = "stephen"
 password = { secret = "dockerhub" }
 ```
 
-Add another entry for each registry that needs a login, such as `ghcr.io`. Write the password in
-[secrets](configuration.md#secrets) when the plugin runs on the Doozers machine. In the settings
-file of a plugin on another machine, write it in the file and keep the file readable only by its
-owner.
+Add another entry for each registry that needs a login, such as `ghcr.io`. A backup leaves out
+`secrets.toml` and includes `doozers.toml`, so don't write the token in `doozers.toml`. See
+[Secrets in environments](configuration.md#secrets-in-environments) for the other ways to name a
+secret. In the settings file of a plugin on another machine, write the password in the file and keep
+the file readable only by its owner.
 
 ## Limit resources and network
 

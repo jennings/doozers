@@ -293,8 +293,14 @@ struct Setup {
     policy: AgentPolicy,
     /// The users the router knows: the owner, who has the identity `fake:owner`.
     users: UserList,
+    /// What the channel is called to the session manager: `fake`, or a user's `<owner>:fake`.
+    instance: InstanceName,
+    /// The routes: one catch-all to the agent.
+    routes: Vec<Route>,
     /// Whether the channel is registered for recovery (it's attached by `start` either way).
     registered: bool,
+    /// Whether the runner holds its turns until it is opened ([`HeldRunner`]).
+    hold: bool,
     approvals: Arc<FakeApprovals>,
     env_resets: Arc<FakeEnvResets>,
     acks: mpsc::UnboundedReceiver<Ack>,
@@ -328,7 +334,15 @@ impl Setup {
             }),
             policy,
             users: UserList::owner(&[&format!("{INSTANCE}:{OWNER}")], None),
+            instance: InstanceName::new(INSTANCE).unwrap(),
+            routes: vec![Route {
+                channel: None,
+                kind: None,
+                conversation: None,
+                agent: agent(),
+            }],
             registered: true,
+            hold: false,
             approvals: Arc::default(),
             env_resets: Arc::default(),
             acks,
@@ -343,18 +357,21 @@ impl Setup {
     /// Starts the session manager and attaches the channel.
     async fn start(self) -> Harness {
         let (turns_tx, turns) = mpsc::unbounded_channel();
-        let agents: Arc<dyn AgentPolicies> = Arc::new(HashMap::from([(agent(), self.policy)]));
+        let agents: Arc<dyn AgentPolicies> =
+            Arc::new(HashMap::from([(agent(), self.policy.clone())]));
         let router = Router::new(
             self.users.clone(),
-            RouteList::new(vec![Route {
-                channel: None,
-                kind: None,
-                conversation: None,
-                agent: agent(),
-            }]),
+            RouteList::new(self.routes.clone()),
             agents.clone(),
         );
         let shutdown = CancellationToken::new();
+        let fake = Arc::new(FakeRunner { turns: turns_tx });
+        let (runner, gate): (Arc<dyn TurnRunner>, _) = if self.hold {
+            let held = Arc::new(HeldRunner::new(fake));
+            (held.clone(), Some(held))
+        } else {
+            (fake, None)
+        };
         let sessions = Sessions::start(
             SessionsOptions {
                 store: self.store.clone(),
@@ -364,7 +381,7 @@ impl Setup {
                     channel: self.channel.clone(),
                     registered: self.registered,
                 }),
-                runner: Arc::new(FakeRunner { turns: turns_tx }),
+                runner,
                 approvals: self.approvals.clone(),
                 env_resets: self.env_resets.clone(),
                 links: Arc::new(NoLinks),
@@ -375,7 +392,7 @@ impl Setup {
         .await
         .unwrap();
         sessions.attach_channel(
-            InstanceName::new(INSTANCE).unwrap(),
+            self.instance.clone(),
             INSTANCE.to_owned(),
             self.channel.clone(),
         );
@@ -384,6 +401,7 @@ impl Setup {
             sessions,
             shutdown,
             turns,
+            gate,
         }
     }
 }
@@ -393,6 +411,8 @@ struct Harness {
     sessions: Sessions,
     shutdown: CancellationToken,
     turns: mpsc::UnboundedReceiver<Started>,
+    /// The runner's gate, if the setup held its turns.
+    gate: Option<Arc<HeldRunner>>,
 }
 
 impl Harness {
@@ -463,6 +483,8 @@ fn queue() -> AgentPolicy {
     AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: None,
+        owner: None,
+        disabled: false,
     }
 }
 
@@ -470,6 +492,8 @@ fn steer() -> AgentPolicy {
     AgentPolicy {
         busy_mode: BusyMode::Steer,
         idle_reset: None,
+        owner: None,
+        disabled: false,
     }
 }
 
@@ -914,6 +938,8 @@ async fn idle_reset_ends_a_quiet_session_at_the_boundary() {
     let (mut h, events) = Harness::new(AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
+        owner: None,
+        disabled: false,
     })
     .await;
     let user_message = |at| Message {
@@ -1104,6 +1130,8 @@ async fn open_direct_opens_the_dm_like_an_inbound_message() {
     let (mut h, events) = Harness::new(AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
+        owner: None,
+        disabled: false,
     })
     .await;
     let opened = h
@@ -1274,6 +1302,40 @@ async fn startup_recovery_marks_interrupted_turns_and_tells_the_requester() {
     assert_eq!(turn.texts, ["four"]);
     turn.complete();
     h.assert_no_turn().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_runner_holds_the_resumed_turn_until_it_is_opened() {
+    let mut setup = Setup::new(queue()).await;
+    setup.hold = true;
+    let rows = seed_interrupted(&setup).await;
+
+    // The queued message resumes as the sessions start, and its turn waits. It counts as started,
+    // as a turn that runs does.
+    let mut h = setup.start().await;
+    h.assert_no_turn().await;
+    assert_eq!(h.state(rows[3]).await, InboxState::Started);
+    h.gate.as_ref().expect("held").open();
+    let turn = h.turn().await;
+    assert_eq!(turn.texts, ["four"]);
+    turn.complete();
+    h.assert_no_turn().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_ends_a_held_turn_and_leaves_its_row_for_recovery() {
+    let mut setup = Setup::new(queue()).await;
+    setup.hold = true;
+    let rows = seed_interrupted(&setup).await;
+
+    let mut h = setup.start().await;
+    h.assert_no_turn().await;
+    h.shutdown.cancel();
+    tokio::time::timeout(WAIT, h.sessions.closed())
+        .await
+        .expect("tasks still running after shutdown");
+    h.assert_no_turn().await;
+    assert_eq!(h.state(rows[3]).await, InboxState::Started);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1521,6 +1583,8 @@ async fn a_conversation_id_passes_to_the_next_user_once_the_session_holding_it_e
     let mut setup = Setup::new(AgentPolicy {
         busy_mode: BusyMode::Queue,
         idle_reset: Some(idle),
+        owner: None,
+        disabled: false,
     })
     .await;
     setup.users = two_users();
@@ -1639,4 +1703,81 @@ async fn queued_messages_of_a_disabled_user_are_dropped_and_never_run() {
     for row in &rows {
         assert_eq!(h.state(*row).await, InboxState::Done);
     }
+}
+
+/// A user's channel serves its owner alone: the owner's message becomes a turn of the agent on
+/// the channel called `<owner>:<name>`, and another user's, or a stranger's, is acked and stored
+/// nowhere.
+#[tokio::test(start_paused = true)]
+async fn a_users_channel_runs_the_owners_messages_and_drops_everyone_elses() {
+    let mut setup = Setup::new(queue()).await;
+    let alice = UserId::new("alice").unwrap();
+    setup
+        .store
+        .instance_create_owned(
+            doozers_types::Kind::Channel,
+            &alice,
+            INSTANCE,
+            "fake",
+            &json!({}),
+            base(),
+        )
+        .await
+        .unwrap();
+    setup.instance = InstanceName::owned(&alice, &InstanceName::new(INSTANCE).unwrap());
+    setup.users = UserList::new(vec![
+        User::member("alice", &["fake:alice"]),
+        User::member("bob", &["fake:bob"]),
+    ]);
+    // Only the owner's own route serves the channel; the global catch-all never would.
+    setup.routes = vec![
+        Route {
+            channel: Some(setup.instance.clone()),
+            kind: None,
+            conversation: None,
+            agent: agent(),
+        },
+        Route {
+            channel: None,
+            kind: None,
+            conversation: None,
+            agent: AgentId::new("other").unwrap(),
+        },
+    ];
+    let events = setup.channel.push_stream();
+    let mut h = setup.start().await;
+
+    send(
+        &events,
+        event("e1", inbound("alice", ConversationKind::Direct, "hello")),
+    );
+    let ack = h.ack().await;
+    assert_eq!((ack.event.as_str(), ack.queued.len()), ("e1", 1));
+    let turn = h.turn().await;
+    assert_eq!(turn.texts, ["hello"]);
+    assert_eq!(turn.requester, Some(alice.clone()));
+    let session = h.store().session(turn.session).await.unwrap().unwrap();
+    assert_eq!(
+        session.key(),
+        Some(SessionKey {
+            agent: agent(),
+            channel: "alice:fake".to_owned(),
+            conversation: ConversationId::new("alice").unwrap(),
+        })
+    );
+
+    // Another user, and someone who is nobody: acked, never stored, no turn.
+    for (id, sender) in [("e2", "bob"), ("e3", "stranger")] {
+        send(
+            &events,
+            event(id, inbound(sender, ConversationKind::Direct, "hi")),
+        );
+        let ack = h.ack().await;
+        assert_eq!(ack.event, id);
+        assert_eq!(ack.open.len(), 1, "{ack:?}");
+    }
+    h.assert_no_turn().await;
+    turn.complete();
+    h.settle().await;
+    h.assert_no_turn().await;
 }

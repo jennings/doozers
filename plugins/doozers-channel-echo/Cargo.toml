@@ -21,9 +21,12 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 # The core's plugin host, which these tests launch the plugin through, and a runtime around it
-# (a configured agent needs a provider).
-doozers-core = { workspace = true, features = ["provider-anthropic"] }
+# (a configured agent needs a provider), and the web channel, which is the one instance that is
+# locked.
+doozers-core = { workspace = true, features = ["provider-anthropic", "channel-web"] }
 doozers-proto.workspace = true
+# Users, whose disabling stops their channels.
+doozers-store.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 # Test certificates for the remote plugin over TLS.

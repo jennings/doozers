@@ -11,8 +11,8 @@
 //! [`MAX_FILE_BYTES`] shown per file, [`MAX_TOTAL_BYTES`] shown in all, [`MAX_DEPTH`] levels.
 //! Contents that aren't UTF-8 text are listed with their size, not shown.
 //!
-//! Which files a viewer sees is decided in one place, [`FileKind::visible_to`]: for now the owner
-//! (the only user, and the only one who can open the agent pages) sees everything.
+//! Which files a viewer sees is decided in one place, [`FileKind::visible_to`]: for now whoever can
+//! open the agent's page (an admin, or the agent's owner under `/agents`) sees everything.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -77,9 +77,9 @@ impl FileKind {
         }
     }
 
-    /// Whether `viewer` may see a file of this kind. The one place that decides it: only admins
-    /// can open an agent's page, and they see every file. A check for files that are one user's
-    /// own goes here.
+    /// Whether `viewer` may see a file of this kind. The one place that decides it: whoever can
+    /// open an agent's page (an admin, or the agent's owner under `/agents`) sees every file. A
+    /// check for files that are one user's own goes here.
     pub fn visible_to(&self, viewer: &UserId) -> bool {
         let _ = viewer;
         true
@@ -409,7 +409,7 @@ mod tests {
         }
         assert_eq!(FileKind::Other.label(), None);
         assert_eq!(FileKind::Soul.label().as_deref(), Some("Who the agent is"));
-        // Every file is visible to whoever can open the page: an admin.
+        // Every file is visible to whoever can open the page: an admin or the agent's owner.
         assert!(FileKind::Other.visible_to(&crate::identity::owner()));
     }
 

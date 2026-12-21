@@ -9,10 +9,11 @@
 
 use std::fmt;
 
-use doozers_types::{ConversationId, NativeId, Timestamp, UserId};
+use doozers_types::{ConversationId, Kind, NativeId, Timestamp, UserId};
 use rusqlite::{Row, params};
 use serde_json::Value;
 
+use crate::instances::ensure_id;
 use crate::time::to_millis;
 use crate::{Error, Result, Store, get_time, parse_id, query_all, row_id};
 
@@ -62,7 +63,8 @@ impl fmt::Display for OutboxTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewOutbox {
     /// The channel instance: for an identity, the one it routes to now, for logs (the core's
-    /// sender routes again at each attempt); for a conversation, the one it's on.
+    /// sender routes again at each attempt), or empty if no one instance is known (several could
+    /// send it); for a conversation, the one it's on, which can't be empty.
     pub instance: String,
     /// Where it goes.
     pub target: OutboxTarget,
@@ -84,7 +86,7 @@ pub struct NewOutbox {
 pub struct OutboxEntry {
     /// The row.
     pub id: OutboxId,
-    /// The channel instance.
+    /// The channel instance; empty for an identity's row that no one instance was known for.
     pub instance: String,
     /// Where it goes.
     pub target: OutboxTarget,
@@ -109,8 +111,13 @@ pub struct OutboxEntry {
 /// The columns [`from_row`] reads, in order.
 macro_rules! columns {
     () => {
-        "id, instance, target, recipient, kind, user_id, payload, attempts, last_error,
-        created_at, next_attempt_at, expires_at"
+        concat!(
+            "id, coalesce((SELECT ",
+            crate::instances::qualified_name_sql!("i"),
+            " FROM instances i WHERE i.id = instance_id), ''), target,
+        recipient, kind, user_id, payload, attempts, last_error, created_at, next_attempt_at,
+        expires_at"
+        )
     };
 }
 
@@ -148,13 +155,22 @@ impl Store {
         let payload = serde_json::to_string(&send.payload)?;
         self.write(move |conn| {
             let (target, recipient) = send.target.columns();
+            let instance = match (send.instance.as_str(), &send.target) {
+                ("", OutboxTarget::Recipient(_)) => None,
+                ("", OutboxTarget::Conversation(_)) => {
+                    return Err(Error::invalid(
+                        "a conversation's outbox row needs its instance",
+                    ));
+                }
+                (name, _) => Some(ensure_id(conn, Kind::Channel, name)?),
+            };
             conn.prepare_cached(
-                "INSERT INTO outbox (instance, target, recipient, kind, user_id, payload,
+                "INSERT INTO outbox (instance_id, target, recipient, kind, user_id, payload,
                     created_at, next_attempt_at, expires_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
             )?
             .execute(params![
-                send.instance,
+                instance,
                 target,
                 recipient,
                 send.kind,
@@ -404,6 +420,32 @@ mod tests {
     async fn rows_must_expire_after_creation() {
         let (_dir, store) = store().await;
         let err = store.outbox_enqueue(send("job", 10, 10)).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_identitys_row_may_have_no_one_instance_but_a_conversations_may_not() {
+        let (_dir, store) = store().await;
+        // Several instances could send it, so it belongs to none.
+        store
+            .outbox_enqueue(NewOutbox {
+                instance: String::new(),
+                ..send("notice", 0, 100)
+            })
+            .await
+            .unwrap();
+        let due = store.outbox_due(at(0), 10).await.unwrap();
+        assert_eq!(due[0].instance, "");
+        assert!(store.instances().await.unwrap().is_empty());
+
+        let err = store
+            .outbox_enqueue(NewOutbox {
+                instance: String::new(),
+                target: OutboxTarget::Conversation(ConversationId::new("dm-1").unwrap()),
+                ..send("job", 0, 100)
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
     }
 }

@@ -7,9 +7,10 @@
 //! Ids are stable and never reused, so a page that names a route can't act on another one after
 //! the list changed.
 
-use doozers_types::{AgentId, ConversationKind, Timestamp};
+use doozers_types::{AgentId, ConversationKind, Kind, Timestamp};
 use rusqlite::{Connection, Row, params};
 
+use crate::instances::{InstanceId, ensure_id};
 use crate::time::to_millis;
 use crate::{Error, Result, Store, parse_id, query_all, row_id};
 
@@ -66,8 +67,13 @@ fn from_row(row: &Row<'_>) -> Result<StoredRoute> {
     })
 }
 
-const SELECT: &str =
-    "SELECT id, position, channel, kind, conversation, agent FROM routes ORDER BY position, id";
+const SELECT: &str = concat!(
+    "SELECT id, position,
+        (SELECT ",
+    crate::instances::qualified_name_sql!("i"),
+    " FROM instances i WHERE i.id = channel_instance_id), kind, conversation, agent
+    FROM routes ORDER BY position, id"
+);
 
 fn list(conn: &Connection) -> Result<Vec<StoredRoute>> {
     let mut stmt = conn.prepare_cached(SELECT)?;
@@ -89,14 +95,24 @@ fn renumber(conn: &Connection, order: &[RouteId]) -> Result<()> {
     Ok(())
 }
 
+/// The id of the channel instance `route` names, if it names one.
+fn channel_id(conn: &Connection, route: &NewRoute) -> Result<Option<InstanceId>> {
+    route
+        .channel
+        .as_deref()
+        .map(|channel| ensure_id(conn, Kind::Channel, channel))
+        .transpose()
+}
+
 fn insert(conn: &Connection, route: &NewRoute) -> Result<RouteId> {
     let kind = route.kind.map(kind_text).transpose()?;
+    let channel = channel_id(conn, route)?;
     conn.prepare_cached(
-        "INSERT INTO routes (position, channel, kind, conversation, agent)
+        "INSERT INTO routes (position, channel_instance_id, kind, conversation, agent)
          VALUES ((SELECT coalesce(max(position) + 1, 0) FROM routes), ?1, ?2, ?3, ?4)",
     )?
     .execute(params![
-        route.channel,
+        channel,
         kind,
         route.conversation,
         route.agent.as_str()
@@ -129,14 +145,16 @@ impl Store {
     pub async fn route_update(&self, id: RouteId, route: NewRoute) -> Result<bool> {
         let kind = route.kind.map(kind_text).transpose()?;
         self.write(move |conn| {
+            let channel = channel_id(conn, &route)?;
             Ok(conn
                 .prepare_cached(
-                    "UPDATE routes SET channel = ?2, kind = ?3, conversation = ?4, agent = ?5
+                    "UPDATE routes SET channel_instance_id = ?2, kind = ?3, conversation = ?4,
+                         agent = ?5
                      WHERE id = ?1",
                 )?
                 .execute(params![
                     id,
-                    route.channel,
+                    channel,
                     kind,
                     route.conversation,
                     route.agent.as_str()
@@ -154,6 +172,23 @@ impl Store {
                 .execute([id])?
                 == 1;
             if removed {
+                renumber(conn, &ids(conn)?)?;
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Deletes every route that names the channel instance `id`, whether it is live or a
+    /// tombstone, and returns how many there were. What removing a user's channel does with its
+    /// routes: a route is part of the instance, and a tombstone's name must not be left to
+    /// match the global instance that takes it.
+    pub async fn routes_remove_instance(&self, id: InstanceId) -> Result<usize> {
+        self.write(move |conn| {
+            let removed = conn
+                .prepare_cached("DELETE FROM routes WHERE channel_instance_id = ?1")?
+                .execute([id])?;
+            if removed > 0 {
                 renumber(conn, &ids(conn)?)?;
             }
             Ok(removed)
@@ -436,7 +471,7 @@ mod tests {
         let (_dir, store) = store().await;
         for sql in [
             "INSERT INTO routes (position, agent) VALUES (0, '')",
-            "INSERT INTO routes (position, channel, agent) VALUES (0, '', 'a')",
+            "INSERT INTO routes (position, channel_instance_id, agent) VALUES (0, 999, 'a')",
             "INSERT INTO routes (position, conversation, agent) VALUES (0, '', 'a')",
             "INSERT INTO routes (position, kind, agent) VALUES (0, 'channel', 'a')",
             "INSERT INTO routes (position, agent) VALUES (-1, 'a')",
@@ -447,5 +482,85 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, Error::Database(_)), "{sql}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_users_channel_is_called_by_owner_and_name() {
+        use crate::{SessionKey, SessionKind};
+        use doozers_types::{ConversationId, UserId};
+        use serde_json::json;
+
+        let (_dir, store) = store().await;
+        let alice = UserId::new("alice").unwrap();
+        store
+            .ensure_instance(Kind::Channel, "libera")
+            .await
+            .unwrap();
+        let mine = store
+            .instance_create_owned(Kind::Channel, &alice, "libera", "irc", &json!({}), at(1))
+            .await
+            .unwrap();
+        store
+            .route_insert(usize::MAX, rule(Some("alice:libera"), None, "mine"))
+            .await
+            .unwrap();
+        store
+            .route_insert(usize::MAX, rule(Some("libera"), None, "global"))
+            .await
+            .unwrap();
+        let channels: Vec<_> = store
+            .routes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.route.channel)
+            .collect();
+        assert_eq!(
+            channels,
+            [Some("alice:libera".to_owned()), Some("libera".to_owned())]
+        );
+        // A user's channel that isn't there isn't made by naming it.
+        assert!(matches!(
+            store
+                .route_insert(usize::MAX, rule(Some("bob:libera"), None, "x"))
+                .await,
+            Err(Error::NoSuchInstance)
+        ));
+
+        // The same agent and conversation on the two channels are two sessions.
+        let key = |channel: &str| SessionKey {
+            agent: AgentId::new("jeeves").unwrap(),
+            channel: channel.to_owned(),
+            conversation: ConversationId::new("c1").unwrap(),
+        };
+        let (a, _) = store
+            .open_session(
+                key("alice:libera"),
+                SessionKind::Direct,
+                Some(alice.clone()),
+                at(2),
+            )
+            .await
+            .unwrap();
+        let (b, _) = store
+            .open_session(key("libera"), SessionKind::Direct, None, at(2))
+            .await
+            .unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.channel.as_deref(), Some("alice:libera"));
+        assert_eq!(b.channel.as_deref(), Some("libera"));
+        let latest = store
+            .latest_direct_session(
+                AgentId::new("jeeves").unwrap(),
+                alice.clone(),
+                vec!["alice:libera".to_owned()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest.map(|session| session.id), Some(a.id));
+
+        // Removing the instance's routes leaves the global one.
+        assert_eq!(store.routes_remove_instance(mine.id).await.unwrap(), 1);
+        assert_eq!(agents(&store).await, ["global"]);
     }
 }

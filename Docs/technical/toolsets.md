@@ -2,9 +2,10 @@
 
 Code: `crates/doozers-core/src/toolsets/` (`doozers_core::toolsets`). Design: PLAN sections 7.5,
 7.6, 7.9, and 7.10. A toolset is an MCP server; the [MCP client](mcp.md) is the connection, and this
-module decides how to reach each toolset (`ToolsetLauncher`), a stdio `[toolset.<instance>]` table
-of `doozers.toml` or a remote server [stored in the database](#stored-toolsets), and keeps it going
-until it is removed or the daemon stops (`ToolsetHost`).
+module decides how to reach each toolset instance (`ToolsetLauncher`): a stdio server that a
+`[toolset.<name>]` table of `doozers.toml` defines, or a remote server of the built-in `mcp` plugin,
+both [instances in the database](#toolset-instances). It keeps each going until it is removed or the
+daemon stops (`ToolsetHost`).
 
 ## Connecting
 
@@ -20,9 +21,12 @@ for `PATH` lookups (tests).
 - **Stdio** (`command`): `resolve` finds the program, then `launch` starts it in its sandbox (below)
   and hands the command to `McpToolset::connect_stdio` with the `env` values as the secrets to
   scrub.
-- **Remote** (`url`): `McpToolset::connect_http` with the bearer token from `auth`, if any. A remote
-  toolset with `auth.oauth` signs each user in instead ([Each user's sign-in](#each-users-sign-in)):
-  `connect_oauth` returns a `UserOAuthToolset`. OAuth client credentials are for remote channels.
+- **Remote** (`url`): `McpToolset::connect_http` with the bearer token or the basic user name and
+  password from `auth`, if any (`HttpAuth::Bearer` or `HttpAuth::Basic`). A remote toolset with
+  `auth.oauth` signs each user in instead ([Each user's sign-in](#each-users-sign-in)):
+  `connect_oauth` returns a `UserOAuthToolset`. OAuth client credentials are for remote channels,
+  and basic authentication is for remote toolsets only: config loading refuses `auth.basic` for a
+  channel, an environment, or a plugin.
 
 Errors are `doozers_types::Error`, prefixed `toolset <instance>:`. `InvalidRequest` means retrying
 won't help (the host can't sandbox, an invalid spec, the sandbox trampoline failing at launch with
@@ -237,244 +241,174 @@ change, so a change in progress finishes first and none starts a supervisor that
 wait for. The state the admin service reports follows: a removed toolset is gone from `plugins()`,
 and a replaced one starts over as `Starting`.
 
-## Stored toolsets
+## Toolset instances
 
-`toolsets/manager.rs`: the remote MCP servers that the web UI manages are stored in the database
-([Storage](storage.md#toolsets)), and `ToolsetManager` is the one place that changes them. There is
-one per core, built in `doozers serve` after the host has started the toolsets of `doozers.toml`.
-The web pages, the admin RPCs, and the CLI call it; none touches the table, the live configuration,
-or the host. Both sources work side by side, and toolset names stay unique across them.
+`toolsets/instances.rs`, PLAN section 7.10. Every toolset is an instance of a plugin of the toolset
+kind, a row of `instances` ([Instances](instances.md)), changed while Doozers runs by the generic
+instance manager. `ToolsetInstanceHost` is what the manager needs for the kind: which plugins exist,
+their settings, how an instance is built and run in the `ToolsetHost`, and what a rename rewrites.
+There is no other manager: the web pages and the admin RPCs call the `InstanceManager`.
 
-A stored toolset is a remote server. A web login must not be able to choose a program for Doozers to
-run on the host, its arguments, its environment, or its sandbox grants: installing and running code
-on the host is the operator's, so a stdio server is a `[toolset.<name>]` table of `doozers.toml`.
-Connecting to a remote server is not, so a `[toolset.<name>]` table with `url` is ignored
-([Configuration](config.md#ignored-toolset-tables)): it isn't an instance, and a stored toolset may
-use its name. Nothing is migrated from such a table.
+A toolset plugin is one of two things:
 
-`ToolsetManagerOptions` holds the store, the data root, the [secret store](secret-store.md), the
-`LiveConfig`, and the `ToolsetHost`. `ToolsetManager::start(options)` loads the stored toolsets, and
-the operations are:
+- **`mcp`**, built in: a remote MCP server. Its settings are `mcp_fields()`: `url`, `auth_method`
+  (`none`, `bearer`, `basic`, or `oauth`), `bearer_token`, `basic.username`, `basic.password`,
+  `oauth.client_id`, `oauth.client_secret`, `oauth.scopes`, `insecure`, `deadline`, `parallel`, and
+  `skills`. The secrets are the three credentials. `toolsets/spec.rs` converts between these
+  settings and a `ToolsetSpec`, the keys of the old `[toolset.<name>]` table with `url`, which the
+  admin RPCs still speak.
+- **A stdio `[toolset.<name>]` table** of `doozers.toml`, which only defines the plugin
+  (`ToolsetPlugin`): the program, its arguments and `env`, the sandbox, the limits, and the `fields`
+  an instance fills in, each an environment variable ([Configuration](config.md)). Each instance
+  runs its own process, with the plugin's environment and its own values for the fields. A secret
+  field's value is in the secret store. Two instances of one plugin never share a data directory, a
+  sandbox spec, a cache entry, or a process. A stdio table can't be named `mcp`, because that is the
+  built-in plugin of every remote server: loading refuses it and says to rename the table.
 
-- `list()` is every toolset ordered by name ignoring case: the stored ones, each a `ToolsetView`
-  with its `spec` (a `ToolsetSpec`, credentials as references), its `created_at` and `updated_at`,
-  and a `failure` if it isn't running; and the ones of `doozers.toml`, as `ToolsetSource::File`
-  views without a spec. `get(name)` is one of them. Names match ignoring ASCII case.
-- `add(name, &spec)`, `update(name, &spec, expected_updated_at)`, `rename(old, new)`, and
-  `remove(name)`. The error is a `ToolsetManagerError`: `Invalid { key, reason }` (the key is the
-  spec key that has the problem, `auth.bearer`, or the root for the name or a conflict), `Exists`
-  (the name is stored, ignoring case), `NotFound`, `Stale`, `Refused { reason }` (a rename that an
-  agent's globs stand in the way of), `Failed { step, error, undo_errors }` (a step of a rename
-  failed and was undone), `Unsupported` (the name is a toolset of `doozers.toml`, which is read-only
-  here), `Store`, and `Secrets` (the secret store failed). `is_invalid_input()` is true for
-  everything the owner can fix in the form: `Invalid`, `Exists`, `Stale`, `Unsupported`, and
-  `Refused`.
+`ToolsetInstanceHost::build` makes the running `ToolsetInstance` of a stored instance: its `id`, its
+`plugin`, the `addresses` its connections may reach (unrestricted for a global instance, the user
+policy for a user's own), and a `config_hash` of the plugin's table and the instance's settings with
+the secrets left out. Starting adds it to the live configuration and the host (`ToolsetHost::add`).
+An instance that can't run is disabled with the reason, and its row and secrets stay. A global
+instance keeps the tool names `<name>__<tool>`.
 
-A spec is stored as JSON with the keys of the `[toolset.<name>]` table (`ToolsetSpec`'s serde form,
-so a duration is `"300000ms"`). Credentials are references into the secret store, so no secret value
-is in the toolset rows.
+Everything on disk is keyed by the instance's id, so a rename moves nothing: the data directory
+`data/toolset/<id>/`, the sandbox spec `run/sandbox/toolset/<id>.json`, the tool-list cache
+`cache/toolsets/<id>.json`, the secrets at `instances/<id>/<key>` (the key in lower case), and each
+user's OAuth tokens at `users/<user>/instances/<id>/oauth-token`. Removing an instance deletes its
+secrets, its users' tokens, its data directory, and its spec (`InstanceHost::removed`).
 
 ### Credentials
 
-`toolsets::credentials` owns the rule. A stored toolset `<name>` owns the secrets at
-`toolsets/<name>/...`, with `<name>` in lower case (names are unique ignoring case):
-`toolsets/<name>/bearer-token` and `toolsets/<name>/oauth-client-secret`. It also owns each user's
-tokens, `users/<user>/toolsets/<name>/oauth-token`, which no spec refers to.
+`toolsets/instances/auth.rs`. Two hooks of `InstanceHost` let the kind adjust an edit:
 
-- **In.** A spec given to `add` or `update` may hold `auth.bearer` or `auth.oauth.client_secret` as
-  the value itself. `take_literals` moves it out, to be stored at the toolset's path, and leaves
-  `{ secret = "toolsets/<name>/bearer-token" }` in its place. A reference must name the toolset's
-  own path. A reference to `secrets.toml`, to another toolset's secret, to a user's secret, or to
-  the environment is an `Invalid` at `auth.bearer`. A web login therefore can't bind a secret it
-  didn't set.
-- **Another server.** An `update` whose URL has another scheme, host, or port than the stored one
-  refuses a credential given as a reference (an `Invalid` at its key): it must be given as the value
-  again. A stolen web session therefore can't point a toolset at its own server and collect the
-  stored token. The users' OAuth tokens are deleted on such a change, since they were issued for the
-  old server.
-- **Validation.** `credential_values` reads the referenced secrets from the store, with the literals
-  about to be stored on top, and hands them to `validate_toolset` as `Secrets::from_store`. A
-  reference to a secret that isn't stored fails as `no secret "<path>" in the secret store`.
-- **Writes.** The literals are put before the row is written. `add` deletes them again if the row
-  insert fails. After an `update`, owned secrets the spec no longer references are deleted, such as
-  the token when `auth` is dropped, and so are the users' tokens unless the spec still has
-  `auth.oauth`. `remove` deletes every owned secret, and a failure there is logged, since the row is
-  gone. `add` first deletes whatever a toolset of the same name left behind.
-- **Rename.** The plan computes where each owned secret moves (`credentials::moved`) and the spec
-  with its references retargeted. The rename copies the secrets after rewriting the agents and
-  before renaming the row (`Step::Copied`, undone by deleting the copies), then writes the
-  retargeted spec with the row. It deletes the old paths only once everything succeeded. A rename
-  that only changes case moves nothing. A new name that can't name a secret (one starting with `-`)
-  is refused while the toolset owns secrets. The offline rename does the same
-  ([Instance rename](instance-rename.md)).
-- **Upgrade.** `start` first runs `move_tokens_into_the_store`. A bearer token kept as text in a
-  row, or as a `{ secret = "<name>" }` reference to `secrets.toml`, is put at the toolset's path,
-  and the row is rewritten to the reference. A reference whose secret `secrets.toml` lacks is left
-  alone, and the toolset fails validation with the reason.
+- `adjust` runs before an add or an edit is checked. It drops the settings of the methods that
+  `auth_method` didn't choose and puts their secrets in `Settings::clear`, so a credential no method
+  uses is deleted. It refuses an edit that points the URL at another scheme, host, or port while the
+  method stays bearer or basic and the token or password isn't typed again (an `Invalid` at
+  `bearer_token` or `basic.password`). A stolen web session therefore can't aim an instance at its
+  own server to collect the stored credential. An OAuth client secret that isn't typed again is
+  deleted in that case.
+- `changed` runs after an edit was stored. It deletes the users' OAuth tokens if the method is no
+  longer `oauth` or the server is another one, since the old server issued them.
+
+The web form shows only the chosen method's fields (`data-show-when`, `choice-fields.js`); the
+server drops the others anyway, for a browser without the script.
 
 ### Each user's sign-in
 
-A stored toolset with `auth.oauth = { client_id, client_secret, scopes }` (each optional; a
-`client_secret` needs a `client_id`) signs each user in with the OAuth authorization code grant and
-PKCE, as the MCP authorization spec has it. Config loading parses it as `Auth::UserOAuth`; a remote
-plugin's `oauth` stays client credentials (`Auth::OAuth`). `toolsets::oauth` does the work through
-`rmcp`'s `auth` feature.
-
-- **HTTP.** Every OAuth request (discovery, registration, token) goes through `OAuthHttp`, built for
-  the MCP server's URL: `net::tls_client_builder` (bundled roots), a 30 s timeout, and 1 MiB bodies.
-  Redirects are followed (up to 5) only where `rmcp` asks, which it does for dynamic client
-  registration and never for a token request.
-- **Addresses.** The URLs these requests go to come from the MCP server, so `oauth::address` keeps
-  them off the network Doozers runs in, with the rule `rmcp`'s own client has. Public addresses are
-  allowed. A loopback or private address is allowed only when the MCP server's URL names one (an IP
-  literal of that class, or `localhost`); what its host name resolves to never widens this.
-  Link-local (cloud instance metadata), unspecified, broadcast, multicast, and reserved addresses
-  are never allowed. The rule applies to IP-literal URLs, to every address a host name resolves to
-  (a filtering DNS resolver), and to each redirect. Proxy hosts from the environment aren't
-  filtered. An MCP server on a private network that is reached by a host name therefore can't send
-  Doozers to a private authorization server; give its URL as the IP address.
-- **Tokens.** `UserTokens` is `rmcp`'s `CredentialStore` over the secret store. The secret at
-  `users/<user>/toolsets/<name>/oauth-token` is JSON: `rmcp`'s `StoredCredentials`, plus the issuer
-  and token endpoint of the authorization server at sign-in. It's written with the user as
-  `updated_by`. A refresh holds a lock per path (`acquire_refresh_guard`), so two connections of one
-  user don't both spend a rotating refresh token. A refresh token the server rejects
-  (`invalid_grant`) deletes the stored tokens, unless another refresh replaced them meanwhile, so
-  the user is shown as signed out.
-- **Pinned endpoints.** Every connection discovers the authorization server again, and refuses to
-  use the tokens unless the issuer and token endpoint are the ones stored with them. An MCP server
-  that changes hands, or answers discovery differently, can't make Doozers send the refresh tokens
-  and the client secret to another token endpoint; the user is told to sign in again. A new sign-in
-  still trusts what the server names at that moment.
-- **Sign-in.** `ToolsetManager::begin_sign_in(name, user, redirect_uri)` finds the running toolset
-  (`redirect_uri` makes the callback URL from the toolset's name as stored), discovers the
-  authorization server (protected-resource metadata, then authorization server metadata), registers
-  a client if `client_id` is unset, and returns the authorization URL (`code_challenge_method=S256`,
-  `resource` = the server's URL, `state`). The started sign-in waits in memory under its `state` for
-  `SIGN_IN_TTL` (10 minutes): at most 4 per user, dropping that user's oldest, so no user can push
-  out another's, and 256 in all. `finish_sign_in(name, user, state, code, iss)` takes it back only
-  for the user who started it and only on that toolset's callback. A sign-in that comes back to
-  another toolset's callback is dropped: each toolset has its own callback, so a code from another
-  toolset's authorization server (a mix-up) can't be finished, whether or not the server sends
-  `iss`. It then exchanges the code, stores the tokens, and restarts the toolset in the host.
-  `sign_out` deletes the user's tokens and restarts it too. `sign_ins(user)` lists the toolsets with
-  `auth.oauth` and when the user's tokens were last stored. Neither half holds the manager's lock,
-  since both wait on the network.
-- **Connections.** `UserOAuthToolset::connect` tries the signed-in users in id order and keeps the
-  first connection that works: its server version is the toolset's, and its end is the toolset's end
-  for the supervisor. Nothing else comes from it. With no one signed in, the connection fails as
-  `Unavailable` and the supervisor retries with its backoff until a sign-in restarts it. A user's
-  connection is `McpToolset::connect_http_oauth`: the transport is `rmcp`'s `AuthClient` over an
-  `AuthorizationManager` initialized from the user's tokens (`initialize_from_store`, which drops
-  tokens of another issuer), reconfigured with the client secret if the tokens belong to the
-  configured client. `AuthClient` reads the access token from the store on every request, refreshes
-  it within 30 s of expiry or after a 401, and retries once.
-- **Tools.** The toolset is per-user (`Toolset::per_user`). Its `list_tools` is empty, it has no
-  `tool_changes` and no skills, and `user_tools(user)` lists the tools over the user's own
-  connection, or none if they haven't signed in. The registry asks for them as each of the user's
-  sessions starts ([Registry](registry.md#tool-index)), so no user's model sees tool names or
-  descriptions from another user's account. A group session gets none.
-- **Calls.** `call` goes over the requester's own connection: the first one, an open one made
-  earlier, or a new one. A turn without a requester (a config job) and a requester who isn't signed
-  in get an `InvalidRequest`, which the agent loop turns into an error tool result; the turn goes
-  on. No call uses another user's token.
-
-### One change
-
-One async lock spans each change, as `Routes` does for routes. A change:
-
-1. Looks the name up in the rows. `add` refuses a stored name (`Exists`). `update` and `remove`
-   refuse a name that only `doozers.toml` has (`Unsupported`) or that nothing has (`NotFound`);
-   `update` also compares `expected_updated_at` with the row's (`Stale`).
-2. Moves literal credentials out of the spec ([Credentials](#credentials)) and validates it with
-   `validate_toolset` ([Configuration](config.md#validating-one-toolset)) against the running
-   configuration, with its credentials read from the secret store. Before it, in this order, the
-   manager refuses the name `new` (ignoring case), which is the address of the web form for a new
-   toolset (an `Invalid` at the root), a name that a `doozers.toml` toolset uses (the reason is
-   ``the name is taken by `[toolset.<name>]` in doozers.toml``, whatever else is wrong with the
-   spec), a credential that is neither a value nor a reference to the toolset's own secret (an
-   `Invalid` at its key), and a spec without `url` (an `Invalid` at `url`: a stdio server goes in
-   `doozers.toml`). `validate_toolset` then refuses the keys of a stdio server (`command`, `args`,
-   `env`, `idle_stop`, `sandbox`, `unsandboxed`) next to `url`, each at its key. Nothing is stored
-   when any of these fails.
-3. Stores the literal credentials, then writes the row. The store checks the stale token too, so a
-   write can't overwrite a change that isn't the one the caller read.
-4. Changes the `LiveConfig` (`add_toolset` or `replace_toolset`), then the host (`add` or
-   `replace`), so new sessions get the new tool list and running sessions keep their snapshot. If
-   this step fails after the row is written (it can't unless the live configuration and the manager
-   disagree), the host has unregistered the toolset, so the entry is taken out of the live
-   configuration again (`withdraw`) and the toolset is failed with the reason: it shows as one
-   failed stored toolset, not as a toolset of `doozers.toml`, and can be saved or removed. The error
-   is an `Invalid` at the root.
-
-`remove` deletes the row, takes the toolset out of the live configuration, and stops it in the host,
-which withdraws its tools. A remote toolset has no data directory, and its entry in the
-[tool-list cache](#tool-list-cache) is never offered, so nothing else is cleaned up. Agents' `tools`
-and `ask` patterns that name the toolset's tools are left alone: they match nothing until a toolset
-of that name returns.
+An `mcp` instance with `auth_method = "oauth"` signs each user in with the OAuth authorization code
+grant and PKCE, as the MCP authorization spec has it. `toolsets/sign_in.rs` is `SignIns`, built from
+the instance manager: `begin_sign_in(name, user, redirect_uri)` finds the running instance,
+discovers the authorization server, registers a client if `oauth.client_id` is unset, and returns
+the authorization URL. The started sign-in waits in memory under its `state` for `SIGN_IN_TTL` (ten
+minutes), at most four per user and 256 in all. `finish_sign_in` takes it back only for the user who
+started it and only on that instance's callback, exchanges the code, stores the tokens at
+`users/<user>/instances/<id>/oauth-token`, and restarts the instance. `sign_out` deletes the tokens
+and restarts it. The rest is as before: `toolsets::oauth` does the HTTP through `OAuthHttp` under
+the instance's `AddressPolicy`, endpoints are pinned to the ones stored with the tokens, the
+instance is per-user (`Toolset::per_user`), lists each user's tools over their own connection, and
+calls with the requester's own token. A turn without a requester, or a requester who isn't signed
+in, gets an `InvalidRequest`. Both instances of a kind that sign users in keep their own tokens,
+because the key is the id.
 
 ### Renaming
 
-A toolset's name is its tool prefix and the start of the globs agents use in `tools` and `ask`, so
-`rename(old, new)` is more than a change to the row
-([Instance rename](instance-rename.md#renaming-while-doozers-runs) has the full account, and the
-offline `doozers toolset rename` does the same for either kind of toolset while Doozers is stopped).
-`rename_preview(old, new)` makes the checks and returns a `RenamePreview { agents }`, the
-`AgentGlobChange { agent, globs }` of every agent whose `tools` or `ask` globs would change, each
-`GlobChange { key, from, to }` with the list it is in (`tools` or `ask`) and the glob before and
-after. `rename` returns a `ToolsetRenamed { from, view, agents }`: the name the toolset had as
-stored, the toolset under its new name, and the same list. Under the manager's lock, and the agent
-manager's lock once the checks start (see
-[Instance rename](instance-rename.md#renaming-while-doozers-runs)), a rename:
+A rename is the manager's ([Instances](instances.md#renaming)). The host's `rewrite_references`
+rewrites a leading `<old>__` in the agents' `tools` and `ask`, and refuses a glob that matches the
+tools without starting with `<old>__`. The tool names of a renamed global instance change with the
+name.
 
-1. Checks the new name and the agents. The name must be valid, not `new`, free among the stored
-   toolsets (`Exists`) and the toolsets of `doozers.toml` (`Invalid` at the root), as for a new
-   toolset. The old name is exempt, so a rename that changes only the case of a stored toolset's
-   name is allowed. A running toolset's spec is validated again under the new name, with its
-   references and credentials moved to the new name's paths. Then each agent's `agent.toml` is read.
-   A glob that matches the tools without starting with `<old>__` (`github*`) can't be rewritten and
-   refuses the rename: `Refused { reason }` names each glob and its agent, and so does a file that
-   isn't valid TOML or that the form can't edit. Nothing has changed at this point, and
-   `rename_preview` stops here.
-2. Stops the toolset in the host, which unregisters it: a session that lists its old tools gets
-   `tool unavailable`.
-3. Rewrites each agent's `agent.toml` with the agent edit machinery (`agents::edit`, a temporary
-   file renamed over it), and
-4. renames the row.
-5. Renames the toolset in the `LiveConfig`, replaces the agents there, and starts it under the new
-   name (`ToolsetHost::add`). A toolset that failed to start is renamed too, then started if it
-   validates now, else it stays failed under the new name with the new reason (`view.failure`).
+### Import
 
-A stored toolset is remote: it has no data directory, and its tool-list cache entry is never
-offered, so nothing on disk moves but the agents' files. A step that fails undoes the earlier ones:
-the agents' files are put back, the row is restored exactly (`Store::toolset_restore`), and the
-toolset is started again under its old name. The error is `Failed { step, error, undo_errors }`;
-`undo_errors` lists what couldn't be put back. A stored toolset whose name a toolset of
-`doozers.toml` took at startup (it shows as failed) is renamed in the database only: the agents'
-globs under that name are that toolset's.
+`toolsets/import.rs`, called by `Runtime::start`. On the first start each stdio table becomes the
+global instance `<name>` of the plugin `<name>`, so agents' tool names don't change. An `env` entry
+that a field of the table declares becomes the instance's value for it: text goes in the settings,
+and a reference goes in the secret store if the field is a secret. A reference to a variable whose
+field isn't a secret isn't imported, and a warning says so. A secret `env` entry that no field
+declares stays with the plugin, which gives it to every instance, and a warning at every start says
+to declare a field for it. The data directory moves from `data/toolset/<name>` to
+`data/toolset/<id>` and the cache entry is deleted, before the import stores its marker. A stop
+between the two runs the import again, and the move skips a directory that already moved, so no data
+directory is left behind.
+
+At every start each remote server stored in the `toolsets` table by earlier versions becomes an
+instance of `mcp` with the same name and id (`Store::toolset_import`, which replaces the row in one
+transaction). Its bearer token, basic password, and OAuth client secret move from
+`toolsets/<name>/...` to `instances/<id>/...`, a `secrets.toml` reference is resolved into the
+secret store, and each user's tokens move to the id. A stored server whose name an instance has (for
+example the instance of a stdio table with that name), or whose spec can't be read, isn't imported.
+It stays in the table, and `ToolsetImport::not_imported` names it with how to fix it. `serve` logs a
+warning for each at every start, and the MCP servers page lists them. The start after the name is
+free imports it. The old secrets are deleted once the row is gone. A stop in between would leave
+them, so every start also deletes the `toolsets/<name>/...` secrets and the users' tokens of a name
+that has no row left in the table.
 
 ### Startup
 
-`start` takes every row in name order and runs the same checks as a change, then adds it to the live
-configuration and the host. The host has started the toolsets of `doozers.toml` first, so a name
-that a `doozers.toml` toolset also uses stays with that toolset and the stored one fails. A stored
-toolset that fails isn't started: it is logged (`a stored toolset is not started`) and kept with its
-reason, a missing secret, a spec that a stored toolset can't have, a spec that can't be read, or the
-name. **Startup never fails on a stored toolset**; only the database can't be read.
+`InstanceManager::start` validates every toolset instance and starts it in the host. One that can't
+run is disabled, and startup never fails on it. `ToolsetHost::started()` waits for the first start
+of the stdio servers, and not for the remote ones, which start in the background. The host is also a
+`PluginControl`: it lists the disabled instances as failed, and a restart of one validates it again.
 
-The manager is also a `PluginControl`, which `serve` merges with the plugin host and the toolset
-host. Its `plugins()` is one `Failed` `PluginRuntime` per stored toolset that isn't running, with
-the reason as `last_error`. Its `restart(kind, name)` accepts a failed stored toolset (and answers
-`false` for any other name, or any other kind) and runs `retry(name)` in the background: it reads
-the toolset's credentials from the secret store again, validates the stored spec against the live
-configuration as startup did, and starts the toolset, or leaves it failed with the new reason.
-`retry` is public, and returns the `ToolsetView`. `ListPlugins` and `Status` list a runtime that the
-configuration doesn't have as a toolset, after the configured instances, so `doozers status` shows
-the failed toolset and why. The fix is in the web UI, which needs Doozers running: saving the
-toolset again validates it and starts it (`update` on a failed toolset adds it), and removing it
-deletes the row.
+At startup `InstanceManager::start` also loads every user's instance, so each one is built as the
+owner's, checked against the user's state, and started or disabled.
 
-Doozers doesn't wait for a stored toolset's first start before it reports that it started, as it
-does for the toolsets of `doozers.toml`; it starts in the background.
+## User toolsets
+
+A member can own toolset instances (PLAN section 7.10). The row's `owner` is the user, and
+`ToolsetInstanceHost::allows_user_instances` is what lets the manager add one
+(`InstanceManager::owned_by(&user)`, [Instances](instances.md)). Everything else is the instance's
+own, as for a global one: the same two plugins and the same settings, the same supervisor and
+tool-list cache, the same sign-in. What differs:
+
+- **Names.** An instance name is unique among the owner's toolset instances, ignoring case, and
+  never checked against the global ones or another user's. The agents write the tools as
+  `my_<name>__<tool>` and the skills as `my_<name>__<skill>` (`ToolsetInstance::prefix`,
+  `config::tool_prefix`). `InstanceHost::reference_name` is `my_<name>`, so a rename rewrites the
+  owner's agents only.
+- **Keys.** A running instance is `ToolsetInstance` with `owner` set. `Config::toolsets` is the
+  global ones by name and `Config::user_toolsets` is the users' by `(owner, name)`, and
+  `Config::toolset_of(owner, name)` finds either. `LiveConfig::add_toolset` and `replace_toolset`
+  read the owner from the instance, and `remove_toolset_of(owner, name)` removes one. The
+  [registry](registry.md#the-running-configuration), the tool index, and the toolset host key their
+  maps the same way, so two users' `notes` never meet.
+- **Who is offered the tools.** The global tool index has the core tools and the global toolsets'
+  only. `Registry::tools_for_agent(agent, user)` adds `ToolIndex::owned_tools(owner)` for an agent
+  that has an owner, and the per-user (OAuth) tools of the owner's own toolsets listed over the
+  owner's own connection, when `user` is the owner. A global agent is never offered one, so a `my_…`
+  glob in its `tools` matches nothing, and the agent's page flags it
+  ([Registry](registry.md#models)). `registry.skill_sources` adds the owner's toolsets' skill
+  directories for the owner's agents the same way.
+- **Calls.** A `ToolTarget::Toolset` carries the owner. The dispatcher checks a call against the
+  owner's snapshot (`ToolIndex::owned_snapshot`) and finds the toolset with
+  `Registry::toolset_of(owner, instance)`, so a session never reaches another user's server, and the
+  call's `deadline` and `parallel` come from the owner's instance.
+- **Addresses.** The instance's `addresses` is `CoreConfig::addresses_for(Some(owner))`: the user
+  policy ([Address policy](address-policy.md)). `ToolsetInstanceHost::build` refuses a plain `http`
+  URL or an address that isn't allowed with `url: …`, the same check a connection makes. The OAuth
+  requests of the owner's sign-in use the same policy.
+- **Settings a user can't give.** A user's `mcp` instance can't list `skills` directories, since a
+  directory of the host would be read for the owner's agents (`skills: …`). A stdio instance has the
+  plugin's `skills`, which the operator wrote.
+- **Secrets.** The instance's secrets, and the owner's OAuth tokens, are in the owner's own space:
+  `users/<owner>/instances/<id>/<field>` and `…/oauth-token`. Removing the instance deletes them,
+  and so does removing the user.
+- **Disabled users.** `start` refuses an instance whose owner doesn't exist or is disabled, so it is
+  stored and shown disabled with the reason. `ToolsetInstanceHost::follow_users`, which `serve`
+  starts, watches the user list and starts the owner's instances again when a user is disabled,
+  becomes active, or goes. Nothing about the instance is lost meanwhile.
+- **Reporting.** The admin service (`doozers status`, the plugins page) lists the global instances
+  only. A user's instance reports its state through `InstanceHost::status`, from its supervisor
+  (`ToolsetHost::runtime_of(owner, name)`), on the owner's own page.
+- **Pages.** A member manages their own instances on `/mcp-servers` and signs in to an OAuth one on
+  `/connections/my_<name>/…` ([Toolset pages](web-channel.md#toolset-pages),
+  [Connections page](web-channel.md#connections-page)). The agent forms of the owner have a
+  `my_<name>__*` box for each instance (`ToolPicker::own_toolsets`), and the forms of a global agent
+  have none.
+- **Removing the user.** The forget step asks this kind's manager to remove each instance the user
+  owns, which stops it and deletes its secrets and data, before the rows are tombstoned
+  ([Instances](instances.md#instances-users-own)).
 
 ## Tool-list cache
 
@@ -543,34 +477,42 @@ failed write is logged.
   the live configuration and unregistering one, and the dispatcher's cover a call from a session
   that lists a removed toolset (`tool unavailable`) and the next batch using an edited toolset's
   `deadline`.
-- The manager (`toolsets/manager_tests.rs`, with the fake connector of `tests.rs`, on a real
-  database and data root): add, update, and remove reach the database, the live configuration, the
-  registry, and the host (an edit restarts the toolset and drops the old connection; a stale update
-  and an invalid one change nothing); an invalid spec is refused with its key and nothing is stored;
-  a spec without `url`, with a key of a stdio server, or with a bearer token that is neither the
-  token nor a reference to the toolset's own secret is refused at that key; a token is stored in the
-  secret store with only the reference in the row, kept by an edit that references it, replaced by
-  one that gives a new value, moved by a rename, and deleted with the auth or the toolset; startup
-  moves a token out of `secrets.toml`; startup adds the valid stored toolset beside a `doozers.toml`
-  toolset and reports each failure (missing secret, a name taken by a toolset of `doozers.toml` with
-  the exact reason, a stdio spec, a damaged spec) as failed, and saving or removing a failed toolset
-  works and leaves the toolset that kept the name running; toolsets of `doozers.toml` can't be
-  changed, and a stored name is unique ignoring case, though a provider or a channel may share it.
-  The admin tests cover a `Failed` runtime that the configuration doesn't have in `ListPlugins` and
-  `Status` (also when a `doozers.toml` toolset has the name, which keeps the host's report), and
-  restarting it. Renaming: a running toolset offers its tools under the new prefix, and the agents'
-  files and the live configuration say the new name (and the preview lists the same globs and
-  changes nothing); a name that is taken (by a stored toolset or by a toolset of `doozers.toml`),
-  reserved, invalid, or the same is refused, and so are globs that match by the old name and an
-  agent file that can't be edited, with the globs listed and nothing changed, while data left under
-  the new name is not; a failed agent write is undone (the agents, the row, and the running toolset
-  are as before); a failed toolset is renamed and started once it validates, and one that lost its
-  name to `doozers.toml` leaves that toolset's globs alone; the case of a name changes. The rename
-  tests (`rename/tests.rs`) cover the offline rename of a stored toolset: the row and the agents'
-  globs; the refusals; the case of a name; a failure undone with the row put back exactly; and a run
-  that stopped after the row finished by running it again.
+- The instance host (`toolsets/instances/tests.rs`, with the fake connector of `tests.rs`, on a real
+  database and data root): two instances of one stdio plugin each run with their own environment, a
+  secret field kept at the instance's own secret path, and their own data directory and cache entry;
+  an `mcp` instance is added, edited, and removed through the database, the secret store, the live
+  configuration, and the host; an invalid setting is refused at its key and nothing is stored; a
+  rename rewrites the agents' globs and moves nothing on disk. `instances/auth.rs` tests the method
+  choice (the other methods' settings dropped and their secrets cleared), the rule that another
+  server needs the token or password typed again, and when the users' tokens go.
+- The import (`toolsets/import/tests.rs`): a stdio table becomes an instance with its `env` as field
+  values and its data directory moved; stored servers keep their names and ids and move their
+  credentials and users' tokens; a stored server whose name an instance has, or whose spec is
+  damaged, stays in the table, is reported at every start, and is imported by the start after the
+  name is free; an import that stopped after writing secrets is redone.
+- The web tests (`channels/web/tests/toolsets.rs`) cover the pages, including the chosen method's
+  fields, the unused credentials deleted, the URL change, and the servers that weren't imported.
 - `crates/doozers-core/tests/toolset_oauth.rs`, against a fake authorization server and an MCP
   server whose tools depend on the account: a user signs in, and their tokens are stored, used,
   refreshed, and deleted. With two users signed in, each is offered only the tools their own account
   lists, and no one else gets any. The dispatcher's tests cover calling a per-user toolset's tool,
   which the index doesn't list.
+- User toolsets (`toolsets/instances/tests.rs`, with users in the registry): two users each have a
+  server called `notes` next to a global `search`, and each user's agent is offered the global tools
+  and its owner's `my_notes__…`, never the other's, while a global agent is offered no user's; the
+  same name twice for one user (in another case) is refused; a user's instance of a stdio plugin
+  runs with its own environment and keeps its secret in the user's own space, which removing it
+  deletes; a user's server is refused for plain `http`, loopback, private, and link-local addresses
+  at `url` and for `skills`, while an admin's isn't limited; a rename rewrites the owner's agents
+  only; a disabled user's instances are disabled with the reason and start again when the user is
+  active. The dispatcher's tests call `my_par__run` of two users and the global `par`, each reaching
+  its own toolset. `config/tests.rs` covers the live configuration's owner keys.
+- The member's web pages (`channels/web/tests/user_toolsets.rs`): a member adds, edits, renames, and
+  removes a server on `/mcp-servers`, with `skills` and `insecure` left out of the form and ignored
+  when posted, and no other member or admin list shows it, or reaches its pages; the addresses a
+  user may not reach are refused on the form at `url`, for a new and an edited server; an instance
+  of a stdio plugin is added with the plugin's fields; the OAuth server shows its own callback with
+  a copy button, is listed on Connections as `my_notes` beside a shared `notes`, and no one else can
+  sign in to it or out of it; and the agent forms have a box for the owner's servers only, which
+  saves and loads as `my_notes__*`. The tool picker's tests cover the owner's boxes, and
+  `forget/tests.rs` covers the removal of a user's instances (see [Instances](instances.md)).

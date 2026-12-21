@@ -159,6 +159,7 @@ async fn configure(client: &mut Client) -> std::result::Result<String, Code> {
         .configure(ConfigureRequest {
             instance: "remote".into(),
             config_json: "{}".into(),
+            ..ConfigureRequest::default()
         })
         .await
         .map(|r| r.into_inner().identity_namespace)
@@ -219,7 +220,7 @@ async fn a_core_can_disconnect_and_connect_again() {
     let plugin = Plugin::start(RemoteAuth::Bearer("s3cret".into()), None).await;
     let mut first = plain(plugin.addr, Some("s3cret")).await;
     assert_eq!(configure(&mut first).await.as_deref(), Ok("quiet:remote"));
-    first.shutdown(ShutdownRequest {}).await.unwrap();
+    first.shutdown(ShutdownRequest::default()).await.unwrap();
     drop(first);
 
     // Still serving: a new connection configures it the same way.

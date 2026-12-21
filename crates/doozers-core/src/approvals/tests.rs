@@ -557,18 +557,6 @@ fn the_not_approved_result_quotes_the_message() {
 #[cfg(feature = "channel-web")]
 #[tokio::test]
 async fn the_channel_presenter_gives_web_chats_buttons_and_others_text() {
-    struct NoMedia;
-
-    #[async_trait]
-    impl crate::providers::MediaSource for NoMedia {
-        async fn read(
-            &self,
-            media: &doozers_types::MediaRef,
-        ) -> doozers_types::Result<bytes::Bytes> {
-            Err(doozers_types::Error::NotFound(media.id.to_string()))
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("doozers.toml"),
@@ -585,8 +573,7 @@ async fn the_channel_presenter_gives_web_chats_buttons_and_others_text() {
         },
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let registry =
-        Arc::new(Registry::from_config(root, Arc::new(config), Arc::new(NoMedia)).unwrap());
+    let registry = Arc::new(Registry::from_config(root, Arc::new(config)).unwrap());
     let web = registry.web_channel().unwrap();
     let presenter = ChannelPresenter::new(registry.clone());
 

@@ -42,12 +42,21 @@ match router.classify(&source, &event_id, &message, &pending_approvals) {
    not the sender has a user, and the checks below don't apply to it, except that a disabled user's
    is dropped (`DisabledUser`). Steps 1 to 3 have already run, so it passes only in a direct
    conversation from a sender the channel verified. See [Linking an identity](#linking-an-identity).
-5. `UnknownSender`: neither `sender` nor any `sender_aliases` entry is the identity of a user.
+5. `UnknownSender`: neither `sender` nor any `sender_aliases` entry is the identity of a user, or,
+   on a user's channel, an identity linked through that channel.
 6. `DisabledUser`: the user the sender resolves to is `disabled`. Their messages, commands included,
    are dropped until an admin enables them again.
-7. `UnknownAgent`: a web chat started with a chosen agent names one that isn't configured (see
+7. `NotChannelOwner`: the channel instance is a user's ([A user's channel](#a-users-channel)) and
+   the sender resolves to another user. This is the drop for a channel that serves one person, so
+   the message gets no answer, and unlike `UnknownSender` it is logged with the owner.
+8. `UnknownAgent`: a web chat started with a chosen agent names one that isn't configured (see
    [Routing](#routing)).
-8. `NoRoute`: no route matches.
+9. `NoRoute`: no route matches.
+10. `NotYourAgent`: the agent, chosen or routed, is a user agent of another user
+    ([User agents](#user-agents)).
+11. `DisabledAgent`: the agent, chosen or routed, is `disabled`. The web chat refuses a post to it
+    first, so this drop is for the other channels and for messages queued before an admin disabled
+    the agent.
 
 A message that passes is `Routed { session: SessionKey { agent, channel, conversation }, user }`,
 where `user` is the id of the user the sender resolved to: the turn's requester. If it has no
@@ -104,17 +113,17 @@ know is no admin. What it admits:
 | -------------------------------------------------------- | --------------------------------------------------------- |
 | Web admin pages and their buttons (`may_administer`)     | `WebUser::role`, set when the request is authenticated    |
 | Admin calls of `SshKeys` (`all_keys`, `any_key`, `delete_any`) | `SshKeys::may_administer`, over the shared `UserList` |
-| Shared-memory writes in a tool call (`memory::viewer`)   | `UserDirectory::is_admin(requester)`                      |
+| Shared-memory writes in a tool call (`memory::viewer`)   | `UserDirectory::is_admin(requester)`, or the requester owns the user agent |
 | Shared-memory writes shown in the prompt (`memory::prompt_viewer`) | the same, for the session's user                |
-| Shared-memory writes, group memories, and the *shared* box on the memory page | `WebUser::role`                      |
+| Shared-memory writes, group memories, and the *shared* box on the memory page | `WebUser::role`; the shared writes also for the owner of a user agent |
 
-What is not a role check: the web chat's agent picker lists every agent for every user,
-`GET /blobs/<sha256>` follows who owns a message that refers to the blob (an admin has no wider
-access), and every other per-user page and operation belongs to the user who owns the object,
-whatever their role ([Whose data is whose](web-channel.md#whose-data-is-whose)). A config job runs
-as the user `owner` and, with no requester, writes shared memories; the web jobs page shows config
-jobs to that user, since they are that user's data; approvals go to the turn's requester (the
-delivery user for a job), and no role changes that.
+What is not a role check: the web chat's agent picker lists the agents the user can use, the global
+ones and their own, `GET /blobs/<sha256>` follows who owns a message that refers to the blob (an
+admin has no wider access), and every other per-user page and operation belongs to the user who owns
+the object, whatever their role ([Whose data is whose](web-channel.md#whose-data-is-whose)). A
+config job runs as the user `owner` and, with no requester, writes shared memories; the web jobs
+page shows config jobs to that user, since they are that user's data; approvals go to the turn's
+requester (the delivery user for a job), and no role changes that.
 
 The last active admin can't be removed, disabled, or demoted; see
 [the last active admin](#stored-users).
@@ -201,19 +210,23 @@ Memory ([Skills and Memory](skills-and-memory.md#memory)) uses identity in three
 
 - **A user's memories belong to the internal user id**, not to a channel identity. They follow the
   user's direct and job sessions with the agent on every channel, as `memory_search`'s scope does.
-- **Shared memories are written by admins only.** `memory::viewer` gives a tool call
-  `can_write_shared` when the turn's requester is an active admin (`UserDirectory::is_admin`), and a
-  config job (no requester) too; a runtime job runs as its creator and has that creator's right.
-  Shared memories reach every prompt, including the tool-enabled DMs of admins, so a member or a
-  group must not be able to plant one. The store checks the flag again in its write transaction, so
-  a tool can't skip it; it trusts the flag, because the memory database knows no users, and the core
-  decides it from the role at the time of the call.
+- **Shared memories are written by admins, and by the owner of a user agent.** `memory::viewer`
+  gives a tool call `can_write_shared` when the turn's requester is an active admin
+  (`UserDirectory::is_admin`) or the owner of the agent (`AgentConfig::owner`), in any session type,
+  and a config job (no requester) too; a runtime job runs as its creator and has that creator's
+  right. Only the owner takes turns with a user agent, so nobody else's prompt can hold a shared
+  memory the owner didn't write. Shared memories reach every prompt of a global agent, including the
+  tool-enabled DMs of admins, so a member or a group must not be able to plant one there. The store
+  checks the flag again in its write transaction, so a tool can't skip it; it trusts the flag,
+  because the memory database knows no users, and the core decides it from the role and the agent's
+  owner at the time of the call.
 - **A group's private scope is keyed by channel instance and conversation**
   (`MemoryOwner::Group { instance, conversation }`), taken from the session, not from whoever
   speaks: every participant shares it, and none of their own memories is in it. The conversation id
-  alone isn't enough, since the same id can exist on two instances; `doozers channel rename`
-  rewrites the instance part of these keys ([Instance rename](instance-rename.md)). v1 drops group
-  messages at `classify` (above), so no group session exists yet.
+  alone isn't enough, since the same id can exist on two instances. The instance part is the
+  instance's id in the memory database, so renaming the instance in the web UI rewrites nothing
+  ([Instance rename](instance-rename.md)). v1 drops group messages at `classify` (above), so no
+  group session exists yet.
 
 ## Linking an identity
 
@@ -230,10 +243,11 @@ code, and the user sends `/link <code>` from the identity (§3.2). `links::Links
    than a day are pruned.
 2. The user sends `/link <code>` from the account to add. [`classify`](#the-decision) returns
    `Inbound::Link(LinkRequest)`: the channel's namespace, the sender's native id, the conversation,
-   the code as typed, and whether the sender is a user's identity already (`linked`). It is the only
-   message that passes without a user, and only after the namespace, conversation, and
-   authentication checks, so a group message, a sender the channel didn't verify, and an invalid
-   namespace are dropped as they are for any message.
+   the code as typed, whether the sender is a user's identity already (`linked`, on a user's channel
+   meaning the owner's), and the channel if it is a user's own (`channel`). It is the only message
+   that passes without a user, and only after the namespace, conversation, and authentication
+   checks, so a group message, a sender the channel didn't verify, and an invalid namespace are
+   dropped as they are for any message.
 3. The [session pump](sessions.md#the-inbound-pipeline) calls `Linker::link` (implemented by
    `Links`), acks the event, and sends the answer in the conversation. The message is never stored:
    an inbox row would keep a code that works until it is used, and it would make a session for
@@ -243,7 +257,34 @@ code, and the user sends `/link <code>` from the identity (§3.2). `links::Links
 4. `Links::link` calls `Users::redeem_link_code`, which takes the users lock, runs
    `user_link_code_redeem` (one store transaction that adds the identity, verified as `link`, and
    deletes the code), and replaces the router's snapshot, so the next message from the identity is
-   the user's. The first identity of a user becomes their default identity.
+   the user's. The first identity of a user becomes their default identity. A request that carries a
+   channel is scoped to it, as [below](#links-through-a-users-channel) says.
+
+### Links through a user's channel
+
+The owner of a user's channel decides who it says a sender is: they pick the IRC server and network,
+or the mailbox and the `authserv_id`, so a message they plant can carry any sender. An identity
+linked through such a channel therefore can't be one of the owner's identities, which every channel
+trusts. It counts on that channel only.
+
+- `LinkRequest::channel` is the channel, and `user_link_code_redeem` stores the identity in
+  `user_channel_identities` ([Storage](storage.md#user-link-codes)) with the channel's instance id.
+  Only the owner's code works there.
+- `UserDirectory` holds them in a map by channel name. `resolve_on_channel` reads that map first,
+  then the shared identities, so the owner can chat on a network only they use. `resolve`,
+  `has_identity`, the web login, the outbox, and the identities page never see them.
+- A message from someone else's identity on a global channel doesn't reach the owner's agents,
+  whoever linked it where. The router only reads a channel's links for messages through that
+  channel.
+- `ChannelHost` reads the users again whenever a channel starts, since a rename changes the key.
+  Removing a channel deletes its links in the same store transaction, and then the host reads the
+  users again. Forgetting or removing a user deletes theirs.
+- The owner sees the links of a channel on its page and revokes one there
+  ([Web channel](web-channel.md#user-channel-pages)): `Users::remove_channel_link` deletes the row
+  and replaces the snapshot. Nothing else lists them, and an admin has no page for a user's channel.
+- Such a link adds no way to reach the user outside its channel. A job's reply goes to the
+  conversation it was scheduled in, otherwise to the user's default identity, which is always a
+  shared one. Proactive messages go to the default identity.
 
 ### The code and its limits
 
@@ -268,6 +309,12 @@ minutes (about 2^-35), and cancelling the codes takes four identities. The sende
 plan's 5 and is kept in memory (`SenderLimits`, at most 10,000 senders, never evicting a lock, and
 treating a sender it has no room for as locked while every entry is a lock, so a restart forgets
 it). The code's count is in the table, so a restart doesn't.
+
+A sender that wrote through a user's own channel is counted in a second table of the same kind,
+keyed by the channel and the sender (`<owner>:<name>|<namespace>:<sender>`). The owner decides who
+such a channel says the sender is, so five wrong codes sent through it could otherwise lock a real
+account out of `/link` on every channel, fill the shared table, or clear a shared count when the
+link through the channel succeeds. Filling the second table locks only senders on users' channels.
 
 The answer to a wrong code is one text for every failure: no code pending, a wrong code, an expired
 or cancelled one, one for another namespace, a malformed code, and a sender or code that was refused
@@ -343,6 +390,40 @@ reports it). A route with no keys besides `agent` matches everything. The router
 (`routes.rs`), a shared, atomically replaced snapshot of the ordered routes, and reads it once per
 message, so a change applies to the next message and nothing restarts.
 
+A stored route refers to its channel instance by id, so renaming a channel rewrites no route. The
+snapshot names each route's channel by its current name, so `ChannelHost` calls `Routes::reload`
+whenever an instance starts or is disabled, which includes every rename, and the router matches the
+new name from the next message on.
+
+### A user's channel
+
+A channel instance that a user owns is called `<owner>:<name>` wherever the running core and the
+rows that name an instance use a name: the session key, the inbox and outbox, the routes, the log,
+and the plugin's `Configure` label (`InstanceName::owned`). A name never contains `:`, so no global
+channel has that name, and a user's `libera` and the global `libera` have sessions and routes of
+their own. `InstanceName::owner()` reads the owner back, which is how the router, the routes, and
+the outbox tell a user's channel from a global one, and the store finds the instance's id from the
+qualified name ([Storage](storage.md#instances)).
+
+- **Identities.** The router resolves a sender on a user's channel through the identities linked
+  through that channel first ([Links through a user's channel](#links-through-a-users-channel)), and
+  then through everyone's, as on a global channel. It drops a message whose sender resolves to a
+  user other than the owner (`NotChannelOwner`), and a sender with no user is `UnknownSender` as
+  everywhere. A user's channel has no pairing and ignores the `unknown_senders` setting. `/link` is
+  checked before the sender is resolved, so it works for a sender with no user, and the code decides
+  whose identity is linked.
+- **Routes.** `Route::matches` makes a route with no `channel` match global channels only, so a
+  global route never serves a user's channel. A user's channel has the routes that name it, which
+  its owner makes ([below](#stored-routes)). No route is shared: the owner's agents and global
+  agents are all a user's channel can reach, because only the owner's messages get past the check
+  above and a route may only name an agent the owner can use.
+- **Outgoing.** The outbox sends to an identity through the global channels and the channels of the
+  user the message is for, never through another user's. A reply into a conversation goes through
+  the channel the conversation is on.
+- **Disabled and removed users.** A disabled owner's channels don't connect
+  ([Instances](instances.md#channel-instances)), and removing the user removes the channels with
+  their routes ([Storage](storage.md#forgetting-a-user)).
+
 ### Stored routes
 
 The routes are the `routes` table (`Docs/technical/storage.md`), not config. `routes::Routes` (one
@@ -354,22 +435,32 @@ per core, `Runtime::routes`) owns them:
   async lock spans read, validate (including that the agent exists, checked under the lock), write,
   and replace, so concurrent changes serialize and the snapshot always equals what is stored. Only
   this process writes the table. `hold_unrouted(agent)` takes the same lock for the caller if no
-  route names the agent, which is how removing an agent in the web UI keeps a route from being made
-  for it in between ([Web Channel](web-channel.md#removing)).
+  route of the global channels names the agent, which is how removing an agent in the web UI keeps a
+  route from being made for it in between ([Web Channel](web-channel.md#removing)). A route on a
+  user's channel never holds an agent: it belongs to its owner, an admin has no page for it, and
+  removing the agent leaves it flagged ("There is no agent ...") on the owner's routes page, as a
+  stored route to an agent that is gone always is. `channel_routes_naming(agent)` lists them for the
+  confirmation page.
 - **Operations.** `add(spec, before)`, `update(id, spec)`, `remove(id)`, `move_route(id, up)`, and
-  `view()` (every route with what is wrong with it now). Routes have stable ids, so a stale page
-  can't act on another route (`RouteError::NotFound`).
+  `view()` (every route of the global channels with what is wrong with it now). Routes have stable
+  ids, so a stale page can't act on another route (`RouteError::NotFound`). `Routes::of(instance)`
+  has the same operations over the routes of one user's channel: each works on the routes that name
+  that channel and no others, so the admin's operations and a user's never see each other's routes,
+  a route id of the other list is `NotFound`, and positions, reachability, and the order a move
+  takes are among the routes of the list. In the whole stored list the two kinds are interleaved by
+  when they were added.
 - **Validation**, like config: `RouteSpec` is text (blank is any), checked against the running
-  configuration (`LiveConfig`): the channel instance and the agent exist, the kind is `direct` or
-  `group`, the conversation has no control characters and is at most 512 bytes, the agent is
-  required. A route that no earlier route hides is required too: `Unreachable` if earlier routes
-  match everything it does (one route, or for a route with no kind, one covering direct and one
-  covering group conversations), `Duplicate` if one matches exactly the same, `Hides` if the change
-  would leave a later route unusable (naming the other earlier route when the changed one hides it
-  together with another). Hiding is judged against the list before the change, so a route that was
-  already unreachable (one imported from `doozers.toml`, which never checked this) doesn't block
-  unrelated changes; `view()` flags it, as it flags a route whose channel instance or agent is no
-  longer configured, and `Routes::open` logs both at startup. Refusing is a deliberate choice over a
+  configuration (`LiveConfig`): the channel instance and the agent exist and the agent is global (a
+  route is global, so it may name only a global agent), the kind is `direct` or `group`, the
+  conversation has no control characters and is at most 512 bytes, the agent is required. A route
+  that no earlier route hides is required too: `Unreachable` if earlier routes match everything it
+  does (one route, or for a route with no kind, one covering direct and one covering group
+  conversations), `Duplicate` if one matches exactly the same, `Hides` if the change would leave a
+  later route unusable (naming the other earlier route when the changed one hides it together with
+  another). Hiding is judged against the list before the change, so a route that was already
+  unreachable (one imported from `doozers.toml`, which never checked this) doesn't block unrelated
+  changes; `view()` flags it, as it flags a route whose channel instance or agent is no longer
+  configured, and `Routes::open` logs both at startup. Refusing is a deliberate choice over a
   warning: a route that can't match is almost always a mistake, and reordering keeps every step
   valid.
 - **Import.** `doozers.toml`'s `[[routes]]` stay in `Config::legacy_routes`, as written and
@@ -395,7 +486,51 @@ is dropped as `UnknownAgent`, never sent to a routed agent instead. The rule is 
 component: on any other channel such an id is an ordinary conversation id. Because `agents` is the
 running configuration, an agent created in the web UI is reachable at once, with no route for it.
 Only a user whose identity matches gets past the sender check, and the web pages offer only the
-agents the user may use (every user may use all of them for now).
+agents the user may use ([User agents](#user-agents)).
+
+### User agents
+
+An agent with an `owner` in `agent.toml` is a user agent (`AgentConfig::owner`); one without is
+global. `AgentConfig::usable_by(user)` is the one rule for who may use it: a global agent, every
+user, and a user agent only its owner. Nothing else grants it, and an admin is a user like any other
+here, so an admin can't chat with another user's agent.
+
+Three places apply the rule, each against the running configuration, so an owner change applies to
+the next message, turn, or page:
+
+- **The router** carries the owner in `AgentPolicy`, which `AgentPolicies` gives it for the agent a
+  message is going to, and drops a message from any other user as `NotYourAgent`, with an `info`
+  line. That covers a web chat started with someone else's agent, and a route that names a user
+  agent, which validation refuses but a stored list may have after an owner change by hand.
+- **The agent loop** fails a turn whose requester can't use the agent (`TurnError::NotYourAgent`).
+  The router keeps this from happening; it is for a session that was open when the owner changed. A
+  turn with no requester, a config job, isn't checked: a user agent has no config jobs (`[[jobs]]`
+  fail to load).
+- **The web pages** offer a user only the agents they can use (`agent_choices`): the chat picker,
+  starting and opening a chat, and the scheduled-jobs form. The agent pages show an agent to its
+  owner alone, plus every agent to admins as a list to manage
+  ([Web channel](web-channel.md#agent-pages)). The scheduler skips a runtime job whose creator can't
+  use its agent.
+
+#### Disabled agents
+
+`disabled = true` in `agent.toml` (`AgentConfig::disabled`) is an admin's switch, set with the
+Disabled box of the admin edit form. It keeps the agent but takes it out of use, in the same places
+as the owner rule:
+
+- **The router** drops a message for it, from a web chat or a route, as `DisabledAgent`, with an
+  `info` line saying so. The reason is logged, not sent to the user.
+- **The agent loop** fails any turn for it, a job's included, with "agent `x` is disabled by an
+  admin" (`TurnError::Disabled`), which the failure notice shows.
+- **The scheduler** starts no config job for it and stops the ones running (`reconcile_config_jobs`
+  follows `LiveConfig`), and skips the runtime jobs that come due. A reminder that runs once waits,
+  as it does for a creator who isn't active ([Scheduler](scheduler.md)); the edit that enables the
+  agent tells the scheduler (`JobChanges`), which starts the read of the runtime jobs.
+- **The web pages** leave it out of the chat picker, the new-chat route, and the scheduled-jobs form
+  (`agent_choices`), and hide the Chat buttons. A chat that exists still opens, so its history can
+  be read. The agent's pages stay, with a notice.
+
+A user's own edit of an agent carries the agent's `disabled` unchanged: the owner can't enable it.
 
 ## Core commands
 

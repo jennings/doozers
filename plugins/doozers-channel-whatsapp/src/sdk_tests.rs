@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use doozers_plugin_sdk::convert::event_from_proto;
 use doozers_plugin_sdk::doozers_types::{ChannelEvent, ChannelStatus};
-use doozers_plugin_sdk::{ChannelPlugin, Configure, RemoteAuth, RemoteServer};
+use doozers_plugin_sdk::{ChannelPlugin, Configure, RemoteAuth, RemoteServer, instance_data_dir};
 use doozers_proto::channel::v1::channel_service_client::ChannelServiceClient;
 use doozers_proto::channel::v1::{
     EventAck, EventsRequest, EventsResponse, OutputMode, SendRequest, events_request, send_request,
@@ -34,6 +34,9 @@ use crate::config::Settings;
 use crate::datadir::DataDir;
 use crate::session::Timing;
 use crate::testing::{FakeClient, FakeConnector, PHONE, Sent, WAIT, dm, image, wait_until};
+
+/// The instance key the harness configures the plugin with, as a core would.
+const KEY: &[u8] = b"whatsapp test instance";
 
 /// A WhatsApp plugin served over loopback TCP, in this process.
 struct Served {
@@ -88,7 +91,8 @@ impl Served {
             .unwrap();
         Self {
             channel,
-            data: dir.path().to_owned(),
+            // The plugin keeps the instance's state under the key the core configures it with.
+            data: instance_data_dir(dir.path(), KEY),
             client,
             stop: Some(stop),
             _dir: dir,
@@ -109,6 +113,7 @@ impl Served {
             .configure(ConfigureRequest {
                 instance: "test".into(),
                 config_json: config.to_string(),
+                instance_key: KEY.to_vec(),
             })
             .await?;
         Ok(response.into_inner().identity_namespace)

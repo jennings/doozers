@@ -5,12 +5,14 @@ Code: `crates/doozers-core/src/secrets/` (`doozers_core::secrets`), with its row
 [#29 Secrets storage](https://github.com/jennings/doozers/issues/29).
 
 The secret store holds named credentials that the core injects into the components using them.
-Stored remote toolsets keep their credentials in it ([Toolsets](toolsets.md#credentials)), and
-users' OAuth tokens for them in each user's space
+Stored remote toolsets keep their credentials in it ([Toolsets](toolsets.md#credentials)), remote
+plugins keep the credentials the core connects with ([Plugin credentials](#plugin-credentials)), and
+users' OAuth tokens for toolsets are in each user's space
 ([Each user's sign-in](toolsets.md#each-users-sign-in)). Each user's SSH private keys are in their
-space too, at `users/<user>/ssh-keys/<id>` ([SSH keys](ssh.md)). In `doozers.toml`,
-`{ secret = "name" }` references still resolve against `secrets.toml`
-([Configuration](config.md#secrets)) until the reference and migration work lands.
+space too, at `users/<user>/ssh-keys/<id>` ([SSH keys](ssh.md)). `secrets.toml` and the
+`{ secret = "name" }` references of `doozers.toml` are retired: they are read only to import values
+into this store the first time, and for the `config` of environments, which have no place in it yet
+([Configuration](config.md#secrets)).
 
 ## Paths
 
@@ -24,6 +26,61 @@ leading, trailing, or doubled `/`. Paths are valid Vault paths as written.
 - A path prefix is a group. `list(Some("ssh"))` returns `ssh/prod`, not `ssh` or `ssh-old/a`.
 
 Paths aren't sensitive. They appear in errors, logs, and config.
+
+## Plugin credentials
+
+A remote channel, environment, or provider plugin `<name>` owns the secrets at
+`plugins/<kind>/<name>/…`, `<name>` in lower case (plugin names are unique ignoring case). The core
+sends them to the plugin only as the credentials of its connection
+([Plugin host](plugin-host.md#connection-credentials)).
+
+| Path                                          | Holds                         |
+| --------------------------------------------- | ----------------------------- |
+| `plugins/<kind>/<name>/bearer-token`          | The static bearer token       |
+| `plugins/<kind>/<name>/oauth-client-secret`   | The OAuth client secret       |
+
+The rest of the connection settings (the auth method, the token URL, the client id, and the scopes)
+aren't secrets and are the plugin's `plugins` row. A change in the web UI writes the new secret,
+then the row, then deletes the secret the new method doesn't use. A plugin whose name starts with
+`-` can't have secrets, because a path segment can't, and its page says so.
+
+Values are write-only, the rule of [#71](https://github.com/jennings/doozers/issues/71): nothing
+returns one to a page, a form says only whether one is stored (`SecretProvider::metadata`, which
+doesn't open the value), and a blank field keeps it.
+
+On the first start the `auth` of the `doozers.toml` tables is imported (`Plugins::open`): each
+remote plugin's bearer token or client secret is resolved from `secrets.toml` or the environment and
+written to its path here, and the settings become the row. The import and its marker are recorded
+together, so it runs once. A table without `auth` gets a row for "no authentication" only when
+upgrading an install that ran before (`[owner]` was imported: `Runtime::start` opens the plugins
+before the users, so a fresh install hasn't yet). On a fresh install it has no row, so it needs
+credentials. A leftover `auth` is ignored afterwards, and `doozers serve` logs a warning for each at
+every start. An `auth` that can't be read stops the import before it records anything.
+
+## Instance secrets
+
+An instance stored in the database owns the secrets at `instances/<id>/<key>`, `<id>` its row id and
+`<key>` the key of a secret field of its plugin in lower case (a dotted key such as `imap.password`
+is one segment). The id is never reused, so a secret can't be inherited by a later instance of the
+same name, and a rename moves nothing. A string is stored as its text, and a table of strings, such
+as the extra headers of a provider, as the JSON text of the table.
+
+The rules are those of the plugin credentials: nothing returns a value to a page, a form says only
+whether one is stored, and a blank field keeps it. A form can also clear one. Removing the instance
+deletes everything under `instances/<id>`. A disabled instance keeps its secrets, so restoring its
+plugin brings it back. See [Instances in the database](instances.md#secrets).
+
+On the first start each `[provider.<name>]` table's `config` is imported as an instance, and the
+values of the plugin's secret fields (`api_key`, `headers`) are written to these paths, from
+`secrets.toml`, the environment, or the text of the table, whichever the table used.
+
+## Trusted proxy secret
+
+The web channel's trusted-proxy listener on a TCP address keeps its shared secret at
+`web/proxy-secret`. An admin sets it on the Trusted proxy page, and the listener reads it for every
+request ([The trusted-proxy listener](web-channel.md#the-trusted-proxy-listener)). It follows the
+rules of the other secrets: write-only, and the page says only whether one is set. An old table's
+`proxy.secret` is copied to it once, when the store has none.
 
 ## Provider interface
 
@@ -89,9 +146,9 @@ relative setting resolves against the data root. The file holds 64 hex digits
 (`openssl rand -hex 32` makes one), and surrounding whitespace is ignored. Reading refuses a file
 that isn't regular or doesn't hold exactly 64 hex digits. No message quotes the file.
 
-- **Mode.** Inside the data root, the file must have no group or other bits, as `secrets.toml` must
-  not. Outside it, whatever mounts the file owns its mode. systemd credentials are 0400, and Docker
-  Compose bind-mounts secrets with the host file's mode.
+- **Mode.** Inside the data root, the file must have no group or other bits. Outside it, whatever
+  mounts the file owns its mode. systemd credentials are 0400, and Docker Compose bind-mounts
+  secrets with the host file's mode.
 - **Creation.** Doozers creates the file only at the default location, with `create_new` and mode
   0600, so it never overwrites one. A configured file that doesn't exist is `KeyError::NotCreated`,
   whatever the database holds. A typo in the setting therefore can't produce a fresh key.

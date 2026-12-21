@@ -314,9 +314,7 @@ async fn creating_an_agent_with_environments_writes_them_and_none_writes_no_key(
             &manager,
             Method::POST,
             "/admin/agents",
-            Some(&format!(
-                "csrf={CSRF}&id=bad&models=nope%2Fm&environment%3Afar=on"
-            )),
+            Some(&format!("csrf={CSRF}&id=bad&models=&environment%3Afar=on")),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -90,7 +90,7 @@ to SSH, fetching the git source needs `CARGO_NET_GIT_FETCH_WITH_CLI=true` and an
 
 | Module      | Contents                                                                           |
 | ----------- | ---------------------------------------------------------------------------------- |
-| `config`    | `Config` (serde, unknown keys refused) validated into `Settings`                   |
+| `config`    | `Config` (serde, unknown keys refused) validated into `Settings`; `instance_fields` |
 | `backend`   | The seam: `Connector`, `Backend`, `WaEvent`, and the domain types (`Incoming`, ...) |
 | `real`      | The seam on `whatsapp-rust`: `RealConnector`, the event handler, the durability hook |
 | `real::convert` | Pure conversions from the library's events and messages to the seam's types     |

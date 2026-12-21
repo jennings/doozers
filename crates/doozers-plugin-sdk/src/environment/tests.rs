@@ -311,12 +311,7 @@ async fn fixture_with(own_config: Option<serde_json::Value>) -> Fixture {
         .health
         .set_service_status(kind.service_name(), ServingStatus::NotServing)
         .await;
-    let base = Base::new(
-        kind,
-        context.blobs.clone(),
-        OnShutdown::Detach,
-        context.shutdown.clone(),
-    );
+    let base = Base::new(kind, OnShutdown::Detach, context.shutdown.clone());
     let grpc = serve(
         Server::builder()
             .add_routes(routes)
@@ -343,6 +338,7 @@ impl Fixture {
             .configure(ConfigureRequest {
                 instance: instance.into(),
                 config_json: config_json.into(),
+                ..ConfigureRequest::default()
             })
             .await?;
         Ok(())

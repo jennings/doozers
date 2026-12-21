@@ -60,15 +60,27 @@ pub(crate) trait Kind: Send + Sync + 'static {
     fn describe(&self) -> DescribeResponse;
 
     /// Builds the component from the instance config and returns the identity namespace (empty
-    /// for kinds without one).
+    /// for kinds without one). `instance_key` is the core's key for the instance, empty if it
+    /// sent none.
     async fn configure(
         &self,
         instance: String,
+        instance_key: Vec<u8>,
         config: serde_json::Value,
     ) -> Result<String, Status>;
 
+    /// The blob store the blob calls use, or why there is none yet (`FAILED_PRECONDITION`): a
+    /// remote channel opens its state in `Configure`.
+    fn blobs(&self) -> Result<Blobs, Status>;
+
     /// A remote plugin's core said it is disconnecting (`Shutdown`): end what it has open.
-    fn core_detached(&self);
+    /// `forget` says the core removed the instance for good.
+    fn core_detached(&self, forget: bool);
+
+    /// The connection this kind serves has ended, and its server with it: end what the kind still
+    /// runs, wait for it, and let go of the instance's state, so a connection that takes the
+    /// instance over finds it as this one left it.
+    async fn ended(&self) {}
 }
 
 /// What `Shutdown` does.
@@ -83,7 +95,6 @@ pub(crate) enum OnShutdown {
 /// Serves `PluginService` for one [`Kind`].
 pub(crate) struct Base {
     kind: Arc<dyn Kind>,
-    blobs: Blobs,
     on_shutdown: OnShutdown,
     shutdown: CancellationToken,
 }
@@ -93,13 +104,11 @@ impl Base {
     /// [`OnShutdown::Exit`].
     pub(crate) fn new(
         kind: Arc<dyn Kind>,
-        blobs: Blobs,
         on_shutdown: OnShutdown,
         shutdown: CancellationToken,
     ) -> Self {
         Self {
             kind,
-            blobs,
             on_shutdown,
             shutdown,
         }
@@ -128,16 +137,17 @@ impl PluginService for Base {
         let ConfigureRequest {
             instance,
             config_json,
+            instance_key,
         } = request.into_inner();
         let config = serde_json::from_str(&config_json)
             .map_err(|e| Status::invalid_argument(format!("config_json is not JSON: {e}")))?;
-        let identity_namespace = self.kind.configure(instance, config).await?;
+        let identity_namespace = self.kind.configure(instance, instance_key, config).await?;
         Ok(Response::new(ConfigureResponse { identity_namespace }))
     }
 
     async fn shutdown(
         &self,
-        _request: Request<ShutdownRequest>,
+        request: Request<ShutdownRequest>,
     ) -> Result<Response<ShutdownResponse>, Status> {
         match self.on_shutdown {
             OnShutdown::Exit => {
@@ -145,8 +155,12 @@ impl PluginService for Base {
                 self.shutdown.cancel();
             }
             OnShutdown::Detach => {
-                tracing::info!("the core is disconnecting; serving the next connection");
-                self.kind.core_detached();
+                let forget = request.into_inner().forget;
+                tracing::info!(
+                    forget,
+                    "the core is disconnecting; serving the next connection"
+                );
+                self.kind.core_detached(forget);
             }
         }
         Ok(Response::new(ShutdownResponse {}))
@@ -156,13 +170,14 @@ impl PluginService for Base {
         &self,
         request: Request<Streaming<PutBlobRequest>>,
     ) -> Result<Response<PutBlobResponse>, Status> {
+        let blobs = self.kind.blobs()?;
         let mut chunks = request.into_inner();
         let Some(blob_chunk::Part::Header(header)) = next_part(&mut chunks).await? else {
             return Err(Status::invalid_argument(
                 "the first PutBlob chunk must be the header",
             ));
         };
-        let mut writer = self.blobs.writer().await.map_err(internal)?;
+        let mut writer = blobs.writer().await.map_err(internal)?;
         while let Some(part) = next_part(&mut chunks).await? {
             let blob_chunk::Part::Data(data) = part else {
                 return Err(Status::invalid_argument("a second PutBlob header"));
@@ -197,10 +212,7 @@ impl PluginService for Base {
                 header.id
             )));
         }
-        let id = writer
-            .commit_outbound(&self.blobs)
-            .await
-            .map_err(internal)?;
+        let id = writer.commit_outbound(&blobs).await.map_err(internal)?;
         Ok(Response::new(PutBlobResponse {
             blob: Some(BlobRef {
                 id: id.to_string(),
@@ -217,9 +229,9 @@ impl PluginService for Base {
         &self,
         request: Request<GetBlobRequest>,
     ) -> Result<Response<Self::GetBlobStream>, Status> {
+        let blobs = self.kind.blobs()?;
         let id = parse_blob_id(&request.into_inner().id)?;
-        let (header, file) = self
-            .blobs
+        let (header, file) = blobs
             .inbound(&id)
             .await
             .map_err(internal)?
@@ -244,6 +256,7 @@ impl PluginService for Base {
         &self,
         request: Request<ReleaseBlobRequest>,
     ) -> Result<Response<ReleaseBlobResponse>, Status> {
+        let blobs = self.kind.blobs()?;
         let ids = request
             .into_inner()
             .ids
@@ -251,7 +264,7 @@ impl PluginService for Base {
             .map(|id| parse_blob_id(id))
             .collect::<Result<Vec<_>, _>>()?;
         for id in ids {
-            self.blobs.release(&id).await.map_err(internal)?;
+            blobs.release(&id).await.map_err(internal)?;
         }
         Ok(Response::new(ReleaseBlobResponse {}))
     }
@@ -303,7 +316,11 @@ mod tests {
 
     #[derive(Default)]
     struct FakeKind {
+        /// What the blob calls use; `None` is a kind that hasn't opened its state.
+        blobs: Option<Blobs>,
         detached: AtomicUsize,
+        forgotten: AtomicUsize,
+        keys: std::sync::Mutex<Vec<Vec<u8>>>,
     }
 
     #[async_trait]
@@ -319,22 +336,34 @@ mod tests {
                 version: "1.2.3".into(),
                 requested_grants: Some(SandboxGrants::default()),
                 capabilities: None,
+                ..DescribeResponse::default()
             }
         }
 
         async fn configure(
             &self,
             instance: String,
+            instance_key: Vec<u8>,
             config: serde_json::Value,
         ) -> Result<String, Status> {
+            self.keys.lock().unwrap().push(instance_key);
             match config["namespace"].as_str() {
                 Some(ns) => Ok(format!("{ns}:{instance}")),
                 None => Err(Status::invalid_argument("namespace: missing")),
             }
         }
 
-        fn core_detached(&self) {
+        fn blobs(&self) -> Result<Blobs, Status> {
+            self.blobs
+                .clone()
+                .ok_or_else(|| Status::failed_precondition("the plugin isn't configured yet"))
+        }
+
+        fn core_detached(&self, forget: bool) {
             self.detached.fetch_add(1, Ordering::SeqCst);
+            if forget {
+                self.forgotten.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 
@@ -351,11 +380,19 @@ mod tests {
     }
 
     async fn fixture_with(on_shutdown: OnShutdown) -> Fixture {
+        fixture_of(on_shutdown, true).await
+    }
+
+    /// `open` says whether the kind has state for the blob calls to use.
+    async fn fixture_of(on_shutdown: OnShutdown, open: bool) -> Fixture {
         let data = tempfile::tempdir().unwrap();
         let blobs = Blobs::new(Arc::new(SdkDirs::open(data.path()).unwrap()));
         let shutdown = CancellationToken::new();
-        let kind = Arc::new(FakeKind::default());
-        let base = Base::new(kind.clone(), blobs.clone(), on_shutdown, shutdown.clone());
+        let kind = Arc::new(FakeKind {
+            blobs: open.then(|| blobs.clone()),
+            ..FakeKind::default()
+        });
+        let base = Base::new(kind.clone(), on_shutdown, shutdown.clone());
         let channel = serve(
             tonic::transport::Server::builder().add_service(
                 PluginServiceServer::new(base)
@@ -433,11 +470,13 @@ mod tests {
             .configure(ConfigureRequest {
                 instance: "home".into(),
                 config_json: r#"{"namespace": "fake"}"#.into(),
+                instance_key: b"the key".to_vec(),
             })
             .await
             .unwrap()
             .into_inner();
         assert_eq!(configured.identity_namespace, "fake:home");
+        assert_eq!(*f.kind.keys.lock().unwrap(), [b"the key".to_vec()]);
 
         for (config_json, message) in [
             ("{}", "namespace: missing"),
@@ -448,6 +487,7 @@ mod tests {
                 .configure(ConfigureRequest {
                     instance: "home".into(),
                     config_json: config_json.into(),
+                    ..ConfigureRequest::default()
                 })
                 .await
                 .unwrap_err();
@@ -460,7 +500,7 @@ mod tests {
     async fn shutdown_fires_the_token() {
         let mut f = fixture().await;
         assert!(!f.shutdown.is_cancelled());
-        f.client.shutdown(ShutdownRequest {}).await.unwrap();
+        f.client.shutdown(ShutdownRequest::default()).await.unwrap();
         assert!(f.shutdown.is_cancelled());
         assert_eq!(f.kind.detached.load(Ordering::SeqCst), 0);
     }
@@ -468,10 +508,37 @@ mod tests {
     #[tokio::test]
     async fn a_remote_plugin_only_detaches_on_shutdown() {
         let mut f = fixture_with(OnShutdown::Detach).await;
-        f.client.shutdown(ShutdownRequest {}).await.unwrap();
-        f.client.shutdown(ShutdownRequest {}).await.unwrap();
+        f.client.shutdown(ShutdownRequest::default()).await.unwrap();
+        f.client
+            .shutdown(ShutdownRequest { forget: true })
+            .await
+            .unwrap();
         assert!(!f.shutdown.is_cancelled(), "the plugin keeps running");
         assert_eq!(f.kind.detached.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            f.kind.forgotten.load(Ordering::SeqCst),
+            1,
+            "only the call that says forget does"
+        );
+    }
+
+    #[tokio::test]
+    async fn blob_calls_fail_until_the_kind_has_state() {
+        let mut f = fixture_of(OnShutdown::Detach, false).await;
+        let status = put(&mut f.client, vec![header(HELLO_SHA256, 5), data(b"hello")])
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        let status = get(&mut f.client, HELLO_SHA256).await.unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        let status = f
+            .client
+            .release_blob(ReleaseBlobRequest {
+                ids: vec![HELLO_SHA256.into()],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
     }
 
     #[tokio::test]

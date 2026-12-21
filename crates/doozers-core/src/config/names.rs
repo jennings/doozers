@@ -4,7 +4,7 @@
 use std::borrow::Borrow;
 use std::fmt;
 
-use doozers_types::Kind;
+use doozers_types::{Kind, UserId};
 use serde::Deserialize;
 
 /// Whether `name` is a valid instance, component, agent, or job name: one or more of
@@ -18,6 +18,9 @@ pub fn is_valid_name(name: &str) -> bool {
 pub(crate) fn invalid_name_reason(what: &str, name: &str) -> String {
     format!("invalid {what} name {name:?}: use only letters, digits, and `-`")
 }
+
+/// The built-in toolset plugin: a remote MCP server.
+pub const MCP_TOOLSET: &str = "mcp";
 
 /// The name of a configured component instance: the `<instance>` in `[<kind>.<instance>]`.
 ///
@@ -47,6 +50,44 @@ impl InstanceName {
     /// The name.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// What a channel is called in the running core and in the rows that name it: the name of a
+    /// global instance, and `<owner>:<name>` for the instance `name` that the user `owner` owns,
+    /// which no global name can be, because a name never contains `:`. A user's `libera` and the
+    /// global `libera` are two channels, with their own sessions and routes.
+    pub fn owned(owner: &UserId, name: &InstanceName) -> Self {
+        Self(format!("{owner}:{name}"))
+    }
+
+    /// Reads a name as the rows and the running core write it ([`owned`](Self::owned)): a valid
+    /// name, or `<owner>:<name>` with a valid name.
+    ///
+    /// # Errors
+    ///
+    /// The reason, if it is neither.
+    pub fn from_key(text: impl Into<String>) -> Result<Self, String> {
+        let text = text.into();
+        match text.rsplit_once(':') {
+            Some((owner, name)) if !owner.is_empty() && is_valid_name(name) => Ok(Self(text)),
+            _ => Self::new(text),
+        }
+    }
+
+    /// The user who owns the instance this names, if it names a user's ([`owned`](Self::owned)).
+    pub fn owner(&self) -> Option<UserId> {
+        let (owner, _) = self.0.rsplit_once(':')?;
+        UserId::new(owner).ok()
+    }
+
+    /// Whether this names a user's instance ([`owned`](Self::owned)).
+    pub fn is_owned(&self) -> bool {
+        self.0.contains(':')
+    }
+
+    /// The instance's own name: `libera` for `alice:libera` and for `libera`.
+    pub fn own_name(&self) -> &str {
+        self.0.rsplit_once(':').map_or(&self.0, |(_, name)| name)
     }
 }
 
@@ -88,18 +129,21 @@ pub struct Builtins {
 
 impl Builtins {
     /// Every built-in component v1 has (PLAN section 4.2): the `anthropic` and `openai`
-    /// providers and the `web` channel. Toolsets have no components.
+    /// providers and the `web` channel. A toolset has no component, but the `mcp` plugin (a
+    /// remote MCP server) is always there ([`Builtins::names`]).
     pub const V1: Builtins = Builtins {
         providers: &["anthropic", "openai"],
         channels: &["web"],
     };
 
-    /// The built-in names for `kind`.
+    /// The names of the built-in plugins of `kind`. Providers and channels are the components this
+    /// core was built with; the `mcp` toolset is always available.
     pub fn names(&self, kind: Kind) -> &'static [&'static str] {
         match kind {
             Kind::Provider => self.providers,
             Kind::Channel => self.channels,
-            Kind::Toolset | Kind::Environment => &[],
+            Kind::Toolset => &[MCP_TOOLSET],
+            Kind::Environment => &[],
         }
     }
 

@@ -604,20 +604,21 @@ config error.
 
 The 4004 case also covers a token Discord reset after the Identify limit. The `NeedsAuth` URL is the
 Developer Portal's applications list, where the Bot page has "Reset Token"; the
-[user guide](../user/discord.md#status) says so, and says how to put the new token into
-`secrets.toml`. The new token takes a restart of Doozers, not of the plugin: the core resolves
-secrets once, when it starts ([Registry and Startup](registry.md#the-running-configuration)), so a
-plugin restart relaunches it with the old token. A repeat of the last status is not sent again. No
-status carries the token, a user id, or message text.
+[user guide](../user/discord.md#status) says so, and says how to put the new token into the
+channel's form. Saving the form restarts the instance, which relaunches the plugin with the new
+token. A repeat of the last status is not sent again. No status carries the token, a user id, or
+message text.
 
 ## Configuration
 
 A `[channel.discord]` instance's `config` table, validated at `Configure` with the key named in the
-error (`invalid config: token: ...`), unknown keys refused like the other plugins:
+error (`invalid config: token: ...`), unknown keys refused like the other plugins.
+`config::instance_fields` declares the same three keys in `Describe` (`token` as a required secret),
+so the core refuses a config that doesn't fit before it calls `Configure`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `token` | required | The bot token (`{ secret = "..." }` in practice). A credential: `Secret`-wrapped, never logged, `<redacted>` in `Debug`, never in a status. Non-empty, no whitespace or control characters (a pasted `Bot` prefix is refused with a message to paste the token alone) |
+| `token` | required | The bot token, set in the channel's form and kept in the secret store. A credential: `Secret`-wrapped, never logged, `<redacted>` in `Debug`, never in a status. Non-empty, no whitespace or control characters (a pasted `Bot` prefix is refused with a message to paste the token alone) |
 | `max_blob` | `"50 MiB"` | The largest attachment downloaded (a larger one becomes a note in the text) or sent (a send with a larger one is refused); sends are also capped by Discord's 20 MiB per file |
 | `catch_up_max_age` | `"24h"` | How far back catch-up fetches. `"0s"` turns it off; at most `"30d"`, the core's deduplication window |
 
@@ -637,8 +638,8 @@ needed beyond that, because of how plugins start:
   never starts the plugin and never contacts Discord. The CI smoke test configures none.
 - The plugin has no configuration of its own outside `doozers.toml`: a missing or malformed `token`
   fails `Configure` and the instance stays down with the message in the log and in `doozers status`.
-- Its one file, `discord-state.json`, lives in the instance's data directory
-  (`data/channel/<instance>/`, which is on the `/data` volume), next to the SDK's own state
+- Its one file, `discord-state.json`, lives in the instance's data directory (`data/channel/<id>/`,
+  named by the instance's id, which is on the `/data` volume), next to the SDK's own state
   (`doozers-sdk/`).
 
 The image itself was not built when this was written (the development machine has no Docker); CI's
@@ -918,9 +919,9 @@ in flight, the retry timer of a queued request, and the pending `next_event` cal
 
 "For good" means until the plugin is restarted: the session keeps its status, polls nothing, and
 waits to be stopped. A bad token therefore costs Discord one Identify, not a stream of them, and an
-operator who fixes `secrets.toml` and restarts the instance gets a new process, a new client, and
-`Connected`. All the delays are in `Timing` (`Default` is what the plugin uses), and the clock is
-`tokio::time`, so the tests run on paused time and check the exact delays.
+operator who saves the new token in the channel's form, which restarts the instance, gets a new
+process, a new client, and `Connected`. All the delays are in `Timing` (`Default` is what the plugin
+uses), and the clock is `tokio::time`, so the tests run on paused time and check the exact delays.
 
 ### The library's silent reconnect
 

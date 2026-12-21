@@ -5,11 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use doozers_types::{
     CallContext, ChannelEvent, ChannelInfo, CompletionEvent, CompletionRequest, Error, EventId,
-    MediaRef, MessageId, ModelInfo, OutboundMessage, OutputMode, Result, Skill, SkillSummary,
-    ToolCall, ToolCallHandle, ToolSpec,
+    MessageId, ModelInfo, OutboundMessage, OutputMode, Result, Skill, SkillSummary, ToolCall,
+    ToolCallHandle, ToolSpec,
 };
 use futures::channel::mpsc;
 use futures::stream::{BoxStream, StreamExt};
@@ -17,8 +16,8 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
-use crate::config::LoadOptions;
 use crate::config::test_toolsets::add_toolsets;
+use crate::config::{ChannelInstanceRecord, LoadOptions};
 use crate::skills::SkillSource;
 
 const MINIMAL: &str = "[owner]\nidentities = [\"web:owner\"]\n";
@@ -81,21 +80,12 @@ impl Home {
 
     /// [`Registry::from_config`] with a media source that has no blobs.
     fn build(&self) -> Result<Registry, RegistryError> {
-        Registry::from_config(self.root.clone(), self.config(), Arc::new(NoMedia))
+        Registry::from_config(self.root.clone(), self.config())
     }
 
     /// An empty registry for this config.
     fn empty(&self) -> Registry {
         Registry::new(self.root.clone(), self.config())
-    }
-}
-
-struct NoMedia;
-
-#[async_trait]
-impl MediaSource for NoMedia {
-    async fn read(&self, media: &MediaRef) -> Result<Bytes> {
-        Err(Error::NotFound(media.id.to_string()))
     }
 }
 
@@ -236,6 +226,7 @@ fn expect_err<T>(result: Result<T, RegistryError>) -> RegistryError {
 /// Asserts `err` is a config error in `file` at `key` (found at `line`:`column`) whose reason
 /// contains `reason`.
 #[track_caller]
+#[cfg(not(feature = "channel-web"))]
 fn assert_config_error(
     err: &RegistryError,
     file: &Path,
@@ -260,10 +251,12 @@ fn assert_config_error(
 
 #[cfg(feature = "provider-anthropic")]
 #[test]
-fn builds_the_anthropic_provider_and_resolves_agent_models() {
+fn from_config_builds_no_provider_and_models_resolve_through_registered_ones() {
+    // The provider tables of `doozers.toml` define plugins; the instances are in the database,
+    // registered by the instance manager. An agent loads whether or not its provider exists.
     let home = Home::new(
         "[provider.anthropic]\nconfig = { api_key = \"sk-test\" }\n\
-         [provider.cheap]\ncomponent = \"anthropic\"\nconfig = { api_key = \"sk-test\" }\n",
+         [provider.cheap]\ncomponent = \"anthropic\"\n",
     );
     home.agent(
         "jeeves",
@@ -274,11 +267,16 @@ fn builds_the_anthropic_provider_and_resolves_agent_models() {
         "models = [\"cheap/claude-haiku-4-5\"]\ncompaction_model = \"anthropic/claude-x\"\n",
     );
     let registry = home.build().unwrap();
-    let providers: Vec<_> = registry.providers().into_iter().map(|(n, _)| n).collect();
-    assert_eq!(providers, [name("anthropic"), name("cheap")]);
-
+    assert!(registry.providers().is_empty());
     let config = registry.config();
     let jeeves = &config.agents[&AgentId::new("jeeves").unwrap()];
+    assert!(matches!(
+        expect_err(registry.agent_model(jeeves)),
+        RegistryError::UnknownProvider(n) if n.as_str() == "anthropic"
+    ));
+
+    registry.register_provider(&name("anthropic"), Arc::new(FakeProvider));
+    registry.register_provider(&name("cheap"), Arc::new(FakeProvider));
     let model = registry.agent_model(jeeves).unwrap();
     assert_eq!(model.instance, name("anthropic"));
     assert_eq!(model.model, "claude-sonnet-4-5");
@@ -297,63 +295,11 @@ fn builds_the_anthropic_provider_and_resolves_agent_models() {
     assert_eq!(compaction.instance, name("anthropic"));
     assert_eq!(compaction.model, "claude-x");
 
-    let err = expect_err(registry.resolve_model(&"other/m".parse().unwrap()));
+    let err = expect_err(registry.resolve_model(None, &"other/m".parse().unwrap()));
     assert!(
         matches!(&err, RegistryError::UnknownProvider(n) if n.as_str() == "other"),
         "{err}"
     );
-}
-
-#[cfg(feature = "provider-anthropic")]
-#[test]
-fn a_rejected_provider_config_names_the_key_without_the_secret() {
-    let home = Home::new(
-        "[provider.anthropic]\nconfig = { api_key = \"sk-secret-value\", max_tokens = 0 }\n",
-    );
-    let err = home.build().unwrap_err();
-    assert_config_error(
-        &err,
-        &home.path("doozers.toml"),
-        (4, 1),
-        "provider.anthropic.config",
-        "`max_tokens`",
-    );
-    assert!(!err.to_string().contains("sk-secret-value"), "{err}");
-}
-
-#[cfg(feature = "provider-openai")]
-#[test]
-fn builds_the_openai_provider() {
-    let home = Home::new(
-        "[provider.ollama]\ncomponent = \"openai\"\n\
-         config = { base_url = \"http://127.0.0.1:11434/v1\" }\n\
-         [provider.openai]\nconfig = { api_key = \"sk-test\" }\n",
-    );
-    home.agent("jeeves", "models = [\"ollama/qwen3:8b\"]\n");
-    let registry = home.build().unwrap();
-    let providers: Vec<_> = registry.providers().into_iter().map(|(n, _)| n).collect();
-    assert_eq!(providers, [name("ollama"), name("openai")]);
-    let config = registry.config();
-    let model = registry
-        .agent_model(&config.agents[&AgentId::new("jeeves").unwrap()])
-        .unwrap();
-    assert_eq!(
-        (model.instance.as_str(), model.model.as_str()),
-        ("ollama", "qwen3:8b")
-    );
-
-    let home = Home::new(
-        "[provider.openai]\nconfig = { api_key = \"sk-secret-value\", dialect = \"bogus\" }\n",
-    );
-    let err = home.build().unwrap_err();
-    assert_config_error(
-        &err,
-        &home.path("doozers.toml"),
-        (4, 1),
-        "provider.openai.config",
-        "dialect",
-    );
-    assert!(!err.to_string().contains("sk-secret-value"), "{err}");
 }
 
 #[cfg(not(feature = "channel-web"))]
@@ -419,7 +365,10 @@ fn plugin_instances_stay_pending_until_registered() {
     assert_eq!(pending[0].1, "libera");
     assert!(pending[0].2.contains("plugin host"), "{pending:?}");
     assert_eq!(pending[1].1, "mail");
-    assert!(pending[1].2.contains("3.7"), "{pending:?}");
+    assert!(
+        pending[1].2.contains("connected to the plugin"),
+        "{pending:?}"
+    );
     assert_eq!(pending[2].0, Kind::Toolset);
     assert!(pending[2].2.contains("toolset host"), "{pending:?}");
 
@@ -444,8 +393,47 @@ fn plugin_instances_stay_pending_until_registered() {
     assert!(old.is_some());
 }
 
+#[test]
+fn a_channel_instance_is_registered_only_while_the_configuration_lists_it() {
+    let home = Home::new("[channel.libera]\ncomponent = \"irc\"\n");
+    let registry = home.build().unwrap();
+    let work = ChannelInstanceRecord::new(name("work"), name("libera"), "irc");
+    // An instance added at runtime names one of the plugins and can be registered.
+    assert!(
+        registry
+            .register_channel(&name("work"), Arc::new(FakeChannel::new()))
+            .is_err()
+    );
+    registry.live_config().set_channel_instance(work);
+    assert!(
+        registry
+            .register_channel(&name("work"), Arc::new(FakeChannel::new()))
+            .is_ok()
+    );
+    assert!(registry.channel("work").is_some());
+    // Withdrawing it leaves nothing registered, and says what it was.
+    assert!(registry.unregister_channel(&name("work")).is_some());
+    assert!(registry.channel("work").is_none());
+    assert!(registry.unregister_channel(&name("work")).is_none());
+    // It is pending again, until the instance is removed from the configuration.
+    let pending: Vec<_> = registry.pending().into_iter().map(|p| p.name).collect();
+    assert_eq!(pending, [name("libera"), name("work")]);
+    assert!(
+        registry
+            .live_config()
+            .remove_channel_instance(&name("work"))
+    );
+    assert!(
+        !registry
+            .live_config()
+            .remove_channel_instance(&name("work"))
+    );
+    let pending: Vec<_> = registry.pending().into_iter().map(|p| p.name).collect();
+    assert_eq!(pending, [name("libera")]);
+}
+
 #[tokio::test]
-async fn registering_needs_a_configured_instance_of_that_kind() {
+async fn registering_a_channel_or_toolset_needs_a_configured_instance_of_that_kind() {
     let home = Home::new("[channel.libera]\ncomponent = \"irc\"\n");
     let registry = home.build().unwrap();
     let err = expect_err(registry.register_channel(&name("oftc"), Arc::new(FakeChannel::new())));
@@ -467,17 +455,6 @@ async fn registering_needs_a_configured_instance_of_that_kind() {
             err,
             RegistryError::NotConfigured {
                 kind: Kind::Toolset,
-                ..
-            }
-        ),
-        "{err}"
-    );
-    let err = expect_err(registry.register_provider(&name("libera"), Arc::new(FakeProvider)));
-    assert!(
-        matches!(
-            err,
-            RegistryError::NotConfigured {
-                kind: Kind::Provider,
                 ..
             }
         ),
@@ -535,6 +512,7 @@ async fn registered_toolsets_feed_the_tool_index() {
     assert_eq!(
         session.get("github__search").unwrap().target,
         ToolTarget::Toolset {
+            owner: None,
             instance: name("github"),
             tool: "search".into()
         }
@@ -691,4 +669,72 @@ async fn agent_skills_combine_toolset_global_and_agent_sources() {
         skills.get("github__pdf").unwrap().description,
         "The toolset's PDF skill."
     );
+}
+
+#[test]
+fn a_provider_is_registered_replaced_and_withdrawn_at_runtime() {
+    // A provider instance is a row of the database: the configuration names none.
+    let registry = Home::new("").empty();
+    let model = || registry.resolve_model(None, &"cloud/m".parse().unwrap());
+    assert!(matches!(
+        expect_err(model()),
+        RegistryError::UnknownProvider(n) if n.as_str() == "cloud"
+    ));
+
+    registry.register_provider(&name("cloud"), Arc::new(FakeProvider));
+    let first = model().unwrap();
+    assert_eq!(first.model, "m");
+    assert!(first.settings.is_none());
+    assert_eq!(
+        registry.model_problem(None, &"cloud/m".parse().unwrap()),
+        None
+    );
+
+    // Registering again replaces the provider and gives the registration a new generation.
+    registry.register_provider(&name("cloud"), Arc::new(FakeProvider));
+    let second = model().unwrap();
+    assert!(!Arc::ptr_eq(&first.provider, &second.provider));
+    assert!(second.generation > first.generation);
+
+    assert!(registry.unregister_provider(&name("cloud")).is_some());
+    assert!(registry.unregister_provider(&name("cloud")).is_none());
+    assert!(registry.providers().is_empty());
+}
+
+#[test]
+fn a_disabled_provider_fails_a_model_with_the_reason_until_it_is_registered() {
+    let registry = Home::new("").empty();
+    registry.set_provider_disabled(&name("cloud"), Some("its plugin is gone".to_owned()));
+    let err = expect_err(registry.resolve_model(None, &"cloud/m".parse().unwrap()));
+    assert_eq!(
+        err.to_string(),
+        "the provider `cloud` is disabled: its plugin is gone"
+    );
+    assert_eq!(
+        registry.model_problem(None, &"cloud/m".parse().unwrap()),
+        Some(err.to_string())
+    );
+    // Another provider that isn't known stays unknown.
+    assert!(matches!(
+        expect_err(registry.resolve_model(None, &"other/m".parse().unwrap())),
+        RegistryError::UnknownProvider(_)
+    ));
+
+    registry.register_provider(&name("cloud"), Arc::new(FakeProvider));
+    assert!(
+        registry
+            .resolve_model(None, &"cloud/m".parse().unwrap())
+            .is_ok()
+    );
+    assert_eq!(
+        registry.model_problem(None, &"cloud/m".parse().unwrap()),
+        None
+    );
+
+    registry.unregister_provider(&name("cloud"));
+    registry.set_provider_disabled(&name("cloud"), None);
+    assert!(matches!(
+        expect_err(registry.resolve_model(None, &"cloud/m".parse().unwrap())),
+        RegistryError::UnknownProvider(_)
+    ));
 }

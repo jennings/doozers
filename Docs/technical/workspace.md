@@ -20,6 +20,7 @@ so far is [the WhatsApp spike](whatsapp-spike.md).
 | `doozers-plugin-sdk` | lib      | yes       | Serves a trait implementation as an out-of-process plugin    |
 | `doozers-store`      | lib      | no        | SQLite and file storage under `DOOZERS_HOME`                 |
 | `doozers-channel-echo` | bin      | no        | Test-only channel plugin for host and end-to-end tests       |
+| `doozers-provider-echo` | bin     | no        | Test-only provider plugin for host and end-to-end tests      |
 | `doozers-channel-irc` | lib, bin | no        | The IRC channel plugin ([IRC channel](irc.md))               |
 | `doozers-channel-whatsapp` | bin  | no        | The WhatsApp channel plugin ([WhatsApp channel](whatsapp.md)) |
 | `doozers-channel-discord` | lib, bin | no     | The Discord channel plugin ([Discord channel](discord.md))   |
@@ -37,6 +38,7 @@ flowchart TD
   sdk --> proto
   store --> types
   echo[doozers-channel-echo] --> sdk
+  provider_echo[doozers-provider-echo] --> sdk
   irc[doozers-channel-irc] --> sdk
   whatsapp[doozers-channel-whatsapp] --> sdk
   discord[doozers-channel-discord] --> sdk

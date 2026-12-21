@@ -1,0 +1,101 @@
+{% extends "web/app.html" %}
+
+{% block title %}{{ name }} - Model providers - Doozers{% endblock %}
+
+{% block head %}
+<script src="{{ crate::http::assets::copy_script_path() }}" defer></script>
+{% endblock %}
+
+{% block content %}
+<a class="back" href="{{ base }}">Model providers</a>
+<div class="page-head">
+<h1>{{ name }}</h1>
+<div class="actions">
+<a class="button button-primary" href="{{ base }}/{{ name }}/edit">Edit</a>
+<form method="post" action="{{ base }}/{{ name }}/restart">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit">Restart</button>
+</form>
+<a class="button" href="{{ base }}/{{ name }}/rename">Rename</a>
+<a class="button button-danger" href="{{ base }}/{{ name }}/remove">Remove</a>
+</div>
+</div>
+{%- if let Some(reason) = reason %}
+<p class="banner banner-warn" role="status">This provider isn't running: {{ reason }}. Its settings are kept. Models that name it fail until it runs.</p>
+{%- endif %}
+<dl class="card facts">
+<dt>Plugin</dt>
+<dd><code>{{ plugin }}</code></dd>
+<dt>State</dt>
+<dd><span class="pill pill-{{ class }}">{{ state }}</span></dd>
+<dt>Added</dt>
+<dd>{{ created }}</dd>
+<dt>Changed</dt>
+<dd>{{ updated }}</dd>
+{%- for setting in settings %}
+<dt>{{ setting.label }}</dt>
+<dd><code>{{ setting.value }}</code></dd>
+{%- endfor %}
+</dl>
+<section class="section">
+<h2>Using it in an agent</h2>
+<div class="field">
+<label for="reference-prefix">Start of a model</label>
+<div class="input-group">
+<input id="reference-prefix" class="mono" readonly value="{{ reference_prefix }}">
+<button type="button" class="input-group-button" data-copy-from="reference-prefix" aria-label="Copy the start of a model" title="Copy the start of a model" hidden><svg class="icon-copy" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg><svg class="icon-copied" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></button>
+</div>
+<p class="help">Put the model id after it in an agent's models, such as <code>{{ reference_prefix }}qwen3:8b</code>.</p>
+</div>
+</section>
+{%- if !models.is_empty() %}
+<section class="section">
+<h2>Models</h2>
+<div class="table-wrap">
+<table class="table">
+<thead><tr><th>Model id</th><th>Settings</th></tr></thead>
+<tbody>
+{%- for model in models %}
+<tr>
+<td data-label="Model id" class="m-title"><code>{{ model.id }}</code></td>
+<td data-label="Settings" class="secondary m-body">{{ model.settings }}</td>
+</tr>
+{%- endfor %}
+</tbody>
+</table>
+</div>
+</section>
+{%- endif %}
+{%- if let Some(access) = access %}
+<section class="section">
+<h2>Who may use it</h2>
+{%- if access.everyone %}
+<p>Every user may use it in their own agents. Global agents use it whoever talks to them.</p>
+{%- else if access.users.is_empty() %}
+<p>No user may use it in their own agents. Global agents use it whoever talks to them.</p>
+{%- else %}
+<p>Only these users may use it in their own agents. Global agents use it whoever talks to them.</p>
+<ul>
+{%- for user in access.users %}
+<li>{{ user }}</li>
+{%- endfor %}
+</ul>
+{%- endif %}
+<p><a href="{{ base }}/{{ name }}/edit">Change who may use it</a> on its edit form.</p>
+</section>
+{%- endif %}
+<section class="section">
+<h2>Agents that use it</h2>
+{%- if agents.is_empty() %}
+<p>{% if mine %}None of your agents' models name <code>my:{{ name }}</code>.{% else %}No agent's models name <code>{{ name }}</code>.{% endif %}</p>
+{%- else %}
+<ul>
+{%- for agent in agents %}
+<li><a href="{{ agents_base }}/{{ agent.id }}/edit">{{ agent.label }}</a>:
+{%- for model in agent.models %} <code>{{ model }}</code>{% endfor %}
+{%- if agent.blocked %} <span class="warn-text">Its owner may not use this provider, so its turns fail.</span>{% endif %}</li>
+{%- endfor %}
+</ul>
+{%- endif %}
+</section>
+{% endblock %}

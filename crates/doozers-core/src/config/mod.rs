@@ -1,5 +1,4 @@
-//! Configuration: `doozers.toml`, `secrets.toml`, and `agents/<agent>/agent.toml` (PLAN sections
-//! 7.7 and 11.2).
+//! Configuration: `doozers.toml` and `agents/<agent>/agent.toml` (PLAN sections 7.7 and 11.2).
 //!
 //! [`Config::load`] reads and validates everything once, at startup; changes need a restart (PLAN
 //! section 1.1), except agents created, edited, or removed in the web UI, which change the running
@@ -9,9 +8,10 @@
 //! ([`Config::unknown_keys`]), except inside an instance's free-form `config` table, which belongs
 //! to the component; a recognized key with a value of the wrong type is an error. A
 //! `[toolset.<name>]` table with `url` is ignored whatever else it holds, and reported separately
-//! ([`Config::ignored_toolset_tables`]): remote toolsets are stored in the database. Secret
-//! references are resolved during loading; resolved values are held as [`Secret`]s or in a
-//! [`PluginConfig`], whose `Debug` output is redacted.
+//! ([`Config::ignored_toolset_tables`]): remote toolsets are stored in the database. Credentials
+//! aren't in the configuration: they are in the secret store. The `{ secret }` and `{ env }`
+//! references and `secrets.toml` of earlier versions are read only to import their values the
+//! first time ([`legacy`]), and ignored otherwise ([`Config::legacy_references`]).
 
 mod agent;
 mod discovery;
@@ -19,15 +19,18 @@ mod doozers;
 mod error;
 mod hash;
 mod instances;
+mod legacy;
 mod live;
 mod model;
 mod names;
 mod plugin_config;
+mod plugins;
 mod sandbox;
 mod secrets;
 #[cfg(test)]
 pub(crate) mod test_toolsets;
 mod toolset;
+mod toolset_fields;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +39,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use serde::de::DeserializeOwned;
 
 use crate::paths::DataRoot;
@@ -51,29 +54,35 @@ pub(crate) use doozers::{parse_timezone, timezone_options_html};
 pub use doozers_types::Kind;
 pub use error::{ConfigError, IgnoredToolsetTable, KeyPath, Position, Segment, UnknownKey};
 pub use hash::ConfigHash;
+pub(crate) use instances::parse_remote_url;
 pub use instances::{
-    Auth, ChannelInstance, ChannelRuntime, DEFAULT_DELETE_AFTER, DEFAULT_MAX_BLOB,
-    DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance, EnvironmentRuntime, Launch,
-    OAuthClientCredentials, ProviderInstance, Remote, Sandbox, StdioServer, ToolsetInstance,
-    ToolsetSpec, ToolsetTransport, UserOAuth,
+    Auth, ChannelInstance, ChannelInstanceRecord, ChannelRuntime, DEFAULT_COMPLETE_CONCURRENCY,
+    DEFAULT_COMPLETE_DEADLINE, DEFAULT_DELETE_AFTER, DEFAULT_MAX_BLOB, DEFAULT_SEND_CONCURRENCY,
+    DEFAULT_SEND_DEADLINE, DEFAULT_STOP_AFTER, DEFAULT_TOOL_DEADLINE, EnvironmentInstance,
+    EnvironmentRuntime, Launch, LegacyAuth, OAuthClientCredentials, ProviderInstance,
+    ProviderRuntime, Remote, RemoteAddress, Sandbox, StdioServer, TOOL_USER_PREFIX, TableEnv,
+    ToolsetInstance, ToolsetPlugin, ToolsetSpec, ToolsetTransport, UserOAuth, tool_prefix,
 };
+pub use legacy::{LegacyReference, LegacySecrets, Purpose, ReferenceName};
 pub use live::{
     AgentExists, InstanceExists, LiveConfig, NoSuchAgent, NoSuchToolset, RenameToolsetError,
 };
-pub use model::ModelRef;
-pub use names::{Builtins, Component, InstanceName, is_valid_name, plugin_binary};
-pub use plugin_config::PluginConfig;
+pub use model::{ModelRef, USER_PREFIX};
+pub use names::{Builtins, Component, InstanceName, MCP_TOOLSET, is_valid_name, plugin_binary};
+pub use plugin_config::{PluginConfig, UnresolvedReference};
+pub use plugins::{Plugin, PluginLocation, PluginSource};
 pub use sandbox::{Grants, NetworkGrant, SandboxSpec, check_grant};
-pub use secrets::{MIN_SCRUB_LEN, REDACTED, Secret, Secrets, scrub};
-pub use toolset::{ToolsetContext, ToolsetError, validate_toolset};
+pub use secrets::{MIN_SCRUB_LEN, REDACTED, Secret, scrub};
+pub(crate) use toolset::instance_hash;
+pub use toolset::{RemoteContext, ToolsetError, remote_toolset};
 
 /// What [`Config::load_with`] needs besides the data root.
 #[derive(Clone)]
 pub struct LoadOptions<'a> {
     /// The components compiled into this core.
     pub builtins: Builtins,
-    /// Looks up an environment variable, for `{ env = "NAME" }` references and the `PATH` that
-    /// plugin binaries and toolset commands are found on.
+    /// Looks up an environment variable: the `{ env = "NAME" }` references that the first start
+    /// imports, and the `PATH` that plugin binaries and toolset commands are found on.
     pub env: &'a dyn Fn(&str) -> Option<OsString>,
     /// The running `doozers` binary, whose directory no grant may write to. `None` skips that
     /// check.
@@ -106,12 +115,24 @@ pub struct Config {
     pub providers: BTreeMap<InstanceName, ProviderInstance>,
     /// `[channel.<instance>]`, by instance name.
     pub channels: BTreeMap<InstanceName, ChannelInstance>,
+    /// The channel instances, by name. As loaded, one instance per `[channel.<name>]` table, of
+    /// the plugin `<name>`: what the first start imports. After that the channel host replaces
+    /// them with the instances stored in the database, and keeps them current as an admin adds,
+    /// renames, and removes them, through [`LiveConfig`].
+    pub channel_instances: BTreeMap<InstanceName, ChannelInstanceRecord>,
     /// `[environment.<instance>]`, by instance name.
     pub environments: BTreeMap<InstanceName, EnvironmentInstance>,
-    /// The toolsets: `[toolset.<instance>]` tables without `url` after [`load`](Self::load), and
-    /// the toolsets stored in the database, which the toolset manager adds through
-    /// [`LiveConfig`], by instance name.
+    /// The toolsets that run: the instances of the toolset kind stored in the database, which the
+    /// toolset manager adds through [`LiveConfig`] as it starts them, by instance name. Loading
+    /// `doozers.toml` leaves it empty.
     pub toolsets: BTreeMap<InstanceName, ToolsetInstance>,
+    /// The toolsets that users own, by owner and instance name: running instances of the toolset
+    /// kind whose row has an owner. Only the owner's agents use them. Loading `doozers.toml`
+    /// leaves it empty.
+    pub user_toolsets: BTreeMap<(UserId, InstanceName), ToolsetInstance>,
+    /// The stdio `[toolset.<name>]` tables, which define the plugins that toolset instances are
+    /// of, by plugin name.
+    pub toolset_plugins: BTreeMap<InstanceName, ToolsetPlugin>,
     /// Every `[toolset.<name>]` table of `doozers.toml` with `url`, in file order.
     ignored_toolsets: Vec<IgnoredToolsetTable>,
     /// Every key of `doozers.toml` and the agents' `agent.toml` files that Doozers doesn't
@@ -125,8 +146,22 @@ pub struct Config {
     /// this is imported once by [`Users::open`](crate::users::Users::open) and then only
     /// reported.
     pub legacy_owner: Option<toml::Value>,
+    /// The `auth` of each remote channel and environment plugin's table, by kind and name:
+    /// imported once into the web UI's credentials by [`Plugins::open`](crate::plugins::Plugins::open)
+    /// and only reported after that. Tables without `auth` have no entry.
+    pub legacy_plugin_auth: BTreeMap<(Kind, InstanceName), LegacyAuth>,
+    /// Every `{ secret = "name" }` and `{ env = "NAME" }` reference that `doozers.toml` still has,
+    /// in file order. The first start imports the value of those in tables that aren't imported
+    /// yet, an environment's `config` resolves them at every start, and everything else ignores
+    /// them: [`legacy_warnings`](Self::legacy_warnings) has a warning for each.
+    pub legacy_references: Vec<LegacyReference>,
+    /// The `secrets.toml` of the data root, if there is one. Nothing reads it but the imports of
+    /// the tables, and the `config` of environments.
+    pub legacy_secrets_file: Option<PathBuf>,
     /// Every `agents/<agent>/agent.toml`, by agent id.
     pub agents: BTreeMap<AgentId, AgentConfig>,
+    /// The built-in components this core has, which [`plugins`](Self::plugins) lists.
+    builtins: Builtins,
 }
 
 impl Config {
@@ -207,11 +242,8 @@ impl Config {
             toolset_specs.insert(name, spec);
         }
         ignored_toolsets.sort_by_key(IgnoredToolsetTable::order);
-        let secrets = secrets::Secrets::load(&root.secrets_file())?;
-        let resolver = secrets::Resolver {
-            secrets: &secrets,
-            env: options.env,
-        };
+        let legacy_secrets = LegacySecrets::new(root.secrets_file());
+        let resolver = legacy::Resolver::new(&legacy_secrets, options.env);
 
         // Compared case-insensitively within a kind: on a case-insensitive file system (the macOS
         // default), `Libera` and `libera` would share a data directory and pid file. A provider,
@@ -241,7 +273,9 @@ impl Config {
             secret_key_file: &core.secret_key_file,
             builtins: &options.builtins,
             resolver: &resolver,
+            purpose: Purpose::Import,
             unknown: RefCell::default(),
+            legacy_auth: RefCell::default(),
         };
         let mut providers = BTreeMap::new();
         for (name, instance) in std::mem::take(&mut raw.provider) {
@@ -258,29 +292,29 @@ impl Config {
             let instance = ctx.environment(&name, instance, hash(Kind::Environment, &name))?;
             environments.insert(instance.name.clone(), instance);
         }
-        let mut toolsets = BTreeMap::new();
-        for (name, instance) in toolset_specs {
-            let instance = ctx.toolset(&name, instance, hash(Kind::Toolset, &name))?;
-            toolsets.insert(instance.name.clone(), instance);
+        let mut toolset_plugins = BTreeMap::new();
+        for (name, spec) in toolset_specs {
+            let plugin = ctx.toolset_plugin(&name, spec, hash(Kind::Toolset, &name))?;
+            toolset_plugins.insert(plugin.name.clone(), plugin);
         }
 
         // Directories holding binaries Doozers runs may be read but not written by any plugin.
-        let toolset_refs: Vec<&ToolsetInstance> = toolsets.values().collect();
+        let plugin_refs: Vec<&ToolsetPlugin> = toolset_plugins.values().collect();
         toolset::check_binary_dirs(
             file,
             root,
             options,
             channels.values(),
             environments.values(),
-            &toolset_refs,
-            None,
+            &plugin_refs,
         )?;
 
-        let provider_names: BTreeSet<&str> = providers.keys().map(InstanceName::as_str).collect();
         let environment_names: BTreeSet<&str> =
             environments.keys().map(InstanceName::as_str).collect();
-        let (agents, agent_unknown) = load_agents(root, &provider_names, &environment_names)?;
+        let (agents, agent_unknown) = load_agents(root, &environment_names)?;
 
+        let legacy_plugin_auth = ctx.legacy_auth.into_inner();
+        let legacy_references = resolver.references(file, source);
         // In file order, as they are logged: `doozers.toml`, then each agent's file.
         let mut unknown_keys: Vec<UnknownKey> = unknown
             .into_iter()
@@ -290,18 +324,73 @@ impl Config {
         unknown_keys.sort_by_key(UnknownKey::order);
         unknown_keys.extend(agent_unknown);
 
+        // What the import of the tables makes: an instance named like each table, of its plugin.
+        let channel_instances = channels
+            .values()
+            .map(|table| {
+                let record = ChannelInstanceRecord::new(
+                    table.name.clone(),
+                    table.name.clone(),
+                    table.component.clone(),
+                );
+                (table.name.clone(), record)
+            })
+            .collect();
         Ok(Self {
             core,
             providers,
             channels,
+            channel_instances,
             environments,
-            toolsets,
+            toolsets: BTreeMap::new(),
+            user_toolsets: BTreeMap::new(),
+            toolset_plugins,
             ignored_toolsets,
             unknown_keys,
             legacy_routes: std::mem::take(&mut raw.routes),
             legacy_owner: raw.owner.take(),
+            legacy_plugin_auth,
+            legacy_references,
+            legacy_secrets_file: fs::symlink_metadata(root.secrets_file())
+                .is_ok()
+                .then(|| root.secrets_file()),
             agents,
+            builtins: options.builtins,
         })
+    }
+
+    /// The warnings about what `doozers.toml` and `secrets.toml` still have of the old credential
+    /// sources, in the order to log them: one for each reference, then one for the file.
+    /// `awaiting_import` are the channels whose tables still await the import of their settings
+    /// (`Channels::awaiting_import`): their references stay in use, and the warnings don't advise
+    /// removing them or `secrets.toml` while any is. Known once the channels have started, which
+    /// is when `doozers serve` logs them.
+    pub fn legacy_warnings(&self, awaiting_import: &[InstanceName]) -> Vec<String> {
+        let mut warnings: Vec<String> = self
+            .legacy_references
+            .iter()
+            .map(|reference| reference.warning(awaiting_import))
+            .collect();
+        if let Some(file) = &self.legacy_secrets_file {
+            warnings.push(legacy::secrets_file_warning(
+                file,
+                &self.legacy_references,
+                awaiting_import,
+            ));
+        }
+        warnings
+    }
+
+    /// The running toolset instance `name` that `owner` owns (`None`: the global one).
+    pub fn toolset_of(&self, owner: Option<&UserId>, name: &str) -> Option<&ToolsetInstance> {
+        match owner {
+            None => self.toolsets.get(name),
+            Some(owner) => self
+                .user_toolsets
+                .iter()
+                .find(|((user, instance), _)| user == owner && instance.as_str() == name)
+                .map(|(_, toolset)| toolset),
+        }
     }
 
     /// The `[toolset.<name>]` tables of `doozers.toml` with `url`, in file order. Loading ignores
@@ -312,9 +401,10 @@ impl Config {
 
     /// Validates `source` as the `agent.toml` of an agent `id` that would live in
     /// `agents/<id>/` under `root`, exactly as [`load`](Self::load) validates each agent at
-    /// startup: the id as a directory name, every key, the models against this configuration's
-    /// provider instances, the environments against its environment instances, and job prompt
-    /// files in the agent's directory. Keys Doozers doesn't recognize are ignored, as at startup.
+    /// startup: the id as a directory name, every key, the environments against its environment
+    /// instances, and job prompt files in the agent's directory. A model's provider isn't
+    /// checked: providers change while Doozers runs, and an agent whose model names none loads.
+    /// Keys Doozers doesn't recognize are ignored, as at startup.
     /// Reads nothing else and writes nothing; the web UI checks an agent it creates with this
     /// before writing it.
     ///
@@ -334,16 +424,8 @@ impl Config {
                 names::invalid_name_reason("agent", id),
             ));
         }
-        let providers = self.providers.keys().map(InstanceName::as_str).collect();
         let environments = self.environments.keys().map(InstanceName::as_str).collect();
-        agent::parse(
-            id,
-            &root.agents_dir().join(id),
-            source,
-            &providers,
-            &environments,
-        )
-        .map(|(agent, _)| agent)
+        agent::parse(id, &root.agents_dir().join(id), source, &environments).map(|(agent, _)| agent)
     }
 }
 
@@ -352,7 +434,6 @@ impl Config {
 /// by agent id, then in file order.
 fn load_agents(
     root: &DataRoot,
-    providers: &BTreeSet<&str>,
     environments: &BTreeSet<&str>,
 ) -> Result<(BTreeMap<AgentId, AgentConfig>, Vec<UnknownKey>), ConfigError> {
     let dir = root.agents_dir();
@@ -387,7 +468,7 @@ fn load_agents(
                 "an agent directory needs an agent.toml",
             ));
         }
-        let (agent, keys) = agent::load(&name, &path, providers, environments)?;
+        let (agent, keys) = agent::load(&name, &path, environments)?;
         unknown.insert(agent.id.clone(), keys);
         agents.insert(agent.id.clone(), agent);
     }

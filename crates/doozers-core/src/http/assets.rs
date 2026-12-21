@@ -145,26 +145,6 @@ pub fn choice_fields_script() -> Asset {
     }
 }
 
-const MCP_SERVER_FORM_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/mcp-server-form.js");
-
-static MCP_SERVER_FORM_SCRIPT_PATH: LazyLock<String> =
-    LazyLock::new(|| hashed_path("mcp-server-form", MCP_SERVER_FORM_SCRIPT_BODY, "js"));
-
-/// The URL path of the MCP server form's script: `/static/mcp-server-form-<hash>.js`.
-pub fn mcp_server_form_script_path() -> &'static str {
-    MCP_SERVER_FORM_SCRIPT_PATH.as_str()
-}
-
-/// The MCP server form's script, at [`mcp_server_form_script_path`]: it shows "Allow insecure
-/// connections" only while the URL starts with `http:`.
-pub fn mcp_server_form_script() -> Asset {
-    Asset {
-        path: mcp_server_form_script_path(),
-        content_type: JAVASCRIPT,
-        body: MCP_SERVER_FORM_SCRIPT_BODY,
-    }
-}
-
 const OIDC_PROVIDER_FORM_SCRIPT_BODY: &[u8] = include_bytes!("../../assets/oidc-provider-form.js");
 
 static OIDC_PROVIDER_FORM_SCRIPT_PATH: LazyLock<String> =
@@ -328,7 +308,7 @@ pub fn passkey_script() -> Asset {
 }
 
 /// Every asset served at a content-addressed path (so, not [`FAVICON_ICO`]).
-pub fn all() -> [Asset; 15] {
+pub fn all() -> [Asset; 14] {
     [
         HTMX,
         HTMX_SSE,
@@ -336,7 +316,6 @@ pub fn all() -> [Asset; 15] {
         favicon_svg(),
         agent_form_script(),
         choice_fields_script(),
-        mcp_server_form_script(),
         oidc_provider_form_script(),
         copy_script(),
         timezone_picker_script(),

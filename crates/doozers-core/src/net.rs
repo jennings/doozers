@@ -1,7 +1,12 @@
-//! Outbound HTTP shared by the parts of the core that call remote services: the built-in providers
-//! and, later, remote MCP servers.
+//! Outbound HTTP shared by the parts of the core that call remote services (the built-in
+//! providers and remote MCP servers), and what kind of network an address is on ([`address`]).
 
 use doozers_types::Error;
+
+pub mod address;
+mod policy;
+
+pub use policy::{AddressPolicy, Cidr, Refusal};
 
 /// A `reqwest` client builder with the core's fixed outbound settings:
 ///
@@ -21,6 +26,14 @@ pub fn tls_client_builder() -> Result<reqwest::ClientBuilder, Error> {
         .tls_certs_only(roots)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("doozers/", env!("CARGO_PKG_VERSION"))))
+}
+
+/// [`tls_client_builder`] for an instance whose connections `addresses` limits: for an instance
+/// that a user created, this adds the filtering resolver, HTTPS only, and no proxy
+/// ([`AddressPolicy::apply`]). The callers check the URL of the instance with
+/// [`AddressPolicy::check_url`] before they connect.
+pub fn tls_client_builder_for(addresses: &AddressPolicy) -> Result<reqwest::ClientBuilder, Error> {
+    Ok(addresses.apply(tls_client_builder()?))
 }
 
 #[cfg(test)]

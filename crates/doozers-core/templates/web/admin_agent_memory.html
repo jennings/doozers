@@ -3,8 +3,8 @@
 {% block title %}Memory - {{ agent }} - Agents - Doozers{% endblock %}
 
 {% block content %}
-{%- if admin %}
-<a class="back" href="/admin/agents/{{ agent }}">{{ label }}</a>
+{%- if back %}
+<a class="back" href="{{ base }}/{{ agent }}">{{ label }}</a>
 {%- endif %}
 <h1>Memory of {{ label }}</h1>
 {%- if let Some(notice) = notice %}
@@ -35,12 +35,12 @@
 </div>
 {%- endif %}
 <p class="lede">Running sessions keep the core memories they started with. A change made here reaches a session after it compacts, or when a new session starts.</p>
-<form class="search" method="get" action="/admin/agents/{{ agent }}/memory" role="search">
+<form class="search" method="get" action="{{ base }}/{{ agent }}/memory" role="search">
 <label for="q">Search</label>
 <input id="q" type="search" name="q" value="{{ query }}">
 <button type="submit">Search</button>
 {%- if !query.is_empty() %}
-<a href="/admin/agents/{{ agent }}/memory">Show all</a>
+<a href="{{ base }}/{{ agent }}/memory">Show all</a>
 {%- endif %}
 </form>
 <p class="help">Search finds words in the memories you can see here, best matches first, like the agent's <code>memory_recall</code>.</p>
@@ -54,7 +54,7 @@
 <p class="help">{{ usage.title }}: <code>{{ usage.header }}</code></p>
 {%- endfor %}
 {%- if section.own %}
-<form class="card item" method="post" action="/admin/agents/{{ agent }}/memory">
+<form class="card item" method="post" action="{{ base }}/{{ agent }}/memory">
 <h3>Add a memory</h3>
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="field">
@@ -87,7 +87,7 @@
 <div class="actions">
 <details>
 <summary class="button button-small" aria-label="Edit memory #{{ memory.id }}">Edit</summary>
-<form method="post" action="/admin/agents/{{ agent }}/memory/edit">
+<form method="post" action="{{ base }}/{{ agent }}/memory/edit">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="id" value="{{ memory.id }}">
 <input type="hidden" name="updated" value="{{ memory.updated_ms }}">
@@ -109,7 +109,7 @@
 </div>
 </form>
 </details>
-<form method="post" action="/admin/agents/{{ agent }}/memory/forget">
+<form method="post" action="{{ base }}/{{ agent }}/memory/forget">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="id" value="{{ memory.id }}">
 {%- if let Some(group) = section.group %}

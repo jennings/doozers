@@ -43,7 +43,7 @@ use crate::convert::environment::{
 use crate::convert::status_from_error;
 use crate::remote::RemoteServer;
 use crate::run;
-use crate::server::{self, Context};
+use crate::server::{self, Context, Remote};
 
 /// An environment plugin: what it reports in `Describe`, and how it builds its [`Environment`].
 ///
@@ -242,7 +242,9 @@ impl EnvironmentPlugin {
         let configure = configure_fn(configure);
         server::run_remote(
             server,
-            Box::new(move |context| Ok(self.services(configure, Some(config), context))),
+            Remote::Shared(Box::new(move |context| {
+                Ok(self.services(configure, Some(config), context))
+            })),
         )
         .await
     }
@@ -398,6 +400,8 @@ impl Kind for EnvironmentKind {
             name: meta.name.clone(),
             version: meta.version.clone(),
             requested_grants: Some(meta.requested_grants.clone().into()),
+            instance_fields: Vec::new(),
+            declares_instance_fields: false,
             capabilities: Some(describe_response::Capabilities::Environment(
                 EnvironmentCapabilities {
                     ssh_relay: meta.ssh_relay,
@@ -409,6 +413,7 @@ impl Kind for EnvironmentKind {
     async fn configure(
         &self,
         instance: String,
+        _instance_key: Vec<u8>,
         config: serde_json::Value,
     ) -> Result<String, Status> {
         let shared = &self.0;
@@ -469,7 +474,11 @@ impl Kind for EnvironmentKind {
         Ok(String::new())
     }
 
-    fn core_detached(&self) {}
+    fn blobs(&self) -> Result<Blobs, Status> {
+        Ok(self.0.blobs.clone())
+    }
+
+    fn core_detached(&self, _forget: bool) {}
 }
 
 /// `EnvironmentService`.

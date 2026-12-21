@@ -61,6 +61,7 @@ Settings of the core itself. Optional.
 | `journal_mode`    | `"wal"`            | SQLite journal mode of `data/doozers.db`: `wal`, `delete`, `truncate`, `persist` |
 | `secret_key_file` | `"secret.key"`     | The key that unlocks the secrets Doozers stores, relative to the data root     |
 | `timezone`        | system             | Time zone of users who haven't set their own, for message times and job schedules |
+| `user_networks`   | `[]`               | Networks beyond public addresses that instances users create may reach |
 
 To reach Doozers from other machines, or from outside a container, set `http_listen` to
 `"0.0.0.0:8080"`. The web interface does not handle TLS, so read
@@ -133,6 +134,35 @@ In a container, use the platform's secret files instead
 ([Running in a container](container.md#secrets)). No plugin may be granted the key file or a
 directory holding it in its [sandbox](#sandbox).
 
+#### `user_networks`
+
+Instances that users create can reach only public addresses, over HTTPS. Instances that admins
+create can reach any address, so an Ollama server or an MCP server on the same host or LAN works for
+them. The limit stops a user from making Doozers send requests to services on the Doozers host, on
+your LAN, or at your cloud provider's metadata address, and from reading the answers.
+
+Doozers refuses these addresses, for IPv4 and IPv6, including IPv6 forms that carry an IPv4 address:
+
+- loopback, such as `127.0.0.1` and `::1`
+- private, such as `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `fc00::/7`
+- link-local, such as `169.254.169.254`, which cloud providers use for instance metadata
+- unspecified, broadcast, multicast, and reserved
+
+To let user instances reach a network that is not public, list its range. This allows a toolset that
+runs in a sibling container:
+
+```toml
+[core]
+user_networks = ["10.20.0.0/16", "fd00:20::/32"]
+```
+
+**Every user can then reach every address in these ranges.** List the narrowest range that works. A
+range such as `169.254.0.0/16` would allow the metadata address.
+
+An instance that isn't allowed is refused when it's saved and fails to connect, with an error that
+names the address and `[core] user_networks`. Plain `http://` is refused whatever you list. User
+instances connect directly and ignore `HTTPS_PROXY` and the other proxy settings.
+
 ### `[owner]`
 
 The first time Doozers starts, it imports `[owner]` as the first user, an admin whose id is `owner`.
@@ -185,6 +215,38 @@ default = "whatsapp:+15551234567"
 timezone = "America/Los_Angeles"
 ```
 
+Doozers sends a proactive message through a channel that owns the identity's namespace, such as
+`discord:` for a Discord identity. If several channels do, it prefers one that can start
+conversations, then one you set up over one a user added, and then the first by name. A channel
+counts under whatever name it has: a Discord channel named `alerts` can send to `discord:`
+identities, and is chosen before one named `discord`.
+
+### Plugins
+
+A plugin provides one kind of component: a provider, a channel, an environment, or a toolset. A
+`[<kind>.<name>]` table defines the plugin `<name>`:
+
+- `[provider.<name>]`
+- `[channel.<name>]`
+- `[environment.<name>]`
+- `[toolset.<name>]`
+
+The table's `component` says what the plugin runs and defaults to the table name. It is a built-in
+component, or the binary `doozers-<kind>-<component>`. A table can reuse a built-in under another
+name, such as `[provider.ollama]` with `component = "openai"`.
+
+These built-in plugins are always available under their own names, with no table:
+
+- Provider `anthropic`.
+- Provider `openai`, for any OpenAI-compatible API.
+- Channel `web`.
+- Toolset `mcp`, a remote MCP server.
+
+The [Plugins page](web.md#plugins) of the web UI lists every plugin with the component or address it
+runs and whether it's connected. You create provider and toolset instances in the web UI, and
+channel instances on the [Channels page](web.md#adding-a-channel). An environment's table still
+holds the settings of its one instance, as described below.
+
 ### Instances
 
 Providers, channels, environments, and toolsets are configured as instances, one table each:
@@ -195,12 +257,12 @@ Providers, channels, environments, and toolsets are configured as instances, one
 - `[toolset.<name>]`
 
 An instance name is how you refer to the instance in routes, agent settings, commands, and tool
-names (`<instance>__<tool>`). To change a name, use the rename command for its kind:
+names (`<instance>__<tool>`). To change the name of a provider, a channel, or a toolset, use its
+page in the web UI: [Model providers](web.md#renaming-a-provider),
+[Channels](web.md#renaming-a-channel), or [MCP servers](web.md#renaming-an-mcp-server). To change
+the name of an environment, use its rename command:
 
-- [`doozers channel rename`](cli.md#doozers-channel-rename-old-new)
 - [`doozers environment rename`](cli.md#doozers-environment-rename-old-new)
-- [`doozers provider rename`](cli.md#doozers-provider-rename-old-new)
-- [`doozers toolset rename`](cli.md#rename-a-toolset)
 
 Renaming the table in `doozers.toml` alone starts a new instance with none of the old one's history
 or data.
@@ -236,68 +298,119 @@ The built-in providers are:
 - `anthropic`: the Anthropic Messages API.
 - `openai`: any OpenAI-compatible Chat Completions API, such as OpenAI, OpenRouter, or Ollama.
 
-Provider plugins aren't supported yet, so `component` must name one of these. Their `config` keys
-are in [Providers](providers.md).
+Any other `component` is a provider plugin, the binary `doozers-provider-<component>`. Doozers
+launches it, or with `address`, connects to it where someone else runs it. You
+[write one](writing-a-plugin.md#writing-a-provider) for a model API Doozers doesn't have built in.
 
-| Key         | Meaning                                         |
-| ----------- | ----------------------------------------------- |
-| `component` | `anthropic` or `openai`; default: the instance name |
-| `config`    | Settings for the provider                       |
+The table defines the plugin. The providers themselves are kept in the database and changed on the
+[Model providers](web.md#model-providers) page of the web UI. On the first start, Doozers imports
+the `config` of each table as a provider with the table's name, and keeps its secrets in the secret
+store. Agents' models keep working, because the names stay the same.
+
+After the import, Doozers ignores `config` and logs a warning at every start.
+**Remove `config` from the table once the provider is imported.** A provider that can't start, for
+example because its settings are invalid, is disabled with the reason on its page, and Doozers
+starts without it.
+
+A provider plugin's table has no `config`, because the plugin says what the settings of a provider
+are. You add its providers, one process or connection each, on the Model providers page. A remote
+plugin serves every provider of its plugin, [one connection each](remote-plugins.md).
+
+| Key           | Applies to        | Default                | Meaning                                  |
+| ------------- | ----------------- | ---------------------- | ---------------------------------------- |
+| `component`   | all               | name                   | The component                            |
+| `config`      | built-ins         | `{}`                   | Settings of the provider to import on the first start, ignored afterwards |
+| `deadline`    | plugins           | `"10m"`                | The longest one completion may take      |
+| `concurrency` | plugins           | `16`                   | How many completions run at once on a provider |
+| `sandbox`     | launched plugins  |                        | Extra sandbox grants ([Sandbox](#sandbox)) |
+| `unsandboxed` | launched plugins  | `false`                | Run without a sandbox (logged as a warning at every launch) |
+| `address`     | remote plugins    |                        | `https://host:port` (or `http://`) of a running plugin |
+| `insecure`    | remote plugins    | `false`                | Allow plain `http://` to a host other than this machine |
+
+A completion that takes longer than `deadline` fails, and the turn ends with the reason. A request
+beyond `concurrency` waits for one to end. Both apply to each provider of the plugin separately.
 
 ```toml
 [provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
 
 [provider.ollama]
 component = "openai"
 config = { base_url = "http://127.0.0.1:11434/v1" }
+
+[provider.gateway]               # runs doozers-provider-gateway
+deadline = "20m"
+
+[provider.bedrock]
+address = "https://models.example.com:7443"   # a plugin someone else runs
 ```
+
+A remote provider plugin's table has the address and nothing about credentials, which you set on the
+plugin's page in the [web UI](web.md#plugins), as for a [remote channel](#remote-plugins). A
+provider's settings go to the plugin, secrets included, so
+**a remote plugin sees every API key of its providers**. Run only plugins you trust.
 
 #### Channels
 
 The built-in channel is `web`. Its `config` keys, `public_url` and `proxy`, are in
-[Web Chat](web.md#logging-in).
+[Web Chat](web.md#logging-in). The web channel is the one instance of `web`: Doozers creates it from
+the `[channel.web]` table on the first start, and you can't add another, remove it, or rename it.
 
 Any other component is a plugin. Doozers launches it, or with `address`, connects to it where
 someone else runs it.
 
+The table defines the plugin. The channels themselves are kept in the database and run and stopped
+while Doozers runs. On the first start, Doozers creates a channel with the table's name from each
+table, so routes and identities keep working. The channel runs on the table's `config` until its
+plugin has answered Doozers, which is how Doozers learns which settings are secrets. Then Doozers
+keeps the settings in the database and the secrets in the secret store.
+
+A plugin that isn't installed, or that Doozers can't reach, doesn't stop the import. Its channel
+shows on the [Channels page](web.md#channels) as retrying, with the error, and `doozers status`
+reports the same. Doozers keeps retrying, and imports the settings as soon as the plugin answers.
+Install or fix the plugin and press Restart to retry at once.
+
+After the import, Doozers ignores `config` and logs a warning at every start.
+**Remove `config` from the table once the channel is imported.** A channel that can't start is
+disabled with the reason, and Doozers starts without it. A remote plugin serves every channel of its
+plugin, [one connection each](remote-plugins.md#run-several-channels-on-one-plugin).
+
+Every member can add channels of their own with a plugin you define here, as
+[Your channels](web.md#your-channels) describes. **A member's channel can connect to any address
+this machine can reach, including loopback, LAN, and cloud-metadata addresses, and can read what it
+finds there in the channel's status.** Doozers doesn't restrict this yet
+([#243](https://github.com/jennings/doozers/issues/243)). Define a channel plugin only if you trust
+every member with that.
+
 | Key           | Applies to        | Default    | Meaning                                                  |
 | ------------- | ----------------- | ---------- | -------------------------------------------------------- |
 | `component`   | all               | name       | The component                                            |
-| `config`      | all               | `{}`       | Settings for the component                               |
+| `config`      | all               | `{}`       | Settings of the channel to import on the first start, ignored afterwards |
 | `max_blob`    | plugins           | `"50 MiB"` | The largest attachment Doozers accepts from the plugin   |
+| `deadline`    | plugins           | `"5m"`     | The longest one call to send a message may take          |
+| `concurrency` | plugins           | `16`       | How many calls to send a message run at once             |
 | `sandbox`     | launched plugins  |            | Extra sandbox grants ([Sandbox](#sandbox))               |
 | `unsandboxed` | launched plugins  | `false`    | Run without a sandbox (logged as a warning at every launch) |
 | `address`     | remote plugins    |            | `https://host:port` (or `http://`) of a running plugin   |
-| `auth`        | remote plugins    | none       | `{ bearer = <credential> }` or `{ oauth = { ... } }`, below |
+| `auth`        | remote plugins    |            | Imported on the first start only; see [Remote plugins](#remote-plugins) |
 | `insecure`    | remote plugins    | `false`    | Allow plain `http://` to a host other than this machine  |
 
 An attachment larger than `max_blob`, or one the plugin fails to hand over, doesn't stop the
 message. The agent gets the message without it, plus a line saying why, so it can tell the sender.
 
+A send that takes longer than `deadline` fails, and Doozers sends it again. `max_blob`, `deadline`,
+and `concurrency` are the most any instance of the plugin can ask for.
+
 Without `insecure`, plain `http://` is accepted only for `localhost`, `127.0.0.0/8`, and `::1`.
 Without TLS, anyone on the network path could inject messages.
 
-An address can't contain a user name or password. Use `auth` instead:
+An address can't contain a user name or password. A remote channel's table has the address and
+nothing about credentials, which you set on the plugin's page in the [web UI](web.md#plugins):
 
 ```toml
 [channel.mail]
 component = "email"
 address = "https://mail-bridge.example.com:7443"
-
-[channel.mail.auth.oauth]
-token_url = "https://auth.example.com/token"
-client_id = "doozers"
-client_secret = { secret = "mail-bridge" }
-scopes = ["channel"]
 ```
-
-`oauth` uses the OAuth 2.0 client credentials grant, with these keys:
-
-- `token_url`: `https://`, or `http://` on this machine.
-- `client_id`.
-- `client_secret`: a credential.
-- `scopes`: optional.
 
 ##### Remote plugins
 
@@ -314,10 +427,19 @@ stops, or sandboxes it, and the plugin keeps its own state.
   issued by a public certificate authority in Doozers' built-in copy of the Mozilla list. Doozers
   doesn't use the system's trust store.
 - `insecure = true` only allows plain `http://`. It never turns certificate checks off.
-- `auth = { bearer = ... }` sends `Authorization: Bearer <token>` on every call. Without `auth`,
-  Doozers sends no credentials.
-- With `oauth`, Doozers gets an access token from `token_url` before connecting, using HTTP Basic
-  auth with the client id and secret. It sends that token, and gets a new one before it expires.
+- Doozers connects with the credentials you set on the plugin's page. Until you set them, it doesn't
+  connect, and `doozers status` shows `waiting for connection credentials`. The page offers no
+  authentication, a bearer token, or OAuth client credentials. A bearer token is sent as
+  `Authorization: Bearer <token>` on every call. With OAuth, Doozers gets an access token from the
+  token URL before connecting, using HTTP Basic auth with the client id and secret. It sends that
+  token, and gets a new one before it expires.
+- Changing the credentials reconnects the plugin at once.
+- On the first start, Doozers imports the `auth` of each remote plugin's table: `{ bearer = ... }`,
+  or `{ oauth = { token_url, client_id, client_secret, scopes } }`, with credentials as plain
+  strings or [references](#secrets) that resolve once. When you upgrade an install that ran before,
+  a table with no `auth` imports as no authentication, as it connected before. On a new install it
+  has no credentials until you set them. After the import Doozers ignores `auth` and logs a warning
+  for each one at every start. Remove it from `doozers.toml`.
 - When Doozers stops, the plugin keeps running. Messages that arrive meanwhile wait in it until
   Doozers connects again.
 
@@ -329,12 +451,12 @@ An environment gives agents isolated workspaces to run commands and edit files i
 | Key            | Default        | Meaning                                                          |
 | -------------- | -------------- | ---------------------------------------------------------------- |
 | `component`    | the name       | The plugin to run                                                |
-| `config`       | `{}`           | Settings for the plugin, with secrets resolved as for channels   |
+| `config`       | `{}`           | Settings for the plugin. A password is a [reference](#secrets-in-environments) |
 | `description`  | empty          | What the model is told about the environment                     |
 | `stop_after`   | `"30m"`        | Stop a workspace after this long without use                     |
 | `delete_after` | `"30d"`        | Delete a workspace after its conversation and the workspace have been unused this long |
 | `sandbox`, `unsandboxed` |      | As for channels, except the network is off by default            |
-| `address`, `auth`, `insecure` |  | Run the plugin yourself, as for [remote channels](#remote-plugins) |
+| `address`, `insecure` |         | Run the plugin yourself, as for [remote channels](#remote-plugins) |
 
 The [Docker environment](docker-environment.md) shows the sandbox grants its plugin needs.
 
@@ -359,6 +481,7 @@ that has `url`, and logs a warning naming it at every start.
 | `command`     | required  | The program to run                                            |
 | `args`        | `[]`      | Arguments                                                     |
 | `env`         | `{}`      | Environment variables to set, name to credential              |
+| `fields`      | `{}`      | The environment variables an instance fills in ([Fields](#toolset-fields)) |
 | `idle_stop`   | off       | Stop the server after this long without calls (a duration); its tools stay offered and it restarts on the next call |
 | `sandbox`     |           | Extra sandbox grants ([Sandbox](#sandbox))                    |
 | `unsandboxed` | `false`   | Run without a sandbox (logged as a warning at every launch)   |
@@ -367,6 +490,50 @@ that has `url`, and logs a warning naming it at every start.
 | `skills`      | `[]`      | Absolute paths of skill directories the toolset offers        |
 
 Toolsets have no `config` table. Configure a server through its `args`.
+
+##### Toolset fields
+
+A `[toolset.<name>]` table defines a plugin, and each instance of it is created on the
+[MCP servers page](web.md#mcp-servers). A server that needs settings, such as an access token,
+declares them in `fields`. Each field is an environment variable, and each instance fills in its own
+value on the page, so two instances of one plugin can use two accounts. A field has these keys, all
+optional:
+
+| Key        | Default                         | Meaning                                              |
+| ---------- | ------------------------------- | ---------------------------------------------------- |
+| `label`    | the variable's name             | A short name                                         |
+| `help`     |                                 | What the variable does and what to enter             |
+| `secret`   | `false`                         | The value is a credential                            |
+| `default`  |                                 | The value the server gets when the instance sets none |
+| `required` | `true`, or `false` with a `default` | The instance must set it                         |
+
+An instance with no value for a required field doesn't run, and the page names the variable. A value
+of only spaces counts as not set, and the server doesn't get the variable. A secret has no
+`default`. A field can't use a name Doozers sets for the server, such as `HOME`.
+
+Members can create instances of these plugins too, on their own
+[MCP servers page](web.md#your-mcp-servers). Each instance launches the program as a process of its
+own, with the member's values for the fields, and the member can't change the `command`, the `args`,
+the `env`, or the sandbox. But every member's instance gets each plain-text `env` value of the
+table, so a credential written there reaches every member's process. A `{ secret }` or `{ env }`
+reference in `env` is never passed on. With `unsandboxed = true`, each member's instance runs with
+no sandbox, and with values the member chose. **Define a `[toolset.<name>]` table only for a program
+you're willing to let every member run, with no secret in its `env` text and, with
+`unsandboxed = true`, no sandbox.**
+
+On the first start after upgrading, Doozers creates the instance `<name>` from each table, so the
+tool names agents use don't change. An `env` entry that a field declares becomes that instance's
+value, and Doozers then ignores that entry and logs a warning at every start. An `env` entry that no
+field declares and that refers to a secret is [ignored](#secrets), so declare a field for it. For a
+table you add later, make its instances under **New MCP server** on the
+[MCP servers](web.md#mcp-servers) page, where you enter each field's value.
+
+```toml
+[toolset.github]
+command = "/opt/homebrew/bin/github-mcp-server"
+fields = { GITHUB_TOKEN = { label = "GitHub token", secret = true } }
+sandbox = { network = ["tcp:443"] }
+```
 
 No plugin may write to a `skills` directory. Doozers refuses a `skills` path inside the plugins'
 data directories, and any `write` or `unix` sandbox grant that overlaps one.
@@ -395,9 +562,10 @@ interpreter.
   `DOOZERS_PLUGIN_DATA` (its data directory), and a `PATH` of the directories above followed by
   `/usr/bin:/bin`. `env` can't set `HOME`, `TMPDIR`, `PATH`, or `DOOZERS_PLUGIN_DATA`.
 
-Doozers starts every toolset when it starts, and [keeps it running](running.md#running-the-daemon).
-A server's tools stay offered while the server is stopped. If a server changes its list of tools
-while it runs, conversations that start afterwards get the new list.
+Doozers starts every toolset instance when it starts, and
+[keeps it running](running.md#running-the-daemon). A server's tools stay offered while the server is
+stopped. If a server changes its list of tools while it runs, conversations that start afterwards
+get the new list.
 
 Images, audio, and files a tool returns are kept like attachments, up to 50 MiB each. The model sees
 them if its provider takes that type, and can send them on with `send_attachment`.
@@ -473,38 +641,66 @@ Built-in components and remote plugins don't take these keys.
 
 ### Secrets
 
-Keep credentials out of `doozers.toml`. Put them in `secrets.toml` in the data root, a flat table of
-names to strings:
+Doozers keeps every credential in its secret store, encrypted in the database, and you set them in
+the web UI. A form's box for a secret is write-only. Doozers never shows the value again, and a
+blank box keeps it. A backup includes `doozers.toml` and leaves out `secrets.toml`, so don't write a
+credential as text in `doozers.toml`.
+
+Earlier versions read credentials from `secrets.toml` in the data root and from Doozers'
+environment, and `doozers.toml` named them with `{ secret = "<name>" }` and
+`{ env = "<VARIABLE>" }`. Doozers reads these references in two places only.
+
+#### Imports on the first start
+
+The first time Doozers starts, it copies each value that these tables refer to into the secret
+store:
+
+- the `config` of a `[provider.<name>]` table, which becomes the provider's settings and secrets
+- the `config` of a `[channel.<name>]` table, which becomes the channel's settings and secrets
+- the `env` of a `[toolset.<name>]` table for a variable that one of its `fields` declares
+- the `auth` of a remote plugin's table
+- the `proxy.secret` of the web channel's `config`
+
+If a reference can't be resolved, because `secrets.toml` lacks the secret or the variable isn't set,
+Doozers imports nothing from that table. The first start fails and the message names the key. Fix
+the reference and start again, and nothing is lost.
+
+A channel's settings are imported once its plugin has started. Until then the channel runs on its
+table, and Doozers still reads the table's references. If one can't be resolved by then, the channel
+keeps running on its table, and the log names the key.
+
+After the import, Doozers ignores the references. It logs a warning at every start for each one,
+naming its key and saying whether you can remove it. A reference in the table of a channel that
+still waits for its import is still in use. Keep it until a later start says it can go.
+
+Doozers never deletes `secrets.toml`. Its warning advises deleting the file only when nothing reads
+it any more, which is after every channel is imported and no environment refers to it. Check that
+everything works before you delete it.
+
+A reference in any other place is ignored, and the setting it sets is left out. That includes an
+`env` entry of a `[toolset.<name>]` table that no field declares. Declare a field with
+`secret = true` and enter the value on the [MCP servers](web.md#mcp-servers) page.
+
+#### Secrets in environments
+
+The `config` of an `[environment.<name>]` table has no place in the secret store yet, so it still
+takes references, and Doozers reads them at every start. Use a reference for each password, such as
+a registry login, so that `doozers.toml` doesn't hold it as text. `{ secret = "<name>" }` names a
+value in `secrets.toml`, a flat table of names to strings, and `{ env = "<VARIABLE>" }` names a
+variable of Doozers' environment.
 
 ```toml
-anthropic = "sk-ant-..."
-github = "ghp_..."
+[environment.docker.config.registries."docker.io"]
+username = "stephen"
+password = { secret = "dockerhub" }
 ```
 
-Doozers refuses to start if group or others have any access to `secrets.toml`. Make it private with
-`chmod 600 ~/.doozers/secrets.toml`. You don't need the file if nothing refers to it.
+Doozers doesn't start if one of these can't be resolved. It logs a warning at every start for each
+reference, because the setting will move to the secret store
+([issue #238](https://github.com/jennings/doozers/issues/238) tracks it). Keep `secrets.toml` until
+then.
 
-Refer to a secret with `{ secret = "<name>" }`. To take a value from Doozers' own environment
-instead, use `{ env = "<VARIABLE>" }`. A reference works in these places:
-
-- Anywhere in an instance's `config` table, at any depth. There, a table whose only key is `secret`
-  or `env` is always a reference.
-- As a credential: `auth.bearer`, `auth.oauth.client_secret`, and the values of a toolset's `env`. A
-  credential may also be a plain string.
-
-```toml
-[provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
-
-[toolset.github]
-command = "/opt/homebrew/bin/github-mcp-server"
-args = ["stdio"]
-env = { GITHUB_PERSONAL_ACCESS_TOKEN = { secret = "github" } }
-```
-
-Doozers refuses to start if a secret is missing or a variable is unset. Logs and error messages name
-the secret or variable, never the value. Where Doozers shows an instance's `config`, values from
-references read `<redacted>`.
+Logs and error messages name the secret or variable, never the value.
 
 ### Routes
 
@@ -559,6 +755,8 @@ editing `agent.toml` by hand instead. The form has every key except `[[jobs]]`.
 | Key                   | Default         | Meaning                                                           |
 | --------------------- | --------------- | ----------------------------------------------------------------- |
 | `name`                |                 | Display name                                                      |
+| `owner`               | none: a global agent | The id of the user whose agent this is. Only that user uses it. Without `owner`, every user uses the agent |
+| `disabled`            | `false`         | An admin's switch, set with the **Disabled** box on the agent's [edit form](web.md#editing-an-agent): `true` keeps everyone from chatting with the agent and runs no jobs |
 | `models`              | required        | Models in order; v1 uses the first                                |
 | `compaction_model`    | `models`        | The model that summarizes old history when a session gets long    |
 | `tools`               | `[]`            | Tools the agent may use: globs over tool names, e.g. `"github__*"`, `"memory_*"` |
@@ -570,6 +768,12 @@ editing `agent.toml` by hand instead. The form has every key except `[[jobs]]`.
 | `memory_cap`          | `2200`          | Most characters of core memories in each scope (shared, each user, each group) |
 | `approval_timeout`    | `"10m"`         | How long an approval request waits before it is denied            |
 | `idle_reset`          | off             | Start a new session after this long without messages              |
+
+An agent with an `owner` is a user agent. Only its owner can chat with it, and a route can't send
+conversations to it. A user agent can't have `[[jobs]]`: its owner schedules its jobs in
+[the web UI](web.md#scheduled-jobs). Users make and change their agents in
+[the web UI](web.md#your-agents), where Doozers writes `owner` for them. An agent's owner can't be a
+user that doesn't exist.
 
 A toolset's tools are named `<instance>__<tool>`. The core tools have bare names:
 
@@ -647,7 +851,9 @@ also schedule, edit, disable, and delete jobs there, except the ones in `agent.t
 
 ## Full example
 
-The agent also uses `github`, a remote toolset added in the [web UI](web.md#adding-a-remote-server).
+The providers and the IRC channel are added in the [web UI](web.md#model-providers) with their
+settings and secrets, and the agent also uses `github`, a remote toolset added in the
+[web UI](web.md#adding-a-remote-server).
 
 ```toml
 # ~/.doozers/doozers.toml
@@ -662,7 +868,6 @@ default = "irc:libera.chat:account:stephen"
 timezone = "America/Los_Angeles"
 
 [provider.anthropic]
-config = { api_key = { secret = "anthropic" } }
 
 [provider.ollama]
 component = "openai"
@@ -674,25 +879,12 @@ config = { base_url = "http://127.0.0.1:11434/v1" }
 component = "irc"
 sandbox = { network = ["tcp:6697"] }
 
-[channel.libera.config]
-server = "irc.libera.chat:6697"
-network = "libera.chat"
-nick = "jeeves"
-channels = ["#giles"]
-sasl = { password = { secret = "libera" } }
-
 [toolset.files]
 command = "/opt/homebrew/bin/mcp-server-filesystem"
 args = ["/Users/stephen/Documents"]
 sandbox = { read = ["/Users/stephen/Documents"], write = ["/Users/stephen/Documents/Inbox"] }
 idle_stop = "30m"
 parallel = true
-```
-
-```toml
-# ~/.doozers/secrets.toml (mode 0600)
-anthropic = "sk-ant-api03-..."
-libera = "correct horse battery staple"
 ```
 
 ```toml

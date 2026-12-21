@@ -7,15 +7,13 @@ else lives in library crates.
 
 `clap` (derive). `cli::Cli` has the global options and a `cli::Command` enum with one variant per
 subcommand, each carrying its own `clap::Args` struct (`Serve(ServeArgs)`,
-`SandboxExec(SandboxExecArgs)`, ...). `status`, `usage`, `backup`, and `admin login-link` call the
-running daemon's admin service ([Admin service](admin.md)) through `admin_client::call`, which
-builds a current-thread Tokio runtime and words connection and token errors for the operator.
-`channel rename` and `provider rename` are the opposite: they work on the data root with the core
-stopped, taking the same single-instance lock `serve` takes ([Instance rename](instance-rename.md)).
-`toolset rename` takes the lock to find out which it is: if it gets it, no core runs and the command
-does the same offline rename; if a core holds it, the command asks the core's admin service. Later
-subcommands (`pair`) are added as variants with their own argument structs and modules, dispatched
-from `main`.
+`SandboxExec(SandboxExecArgs)`, ...). `status`, `usage`, `backup`, `admin login-link`, and `toolset`
+(`rename` included) call the running daemon's admin service ([Admin service](admin.md)) through
+`admin_client::call`, which builds a current-thread Tokio runtime and words connection and token
+errors for the operator. `environment rename` is the opposite: it works on the data root with the
+core stopped, taking the same single-instance lock `serve` takes
+([Instance rename](instance-rename.md)). Later subcommands (`pair`) are added as variants with their
+own argument structs and modules, dispatched from `main`.
 
 `doozers sandbox-exec <SPEC> -- <COMMAND>...` is the internal plugin sandbox trampoline (see
 [Plugin sandbox](sandbox.md)); `--home` is accepted there but unused. Its failures exit 125 to 127
@@ -63,13 +61,15 @@ logged under these spans with target `doozers_core::plugin_host::stderr` or
    plugin host refuses sandboxed instances with it. Find the `doozers` binary itself, the sandbox
    trampoline (`std::env::current_exe`).
 6. Start the core runtime (`doozers_core::runtime::Runtime::start`, [Registry](registry.md)): open
-   the database, then open the blob store and build the registry from the configuration. Any error
-   ends the process. Then register every toolset (`ToolsetHost::start`, [Toolsets](toolsets.md)),
-   each offering its cached tools, with its first start running in the background. Then load the
-   stored toolsets (`ToolsetManager::start`, [Toolsets](toolsets.md#stored-toolsets)): each is
-   validated and added beside them, one that fails is logged and kept as failed, and only a database
-   error ends the process. Log what is registered (`registry ready`) and each instance still
-   pending.
+   the database, then open the blob store and build the registry from the configuration, and open
+   the remote plugins' credentials, importing the `auth` of the `doozers.toml` tables on the first
+   start ([Secret store](secret-store.md#plugin-credentials)). Any error ends the process. Then
+   register every toolset (`ToolsetHost::start`, [Toolsets](toolsets.md)), each offering its cached
+   tools, with its first start running in the background. Then load the toolset instances
+   (`InstanceManager::start`, [Toolsets](toolsets.md#toolset-instances)): each is validated and
+   added beside them, one that fails is logged and disabled, and only a database error ends the
+   process. Log a warning for each remote plugin's `auth` that `doozers.toml` still has (ignored
+   since the import), then what is registered (`registry ready`) and each instance still pending.
 7. Bind the HTTP listener on `core.http_listen` (a busy address fails startup here). Then write a
    fresh admin token and bind the admin socket (`AdminListener::bind`, removing one a crash left).
 8. Start the outbox's sender (`Runtime::start_outbox`, [Outbox](outbox.md)): drop the approval
@@ -82,22 +82,30 @@ logged under these spans with target `doozers_core::plugin_host::stderr` or
    its own task ([HTTP Server](http.md#lifecycle)) and the admin service on another
    ([Admin service](admin.md)), and start supervising every plugin channel (`PluginHost::start`,
    [Plugin Host](plugin-host.md#supervision)), which waits for each one's first launch attempt,
-   while also waiting for the first start of each toolset of `doozers.toml` (`ToolsetHost::started`;
-   a stored toolset starts in the background); both waits end if a shutdown signal arrives first.
-   Each plugin is registered with the registry and attached to the sessions as it comes up; one that
-   fails is logged and relaunched with backoff, or once its binary changes. A toolset that fails to
-   start is logged and retried with backoff ([Toolsets](toolsets.md#lifecycle)). The admin service
-   reports plugin and toolset supervision through one `admin::PluginControl` (`admin::MergedControl`
-   over the plugin host, the toolset host, and the toolset manager, which reports the stored
-   toolsets that failed to start). The scheduler and the blob sweep (`Runtime::start_blob_sweep`,
-   `doozers_core::blobs::BlobSweep`) start just before them. The sweep waits 60 seconds, so recovery
-   and the first turns finish first, then runs `BlobStore::sweep` ([Storage](storage.md#sweep))
-   every six hours, with the 48-hour grace period (constants `SWEEP_FIRST_DELAY` and
-   `SWEEP_INTERVAL`; the interval is measured from the end of one sweep to the start of the next).
-   Each run logs one `info` line (`blob sweep removed unreferenced blobs`, with `blobs`,
-   `orphan_files`, and `bytes`) when it removed something, a `debug` line when it didn't, and a
-   `warn` when it failed, in which case it removed nothing and the next run is on schedule. The
-   workspace sweep (`Runtime::start_workspace_sweep`, `doozers_core::workspaces::WorkspaceSweep`,
+   while also waiting for the first start of each stdio toolset instance (`ToolsetHost::started`; a
+   remote server starts in the background); both waits end if a shutdown signal arrives first. Each
+   plugin is registered with the registry and attached to the sessions as it comes up; one that
+   fails is logged and relaunched with backoff, or once its binary changes. The stored instances of
+   provider plugins start as soon as the plugin host exists, which `serve` binds to the provider
+   manager (`InstanceManager::start_deferred`, [Providers](providers.md#provider-plugins)). The
+   sessions and the scheduler hold their turns until then and until each plugin's first launch
+   attempt is over (`HeldRunner`, [Sessions and turns](sessions.md#holding-turns)), so a message
+   queued before a restart is answered once the models of the plugins are registered. A user's
+   instances of a channel or provider don't start while their owner is disabled, and stop when the
+   owner is disabled: the runtime calls `InstanceManager::sync_owners` whenever the users change
+   ([Instances](instances.md#user-channels)). A toolset that fails to start is logged and retried
+   with backoff ([Toolsets](toolsets.md#lifecycle)). The admin service reports plugin and toolset
+   supervision through one `admin::PluginControl` (`admin::MergedControl` over the plugin host, the
+   toolset host, and the toolset manager, which reports the stored toolsets that failed to start).
+   The scheduler and the blob sweep (`Runtime::start_blob_sweep`, `doozers_core::blobs::BlobSweep`)
+   start just before them. The sweep waits 60 seconds, so recovery and the first turns finish first,
+   then runs `BlobStore::sweep` ([Storage](storage.md#sweep)) every six hours, with the 48-hour
+   grace period (constants `SWEEP_FIRST_DELAY` and `SWEEP_INTERVAL`; the interval is measured from
+   the end of one sweep to the start of the next). Each run logs one `info` line
+   (`blob sweep removed unreferenced blobs`, with `blobs`, `orphan_files`, and `bytes`) when it
+   removed something, a `debug` line when it didn't, and a `warn` when it failed, in which case it
+   removed nothing and the next run is on schedule. The workspace sweep
+   (`Runtime::start_workspace_sweep`, `doozers_core::workspaces::WorkspaceSweep`,
    [Environment workspaces](environments.md)) starts beside them: the first run a minute in, then
    every five minutes, plus a reconciliation each time an environment plugin connects. (Before that,
    `Runtime::start` settled the workspaces the previous process left: `Workspaces::recover`.)

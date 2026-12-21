@@ -22,6 +22,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::approvals::{ApprovalOutcome, ApprovalPresenter, ApprovalTarget, TurnApprovals};
 use crate::config::{Config, InstanceName, LoadOptions, Secret};
+use crate::instances::fake::FakeHost;
+use crate::instances::{InstanceManager, InstanceManagerOptions, Settings};
 use crate::registry::Registry;
 use crate::secrets::{KeyFile, LocalSecrets, SecretMetadata};
 use crate::sessions::{ChannelLookup, Reply};
@@ -159,6 +161,10 @@ struct Harness {
     summaries: Arc<FakeSummaries>,
     clock: Arc<TestClock>,
     forgetter: Forgetter,
+    providers: Arc<InstanceManager<ProviderHost>>,
+    /// The toolset instances of users, over a fake host.
+    instances: Arc<InstanceManager<FakeHost>>,
+    host: Arc<FakeHost>,
 }
 
 impl Harness {
@@ -223,19 +229,46 @@ impl Harness {
             clock.clone(),
             ssh_keys.clone(),
         );
-        let memory_dbs = MemoryDbs::new(root.clone(), doozers_store::JournalMode::Wal);
+        let memory_dbs =
+            MemoryDbs::new(root.clone(), doozers_store::JournalMode::Wal, store.clone());
         let blobs = BlobStore::open(root.blobs_dir(), store.clone())
             .await
             .unwrap();
         let approvals = Arc::new(ApprovalBoard::new(Arc::new(Silent)));
         let activity = Arc::new(FakeActivity::default());
         let summaries = Arc::new(FakeSummaries::default());
+        let providers = InstanceManager::start(InstanceManagerOptions {
+            store: store.clone(),
+            root: root.clone(),
+            secrets: secrets.clone(),
+            config: registry.live_config().clone(),
+            host: Arc::new(ProviderHost::new(registry.clone(), Arc::new(NoMedia))),
+            agent_lock: Arc::default(),
+        })
+        .await
+        .unwrap();
+        let agent_lock = Arc::new(Mutex::new(()));
+        let host = Arc::new(FakeHost::new(&["files"], Vec::new()).of_kind(Kind::Toolset));
+        let instances = InstanceManager::start(InstanceManagerOptions {
+            store: store.clone(),
+            root: root.clone(),
+            secrets: secrets.clone(),
+            config: registry.live_config().clone(),
+            host: host.clone(),
+            agent_lock: agent_lock.clone(),
+        })
+        .await
+        .unwrap();
         let forgetter = Forgetter::new(ForgetOptions {
             store: store.clone(),
             users: users.clone(),
             root: root.clone(),
             memory_dbs: memory_dbs.clone(),
+            registry: registry.clone(),
+            agent_lock: agent_lock.clone(),
+            instances: vec![instances.clone() as Arc<dyn UserInstances>],
             secrets: secrets.clone(),
+            providers: providers.clone(),
             workspaces: workspaces.clone(),
             approvals: approvals.clone(),
             jobs: JobChanges::default(),
@@ -260,6 +293,9 @@ impl Harness {
             summaries,
             clock,
             forgetter,
+            providers,
+            instances,
+            host,
         };
         harness.add_user("root", Role::Admin).await;
         harness.add_user("bob", Role::Member).await;
@@ -509,6 +545,7 @@ impl Harness {
                 .record_usage(UsageRecord {
                     at: now,
                     provider: "fake".into(),
+                    provider_instance: None,
                     model: "test-model".into(),
                     agent: agent("jeeves"),
                     user: Some(user.clone()),
@@ -1138,4 +1175,487 @@ async fn a_disabled_user_is_forgotten_and_a_workspace_the_plugin_keeps_is_left_t
     );
     let bytes = database_bytes(&h.store, h.dir.path()).await;
     assert!(!contains(&bytes, ZED));
+}
+
+impl Harness {
+    /// Creates the configured agent `name` with its `agent.toml` on disk, owned by `owner`
+    /// (global with `None`).
+    fn add_agent(&self, name: &str, owner: Option<&str>) {
+        let source = match owner {
+            Some(owner) => format!("models = [\"fake/m\"]\nowner = \"{owner}\"\n"),
+            None => "models = [\"fake/m\"]\n".to_owned(),
+        };
+        let dir = self.root.agents_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), &source).unwrap();
+        std::fs::write(dir.join("SOUL.md"), "You are a helper.\n").unwrap();
+        let config = self
+            .registry
+            .config()
+            .validate_agent(&self.root, name, &source)
+            .unwrap();
+        self.registry.live_config().add_agent(config).unwrap();
+    }
+
+    /// A shared memory and a private one of `user` in `agent`'s database.
+    async fn remember_in(&self, agent_id: &str, user: &str) {
+        let store = self.memory_dbs.get(&agent(agent_id)).await.unwrap();
+        let viewer = MemoryViewer::new(MemoryOwner::User(id(user)), true);
+        for (content, shared) in [("A house rule.", true), ("A private note.", false)] {
+            store
+                .add(
+                    &viewer,
+                    NewMemory {
+                        content: content.into(),
+                        core: false,
+                        shared,
+                        source_session: None,
+                    },
+                    2_200,
+                    self.now(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn forgetting_a_user_deletes_the_agents_they_own_with_their_memory_db() {
+    let h = Harness::new().await;
+    h.add_agent("jeeves", None);
+    h.add_agent("zed-helper", Some(ZED));
+    h.add_agent("zed-second", Some(ZED));
+    h.add_agent("bob-helper", Some("bob"));
+    for (agent_id, user) in [
+        ("jeeves", ZED),
+        ("zed-helper", ZED),
+        ("zed-second", ZED),
+        ("bob-helper", "bob"),
+    ] {
+        h.remember_in(agent_id, user).await;
+    }
+    h.store
+        .job_create(
+            agent("zed-helper"),
+            id(ZED),
+            json!({"prompt": "x"}),
+            h.now(),
+        )
+        .await
+        .unwrap();
+    let agents_dir = h.root.agents_dir();
+    assert!(agents_dir.join("zed-helper/memory.db").exists());
+
+    // The preview lists the agents, and counts private memories only in the agents that stay.
+    let preview = h.forgetter.preview(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(preview.agents, [agent("zed-helper"), agent("zed-second")]);
+    assert_eq!(
+        preview.memories,
+        [AgentMemories {
+            agent: agent("jeeves"),
+            memories: 1
+        }]
+    );
+
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.agents, [agent("zed-helper"), agent("zed-second")]);
+    assert_eq!(forgotten.memories, 1, "only jeeves's private memory");
+    assert_eq!(forgotten.shared_memories, 1, "jeeves's shared one stays");
+    h.forgetter.settled().await;
+
+    // Their agents are gone, files and all, from the directory, the configuration, and the jobs.
+    for gone in ["zed-helper", "zed-second"] {
+        assert!(!agents_dir.join(gone).exists(), "{gone}");
+        assert!(
+            !h.registry.config().agents.contains_key(&agent(gone)),
+            "{gone}"
+        );
+    }
+    assert!(
+        h.store
+            .jobs(Some(agent("zed-helper")), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Nothing of them went to the trash.
+    assert!(!h.root.trash_dir().join("agents").exists());
+    // Everyone else's agents are as they were, and so is the other user's memory.
+    for kept in ["jeeves", "bob-helper"] {
+        assert!(agents_dir.join(kept).join("agent.toml").exists(), "{kept}");
+        assert!(
+            h.registry.config().agents.contains_key(&agent(kept)),
+            "{kept}"
+        );
+    }
+    assert!(agents_dir.join("bob-helper/memory.db").exists());
+    assert_eq!(
+        h.memory_dbs
+            .get(&agent("bob-helper"))
+            .await
+            .unwrap()
+            .user_memories(&id("bob"))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(h.user(ZED).is_none());
+}
+
+/// The configuration of the harness's data root as a restart would load it.
+fn load_config(h: &Harness) -> Config {
+    Config::load_with(
+        &h.root,
+        &LoadOptions {
+            env: &|_| None,
+            doozers_exe: None,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("the data root no longer loads: {e}"))
+}
+
+/// Whether a write to `dir` is refused: false for root, for whom permissions stop nothing.
+fn writes_are_refused(dir: &Path) -> bool {
+    let probe = dir.join(".probe");
+    let wrote = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(probe);
+    !wrote
+}
+
+#[tokio::test]
+async fn an_agent_that_cant_be_renamed_is_put_back_whole_and_a_retry_deletes_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Harness::new().await;
+    h.add_agent("zed-helper", Some(ZED));
+    let agents = h.root.agents_dir();
+    let dir = agents.join("zed-helper");
+    // An agents directory that can't be changed makes the rename fail.
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if !writes_are_refused(&agents) {
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return; // Running as root: permissions stop nothing, so there is nothing to test.
+    }
+
+    let failed = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap_err();
+    assert!(matches!(failed, ForgetError::Io { .. }), "{failed}");
+    assert_eq!(h.user(ZED).unwrap().state, UserState::Disabled);
+    assert!(
+        h.registry
+            .config()
+            .agents
+            .contains_key(&agent("zed-helper")),
+        "put back"
+    );
+    // The agent is whole, and a restart would load it.
+    assert!(dir.join("agent.toml").exists());
+    assert!(dir.join("SOUL.md").exists());
+    assert!(load_config(&h).agents.contains_key(&agent("zed-helper")));
+
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.agents, [agent("zed-helper")]);
+    assert!(!dir.exists());
+    assert!(h.user(ZED).is_none());
+}
+
+#[tokio::test]
+async fn an_agent_directory_that_cant_be_emptied_is_left_aside_and_never_stops_a_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Harness::new().await;
+    h.add_agent("zed-helper", Some(ZED));
+    let agents = h.root.agents_dir();
+    // A directory inside that can't be emptied makes the deletion fail after the rename.
+    let skills = agents.join("zed-helper/skills");
+    std::fs::create_dir_all(skills.join("deep")).unwrap();
+    std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if !writes_are_refused(&skills) {
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return; // Running as root: permissions stop nothing, so there is nothing to test.
+    }
+
+    // The removal finishes: the agent is gone, and what couldn't be deleted is out of the way.
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.agents, [agent("zed-helper")]);
+    assert!(h.user(ZED).is_none());
+    assert!(!agents.join("zed-helper").exists());
+    let aside = agents.join(".zed-helper.deleting");
+    assert!(aside.exists(), "left for the sweep at startup");
+    assert!(
+        !h.registry
+            .config()
+            .agents
+            .contains_key(&agent("zed-helper"))
+    );
+    assert!(!load_config(&h).agents.contains_key(&agent("zed-helper")));
+
+    std::fs::set_permissions(aside.join("skills"), std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+struct NoMedia;
+
+#[async_trait::async_trait]
+impl crate::providers::MediaSource for NoMedia {
+    async fn read(&self, media: &MediaRef) -> doozers_types::Result<bytes::Bytes> {
+        Err(doozers_types::Error::NotFound(media.id.to_string()))
+    }
+}
+
+fn provider(key: &str) -> crate::instances::Settings {
+    crate::instances::Settings {
+        values: json!({ "api_key": key }),
+        clear: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn forgetting_a_user_removes_their_providers_and_takes_them_off_the_access_lists() {
+    use doozers_store::Access;
+    let h = Harness::new().await;
+    let (zed, bob) = (id(ZED), id("bob"));
+    for (owner, name) in [(&zed, "claude"), (&zed, "second"), (&bob, "claude")] {
+        h.providers
+            .owned_by(owner)
+            .add("anthropic", name, provider("sk-1"))
+            .await
+            .unwrap();
+    }
+    for name in ["cloud", "open"] {
+        h.providers
+            .add("anthropic", name, provider("sk-2"))
+            .await
+            .unwrap();
+    }
+    let both = Access::Users([zed.clone(), bob.clone()].into());
+    h.providers.set_access("cloud", both).await.unwrap();
+    let root = id("root");
+
+    // The preview lists what goes.
+    let preview = h.forgetter.preview(&root, &zed).await.unwrap();
+    assert_eq!(preview.providers, ["claude", "second"]);
+    assert_eq!(preview.access_lists, ["cloud"]);
+    // Their provider keys are among the secrets it counts.
+    assert_eq!(preview.secrets, 2);
+
+    let forgotten = h.forgetter.forget(&root, &zed).await.unwrap();
+    assert_eq!((forgotten.providers, forgotten.access_lists), (2, 1));
+    assert_eq!(forgotten.secrets, 2);
+
+    // Their providers are gone from the registry, the database, and the secret store, and
+    // Bob's and the global ones are as they were.
+    assert!(h.providers.owned_rows(&zed).await.unwrap().is_empty());
+    assert!(
+        h.store
+            .instance_owned(doozers_types::Kind::Provider, &zed, "claude")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.registry
+            .providers_for(Some(&zed))
+            .iter()
+            .all(|listed| !listed.reference.starts_with("my:"))
+    );
+    assert_eq!(h.providers.owned_by(&bob).list().await.unwrap().len(), 1);
+    assert!(
+        h.registry
+            .providers_for(Some(&bob))
+            .iter()
+            .any(|listed| listed.reference == "my:claude")
+    );
+    let left: Vec<_> = h.secrets.list(None).await.unwrap();
+    assert!(
+        left.iter().all(|secret| secret.path.owner() != Some(ZED)),
+        "{left:?}"
+    );
+    assert_eq!(
+        h.providers.access("cloud").await.unwrap(),
+        Access::Users([bob.clone()].into())
+    );
+    assert!(h.providers.access("open").await.unwrap().is_everyone());
+    assert_eq!(h.providers.list().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn the_provider_step_can_run_again_after_a_removal_was_finished_elsewhere() {
+    let h = Harness::new().await;
+    let zed = id(ZED);
+    h.providers
+        .owned_by(&zed)
+        .add("anthropic", "claude", provider("sk-1"))
+        .await
+        .unwrap();
+    h.forgetter.forget(&id("root"), &zed).await.unwrap();
+    // Another step's own `instances_forget_user` found the rows already without an owner.
+    assert_eq!(
+        h.store
+            .instances_forget_user(&zed, doozers_types::Kind::Provider, h.now())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// The settings of an instance with none set.
+fn no_settings() -> Settings {
+    Settings {
+        values: json!({}),
+        ..Settings::default()
+    }
+}
+
+/// The row of each instance the database has, by (owner, name), live or not.
+async fn instance_rows(h: &Harness) -> Vec<doozers_store::Instance> {
+    h.store.instances().await.unwrap()
+}
+
+#[tokio::test]
+async fn forgetting_a_user_stops_and_removes_the_instances_they_own_and_no_one_elses() {
+    let h = Harness::new().await;
+    let mut zed_ids = Vec::new();
+    for (user, name) in [(ZED, "notes"), (ZED, "wiki"), ("bob", "notes")] {
+        let view = h
+            .instances
+            .owned_by(&id(user))
+            .add("files", name, no_settings())
+            .await
+            .unwrap();
+        // A secret of the instance, in its owner's space.
+        let path = h.secret(&format!("users/{user}/instances/{}/token", view.id));
+        h.secrets.put(&path, &Secret::new("t"), None).await.unwrap();
+        if user == ZED {
+            zed_ids.push((view.id, path));
+        }
+    }
+    let shared = h
+        .instances
+        .add("files", "shared", no_settings())
+        .await
+        .unwrap();
+    h.host.clear_calls();
+
+    // The preview names them.
+    let preview = h.forgetter.preview(&id("root"), &id(ZED)).await.unwrap();
+    let owned = |name: &str| OwnedInstance {
+        kind: Kind::Toolset,
+        name: name.to_owned(),
+    };
+    assert_eq!(preview.instances, [owned("notes"), owned("wiki")]);
+
+    let forgotten = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.instances, 2);
+    h.forgetter.settled().await;
+
+    // Each was stopped through the manager, and no other was.
+    let mut stops: Vec<String> = h.host.calls();
+    stops.sort();
+    assert_eq!(
+        stops,
+        [format!("stop:{ZED}/notes"), format!("stop:{ZED}/wiki")]
+    );
+    // Their rows are tombstones without an owner, whose names say they were a user's, and their
+    // secrets are gone.
+    let rows = instance_rows(&h).await;
+    for (instance, path) in &zed_ids {
+        let row = rows.iter().find(|row| row.id == *instance).unwrap();
+        assert_eq!(row.owner, None);
+        assert!(row.deleted_at.is_some());
+        assert!(row.name.starts_with("my:"), "{}", row.name);
+        assert_eq!(h.secrets.get(path).await.unwrap().map(|_| ()), None);
+    }
+    // Bob's instance and the global one are as they were.
+    assert_eq!(
+        h.instances.owned_by(&id("bob")).list().await.unwrap().len(),
+        1
+    );
+    assert!(h.instances.owned_by(&id("bob")).get("notes").await.is_ok());
+    assert_eq!(h.instances.get("shared").await.unwrap().id, shared.id);
+    assert!(
+        h.instances
+            .owned_by(&id(ZED))
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The step is idempotent: a second call of the store's finds no live instance.
+    assert_eq!(
+        h.store
+            .instances_forget_user(&id(ZED), Kind::Toolset, h.now())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_instance_that_cannot_be_removed_leaves_the_user_disabled_and_a_retry_finishes_it() {
+    let h = Harness::new().await;
+    let view = h
+        .instances
+        .owned_by(&id(ZED))
+        .add("files", "notes", no_settings())
+        .await
+        .unwrap();
+    let path = h.secret(&format!("users/{ZED}/instances/{}/token", view.id));
+    h.secrets.put(&path, &Secret::new("t"), None).await.unwrap();
+
+    // The secret store is down, so removing the instance fails after it was stopped.
+    h.secrets.fail_deletes.store(true, Ordering::SeqCst);
+    let error = h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap_err();
+    assert!(matches!(error, ForgetError::Instances(_)), "{error}");
+    assert!(!error.is_refusal());
+    assert!(!h.user(ZED).unwrap().is_active(), "the user is disabled");
+
+    // A retry, with the store back, removes the user and what the failed removal left.
+    h.secrets.fail_deletes.store(false, Ordering::SeqCst);
+    h.forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert!(h.user(ZED).is_none());
+    assert_eq!(h.secrets.get(&path).await.unwrap().map(|_| ()), None);
+    let rows = instance_rows(&h).await;
+    let row = rows.iter().find(|row| row.id == view.id).unwrap();
+    assert_eq!(row.owner, None);
+    assert!(row.deleted_at.is_some());
+}
+
+/// A kind of instance with one instance that its manager refuses to remove, as one of a locked
+/// plugin.
+struct Locked;
+
+#[async_trait::async_trait]
+impl UserInstances for Locked {
+    fn kind(&self) -> Kind {
+        Kind::Environment
+    }
+
+    async fn names_owned_by(&self, _owner: &UserId) -> Result<Vec<String>, InstanceError> {
+        Ok(vec!["core".to_owned()])
+    }
+
+    async fn remove_owned_by(&self, _owner: &UserId, _name: &str) -> Result<(), InstanceError> {
+        Err(InstanceError::Refused {
+            reason: "it is part of Doozers".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_instance_of_a_locked_plugin_doesnt_keep_the_user_from_being_removed() {
+    let h = Harness::new().await;
+    h.instances
+        .owned_by(&id(ZED))
+        .add("files", "notes", no_settings())
+        .await
+        .unwrap();
+    let mut options = h.forgetter.options().clone();
+    options.instances.push(Arc::new(Locked));
+    let forgetter = Forgetter::new(options);
+
+    let forgotten = forgetter.forget(&id("root"), &id(ZED)).await.unwrap();
+    assert_eq!(forgotten.instances, 1, "the one that could be removed");
+    assert!(h.user(ZED).is_none());
 }

@@ -242,7 +242,7 @@ async fn home(
         if context
             .registry
             .config()
-            .channels
+            .channel_instances
             .contains_key(conversation.channel.as_str())
         {
             let key = conversation.key(&job.agent);
@@ -306,12 +306,12 @@ async fn latest_dm(
     let config = context.registry.config();
     let instances = owning_instances(
         identity.as_str(),
-        config.channels.iter().map(|(name, channel)| {
+        config.channel_instances.iter().map(|(name, instance)| {
             let info = context
                 .registry
                 .channel(name.as_str())
                 .map(|c| c.info().clone());
-            (name.to_string(), channel.component.clone(), info)
+            (name.to_string(), instance.component.clone(), info)
         }),
     );
     if instances.is_empty() {

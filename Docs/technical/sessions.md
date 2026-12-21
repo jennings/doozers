@@ -13,6 +13,7 @@ each channel. The agent loop plugs in as a `TurnRunner`; the decision before any
 | `SessionsOptions`        | Store, `Router`, `AgentPolicies`, `ChannelLookup`, `TurnRunner`, `Approvals`, `Clock` |
 | `AgentPolicies`          | An agent's `AgentPolicy` (`busy_mode`, `idle_reset`), looked up when needed; implemented by `LiveConfig` (agents created at runtime included) and by a `HashMap` for tests |
 | `TurnRunner`             | `async fn run_turn(&self, turn: Turn) -> TurnOutcome`; the agent loop implements it |
+| `HeldRunner`             | A `TurnRunner` that holds every turn until `open()`, then runs them on the runner it wraps |
 | `Turn`                   | `session`, `requester`, `messages: Vec<TurnMessage>`, `busy_mode`, `cancel`, `steering`, `reply`, `job` |
 | `JobTurn`                | A job run's `prompt` message, `model`, and approval target (the scheduler builds it) |
 | `Steering`               | The requester's messages during a turn: `changed`, `take` (`detached` for tests) |
@@ -33,7 +34,10 @@ defaults), runs `Sessions::start` (recovery, then resume, then the prune task), 
 channel registered so far. The plugin host then registers each plugin channel as it comes up and
 attaches it with `Sessions::attach_channel(instance, component, channel)`
 ([Plugin host](plugin-host.md)); attaching an instance again (a restarted plugin) stops the earlier
-pump after its current event.
+pump after its current event. `Sessions::detach_channel(instance)` stops an instance's pump and
+forgets its status, and returns once the pump has finished its event (at most `DETACH_TIMEOUT`): the
+plugin host calls it before it closes a channel's plugin, for an instance that was removed, renamed,
+disabled, or changed.
 
 After the HTTP server has drained at shutdown, `serve` awaits `Sessions::closed()`, which waits for
 every task the manager spawned (pumps, drivers, turns, pruning) to stop.
@@ -198,6 +202,17 @@ the DM between turns (§6.11). It does so through a hold:
    and sent when that instance is attached (`attach_channel`); one refused again waits for the next
    attach.
 4. `inbox_sessions_with_queued()`: wake each session that still has queued rows, oldest first.
+
+## Holding turns
+
+Resuming wakes sessions as soon as `Sessions::start` returns, and the scheduler runs the jobs that
+are due as soon as it starts. Both run turns before the plugins that start later have been launched,
+and a turn on one of their providers would fail (see [Starting later](instances.md#starting-later)).
+`HeldRunner::new(runner)` wraps the runner the sessions and the scheduler are given and holds every
+turn at its start until `open()`, which the caller calls once those plugins have been tried. A held
+turn counts as started: its inbox rows are `started` as for a turn that runs, and a shutdown that
+cancels it (`Turn::cancel`) leaves them for the next start's recovery. Once open, it passes every
+turn on unchanged.
 
 ## Pruning
 

@@ -23,9 +23,9 @@ only when the pin changes. Protobuf code generation uses the vendored `protoc` (
 
 It then copies the context and runs `cargo build --release --locked` for the binaries the image
 ships: `doozers`, `doozers-channel-irc`, `doozers-channel-email`, `doozers-channel-whatsapp`,
-`doozers-channel-discord`, and `doozers-environment-docker`. `doozers-channel-echo` is a test-only
-plugin and stays out. The list is the `bins` variable in that `RUN` step; a new first-party plugin
-is added there.
+`doozers-channel-discord`, and `doozers-environment-docker`. `doozers-channel-echo` and
+`doozers-provider-echo` are test-only plugins and stay out. The list is the `bins` variable in that
+`RUN` step; a new first-party plugin is added there.
 
 The same step builds `doozers-workspace-helper`, the static Linux helper that the Docker environment
 plugin copies into the containers it creates ([Docker environment](environment-docker.md)). The
@@ -82,13 +82,13 @@ it, and it is also the working directory. A fresh named volume copies that owner
 The WhatsApp plugin is in the image but inert until an instance of component `whatsapp` is
 configured: the core launches a plugin only for a configured instance, so the smoke test (which
 configures none) never starts it, never opens a connection to WhatsApp, and only checks that the
-binary is there. A configured instance keeps its session in `/data/data/channel/<instance>/`, on the
-volume, and needs outbound HTTPS only.
+binary is there. A configured instance keeps its session in `/data/data/channel/<id>/` (the id of
+the instance), on the volume, and needs outbound HTTPS only.
 
 The Discord plugin is the same: in the image, inert until an instance of component `discord` is
 configured, so the smoke test only checks that the binary is there and never connects to Discord. A
-configured instance keeps its catch-up state (`discord-state.json`) in
-`/data/data/channel/<instance>/` and needs outbound TCP 443 only (REST, the Gateway, and the CDN).
+configured instance keeps its catch-up state (`discord-state.json`) in `/data/data/channel/<id>/`
+and needs outbound TCP 443 only (REST, the Gateway, and the CDN).
 
 `EXPOSE 8080` documents the web port; `doozers.toml` must still set `http_listen = "0.0.0.0:8080"`,
 since the default listens on loopback only. The entrypoint is `tini -- doozers` with `serve` as the
@@ -146,8 +146,7 @@ Each service names its published image and the Dockerfile that builds it, so `do
 pulls the images and `--build` builds them from the checkout, tagged with the published names.
 
 - **Token.** `DOOZERS_ENVIRONMENT_DOCKER_TOKEN` from `.env` goes into both containers. The plugin
-  reads it as its token, and `doozers.toml` refers to it with `{ env = ... }` as the bearer
-  credential, so the token needs no `secrets.toml` entry.
+  reads it as its token. Doozers gets it as the bearer token on the plugin's page in the web UI.
 - **Socket.** `CONTAINER_ENGINE_SOCKET` has no default. Compose refuses to start without it, so the
   file never mounts the rootful `/var/run/docker.sock` of the Doozers host by accident.
 - **SELinux.** The plugin's service sets `label=disable`, which the socket needs on SELinux hosts

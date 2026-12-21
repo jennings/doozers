@@ -25,7 +25,7 @@ environment.
 ```text
 <root>/
   doozers.toml        DataRoot::config_file()       human-written
-  secrets.toml        DataRoot::secrets_file()      human-written, mode 0600
+  secrets.toml        DataRoot::secrets_file()      retired; read for imports and environments only
   secret.key          DataRoot::secret_key_file()   the secret store's key, mode 0600, made at first start
   agents/<agent>/     DataRoot::agent_dir(name)     agent.toml, SOUL.md, skills/, ...
     memory.db         DataRoot::agent_memory_db()   the agent's memories, created on first use
@@ -36,7 +36,7 @@ environment.
     doozers.db        DataRoot::database_file()
     blobs/            DataRoot::blobs_dir()
     <kind>/           DataRoot::plugin_data_root(kind)   channel, environment, provider, toolset
-      <instance>/     DataRoot::plugin_data_dir(kind, name)
+      <key>/          DataRoot::plugin_data_dir(kind, key)   the instance's id for a channel
   backups/            DataRoot::backups_dir()
   trash/              DataRoot::trash_dir()         not in the layout: made at the first removal
     agents/           removed agents: <agent>-<UTC time>/
@@ -55,12 +55,13 @@ environment.
 Building a `DataRoot` does no I/O, so a CLI client computes the same paths, including the socket
 paths, as the daemon serving that root.
 
-Per-instance state sits under the instance's kind (`channel`, `environment`, `provider`, or
-`toolset`, from `Kind::as_str`), so a channel and a toolset with the same name share no data
-directory, pid file, or sandbox spec. `create_layout` creates all twelve roots (`data/<kind>/`,
-`run/pids/<kind>/`, and `run/sandbox/<kind>/`). Nothing uses `data/provider/` yet, because providers
-are built in. Doozers doesn't read `data/plugins/`, `run/pids/*.pid`, or `run/sandbox/*.json` from
-earlier releases and leaves them where they are.
+Per-instance state sits under the instance's kind and key (a channel's or provider's key is its id,
+the others' their name) (`channel`, `environment`, `provider`, or `toolset`, from `Kind::as_str`),
+so a channel and a toolset with the same name share no data directory, pid file, or sandbox spec.
+`create_layout` creates all twelve roots (`data/<kind>/`, `run/pids/<kind>/`, and
+`run/sandbox/<kind>/`). `data/provider/<id>/` is the data directory of an instance of a provider
+plugin, which the built-in providers don't have. Doozers doesn't read `data/plugins/`,
+`run/pids/*.pid`, or `run/sandbox/*.json` from earlier releases and leaves them where they are.
 
 Accessors that take an agent, user, or instance name return `PathsError::InvalidName` unless the
 name is a single normal path component (`is_valid_name`: non-empty, no `/` or NUL, not `.` or `..`),
@@ -72,9 +73,9 @@ either. It matters most for `data/<kind>/<instance>/`, the only directory a plug
 ## Creating the layout
 
 `DataRoot::create_layout` runs at `doozers serve` startup and is idempotent. It creates the root and
-every directory above, each with mode 0700. It creates no files: `doozers.toml` and `secrets.toml`
-are written by people, and the database, `secret.key`, token, sockets, and pid files by the
-subsystems that own them.
+every directory above, each with mode 0700. It creates no files: `doozers.toml` is written by
+people, and the database, `secret.key`, token, sockets, and pid files by the subsystems that own
+them.
 
 Existing directories keep their modes, so an operator may loosen one deliberately, except `run/`,
 which is reset to 0700 on every start because it holds the admin token and the sockets.

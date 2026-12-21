@@ -31,13 +31,15 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use sha2::{Digest, Sha256};
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 use super::create::{AdvancedSettings, MAX_SOUL_BYTES};
 use super::manager::AgentManager;
+use super::references;
 use crate::config::{AgentConfig, ConfigError};
+use crate::routes::{HoldError, RoutesHold};
 
 /// The biggest `agent.toml` or `SOUL.md` the edit form takes on. A bigger file is the owner's to
 /// edit by hand: the form would show a page of it.
@@ -55,6 +57,10 @@ pub struct AgentForm {
     pub id: String,
     /// `name`, empty if unset.
     pub name: String,
+    /// `owner`: the user who owns the agent, or `None` for a global agent.
+    pub owner: Option<UserId>,
+    /// `disabled`: whether an admin disabled the agent.
+    pub disabled: bool,
     /// `models`.
     pub models: Vec<String>,
     /// `tools`.
@@ -81,6 +87,12 @@ pub struct AgentEdit {
     pub id: String,
     /// The display name; empty for none.
     pub name: String,
+    /// The user who owns the agent, or `None` to make it global. A member's edit carries the
+    /// agent's own owner; only an admin's changes it.
+    pub owner: Option<UserId>,
+    /// Whether the agent is disabled. A user's edit carries the agent's own setting; only an
+    /// admin's changes it.
+    pub disabled: bool,
     /// `<provider>/<model>`, in order.
     pub models: Vec<String>,
     /// Tool globs the agent may call; empty for none.
@@ -119,6 +131,13 @@ pub enum EditError {
     /// The files can't be edited with the form; the message says why and what to do.
     #[error("{0}")]
     Unsupported(String),
+    /// The new owner can't have the agent: no such user, or something that works only while the
+    /// agent is global or the other user's depends on it. The message says what to change first.
+    #[error("{0}")]
+    OwnerChange(String),
+    /// What the owner change depends on couldn't be read.
+    #[error("cannot check what depends on the agent: {0}")]
+    Database(String),
     /// Reading or writing the files failed.
     #[error("cannot write {path}: {source}")]
     Io {
@@ -146,7 +165,7 @@ impl EditError {
 
     /// Whether the owner can fix it in the form (else it's the server's problem).
     pub fn is_invalid_input(&self) -> bool {
-        !matches!(self, Self::Io { .. } | Self::Task(_))
+        !matches!(self, Self::Io { .. } | Self::Task(_) | Self::Database(_))
     }
 }
 
@@ -189,6 +208,8 @@ impl DiskFiles {
 
 /// The settings the form manages, read from the text of an `agent.toml`.
 struct Managed {
+    owner: Option<UserId>,
+    disabled: bool,
     name: String,
     models: Vec<String>,
     tools: Vec<String>,
@@ -234,6 +255,8 @@ fn managed_of(source: &str) -> Result<Managed, EditError> {
     };
     Ok(Managed {
         name: string("name"),
+        owner: UserId::new(string("owner")).ok(),
+        disabled: doc.get("disabled").and_then(Item::as_bool).unwrap_or(false),
         models: list("models"),
         tools: list("tools"),
         ask: list("ask"),
@@ -278,6 +301,8 @@ pub fn edited_toml(source: &str, edit: &AgentEdit) -> Result<String, EditError> 
     let changed = [
         set_list(root, "models", &edit.models, true),
         set_string(root, "name", edit.name.trim()),
+        set_owner(root, edit.owner.as_ref()),
+        set_flag(root, "disabled", edit.disabled),
         set_list(root, "tools", &edit.tools, false),
         set_list(root, "ask", &edit.ask, false),
         set_members(root, "environments", &edit.environments),
@@ -296,6 +321,25 @@ pub fn edited_toml(source: &str, edit: &AgentEdit) -> Result<String, EditError> 
         (true, false) => doc.to_string(),
         (true, true) => doc.to_string().replace('\n', "\r\n"),
     })
+}
+
+/// Sets `owner` to `value`, or removes it for a global agent. Whether it changed anything.
+fn set_owner(table: &mut Table, value: Option<&UserId>) -> bool {
+    set_string(table, "owner", value.map_or("", UserId::as_str))
+}
+
+/// Sets `key` to `true`, or removes it for `false`: a flag the file doesn't have is off, and one
+/// the file has set to `false` is left as written. Whether it changed anything.
+fn set_flag(table: &mut Table, key: &str, on: bool) -> bool {
+    let current = table.get(key).and_then(Item::as_bool);
+    match (on, current) {
+        (true, Some(true)) | (false, Some(false) | None) => false,
+        (true, _) => {
+            replace(table, key, Value::from(true));
+            true
+        }
+        (false, Some(true)) => remove_key(table, key),
+    }
 }
 
 /// Sets `key` to the string `value`, or removes it if `value` is empty. Whether it changed
@@ -610,6 +654,58 @@ impl AgentManager {
             .ok_or_else(|| EditError::NotFound(id.to_owned()))
     }
 
+    /// Checks what an owner change to `agent`'s new owner depends on, as the references it has
+    /// are checked again ([`references::allowed`]): the user exists, and, if it becomes a user
+    /// agent, no route of the global channels names it (those may name only a global agent) and no
+    /// other user has a scheduled job on it (a job may target only agents its user can use). A
+    /// route on another user's channel that names it doesn't stop the change: it belongs to that
+    /// user, and shows as broken on their routes page.
+    async fn check_owner_change(
+        &self,
+        agent: &AgentConfig,
+    ) -> Result<Option<RoutesHold<'_>>, EditError> {
+        references::owner_exists(&self.registry, agent)
+            .map_err(|e| EditError::Invalid(Box::new(e)))?;
+        let Some(owner) = &agent.owner else {
+            return Ok(None);
+        };
+        // Held until the edit is done, so no route is made for the agent meanwhile.
+        let hold = match self.routes.hold_unrouted(&agent.id).await {
+            Ok(hold) => hold,
+            Err(HoldError::Routed(routes)) => {
+                let positions: Vec<String> = routes
+                    .iter()
+                    .map(|route| route.position.to_string())
+                    .collect();
+                return Err(EditError::OwnerChange(format!(
+                    "route {} names this agent, and a route may name only a global agent: \
+                     change {} on the Routes page first",
+                    positions.join(", "),
+                    if routes.len() == 1 { "it" } else { "them" },
+                )));
+            }
+            Err(HoldError::Routes(error)) => return Err(EditError::Database(error.to_string())),
+        };
+        let others = self
+            .store
+            .jobs(Some(agent.id.clone()), None)
+            .await
+            .map_err(|e| EditError::Database(e.to_string()))?
+            .into_iter()
+            .filter(|job| &job.creator != owner)
+            .count();
+        if others > 0 {
+            return Err(EditError::OwnerChange(format!(
+                "{others} scheduled {} of other users {} this agent, and only {owner} could use \
+                 it afterwards: have them delete {} first",
+                if others == 1 { "job" } else { "jobs" },
+                if others == 1 { "targets" } else { "target" },
+                if others == 1 { "it" } else { "them" },
+            )));
+        }
+        Ok(Some(hold))
+    }
+
     /// What the edit form shows for agent `id`, read from its files.
     ///
     /// # Errors
@@ -626,6 +722,8 @@ impl AgentManager {
         Ok(AgentForm {
             id: agent.id.to_string(),
             name: managed.name,
+            owner: managed.owner,
+            disabled: managed.disabled,
             models: managed.models,
             tools: managed.tools,
             ask: managed.ask,
@@ -672,6 +770,13 @@ impl AgentManager {
             .config()
             .validate_agent(self.registry.root(), agent.id.as_str(), &toml)
             .map_err(|e| EditError::Invalid(Box::new(e)))?;
+        references::allowed(&validated).map_err(|e| EditError::Invalid(Box::new(e)))?;
+        // Held until the agent is replaced in the configuration.
+        let _routes_held = if validated.owner != agent.owner {
+            self.check_owner_change(&validated).await?
+        } else {
+            None
+        };
         let write_toml = (toml != files.toml).then_some(toml);
         let write_soul = soul_changed.then(|| edit.soul.clone());
         if write_toml.is_some() || write_soul.is_some() {
@@ -684,6 +789,11 @@ impl AgentManager {
             .live_config()
             .replace_agent(validated.clone())
             .map_err(|missing| EditError::NotFound(missing.0.to_string()))?;
+        // Enabling or disabling an agent starts or stops its jobs: the scheduler reads the
+        // runtime jobs again.
+        if validated.disabled != agent.disabled {
+            self.jobs.notify();
+        }
         tracing::info!(agent = %validated.id, "agent edited");
         Ok(validated)
     }
@@ -726,6 +836,8 @@ prompt = "Summarize the week."
         AgentEdit {
             id: "jeeves".into(),
             name: managed.name,
+            owner: managed.owner,
+            disabled: managed.disabled,
             models: managed.models,
             tools: managed.tools,
             ask: managed.ask,
@@ -738,6 +850,60 @@ prompt = "Summarize the week."
 
     fn lines(text: &str) -> Vec<&str> {
         text.lines().collect()
+    }
+
+    #[test]
+    fn the_disabled_flag_is_set_and_removed_with_the_other_keys_kept() {
+        let source = "# Jeeves\nmodels = [\"a/b\"]\ntools = [\"x\"]  # what it may call\n";
+        let mut edit = edit_of(source);
+        assert!(!edit.disabled);
+        assert_eq!(edited_toml(source, &edit).unwrap(), source);
+
+        edit.disabled = true;
+        let disabled = edited_toml(source, &edit).unwrap();
+        assert!(disabled.contains("disabled = true"), "{disabled}");
+        assert!(
+            disabled.contains("tools = [\"x\"]  # what it may call"),
+            "{disabled}"
+        );
+        assert!(managed_of(&disabled).unwrap().disabled);
+        // Saved again as it is, the file is left alone.
+        assert_eq!(
+            edited_toml(&disabled, &edit_of(&disabled)).unwrap(),
+            disabled
+        );
+
+        // Enabled, the key goes; a `false` somebody wrote stays as it is.
+        edit.disabled = false;
+        assert_eq!(edited_toml(&disabled, &edit).unwrap(), source);
+        let written = "models = [\"a/b\"]\ndisabled = false\n";
+        assert_eq!(edited_toml(written, &edit_of(written)).unwrap(), written);
+    }
+
+    #[test]
+    fn the_owner_is_set_changed_and_removed_with_the_agents_other_keys_kept() {
+        let source = "# Ann's helper\nmodels = [\"a/b\"]\nowner = \"ann\"  # who uses it\n";
+        // The owner of the file is what the form shows, and an edit that keeps it changes nothing.
+        let mut edit = edit_of(source);
+        assert_eq!(edit.owner, Some(UserId::new("ann").unwrap()));
+        assert_eq!(edited_toml(source, &edit).unwrap(), source);
+
+        edit.owner = Some(UserId::new("bob").unwrap());
+        assert_eq!(
+            edited_toml(source, &edit).unwrap(),
+            "# Ann's helper\nmodels = [\"a/b\"]\nowner = \"bob\"  # who uses it\n"
+        );
+
+        // A global agent has no `owner` key, and an admin can give one an owner.
+        edit.owner = None;
+        let global = edited_toml(source, &edit).unwrap();
+        assert!(!global.contains("owner"), "{global}");
+        let mut edit = edit_of(&global);
+        assert_eq!(edit.owner, None);
+        edit.owner = Some(UserId::new("ann").unwrap());
+        let owned = edited_toml(&global, &edit).unwrap();
+        let parsed: toml::Table = toml::from_str(&owned).unwrap();
+        assert_eq!(parsed["owner"].as_str(), Some("ann"));
     }
 
     #[test]

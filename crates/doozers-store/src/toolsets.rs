@@ -1,14 +1,18 @@
-//! `toolsets`: the MCP toolsets the web UI manages.
+//! `toolsets`: the stored MCP servers from before toolsets were plugin instances.
+//!
+//! Doozers imports each of them as an instance of the `mcp` plugin when it starts
+//! ([`Store::toolset_import`]), which deletes the row. A row stays when an instance already has its
+//! name or its spec can't be read.
 //!
 //! The store keeps each toolset's `spec` as the JSON text it was given and checks nothing about
 //! it: parsing and validating a spec is the core's business (`doozers_core::config`). Names are
 //! unique without regard to ASCII case (the column's `NOCASE` collation), and every lookup by
-//! name ignores case too; the name comes back as it was first written (or last renamed to).
+//! name ignores case too.
 //!
 //! `updated_at` is the stale-update token: [`Store::toolset_update`] can name the value the caller
-//! loaded and fails with [`Error::StaleToolset`] if it has moved. An update or rename stamps it
-//! with the caller's `now`, but never earlier than a millisecond past the stored value, so two
-//! writes in the same millisecond, or after the clock stepped back, still differ.
+//! loaded and fails with [`Error::StaleToolset`] if it has moved. An update stamps it with the
+//! caller's `now`, but never earlier than a millisecond past the stored value, so two writes in the
+//! same millisecond, or after the clock stepped back, still differ.
 
 use doozers_types::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -51,7 +55,7 @@ fn find(conn: &Connection, name: &str) -> Result<Option<StoredToolset>> {
 
 /// The time to stamp a change with: `now`, but always after `previous`, so the stamp changes even
 /// when two writes land in the same millisecond or the clock stepped back.
-fn next_stamp(now: Timestamp, previous: Timestamp) -> Result<i64> {
+pub(crate) fn next_stamp(now: Timestamp, previous: Timestamp) -> Result<i64> {
     let millis = to_millis(now).max(to_millis(previous).saturating_add(1));
     from_millis(millis)?;
     Ok(millis)
@@ -140,75 +144,6 @@ impl Store {
                 .prepare_cached("DELETE FROM toolsets WHERE name = ?1")?
                 .execute([name])?
                 == 1)
-        })
-        .await
-    }
-
-    /// Renames toolset `old` (any case) to `new`, keeping its spec and `created_at`, sets
-    /// `updated_at` to `now` (or just past the stored value, whichever is later), and returns it.
-    /// Changing only the case of the name is allowed.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NoSuchToolset`] if `old` is absent (checked first); [`Error::ToolsetExists`] if
-    /// `new` belongs to a different toolset. Nothing changes in either case.
-    pub async fn toolset_rename(
-        &self,
-        old: &str,
-        new: &str,
-        now: Timestamp,
-    ) -> Result<StoredToolset> {
-        let (old, new) = (old.to_owned(), new.to_owned());
-        self.write(move |conn| {
-            let current = require(conn, &old)?;
-            // The column's collation makes `<>` ignore case, so the row being renamed never
-            // counts as a clash with its own new spelling.
-            let taken: i64 = conn
-                .prepare_cached("SELECT count(*) FROM toolsets WHERE name = ?1 AND name <> ?2")?
-                .query_row([&new, &old], |row| row.get(0))?;
-            if taken > 0 {
-                return Err(Error::ToolsetExists);
-            }
-            let stamp = next_stamp(now, current.updated_at)?;
-            conn.prepare_cached("UPDATE toolsets SET name = ?2, updated_at = ?3 WHERE name = ?1")?
-                .execute(params![old, new, stamp])?;
-            require(conn, &new)
-        })
-        .await
-    }
-
-    /// Writes `row` over the toolset called `name` (any case): its name, spec, and both times,
-    /// exactly as `row` has them. A caller that changed a row and then has to take the change
-    /// back uses this to leave it as it was, `updated_at` included (an update or rename moves
-    /// that on, and a form opened before would then be stale).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NoSuchToolset`] if there is no toolset called `name` (checked first);
-    /// [`Error::ToolsetExists`] if `row.name` belongs to a different toolset. Nothing changes in
-    /// either case.
-    pub async fn toolset_restore(&self, name: &str, row: &StoredToolset) -> Result<()> {
-        let (name, row) = (name.to_owned(), row.clone());
-        self.write(move |conn| {
-            require(conn, &name)?;
-            let taken: i64 = conn
-                .prepare_cached("SELECT count(*) FROM toolsets WHERE name = ?1 AND name <> ?2")?
-                .query_row([&row.name, &name], |found| found.get(0))?;
-            if taken > 0 {
-                return Err(Error::ToolsetExists);
-            }
-            conn.prepare_cached(
-                "UPDATE toolsets SET name = ?2, spec = ?3, created_at = ?4, updated_at = ?5
-                 WHERE name = ?1",
-            )?
-            .execute(params![
-                name,
-                row.name,
-                row.spec,
-                to_millis(row.created_at),
-                to_millis(row.updated_at)
-            ])?;
-            Ok(())
         })
         .await
     }
@@ -414,12 +349,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(back.updated_at, ms(7));
-        // A rename is stamped the same way.
-        let renamed = store.toolset_rename("files", "docs", ms(7)).await.unwrap();
-        assert_eq!(renamed.updated_at, ms(8));
         // A clock ahead of the stored value is used as is.
         let ahead = store
-            .toolset_update("docs", "{}", None, ms(100))
+            .toolset_update("files", "{}", None, ms(100))
             .await
             .unwrap();
         assert_eq!(ahead.updated_at, ms(100));
@@ -461,69 +393,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_moves_the_row_and_keeps_created_at() {
-        let (_dir, store) = store().await;
-        let first = store
-            .toolset_insert("Files", r#"{"v":1}"#, at(0))
-            .await
-            .unwrap();
-        let renamed = store.toolset_rename("files", "Docs", at(0)).await.unwrap();
-        assert_eq!(renamed.name, "Docs");
-        assert_eq!(renamed.spec, first.spec);
-        assert_eq!(renamed.created_at, first.created_at);
-        assert!(renamed.updated_at > first.updated_at);
-        assert_eq!(store.toolsets().await.unwrap(), [renamed]);
-
-        let err = store
-            .toolset_update("Files", "{}", None, at(0))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::NoSuchToolset), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn rename_onto_another_toolset_is_refused_in_any_case() {
-        let (_dir, store) = store().await;
-        store
-            .toolset_insert("a", r#"{"n":"a"}"#, at(0))
-            .await
-            .unwrap();
-        store
-            .toolset_insert("B", r#"{"n":"b"}"#, at(0))
-            .await
-            .unwrap();
-        let before = store.toolsets().await.unwrap();
-        for new in ["B", "b"] {
-            let err = store.toolset_rename("a", new, at(0)).await.unwrap_err();
-            assert!(matches!(err, Error::ToolsetExists), "{new}: {err:?}");
-        }
-        assert_eq!(store.toolsets().await.unwrap(), before);
-    }
-
-    #[tokio::test]
-    async fn a_case_only_rename_is_allowed() {
-        let (_dir, store) = store().await;
-        let first = store.toolset_insert("files", "{}", at(0)).await.unwrap();
-        let renamed = store.toolset_rename("files", "Files", at(0)).await.unwrap();
-        assert_eq!(renamed.name, "Files");
-        assert_eq!(renamed.created_at, first.created_at);
-        assert!(renamed.updated_at > first.updated_at);
-        // Renaming to the identical name is the same row, not a clash.
-        let same = store.toolset_rename("Files", "Files", at(0)).await.unwrap();
-        assert_eq!(same.name, "Files");
-        assert_eq!(names(&store).await, ["Files"]);
-    }
-
-    #[tokio::test]
-    async fn rename_looks_the_old_name_up_in_any_case() {
-        let (_dir, store) = store().await;
-        store.toolset_insert("Files", "{}", at(0)).await.unwrap();
-        let renamed = store.toolset_rename("FILES", "docs", at(0)).await.unwrap();
-        assert_eq!(renamed.name, "docs");
-        assert_eq!(names(&store).await, ["docs"]);
-    }
-
-    #[tokio::test]
     async fn a_missing_toolset_is_reported() {
         let (_dir, store) = store().await;
         store.toolset_insert("exists", "{}", at(0)).await.unwrap();
@@ -538,46 +407,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NoSuchToolset), "{err:?}");
-        let err = store
-            .toolset_rename("nope", "exists", at(0))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::NoSuchToolset), "{err:?}");
-        let err = store
-            .toolset_rename("nope", "fresh", at(0))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::NoSuchToolset), "{err:?}");
         assert!(!store.toolset_remove("nope").await.unwrap());
         assert_eq!(names(&store).await, ["exists"]);
-    }
-
-    #[tokio::test]
-    async fn restore_puts_a_row_back_exactly() {
-        let (_dir, store) = store().await;
-        let first = store
-            .toolset_insert("files", r#"{"v":1}"#, at(0))
-            .await
-            .unwrap();
-        store
-            .toolset_update("files", r#"{"v":2}"#, None, at(1))
-            .await
-            .unwrap();
-        store.toolset_rename("files", "Docs", at(2)).await.unwrap();
-
-        store.toolset_restore("docs", &first).await.unwrap();
-        assert_eq!(
-            store.toolsets().await.unwrap(),
-            std::slice::from_ref(&first)
-        );
-
-        // The name it takes back must be free, and the toolset it replaces must exist.
-        store.toolset_insert("other", "{}", at(0)).await.unwrap();
-        let err = store.toolset_restore("other", &first).await.unwrap_err();
-        assert!(matches!(err, Error::ToolsetExists), "{err:?}");
-        let err = store.toolset_restore("nope", &first).await.unwrap_err();
-        assert!(matches!(err, Error::NoSuchToolset), "{err:?}");
-        assert_eq!(names(&store).await, ["files", "other"]);
     }
 
     #[tokio::test]

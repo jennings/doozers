@@ -589,6 +589,7 @@ fn record_usage(home: &Path, agent: &str, usage: doozers_types::Usage) {
                 .record_usage(doozers_store::UsageRecord {
                     at: jiff::Timestamp::now(),
                     provider: "anthropic".into(),
+                    provider_instance: None,
                     model: "claude".into(),
                     agent: doozers_types::AgentId::new(agent).unwrap(),
                     user: None,
@@ -599,6 +600,36 @@ fn record_usage(home: &Path, agent: &str, usage: doozers_types::Usage) {
                 .await
                 .unwrap();
         });
+}
+
+#[test]
+fn a_remote_plugin_without_credentials_says_in_status_that_it_waits_for_them() {
+    let env = Env::new();
+    let home = env.path("home");
+    let home_arg = home.to_str().unwrap();
+    // A fresh install: the remote plugin has no credentials, so nothing connects to it, whatever
+    // its `auth` says after the import.
+    write_config(
+        &home,
+        &format!(
+            "{MINIMAL_CONFIG}\n[channel.mail]\ncomponent = \"email\"\n\
+             address = \"http://127.0.0.1:9\"\n"
+        ),
+    );
+    let daemon = Daemon::start(env.command(&["serve", "--home", home_arg]));
+    let (ok, stdout, stderr) = run_cli(&env, &["status", "--home", home_arg]);
+    assert!(ok, "{stderr}");
+    for expected in [
+        "  mail (channel, email)\n",
+        "state:     failed (waiting for connection credentials; set them in the web UI)",
+        "error:     needs connection credentials: ",
+        "sandbox:   none (remote)",
+    ] {
+        assert!(stdout.contains(expected), "{expected:?} in:\n{stdout}");
+    }
+    assert!(!stdout.contains("binary changes"), "{stdout}");
+    let (status, log) = daemon.stop("TERM");
+    assert!(status.success(), "{status}\n{log}");
 }
 
 #[test]
@@ -1074,25 +1105,22 @@ fn a_journal_mode_that_gives_up_the_journal_is_refused_at_startup() {
 
 #[cfg(feature = "provider-anthropic")]
 #[test]
-fn a_component_that_cannot_be_built_fails_with_the_file_and_key() {
+fn a_provider_that_cannot_be_built_is_disabled_and_startup_goes_on() {
     let env = Env::new();
     let home = env.path("home");
     write_config(
         &home,
-        "[owner]\nidentities = [\"web:owner\"]\n\
+        "[core]\nhttp_listen = \"127.0.0.1:0\"\n[owner]\nidentities = [\"web:owner\"]\n\
          [provider.anthropic]\nconfig = { api_key = \"sk-secret-key\", max_tokens = 0 }\n",
     );
-    let output = output_within_timeout(env.command(&["serve", "--home", home.to_str().unwrap()]));
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected = format!(
-        "{}:4:1: provider.anthropic.config: ",
-        home.join("doozers.toml").display()
-    );
-    assert!(stderr.contains(&expected), "{stderr}");
-    assert!(stderr.contains("`max_tokens`"), "{stderr}");
-    assert!(!stderr.contains("sk-secret-key"), "{stderr}");
-    assert!(!stderr.contains("doozers started"), "{stderr}");
+    let (status, log) =
+        Daemon::start(env.command(&["serve", "--home", home.to_str().unwrap()])).stop("TERM");
+    assert!(status.success(), "{status}\n{log}");
+    // The provider was imported, and is disabled with the reason, which has no secret.
+    assert!(log.contains("instance disabled"), "{log}");
+    assert!(log.contains("`max_tokens`"), "{log}");
+    assert!(!log.contains("sk-secret-key"), "{log}");
+    assert!(log.contains("doozers started"), "{log}");
 }
 
 /// Installs `body` as the `/bin/sh` plugin `doozers-channel-<component>` in `home`.
@@ -1280,32 +1308,24 @@ fn stored_toolsets_start_or_are_reported_failed_and_doozers_runs() {
     let state = ok_block.lines().next().unwrap();
     assert!(state.starts_with("    state:"), "{stdout}");
     assert!(!state.contains("failed"), "{stdout}");
-    // The others are reported failed, with the reason.
-    for (instance, reason) in [
-        ("stored-bad", "auth.bearer: must be the credential itself"),
-        (
-            "web",
-            "the name is taken by `[toolset.web]` in doozers.toml",
-        ),
-    ] {
-        // The failed stored toolset is listed after the configured toolset of the same name.
-        let block = stdout
-            .rsplit(&format!("{instance} (toolset)\n"))
-            .next()
-            .filter(|block| block.len() != stdout.len())
-            .unwrap_or_else(|| panic!("{instance} in:\n{stdout}"));
-        let mut lines = block.lines();
-        let state = lines.next().unwrap();
-        assert!(
-            state.starts_with("    state:") && state.contains("failed"),
-            "{stdout}"
-        );
-        let error = lines.next().unwrap();
-        assert!(
-            error.starts_with("    error:") && error.contains(reason),
-            "{stdout}"
-        );
-    }
+    // A stored server whose credential can't be found is imported without it, and is reported
+    // failed, with the reason.
+    let block = stdout
+        .rsplit("stored-bad (toolset)\n")
+        .next()
+        .filter(|block| block.len() != stdout.len())
+        .unwrap_or_else(|| panic!("stored-bad in:\n{stdout}"));
+    let mut lines = block.lines();
+    let state = lines.next().unwrap();
+    assert!(
+        state.starts_with("    state:") && state.contains("failed"),
+        "{stdout}"
+    );
+    let error = lines.next().unwrap();
+    assert!(
+        error.starts_with("    error:") && error.contains("enter the token"),
+        "{stdout}"
+    );
 
     let (status, log) = daemon.stop("TERM");
     assert!(status.success(), "{status}\n{log}");
@@ -1316,13 +1336,16 @@ fn stored_toolsets_start_or_are_reported_failed_and_doozers_runs() {
         summary.contains("toolsets=2") && summary.contains("pending=0"),
         "{summary}"
     );
-    for instance in ["stored-bad", "web"] {
-        let reported = log.lines().any(|line| {
-            line.contains("a stored toolset is not started")
-                && line.contains(&format!("toolset={instance}"))
-        });
-        assert!(reported, "{instance}\n{log}");
-    }
+    let disabled = log
+        .lines()
+        .any(|line| line.contains("instance disabled") && line.contains("instance=stored-bad"));
+    assert!(disabled, "{log}");
+    // The stored server that a table's instance has the name of is kept, and said so.
+    assert!(
+        log.lines()
+            .any(|line| line.contains("the MCP server `web` isn't imported")),
+        "{log}"
+    );
     assert!(log.contains("doozers stopped"), "{log}");
 }
 
@@ -1350,17 +1373,28 @@ fn a_provider_a_channel_and_a_toolset_with_one_name_run_with_state_of_their_own(
     let mut daemon = Daemon::spawn(env.command(&["serve", "--home", home_arg]));
     daemon.wait_for_line(&["channel{name=aperture}", "plugin process started"]);
     let deadline = Instant::now() + TIMEOUT;
-    while !home.join("data/toolset/aperture").is_dir() {
+    let toolset_data = home.join("data/toolset");
+    while !toolset_data.is_dir() || fs::read_dir(&toolset_data).unwrap().next().is_none() {
         assert!(Instant::now() < deadline, "the toolset was never launched");
         thread::sleep(Duration::from_millis(20));
     }
 
-    // Each kind has its own directory. Nothing is under the bare name.
-    assert!(home.join("data/channel/aperture").is_dir());
-    assert!(home.join("data/toolset/aperture").is_dir());
+    // Each kind has its own directory. Nothing is under the bare name. A channel instance's
+    // directory and pid file are named by its id, the only thing in its kind's directory, and so
+    // is a toolset's.
+    let ids: Vec<String> = fs::read_dir(home.join("data/channel"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let id = &ids[0];
+    assert!(id.parse::<u64>().is_ok(), "{id}");
+    assert!(home.join("data/channel").join(id).is_dir());
+    assert!(!home.join("data/toolset/aperture").exists());
     assert!(!home.join("data/aperture").exists());
     assert!(!home.join("data/plugins").exists());
-    let pid = fs::read_to_string(home.join("run/pids/channel/aperture.pid")).unwrap();
+    let pid_file = home.join(format!("run/pids/channel/{id}.pid"));
+    let pid = fs::read_to_string(&pid_file).unwrap();
     assert!(pid.lines().next().unwrap().parse::<u32>().is_ok(), "{pid}");
     assert!(!home.join("run/pids/aperture.pid").exists());
     assert!(!home.join("run/pids/toolset/aperture.pid").exists());
@@ -1378,7 +1412,7 @@ fn a_provider_a_channel_and_a_toolset_with_one_name_run_with_state_of_their_own(
 
     let (status, log) = daemon.stop("TERM");
     assert!(status.success(), "{status}\n{log}");
-    assert!(!home.join("run/pids/channel/aperture.pid").exists());
+    assert!(!pid_file.exists());
 }
 
 #[test]
@@ -1724,33 +1758,27 @@ fn toolset_commands_list_show_set_remove_rename_and_restart_toolsets_of_the_runn
 
     let daemon = Daemon::start(env.command(&["serve", "--home", home_arg]));
 
-    // The toolset of doozers.toml is listed and can't be shown, changed, or removed.
+    // The toolset of doozers.toml is an instance of its plugin: stored, with no spec of its own.
     let (ok, stdout, stderr) = toolset(&["list"]);
     assert!(ok, "{stderr}");
     assert!(stdout.starts_with("NAME  SOURCE"), "{stdout}");
     assert!(
         stdout
             .lines()
-            .any(|line| line.starts_with("docs") && line.contains("doozers.toml")),
+            .any(|line| line.starts_with("docs") && line.contains("stored")),
         "{stdout}"
     );
     let docs = write_spec("docs.toml", "url = \"http://127.0.0.1:9/docs\"\n");
-    for args in [
-        &["show", "docs"][..],
-        &["set", "docs", "--file", docs.as_str()],
-        &["remove", "docs"],
-    ] {
-        let (ok, stdout, stderr) = toolset(args);
-        assert!(!ok && stdout.is_empty(), "{args:?}: {stdout}");
-        assert!(stderr.contains("doozers.toml"), "{args:?}: {stderr}");
-    }
+    let (ok, stdout, stderr) = toolset(&["set", "docs", "--file", docs.as_str()]);
+    assert!(!ok && stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("web UI"), "{stderr}");
 
     // A spec the daemon refuses is reported with its key, and nothing is stored.
     for (text, expected) in [
         // A stdio server is configured in doozers.toml, and a stored token is the toolset's own.
         (
             "command = \"/nonexistent/files\"\n",
-            "url: a stored toolset is a remote server",
+            "command: not allowed on a remote MCP server",
         ),
         (
             "url = \"http://127.0.0.1:9/docs\"\n\n[auth]\nbearer = { env = \"HOME\" }\n",
@@ -1791,7 +1819,7 @@ fn toolset_commands_list_show_set_remove_rename_and_restart_toolsets_of_the_runn
     for expected in [
         "url = \"http://127.0.0.1:9/docs\"",
         "parallel = true",
-        "secret = \"toolsets/files/bearer-token\"",
+        "secret = \"instances/",
     ] {
         assert!(shown.contains(expected), "{expected} in:\n{shown}");
     }
@@ -1907,7 +1935,7 @@ fn toolset_commands_list_show_set_remove_rename_and_restart_toolsets_of_the_runn
     for (args, reason) in [
         (
             &["rename", "papers", "docs"],
-            "the name is taken by `[toolset.docs]` in doozers.toml",
+            "there is already a toolset called `docs`",
         ),
         (
             &["rename", "papers", "NOTES"],
@@ -1921,7 +1949,6 @@ fn toolset_commands_list_show_set_remove_rename_and_restart_toolsets_of_the_runn
             &["rename", "ghost", "other"],
             "there is no toolset called `ghost`",
         ),
-        (&["rename", "docs", "other"], "stop Doozers first"),
     ] {
         let (ok, stdout, stderr) = toolset(args);
         assert!(!ok && stdout.is_empty(), "{args:?}: {stdout}");
@@ -1940,28 +1967,4 @@ fn toolset_commands_list_show_set_remove_rename_and_restart_toolsets_of_the_runn
     assert!(status.success(), "{status}\n{log}");
     let (ok, _, stderr) = toolset(&["list"]);
     assert!(!ok && stderr.contains("doozers is not running"), "{stderr}");
-
-    // With Doozers stopped, rename works on the data root: a stored toolset is renamed as its row,
-    // and a toolset of doozers.toml, which the running daemon refused, as its table.
-    let (ok, stdout, stderr) = toolset(&["rename", "papers", "memos"]);
-    assert!(ok, "{stderr}");
-    assert!(
-        stdout.starts_with("Renamed toolset instance \"papers\" to \"memos\".\n")
-            && stdout.contains("database: the stored toolset \"papers\" is now \"memos\""),
-        "{stdout}"
-    );
-    let (ok, stdout, stderr) = toolset(&["rename", "docs", "manuals"]);
-    assert!(ok, "{stderr}");
-    assert!(
-        stdout.contains("doozers.toml: [toolset.docs] -> [toolset.manuals]"),
-        "{stdout}"
-    );
-    let config = fs::read_to_string(home.join("doozers.toml")).unwrap();
-    assert!(config.contains("[toolset.manuals]"), "{config}");
-    assert!(!config.contains("[toolset.docs]"), "{config}");
-    let (ok, _, stderr) = toolset(&["rename", "papers", "other"]);
-    assert!(
-        !ok && stderr.contains("no toolset named \"papers\""),
-        "{stderr}"
-    );
 }

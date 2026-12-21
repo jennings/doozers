@@ -8,9 +8,9 @@ the `Remote*` adapters) lives in `doozers-core`. The wire setup it builds on is 
 
 ## Command line
 
-A plugin's `main` calls `ChannelPlugin::run(configure)` or `EnvironmentPlugin::run(configure)`,
-which parse the binary's command line (`cli.rs`, shared through `run.rs`) with a hand-written
-parser, so the SDK needs no `clap`:
+A plugin's `main` calls `ChannelPlugin::run(configure)`, `ProviderPlugin::run(configure)`, or
+`EnvironmentPlugin::run(configure)`, which parse the binary's command line (`cli.rs`, shared through
+`run.rs`) with a hand-written parser, so the SDK needs no `clap`:
 
 - `socket` is how the core launches the plugin (`doozers_proto::handshake::SOCKET_COMMAND`, the
   plugin's only argument). It runs `serve` below, so [Startup](#startup) applies. Nobody runs it by
@@ -65,7 +65,7 @@ The core reports the exit and its stderr as a failed launch.
   list. Both sources, or either with `--no-auth`, is an error, as is neither without `--no-auth`. A
   token must be one non-empty line of visible ASCII, the same rule as a launched plugin's; its
   trailing newline is dropped. A token file with any `0o077` mode bit set is refused, as the core
-  refuses a `secrets.toml` that others can read.
+  refuses a secret key file inside the data root that others can read.
 - OAuth (`RemoteAuth::Verify`) needs issuer and key settings that differ per deployment, so `serve`
   supports only a static token. A plugin that wants OAuth calls `serve_remote` itself.
 - After binding, `serve` prints `listening on <address>` to stdout (useful with port 0), then runs
@@ -112,7 +112,8 @@ the token its `RemoteAuth` names instead ([Remote plugins](#remote-plugins)).
 ## State in the data directory
 
 The SDK keeps its own state in `doozers-sdk/` inside `DOOZERS_PLUGIN_DATA`; plugin authors use the
-rest of the directory.
+rest of the directory. A remote channel plugin has this layout in the directory of each instance,
+under `instances/` ([Remote plugins](#remote-plugins)).
 
 ```text
 doozers-sdk/
@@ -194,9 +195,10 @@ async fn main() -> ExitCode {
 }
 ```
 
-- `ChannelPlugin::new(name, version)` with builder methods `output`, `can_initiate`, and
+- `ChannelPlugin::new(name, version)` with builder methods `output`, `can_initiate`,
   `requested_grants` (a `Grants { network_all, network_ports, read, write, unix }`, mirroring
-  `SandboxGrants`). These answer `Describe` before the channel exists.
+  `SandboxGrants`), and `instance_fields` (a list of `doozers_types::InstanceField`, see
+  [Instance settings](#instance-settings)). These answer `Describe` before the channel exists.
 - `run(configure)` takes `Fn(Configure) -> impl Future<Output = Result<impl Channel>>` and returns
   the process's `ExitCode`. It parses the [command line](#command-line) and runs `serve` or a remote
   plugin. It uses the ambient tokio runtime; `#[tokio::main]` is enough. `serve(configure)` is its
@@ -214,10 +216,10 @@ async fn main() -> ExitCode {
 - `Blobs`: `put`, `put_reader`, `open`, `read`, `path`.
 - `convert`: the `doozers-types` and wire conversions in both directions, plus the `Error` and
   `Status` mapping (below), public so the core's adapters and tests can share them.
-- `config`: `parse_duration` and `parse_size`, and the serde field types `HumanDuration` and
-  `ByteSize` built on them, so a plugin's `config` table writes durations (`"10m"`) and sizes
-  (`"50 MiB"`) like `doozers.toml` does. The core's own config uses the same functions
-  ([Configuration](config.md#values)).
+- `config`: `parse_duration` and `parse_size` (re-exported from `doozers_types`), and the serde
+  field types `HumanDuration` and `ByteSize` built on them, so a plugin's `config` table writes
+  durations (`"10m"`) and sizes (`"50 MiB"`) like `doozers.toml` does. The core's own config uses
+  the same functions ([Configuration](config.md#values)).
 - Re-exports `doozers_types` and `async_trait`, so a plugin uses the same versions as the SDK.
 
 ## Lifecycle
@@ -236,9 +238,9 @@ unacked events are already on disk. (`serve_remote` stops on `SIGINT` or `SIGTER
 the same drain.)
 
 Health (`grpc.health.v1`): the overall service `""` and `doozers.plugin.v1.PluginService` are
-`SERVING` from the start; the kind's service (`doozers.channel.v1.ChannelService` or
-`doozers.environment.v1.EnvironmentService`) is `NOT_SERVING` until `Configure` succeeds. At
-shutdown `""` becomes `NOT_SERVING`.
+`SERVING` from the start; the kind's service (`doozers.channel.v1.ChannelService`,
+`doozers.provider.v1.ProviderService`, or `doozers.environment.v1.EnvironmentService`) is
+`NOT_SERVING` until `Configure` succeeds. At shutdown `""` becomes `NOT_SERVING`.
 
 ## Channels
 
@@ -251,13 +253,23 @@ follow the core's rule (`doozers_core::identity::validate_namespace`): the plugi
 `<name>:...` (so plugin `echo` may report `echo` or `echo:test`, but not `echoer`), with every
 `:`-separated part non-empty and free of whitespace and control characters. A mismatch is a plugin
 bug and fails with `INTERNAL`, naming the namespace. It returns the namespace and marks
-`ChannelService` serving. A failed `Configure` can be retried. After a successful one, the same
-`Configure` again (the same instance name and config: a remote plugin's core reconnecting) gets the
-same namespace without calling `configure`, and any other is refused with `FAILED_PRECONDITION`;
-`Events` and `Send` before the first are refused the same way.
+`ChannelService` serving. A failed `Configure` can be retried. After a successful one, any other
+`Configure` on the connection is refused with `FAILED_PRECONDITION`, the same one included: a
+connection configures one channel (a remote plugin's core opens another connection for another
+instance, [Remote plugins](#remote-plugins)). `Events` and `Send` before the first are refused the
+same way.
 
 `Configure::parse_config` deserializes through `serde_path_to_error`, so every error names the key
 path, e.g. `invalid config: tls.verify: invalid type: string "yes", expected a boolean`.
+
+### Instance settings
+
+`instance_fields` makes `Describe` report the fields (`DescribeResponse.instance_fields`) and set
+`declares_instance_fields`. The SDK doesn't check the fields or the config: a plugin tests its list
+with `doozers_types::check_fields`, and the core runs `check_fields` and then `validate_settings` on
+every launch ([Plugin host](plugin-host.md#instance-settings)). A plugin that never calls
+`instance_fields` leaves `declares_instance_fields` unset and the list empty, which tells the core
+to skip its check. `convert::fields` converts a field in both directions.
 
 ### Events and persistence
 
@@ -360,13 +372,50 @@ known-hosts lookups, and `ScanHostKey`; the SDK has no separate switch for them.
   is how the core finds them again after a restart. Blobs aren't used, but `Configure::blobs()`
   exists for every kind.
 
+## Providers
+
+`ProviderPlugin` has the same entry points as `ChannelPlugin` (`new`, `requested_grants`,
+`instance_fields`, `serve`, `serve_remote`, `run`) and serves `doozers.provider.v1.ProviderService`
+by adapting the `doozers_types::Provider` its `configure` closure returns. The closure gets the same
+`Configure` as a channel's. `Describe` reports `PLUGIN_KIND_PROVIDER` and the plugin's
+`ProviderCapabilities`, which the builder methods `media_types` and `reasoning` set. They are what
+the plugin as a whole can do. What each model accepts is in the `ModelInfo` of `list_models`, which
+is what the core goes by.
+
+- `Configure` works as for channels (a lock, one provider per connection, a failed one can be tried
+  again) and answers with an empty identity namespace. There is nothing to check against `Describe`:
+  a provider has no `info`.
+- `ListModels` calls `Provider::list_models`, and a failure is its status.
+- `Complete` converts the request (`convert::provider`, which refuses what the protocol forbids: an
+  empty model, a block with no variant, a tool input that isn't JSON), checks that every media
+  handle in it exists (`INVALID_ARGUMENT` otherwise), and calls `Provider::complete`. A failure
+  before the stream is the call's status. The response stream converts each event as the plugin
+  yields it, and ends with the status of the first error item (an `Unavailable` from the provider is
+  `UNAVAILABLE`, the rest as in [Conversions and errors](#conversions-and-errors)). Nothing the
+  plugin yields after an error is sent. The stream also ends with `UNAVAILABLE` when the connection
+  or the plugin stops, which the core counts as retryable.
+- The plugin owns the stream it returns. When the core cancels the call, tonic drops the response
+  stream, which drops the plugin's, and that is its cue to abandon the request to the model API.
+- **Media are the core's blobs.** The core uploads each distinct blob a request refers to with
+  `PutBlob` before `Complete`, and the request carries the handles. The plugin reads them with
+  `Configure::blobs()` (`Blobs::read` or `Blobs::open`) while it builds its request or streams the
+  response. The call holds a reference to each distinct blob (`OutboundBlobs`) until its response
+  stream is dropped, however it ended, and then releases it, so a blob is deleted when the last call
+  that uses it ends. A handle that no `PutBlob` made, or one a finished call released, is
+  `INVALID_ARGUMENT`.
+- A provider keeps no state of its own that the SDK manages: no spool, no inbound blobs.
+  `Configure::data_dir()` is the instance's directory, which the plugin may use for a cache.
+- Errors map as in [Conversions and errors](#conversions-and-errors), except that a provider's own
+  `Error::Other` is `INTERNAL` (`provider_status`) and not `UNKNOWN`. The core takes `UNKNOWN` from
+  a plugin that died mid-call to be retryable, and a refused API key isn't.
+
 ## Remote plugins
 
 A plugin someone runs themselves, which the core connects to over TCP (PLAN section 7.6, the core
 side in [Plugin Host](plugin-host.md#remote-plugins)), is
 `ChannelPlugin::serve_remote(server, configure)` instead of `serve`. The `serve` subcommand of
-[`run`](#command-line) builds the `RemoteServer` from its settings and calls it. The services,
-`Configure`, persistence, and blobs are the same; what differs:
+[`run`](#command-line) builds the `RemoteServer` from its settings and calls it. The services and
+`Configure` are the same, once for each connection; what differs:
 
 - `RemoteServer::new(listener, data_dir, auth)` takes a bound `tokio::net::TcpListener`, the data
   directory (created with mode 0700 if missing; `doozers-sdk/` inside it as above), and a
@@ -381,18 +430,104 @@ side in [Plugin Host](plugin-host.md#remote-plugins)), is
 - `.shutdown_on(future)` replaces the default stop signal, `SIGINT` or `SIGTERM`. Then the server
   drains as under [Lifecycle](#lifecycle) and `serve_remote` returns `Ok(())`; it returns an
   `io::Error` if the data directory or the SDK's state can't be opened or the server fails.
-- The core may connect, disconnect, and connect again (its restarts, network failures). Every
-  connection calls `Describe` and `Configure`; the channel built by the first successful `Configure`
-  stays (a repeated identical `Configure` gets the same answer, a different config is refused until
-  the plugin restarts), and the pump keeps spooling events between connections, so the next `Events`
-  stream starts with everything the last one left unacked.
-- `Shutdown` (`base::OnShutdown::Detach`) ends the current `Events` stream and nothing else: the
-  core is disconnecting, and the plugin keeps serving. The health status stays `SERVING`.
-- A remote environment plugin has no config from the core. `EnvironmentPlugin::serve_remote` takes
-  the plugin's own settings as an extra `config` argument (the `[config]` table of `serve --config`
-  when `run` calls it), and refuses a `Configure` that carries any
-  ([Transport settings of `serve`](#transport-settings-of-serve)). `Shutdown` is a no-op for it: the
-  core is disconnecting, and an open `Exec` ends with the connection.
+- **One channel per connection.** The core opens one connection for each instance and sends it that
+  instance's `Configure`. `serve_remote` builds the services of a channel (the channel service,
+  `PluginService`, and health) for each accepted connection, in the module `server::connections`,
+  and serves that connection with a tonic server of its own, so each connection has its own `Shared`
+  state, health status, and `Shutdown` token. The `Configure` of the connection builds the channel
+  (`configure` runs once per connection, and another `Configure` on it is refused), the settings of
+  one instance never reach another's channel, and a `GetBlob` for another connection's blob is
+  `NOT_FOUND`. One connection's event backlog or slow `Send` doesn't hold up another's, because they
+  share no queue.
+- **A connection has no state until `Configure`.** The spool, the blobs, and `ctx.data_dir()` are
+  opened by the connection's `Configure`, which is an authenticated call like any other, so a peer
+  that can't authenticate, or a core that only calls `Describe`, makes no directories. The blob
+  calls of a connection that hasn't configured fail with `FAILED_PRECONDITION`.
+- **State is the instance's, found by its key.** `ConfigureRequest.instance_key` is 128 random bits
+  the core gives the instance for life, and the SDK keeps the instance's state in
+  `<data>/instances/<hex(sha256(key))>/` (`instance_data_dir`, in `server::instances`): the spool,
+  the blobs, and `ctx.data_dir()` with the SDK's `doozers-sdk/` inside it. The hash keeps the key
+  out of paths and logs and makes any key a safe directory name. The directory survives the
+  connection, so the next connection of the instance, with new settings or none, finds what the last
+  channel left and the events the core hadn't acked, which `Events` sends again. The core stores
+  events by id, so the ones it had stored are dropped. A key longer than 256 bytes is refused with
+  `INVALID_ARGUMENT`. A `Configure` with no key (a core that predates it) gets
+  `<data>/connections/<n>/`, deleted when the connection ends, and the directories a crash left
+  there are deleted when the plugin starts. That is the only place the startup cleanup touches.
+- **The newest connection wins a key.** `server::instances::Instances` holds one gate for each key
+  that some connection holds or waits for. A `Configure` cancels the `taken_over` token of the
+  connection that asked for the key before, and waits up to 15 s for the gate. The older connection
+  stops its server, cancels the channel's tasks, waits `DRAIN_TIMEOUT` for them, drops the channel,
+  and only then lets go of the gate (`Kind::ended`), so the new `configure` runs with the old
+  channel gone and its pump stopped. The core opens one connection per instance, so the older
+  connection is stale or half open. This also keeps one login to the instance's network (an IRC
+  nick, a Discord Gateway session, an IMAP idle) and one pump writing the spool. A `Configure` that
+  was overtaken while it waited fails with `ABORTED`, and one the older connection never released in
+  time with `UNAVAILABLE`, which the core retries. A `Configure` still running when its connection
+  ends is waited for (`configure_lock`, bounded by `DRAIN_TIMEOUT`): it sees the cancelled token,
+  drops the channel it built, lets go of the claim, and fails with `UNAVAILABLE`, so the key never
+  has a second channel. Tasks that don't stop within `DRAIN_TIMEOUT` are aborted and awaited before
+  the channel is dropped and the key released.
+- **Closing the connection ends the channel, not the state.** The connection's stream is wrapped
+  (`Tracked`) so that dropping it, which hyper does when the HTTP/2 connection ends for any reason,
+  cancels the connection's token. That ends the channel's pump, its `Events` streams, and its acking
+  tasks, stops the connection's server, and drops the channel. The directory stays. The plugin pings
+  an idle connection every 30 s and closes it after 20 s without an answer, so a core that vanished
+  doesn't keep its channel, and the settings in it, forever. Stopping the plugin cancels every
+  connection's token the same way and drains each for `DRAIN_TIMEOUT`.
+- **When the state is deleted.** `ShutdownRequest.forget`, which the core sends on a connection it
+  is closing because it removed the instance, deletes the connection's directory once the channel is
+  dropped, unless a newer connection has taken the key since. The core sends it best effort, so a
+  sweep deletes a directory nothing has used for 30 days. A connection touches
+  `doozers-sdk/last-used` in its directory when it configures and when it ends, and the sweep, at
+  startup and daily, deletes the directories whose marker is older, leaving the ones a connection
+  holds or waits for. It moves a directory aside before it deletes it, so a connection that claims
+  the key meanwhile finds none.
+- **Old state isn't read.** Before the state was kept by key, a remote channel plugin kept the SDK's
+  state at the top of its data directory (`doozers-sdk/`, with the plugin's own files beside it).
+  Nothing reads or deletes that now. The plugin logs a warning at startup that names what it finds
+  there other than `instances/` and `connections/`, and the
+  [user documentation](../user/remote-plugins.md#upgrade-from-an-earlier-version) says to delete it
+  once nothing needs it. Moving it into an instance's directory would take the key of an instance
+  that doesn't exist yet when the plugin starts.
+- **A probe is a connection.** The core's `Describe` of a plugin without an instance (to build the
+  form for a new one) is a connection that calls `Describe`, maybe `Shutdown`, and closes. It
+  configures nothing, shares nothing with the connections that run instances, and makes no
+  directory, so it can't disturb them.
+- **Isolation is the plugin's.** All the connections run in one process, and the plugin holds every
+  connected instance's settings, secrets included, in memory. The SDK keeps the instances' state
+  apart, but code that shares statics or a client between the channels it builds shares it between
+  instances, and so does anyone who runs the plugin. An operator launches plugins whose users don't
+  trust each other.
+- `Shutdown` (`base::OnShutdown::Detach`) ends the connection's current `Events` stream, and with
+  `forget` marks the connection's state for deletion. Nothing else: the core is disconnecting, and
+  the plugin keeps serving its other connections. The health status of the connection stays
+  `SERVING`.
+- A remote environment plugin is the exception to the connection-per-component model: it has one
+  environment, built by the first `Configure` and shared by every connection, and it has no config
+  from the core. `EnvironmentPlugin::serve_remote` takes the plugin's own settings as an extra
+  `config` argument (the `[config]` table of `serve --config` when `run` calls it), and refuses a
+  `Configure` that carries any ([Transport settings of `serve`](#transport-settings-of-serve)).
+  `Shutdown` is a no-op for it: the core is disconnecting, and an open `Exec` ends with the
+  connection.
+- `ProviderPlugin::serve_remote` is built like the channel's: one provider per connection, state
+  found by the instance key (the blobs and `ctx.data_dir()`, with no spool), the newest connection
+  winning a key, `forget` deleting the state, and the same sweep. A `Complete` that is open when its
+  connection ends is cut with `UNAVAILABLE`, and the blobs it held are released with the
+  connection's state kept.
+
+`crates/doozers-plugin-sdk/tests/remote_instances.rs` serves a channel on loopback and opens several
+connections to it as a core does: two instances with different settings, each with its own events,
+blobs, and data directory and unable to fetch the other's blobs; closing one connection dropping its
+channel and keeping its state while the other keeps working; a connection that only calls `Describe`
+and `Shutdown`, or never authenticates, making no state; a reconnect with new settings getting the
+events the core hadn't acked, their blobs, and the files the channel left; an instance with another
+key seeing none of that; a newer connection taking a key from an open older one, with the old
+channel dropped before the new `configure` runs; a core that sends no key getting a directory that
+goes with its connection; `forget` deleting the state of one instance and a plain `Shutdown` keeping
+another's; stopping the plugin ending every channel and keeping the state; and startup deleting what
+a crash left and the directories nothing has used for 30 days. The unit tests of
+`server/instances.rs` cover the gate, the sweep, and the legacy-state report.
 
 ## TLS
 
@@ -475,7 +610,9 @@ Config, all optional, unknown keys refused: `namespace` (default `"echo"`); `ech
 when set, every sent message comes back as an inbound message from `echo_sender`, default
 `"echo-user"`, in the same conversation, with event and message id `echo-<n>` and the attachments
 stored again as the plugin's own blobs); `unavailable` (recipients whose sends fail with
-`UNAVAILABLE`). It reports `output = blocks` and `can_initiate = true`.
+`UNAVAILABLE`). The files are in the data directory, which for a remote instance is its directory
+under `instances/` (`doozers_plugin_sdk::instance_data_dir`). It reports `output = blocks` and
+`can_initiate = true`.
 
 It's built on `run` like the shipped plugins, so `doozers-channel-echo serve` runs it as a remote
 plugin, with the token in `DOOZERS_CHANNEL_ECHO_TOKEN` or `--no-auth`.
@@ -498,3 +635,33 @@ build directory. A discovery test can symlink that path into `<root>/plugins/`.
 From another package there's no reliable path: test executables live in the build directory
 (`CARGO_BUILD_BUILD_DIR`), binaries in the target directory, and `cargo test -p doozers-core`
 doesn't build the echo binary at all.
+
+## The echo provider plugin
+
+`plugins/doozers-provider-echo` (`publish = false`) is a provider plugin for the same kind of test,
+built on `ProviderPlugin::run`. Its models reply with what they were asked, or with what a test
+scripted. Tests drive it through files in its data directory:
+
+| Path               | Meaning                                                                    |
+| ------------------ | -------------------------------------------------------------------------- |
+| `script/*.json`    | The completions to give, one file each, in file-name order (rename in)     |
+| `requests.jsonl`   | One line per completion: `model`, `system`, `tools`, and `messages`        |
+| `completions.jsonl` | One line per completion that ended: `done`, or `dropped` if the core hung up |
+
+A completion takes the first script and deletes it. A script is `{"blocks": [<Block>], "stop": ...}`
+(each block streams in two deltas, and `stop` is `tool_use` if there is a tool use block),
+`{"fail": {"kind": "unavailable" | "other" | "invalid", "message": "...", "after_text": "..."}}` (a
+call that fails with `UNAVAILABLE`, `INTERNAL`, or `INVALID_ARGUMENT`, or with `after_text` a stream
+that fails after that text), or `{"hang": true}` (a stream that starts and then waits for the core
+to hang up). Without a script, the reply is `echo: <text of the last user message>` and a line
+`[<media type>, <n> bytes: <text>]` for each of its attachments, which the plugin read through
+`Blobs`. `requests.jsonl` has each attachment's bytes as text too.
+
+Config, all optional, unknown keys refused: `models` (default `["echo-1"]`), `media_types` (default
+`["image/png", "text/plain"]`), and `token`, a secret that nothing uses, so tests can see where a
+secret goes. A model the instance doesn't list is `INVALID_ARGUMENT`. `doozers-provider-echo serve`
+runs it as a remote plugin, with the token in `DOOZERS_PROVIDER_ECHO_TOKEN` or `--no-auth`.
+
+Its tests (`plugins/doozers-provider-echo/tests/`) run it through the real plugin host, for the
+reason given [above](#using-it-from-other-tests). They are listed in
+[Plugin host](plugin-host.md#tests).

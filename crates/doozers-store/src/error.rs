@@ -97,6 +97,17 @@ pub enum Error {
     /// again.
     #[error("the toolset changed since it was loaded")]
     StaleToolset,
+    /// A live instance of that kind has the name, ignoring ASCII case.
+    #[error("an instance with that name already exists")]
+    InstanceExists,
+    /// There is no live instance with that id.
+    #[error("no such instance")]
+    NoSuchInstance,
+    /// The instance was changed after the caller loaded it: an update that named the `updated_at`
+    /// it was based on found a different one. Nothing changed; the caller reloads and decides
+    /// again.
+    #[error("the instance changed since it was loaded")]
+    StaleInstance,
     /// The user already has an SSH key with that fingerprint.
     #[error("the user already has this SSH key, labelled {label:?}")]
     SshKeyExists {

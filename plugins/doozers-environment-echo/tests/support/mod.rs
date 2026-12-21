@@ -123,8 +123,12 @@ impl Home {
             sessions: sessions.clone(),
             blobs: runtime.blobs.clone(),
         };
-        let host = Arc::new(PluginHost::new(self.launcher(), wiring));
-        tokio::time::timeout(WAIT, host.start(&self.config()))
+        let host = Arc::new(PluginHost::new(
+            self.launcher(),
+            wiring,
+            runtime.plugins.clone(),
+        ));
+        tokio::time::timeout(WAIT, host.start_environments(&self.config()))
             .await
             .unwrap();
         Core {

@@ -30,7 +30,6 @@ The data root looks like this:
 ```text
 ~/.doozers/
   doozers.toml      your configuration (you write it)
-  secrets.toml      API keys and passwords (you write it; make it mode 0600)
   secret.key        the key to the secrets Doozers stores (Doozers makes it; back it up)
   agents/           one directory per agent
   users/            one directory per user
@@ -64,8 +63,10 @@ doozers serve
 smallest valid `doozers.toml` is an empty file. To talk to the agents in a browser, add a
 [web channel](web.md) and run `doozers admin login-link`.
 
-Doozers doesn't start if the configuration is missing or invalid. When a provider or channel rejects
-its `config`, the error names the file, line, and key.
+Doozers doesn't start if the configuration is missing or invalid. When a channel rejects its
+`config`, the error names the file, line, and key. A provider that can't start from its stored
+settings is disabled instead, with the reason on the Model providers page of the web UI, and Doozers
+starts without it.
 
 Doozers logs `doozers started` once every [toolset](configuration.md#toolsets) has started or
 failed. A toolset that fails doesn't stop Doozers. It's logged as

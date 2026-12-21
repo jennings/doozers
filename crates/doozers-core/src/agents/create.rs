@@ -25,10 +25,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
+use doozers_types::UserId;
 use serde::Serialize;
 use tracing::{debug, info};
 
 use super::manager::AgentManager;
+use super::references;
 use crate::config::{AgentConfig, ConfigError};
 
 /// Agent ids the web UI won't create: `new` is the address of the form itself
@@ -70,6 +72,8 @@ pub struct NewAgent {
     pub id: String,
     /// The display name; empty for none.
     pub name: String,
+    /// The user who owns the agent and is the only one who uses it; `None` for a global agent.
+    pub owner: Option<UserId>,
     /// `<provider>/<model>`, in order.
     pub models: Vec<String>,
     /// Tool globs the agent may call.
@@ -170,6 +174,8 @@ pub fn agent_toml(agent: &NewAgent) -> String {
     struct AgentToml<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner: Option<&'a str>,
         models: &'a [String],
         #[serde(skip_serializing_if = "Option::is_none")]
         compaction_model: Option<&'a str>,
@@ -198,6 +204,7 @@ pub fn agent_toml(agent: &NewAgent) -> String {
     let advanced = &agent.advanced;
     toml::to_string(&AgentToml {
         name: present(&agent.name),
+        owner: agent.owner.as_ref().map(UserId::as_str),
         models: &agent.models,
         compaction_model: present(&advanced.compaction_model),
         tools: &agent.tools,
@@ -230,6 +237,9 @@ impl AgentManager {
         let config = self.registry.config();
         let validated = config
             .validate_agent(root, &agent.id, &source)
+            .map_err(|e| CreateError::Invalid(Box::new(e)))?;
+        references::allowed(&validated).map_err(|e| CreateError::Invalid(Box::new(e)))?;
+        references::owner_exists(&self.registry, &validated)
             .map_err(|e| CreateError::Invalid(Box::new(e)))?;
         if RESERVED_AGENT_IDS
             .iter()
@@ -277,10 +287,21 @@ fn staging_name(id: &str) -> String {
 /// The suffix of staging directories ([`staging_name`]).
 const STAGING_SUFFIX: &str = ".creating";
 
+/// The name an agent's directory is renamed to before it is deleted when its owner is removed:
+/// `agents/.<id>.deleting/`. Like [`staging_name`] it starts with `.`, so config loading skips it
+/// and a half-deleted agent can't stop startup. [`remove_stale_staging`] sweeps what is left.
+pub fn deleting_name(id: &str) -> String {
+    format!(".{id}{DELETING_SUFFIX}")
+}
+
+/// The suffix of directories being deleted ([`deleting_name`]).
+const DELETING_SUFFIX: &str = ".deleting";
+
 /// Removes the staging directories left in `agents_dir` by a creation that never finished (the
-/// process died mid-write). Called when the daemon's manager is built at startup, before any
-/// creation runs (the data root's instance lock makes this daemon the only writer), so none is in
-/// use. A leftover never breaks startup anyway: config loading skips it like any dot directory.
+/// process died mid-write), and the directories of agents deleted with their owner that were only
+/// partly deleted ([`deleting_name`]). Called when the daemon's manager is built at startup, before
+/// any creation runs (the data root's instance lock makes this daemon the only writer), so none is
+/// in use. A leftover never breaks startup anyway: config loading skips it like any dot directory.
 pub(super) fn remove_stale_staging(agents_dir: &Path) {
     let Ok(entries) = fs::read_dir(agents_dir) else {
         return;
@@ -289,7 +310,8 @@ pub(super) fn remove_stale_staging(agents_dir: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir && name.starts_with('.') && name.ends_with(STAGING_SUFFIX) {
+        let leftover = name.ends_with(STAGING_SUFFIX) || name.ends_with(DELETING_SUFFIX);
+        if is_dir && name.starts_with('.') && leftover {
             let dir = entry.path();
             match fs::remove_dir_all(&dir) {
                 Ok(()) => info!(dir = %dir.display(), "removed an unfinished agent creation"),
@@ -442,7 +464,7 @@ mod tests {
         let parsed: toml::Table = toml::from_str(&source).unwrap();
         assert_eq!(parsed["name"].as_str(), Some("Bunter \"the\" Butler\n[x]"));
         assert_eq!(parsed["models"].as_array().unwrap().len(), 2, "{source}");
-        for key in ["tools", "ask", "environments", "soul", "id"] {
+        for key in ["tools", "ask", "environments", "soul", "id", "owner"] {
             assert!(!parsed.contains_key(key), "{key} in {source}");
         }
         let full = agent_toml(&NewAgent {
@@ -458,6 +480,17 @@ mod tests {
         assert_eq!(parsed["environments"][0].as_str(), Some("docker"));
         assert_eq!(parsed["environments"][1].as_str(), Some("box"));
         assert!(!parsed.contains_key("name"), "{full}");
+    }
+
+    #[test]
+    fn a_user_agents_toml_has_its_owner() {
+        let source = agent_toml(&NewAgent {
+            owner: Some(UserId::new("ann").unwrap()),
+            models: vec!["anthropic/claude".into()],
+            ..NewAgent::default()
+        });
+        let parsed: toml::Table = toml::from_str(&source).unwrap();
+        assert_eq!(parsed["owner"].as_str(), Some("ann"), "{source}");
     }
 
     #[test]
@@ -504,17 +537,21 @@ mod tests {
     }
 
     #[test]
-    fn staging_left_by_a_crash_is_removed_and_nothing_else() {
+    fn staging_and_deletions_left_by_a_crash_are_removed_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let stale = dir.path().join(staging_name("butler"));
         fs::create_dir_all(&stale).unwrap();
         fs::write(stale.join(".agent.toml.tmp"), "models = [").unwrap();
+        let half_deleted = dir.path().join(deleting_name("wooster"));
+        fs::create_dir_all(half_deleted.join("skills")).unwrap();
+        fs::write(half_deleted.join("SOUL.md"), "left over").unwrap();
         for keep in ["jeeves", ".git", ".notes.creating.bak"] {
             fs::create_dir(dir.path().join(keep)).unwrap();
         }
         fs::write(dir.path().join(".file.creating"), "a file, not a directory").unwrap();
         remove_stale_staging(dir.path());
         assert!(!stale.exists());
+        assert!(!half_deleted.exists());
         for keep in ["jeeves", ".git", ".notes.creating.bak", ".file.creating"] {
             assert!(dir.path().join(keep).exists(), "{keep}");
         }

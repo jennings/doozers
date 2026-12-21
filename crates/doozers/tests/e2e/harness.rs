@@ -66,31 +66,53 @@ pub struct Home {
     provider_url: String,
     agent_toml: String,
     environment: bool,
+    provider_plugin: bool,
     next_event: AtomicUsize,
 }
+
+/// The instance of the echo provider plugin that [`Home::with_provider_plugin`]'s agent uses.
+pub const PROVIDER_INSTANCE: &str = "main";
+
+/// The model of the echo provider plugin's instance, which the agent uses.
+pub const PROVIDER_MODEL: &str = "main/echo-1";
 
 impl Home {
     /// A data root whose `jeeves` agent uses `provider`'s model, with `agent_extra` appended to
     /// its `agent.toml` (`tools`, `ask`, `[[jobs]]`, ...), and an echo channel with no config.
     pub fn new(provider: &FakeProvider, agent_extra: &str) -> Self {
-        Self::build(provider, agent_extra, false)
+        Self::build(provider, agent_extra, false, false)
     }
 
     /// [`Home::new`] with the echo environment plugin configured as `[environment.box]`
     /// ([`ENVIRONMENT`]). The agent still needs `environments = ["box"]` in `agent_extra`.
     pub fn with_environment(provider: &FakeProvider, agent_extra: &str) -> Self {
-        Self::build(provider, agent_extra, true)
+        Self::build(provider, agent_extra, true, false)
     }
 
-    fn build(provider: &FakeProvider, agent_extra: &str, environment: bool) -> Self {
+    /// [`Home::new`] with the echo provider plugin configured as `[provider.echo]`, and an agent
+    /// whose model is [`PROVIDER_MODEL`]: the model of the instance [`PROVIDER_INSTANCE`], which
+    /// [`Home::add_provider_instance`] stores. The fake provider stays configured, unused.
+    pub fn with_provider_plugin(provider: &FakeProvider, agent_extra: &str) -> Self {
+        Self::build(provider, agent_extra, false, true)
+    }
+
+    fn build(
+        provider: &FakeProvider,
+        agent_extra: &str,
+        environment: bool,
+        provider_plugin: bool,
+    ) -> Self {
+        let model = if provider_plugin {
+            PROVIDER_MODEL.to_owned()
+        } else {
+            format!("fake/{}", crate::provider::MODEL)
+        };
         let home = Self {
             dir: tempfile::Builder::new().prefix("g").tempdir().unwrap(),
             provider_url: provider.base_url(),
-            agent_toml: format!(
-                "name = \"Jeeves\"\nmodels = [\"fake/{}\"]\n{agent_extra}\n",
-                crate::provider::MODEL
-            ),
+            agent_toml: format!("name = \"Jeeves\"\nmodels = [\"{model}\"]\n{agent_extra}\n"),
             environment,
+            provider_plugin,
             next_event: AtomicUsize::new(1),
         };
         fs::DirBuilder::new()
@@ -108,6 +130,13 @@ impl Home {
             symlink(
                 &*ECHO_ENVIRONMENT_BINARY,
                 home.root().join("plugins/doozers-environment-echo"),
+            )
+            .unwrap();
+        }
+        if provider_plugin {
+            symlink(
+                &*ECHO_PROVIDER_BINARY,
+                home.root().join("plugins/doozers-provider-echo"),
             )
             .unwrap();
         }
@@ -150,6 +179,12 @@ impl Home {
         } else {
             String::new()
         };
+        // A launched provider plugin, whose instances the database holds.
+        let provider_plugin = if self.provider_plugin {
+            format!("[provider.echo]\n{unsandboxed}\n")
+        } else {
+            String::new()
+        };
         fs::write(
             self.root().join("doozers.toml"),
             format!(
@@ -159,7 +194,7 @@ impl Home {
                  config = {{ base_url = \"{}\" }}\n\n\
                  [channel.{CHANNEL}]\ncomponent = \"echo\"\n{unsandboxed}\n\
                  [channel.{CHANNEL}.config]\n{echo_config}\n\n\
-                 {environment}\
+                 {environment}{provider_plugin}\
                  [[routes]]\nagent = \"{AGENT}\"\n",
                 self.provider_url
             ),
@@ -172,8 +207,78 @@ impl Home {
         .unwrap();
     }
 
+    /// Stores the global instance `name` of the provider plugin `plugin` with the JSON object
+    /// `settings`, as adding it in the web UI would. The daemon starts it with its next start. The
+    /// daemon must not be running.
+    pub fn add_provider_instance(&self, name: &str, plugin: &str, settings: &Value) {
+        fs::create_dir_all(self.root().join("data")).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = doozers_store::Store::open(self.root().join("data/doozers.db"))
+                    .await
+                    .unwrap();
+                store
+                    .instance_create(
+                        doozers_types::Kind::Provider,
+                        name,
+                        plugin,
+                        settings,
+                        doozers_types::Timestamp::now(),
+                    )
+                    .await
+                    .unwrap();
+            });
+    }
+
+    /// The data directory of the provider instance `name` (what the echo provider plugin records
+    /// there), keyed by the instance's id, which the database has once the instance is stored.
+    pub fn provider_dir(&self, name: &str) -> PathBuf {
+        let id: i64 = self
+            .db()
+            .query_row(
+                "SELECT id FROM instances \
+                 WHERE kind = 'provider' AND name = ?1 AND deleted_at IS NULL",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        self.root().join("data/provider").join(id.to_string())
+    }
+
+    /// Replaces the stored settings of the echo channel instance with the JSON object `settings`,
+    /// as saving its page would, which is how its settings change after the first start (the
+    /// table's `config` is only imported once). The daemon has to be stopped.
+    pub fn set_echo_settings(&self, settings: &str) {
+        let changed = self
+            .db()
+            .execute(
+                "UPDATE instances SET settings = ?1 \
+                 WHERE kind = 'channel' AND name = ?2 AND deleted_at IS NULL",
+                [settings, CHANNEL],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// The echo plugin's data directory, keyed by its instance's id, which the database has from the
+    /// first start. (Until it exists, by the name, which is where nothing is yet.)
     fn echo_dir(&self) -> PathBuf {
-        self.root().join("data/channel").join(CHANNEL)
+        let id = rusqlite::Connection::open(self.root().join("data/doozers.db"))
+            .ok()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT id FROM instances \
+                     WHERE kind = 'channel' AND name = ?1 AND deleted_at IS NULL",
+                    [CHANNEL],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+            });
+        self.root()
+            .join("data/channel")
+            .join(id.map_or_else(|| CHANNEL.to_owned(), |id| id.to_string()))
     }
 
     /// The echo environment plugin's data directory, where it writes `exec-cancelled` when the
@@ -189,10 +294,10 @@ impl Home {
 
     /// The owner sends `text` in the test conversation, through the echo plugin.
     pub fn say(&self, text: &str) {
-        let inject = self.echo_dir().join("inject");
         // The plugin creates `inject/` when it is configured.
-        wait_until("the echo plugin's inject directory", || {
-            inject.is_dir().then_some(())
+        let inject = wait_until("the echo plugin's inject directory", || {
+            let inject = self.echo_dir().join("inject");
+            inject.is_dir().then_some(inject)
         });
         let id = format!("e{}", self.next_event.fetch_add(1, Ordering::SeqCst));
         let event = json!({
@@ -343,6 +448,11 @@ static ECHO_BINARY: LazyLock<PathBuf> = LazyLock::new(|| build_plugin("doozers-c
 /// needs it.
 static ECHO_ENVIRONMENT_BINARY: LazyLock<PathBuf> =
     LazyLock::new(|| build_plugin("doozers-environment-echo"));
+
+/// The echo provider plugin binary, built the same way as [`ECHO_BINARY`] when a test first needs
+/// it.
+static ECHO_PROVIDER_BINARY: LazyLock<PathBuf> =
+    LazyLock::new(|| build_plugin("doozers-provider-echo"));
 
 /// Builds the plugin package `package` next to `doozers` and returns its binary: `cargo build -p
 /// <package>` does nothing when `cargo test --workspace` has just built it (it resolves to the

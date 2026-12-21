@@ -1,0 +1,28 @@
+{% extends "web/app.html" %}
+
+{% block title %}Remove {{ name }} - Channels - Doozers{% endblock %}
+
+{% block content %}
+<a class="back" href="{{ base }}/{{ name }}">{{ name }}</a>
+<section class="card confirm">
+<h1>Remove {{ name }}?</h1>
+<p>Removing the channel <code>{{ name }}</code> does this:</p>
+<ul>
+<li>Stops it at once, and disconnects it from the chat service.</li>
+<li>Deletes its settings, its stored token and other secrets, and the files its plugin kept for it. The account on the chat service isn't touched.</li>
+{%- if mine %}
+<li>Deletes the routes you made for it, and keeps the history of its chats.</li>
+{%- else %}
+<li>Keeps the history of its chats, and the routes that name it. The Routes page flags a route to a channel that no longer exists.</li>
+{%- endif %}
+<li>Doesn't share its history with a channel you add later with the same name.</li>
+</ul>
+<div class="form-actions">
+<form method="post" action="{{ base }}/{{ name }}/remove">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="button-danger-solid">Remove channel</button>
+</form>
+<a class="button button-quiet" href="{{ base }}/{{ name }}">Cancel</a>
+</div>
+</section>
+{% endblock %}

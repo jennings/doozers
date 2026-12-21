@@ -120,13 +120,20 @@ version 0). Opening:
    [Backups](backups.md#before-migrations)). An error from the hook aborts the open before anything
    changes. Fresh databases skip the hook;
 3. applies every pending migration and the new `user_version` in one `IMMEDIATE` transaction, so a
-   failing step leaves the database exactly as it was.
+   failing step leaves the database exactly as it was. Foreign keys are off while it runs, which is
+   how SQLite says to rebuild a table (dropping one that others refer to would otherwise cascade
+   into them), and the transaction checks every foreign key before it commits.
 
 Reopening an up-to-date database runs nothing. A released migration file is never edited; schema
 changes are new files.
 
 `MemoryStore` opens `memory.db` with its own list, so its version counts that list alone; the same
-rules apply, and `before_migrate` receives that file's plan.
+rules apply, and `before_migrate` receives that file's plan. Its migration 2 turns the group owners'
+channel instance names into instance ids: `MemoryStore::open` takes the `doozers.db` to read them
+from, and gives each name the file has an `instances` row before it migrates. It reads the names on
+the writer connection, after SQLite has dealt with any hot journal. The core opens every memory
+database, including the removed agents' in `trash/agents/`, when it starts, so each is migrated
+against the instances as they are then.
 
 ## Conventions
 
@@ -135,49 +142,57 @@ rules apply, and `before_migrate` receives that file's plan.
   Methods that depend on the current time take it as a `now` argument, so tests control the clock.
 - Tables are `STRICT`. JSON columns are `TEXT` holding the `serde_json` form of the domain type.
 - Row ids are opaque newtypes (`SessionId`, ...) over SQLite rowids.
-- Agent, user, channel instance, and conversation ids are stored as their string forms.
+- Agent, user, and conversation ids are stored as their string forms. A plugin instance is stored as
+  the id of its row in `instances`, a foreign key in a column named `..._instance_id`.
 
-## Schema (version 27)
+## Schema (version 32)
 
 The files in `crates/doozers-store/src/migrations/` are the authority. `0001_initial.sql` has every
 table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 `archived_conversations`, `ssh_keys`, `ssh_known_hosts`, `users`, `user_identities`,
 `users_imported`, `user_invites`, `user_passwords`, `user_passkeys`, `passkey_fake_key`,
-`oidc_providers`, `user_oidc_connections`, `user_link_codes`, and `conversation_titles`, which
-`0002_blobs.sql`, `0003_routes.sql`, `0004_toolsets.sql`, `0005_workspaces.sql`, `0007_secrets.sql`,
-`0009_archived_conversations.sql`, `0012_ssh_keys.sql`, `0014_ssh_known_hosts.sql`,
-`0015_users.sql`, `0018_user_invites.sql`, `0019_user_passwords.sql`, `0020_user_passkeys.sql`,
-`0021_oidc.sql`, `0022_user_link_codes.sql`, and `0026_conversation_titles.sql` add
-(`0013_workspace_key_user.sql` adds `workspaces.key_user`, `0016_workspace_user.sql` adds
-`workspaces.user_id`, `0018_user_invites.sql` adds `web_sessions.method`,
-`0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`, and `reverified_at`,
-`0024_user_last_sign_in.sql` adds `users.last_sign_in_at`, `0025_user_date_time_formats.sql` adds
-`users.date_format` and `users.time_format`, and `0027_user_language_locale.sql` adds
-`users.language` and `users.locale`). This is their outline.
+`oidc_providers`, `user_oidc_connections`, `user_link_codes`, `conversation_titles`, `plugins`,
+`plugins_imported`, and `instances_imported`, which `0002_blobs.sql`, `0003_routes.sql`,
+`0004_toolsets.sql`, `0005_workspaces.sql`, `0007_secrets.sql`, `0009_archived_conversations.sql`,
+`0012_ssh_keys.sql`, `0014_ssh_known_hosts.sql`, `0015_users.sql`, `0018_user_invites.sql`,
+`0019_user_passwords.sql`, `0020_user_passkeys.sql`, `0021_oidc.sql`, `0022_user_link_codes.sql`,
+`0026_conversation_titles.sql`, and `0030_plugins.sql` add (`0013_workspace_key_user.sql` adds
+`workspaces.key_user`, `0016_workspace_user.sql` adds `workspaces.user_id`, `0018_user_invites.sql`
+adds `web_sessions.method`, `0023_web_session_account.sql` adds `web_sessions.id`, `last_seen_at`,
+and `reverified_at`, `0024_user_last_sign_in.sql` adds `users.last_sign_in_at`,
+`0025_user_date_time_formats.sql` adds `users.date_format` and `users.time_format`,
+`0027_user_language_locale.sql` adds `users.language` and `users.locale`, `0028_instances.sql` adds
+`instances`, `0029_instance_ids.sql` replaces every instance name with a reference to it,
+`0031_instance_settings.sql` adds `instances.plugin`, `owner`, `settings`, `state`, `created_at`,
+and `updated_at`, and `instances_imported`, `0032_instances_awaiting_import.sql` adds
+`instances_awaiting_import`, and `0033_instance_keys.sql` adds `instances.instance_key`). This is
+their outline.
 
 | Table          | Columns and rules                                                                    |
 | -------------- | ------------------------------------------------------------------------------------ |
-| `sessions`     | `agent`, `kind` (`direct`, `group`, `job`), `channel` and `conversation` (both null for `job`), `user_id`, `started_at`, `ended_at`. A partial unique index allows one open session per (agent, channel, conversation). |
-| `messages`     | `session_id`, `seq` (unique per session), `role`, `content` (JSON `Vec<Block>`), `meta` (JSON `MessageMeta`), `tool_use_id`, `created_at`. `content` is null only for an empty tool-result slot. |
+| `sessions`     | `agent`, `kind` (`direct`, `group`, `job`), `channel_instance_id` and `conversation` (both null for `job`), `user_id`, `started_at`, `ended_at`. A partial unique index allows one open session per (agent, channel instance, conversation). |
+| `messages`     | `session_id`, `seq` (unique per session), `role`, `content` (JSON `Vec<Block>`), `meta` (JSON `MessageMeta`, without its `provider`), `provider_instance_id` (the provider instance that wrote an assistant message, else null), `tool_use_id`, `created_at`. `content` is null only for an empty tool-result slot. |
 | `summaries`    | `session_id`, `from_seq`, `through_seq`, `content` (text), `created_at`.               |
 | `search`       | FTS5 over the top-level `Text` blocks of `messages`, `rowid` = message id.            |
-| `inbox`        | `instance`, `event_id` (unique together), `session_id`, `user_id`, `payload` (JSON), `state` (`queued`, `started`, `done`, `unknown`), `received_at`. |
-| `outbox`       | `instance`, `target` (`recipient` or `conversation`), `recipient` (an identity, or a conversation id on `instance`), `kind`, `user_id`, `payload` (JSON), `attempts`, `last_error`, `created_at`, `next_attempt_at`, `expires_at`. |
-| `jobs`         | Runtime jobs: `agent`, `creator`, `spec` (JSON), `created_at`; ids never reused.      |
+| `inbox`        | `instance_id`, `event_id` (unique together), `session_id`, `user_id`, `payload` (JSON), `state` (`queued`, `started`, `done`, `unknown`), `received_at`. |
+| `outbox`       | `instance_id`, `target` (`recipient` or `conversation`), `recipient` (an identity, or a conversation id on the instance), `kind`, `user_id`, `payload` (JSON), `attempts`, `last_error`, `created_at`, `next_attempt_at`, `expires_at`. |
+| `jobs`         | Runtime jobs: `agent`, `creator`, `spec` (JSON, without the `conversation.channel` the job was scheduled in), `channel_instance_id` (that channel instance, or null), `created_at`; ids never reused. |
 | `job_runs`     | (`agent`, `job`) to `last_run_at`; `job` is `config:<id>` or `runtime:<jobs.id>`.      |
-| `usage`        | `at`, `provider`, `model`, `agent`, `user_id`, `session_id`, four token counts, `fallback`. |
+| `usage`        | `at`, `provider_instance_id`, `model`, `agent`, `user_id`, `session_id`, four token counts, `fallback`. |
 | `web_sessions` | `token_hash` (SHA-256 of the cookie token), `id` (random, unique: what the account page names the session by), `user_id`, `method` (how it signed in: `invite`, `recovery`, `password`, `passkey`, `oidc`), `created_at`, `expires_at`, `last_seen_at`, `reverified_at`. |
 | `blobs`        | `id` (hex SHA-256), `size`, `media_type`, `name`, `created_at`, `stored_at` (latest put). |
-| `routes`       | The ordered routing rules: `position` (dense, 0 first), `channel`, `kind` (`direct`, `group`), `conversation` (each null for any), `agent`. Ids are `AUTOINCREMENT`, never reused. |
+| `routes`       | The ordered routing rules: `position` (dense, 0 first), `channel_instance_id`, `kind` (`direct`, `group`), `conversation` (each null for any), `agent`. Ids are `AUTOINCREMENT`, never reused. |
 | `routes_imported` | One row, once the `[[routes]]` of `doozers.toml` were imported: `at`.                |
-| `toolsets`     | The MCP toolsets the web UI manages: `name` (primary key, `NOCASE`), `spec` (JSON text), `created_at`, `updated_at`. |
-| `workspaces`   | The environment workspaces: `id` (core-assigned, primary key), `environment`, the owner (`agent`, `channel`, `conversation`, or `job_session`; exactly one form), `options` (JSON), the plugin's `description`, `working_directory`, `persistence`, `state` (`creating`, `active`, `deleting`, `deleted`), `created_at`, `last_used_at`, `deleted_at`, `delete_reason`, `user_id` (the user of a direct conversation's owner, or null), `key_user` (the user whose SSH keys it gets, or null). Partial unique indexes allow one `creating` or `active` row per owner. See [Workspaces](#workspaces). |
+| `toolsets`     | The remote MCP servers stored before toolsets were instances, until they are imported: `name` (primary key, `NOCASE`), `spec` (JSON text), `created_at`, `updated_at`. |
+| `plugins`      | How the core connects to a remote plugin: `kind` (`channel`, `environment`) and `name` (together the primary key, `name` is `NOCASE`), `connection` (JSON text), `created_at`, `updated_at`. See [Plugin connections](#plugin-connections). |
+| `plugins_imported` | One row, once the `auth` of the `doozers.toml` tables was imported: `at`.         |
+| `workspaces`   | The environment workspaces: `id` (core-assigned, primary key), `environment_instance_id`, the owner (`agent`, `channel_instance_id`, `conversation`, or `job_session`; exactly one form), `options` (JSON), the plugin's `description`, `working_directory`, `persistence`, `state` (`creating`, `active`, `deleting`, `deleted`), `created_at`, `last_used_at`, `deleted_at`, `delete_reason`, `user_id` (the user of a direct conversation's owner, or null), `key_user` (the user whose SSH keys it gets, or null). Partial unique indexes allow one `creating` or `active` row per owner. See [Workspaces](#workspaces). |
 | `secrets`      | The local secret store: `path` (primary key), `description`, `algorithm`, `nonce`, `ciphertext` (the sealed value), `created_at`, `created_by`, `updated_at`, `updated_by` (user ids, null when no user did it). See [Secrets](#secrets). |
 | `secret_key`   | One row, once the secret store has a data key: `source` (the key source that wrapped it), `algorithm`, `nonce`, `wrapped`, `created_at`. |
-| `archived_conversations` | The conversations their user archived: (`channel`, `conversation`) as the primary key, `archived_at`. No foreign key, since a conversation is a set of sessions. See [Conversations](#conversations). |
-| `conversation_titles` | The titles users gave their conversations: (`channel`, `conversation`) as the primary key, `title` (never empty). No foreign key, like `archived_conversations`. See [Conversations](#conversations). |
+| `archived_conversations` | The conversations their user archived: (`channel_instance_id`, `conversation`) as the primary key, `archived_at`. No foreign key to sessions, since a conversation is a set of sessions. See [Conversations](#conversations). |
+| `conversation_titles` | The titles users gave their conversations: (`channel_instance_id`, `conversation`) as the primary key, `title` (never empty). No foreign key to sessions, like `archived_conversations`. See [Conversations](#conversations). |
 | `ssh_keys`     | The metadata of users' SSH keys: `id` (`AUTOINCREMENT`, never reused), `user_id`, `label`, `algorithm`, `public_key`, `fingerprint`, `created_at`, `last_used_at`. `UNIQUE (user_id, fingerprint)`. The private keys are secrets. See [SSH keys](#ssh-keys). |
-| `ssh_known_hosts` | The SSH host keys workspaces trust, one set per environment instance: `id` (`AUTOINCREMENT`, never reused), `environment`, `host` (lowercased, no brackets or port), `port`, `key_type`, `public_key` (base64 blob), `fingerprint`, `first_seen_at`, `first_workspace`, `first_agent`, `first_user` (null for a pinned key), `added_by` (the admin who pinned it, else null), `last_used_at`. `UNIQUE (environment, host, port, public_key)`. See [Known SSH hosts](#known-ssh-hosts). |
+| `ssh_known_hosts` | The SSH host keys workspaces trust, one set per environment instance: `id` (`AUTOINCREMENT`, never reused), `environment_instance_id`, `host` (lowercased, no brackets or port), `port`, `key_type`, `public_key` (base64 blob), `fingerprint`, `first_seen_at`, `first_workspace`, `first_agent`, `first_user` (null for a pinned key), `added_by` (the admin who pinned it, else null), `last_used_at`. `UNIQUE (environment_instance_id, host, port, public_key)`. See [Known SSH hosts](#known-ssh-hosts). |
 | `users`        | The users: `id` (opaque, never changes), `username` (unique, `NOCASE`), `display_name`, `role` (`admin`, `member`), `state` (`active`, `disabled`), `timezone` (an IANA name, or null), `date_format` and `time_format` (the stored name of a format, or null for the default; the store keeps the text and the web channel decides what it means), `language` and `locale` (BCP 47 tags, or null for not set; the store keeps the text and `Users` checks it is well formed), `default_identity` (one of the user's identities, or null), `created_at`, `updated_at`, `last_sign_in_at` (when a web session was last started for the user, or null). See [Users](#users). |
 | `user_identities` | The channel identities of users: (`namespace`, `native_id`) as the primary key, `user_id` (cascades), `verified_at`, `verification` (`link`, `admin`, `imported`), and `identity`, the generated joined `<namespace>:<native id>`, which is unique. |
 | `users_imported` | One row, once the `[owner]` of `doozers.toml` was imported: `at`.                  |
@@ -188,6 +203,11 @@ table but `blobs`, `routes`, `toolsets`, `workspaces`, `secrets`, `secret_key`,
 | `oidc_providers` | The OpenID Connect identity providers admins configure: `id` (a slug, primary key), `display_name`, `issuer`, `client_id`, `client_secret` (the name of the secret in the secret store, or null), `scopes` (space-separated, `openid` among them), `enabled`, `created_at`, `updated_at`. See [OpenID Connect providers](#openid-connect-providers). |
 | `user_oidc_connections` | Which provider account signs in as which user: (`provider_id`, `issuer`, `subject`) as the primary key, `user_id`, `connected_at`. `UNIQUE (provider_id, user_id)`. Both foreign keys cascade. |
 | `user_link_codes` | The codes users send from a channel identity to link it: (`user_id` (cascades), `namespace`) as the primary key, `salt`, `code_hash` (SHA-256 of the salt and the code), `created_at`, `expires_at`, `attempts`. See [User link codes](#user-link-codes). |
+| `instances`    | The plugin instances: `id` (`AUTOINCREMENT`, never reused), `kind` (`provider`, `channel`, `toolset`, `environment`), `name`, `deleted_at` (set on a tombstone), `plugin` (the plugin it is of, empty for a row that only names an instance), `owner` (the user who created it, null for a global instance), `settings` (JSON text: the settings that aren't secrets), `state` (a blob no kind of instance uses yet), `created_at`, `updated_at` (the stale-update token), `instance_key` (16 random bytes, never changed), `access_listed` (whether the users listed in `instance_access` are the only ones whose own agents may use a global instance, `0` for every user), `admin_disabled` (`1` while an admin has disabled an instance a user owns: it isn't started until an admin enables it, and removing it clears the flag). A unique index on (`kind`, `owner`, `name`, ignoring case) covers the rows that aren't deleted, with the global instances as one owner. See [Instances](#instances). |
+| `instances_imported` | One row per kind, once the `[<kind>.<name>]` tables of `doozers.toml` were imported as instances: `kind`, `at`. |
+| `instances_awaiting_import` | The instances imported before their settings could be: `instance_id`. A row ends when the settings are stored or an admin saves the instance. |
+| `instance_access` | The users a listed global instance is open to: (`instance_id`, `user_id`) as the primary key. `user_id` has no foreign key: forgetting a user deletes their rows ([`instance_access_forget_user`](#forgetting-a-user)), and removing an instance deletes its rows. |
+| `user_channel_identities` | The identities users linked through one of their own channel instances: (`channel_instance_id`, `namespace`, `native_id`) as the primary key, `user_id` (cascades), `verified_at`. They act as the user on that channel only, so `user_identities` never has them and only the router's per-channel lookup reads them. Removing the instance deletes the rows, as does forgetting the user. See [User link codes](#user-link-codes). |
 
 `pairings` is deferred with multi-user support (PLAN 1.1, D49) and doesn't exist yet.
 
@@ -303,7 +323,7 @@ Schema (version 1):
 
 | Table           | Columns and rules                                                                    |
 | --------------- | ------------------------------------------------------------------------------------ |
-| `memories`      | `id` (integer, what the model names a memory by), `content`, owner (`owner_kind` of `user`, `group`, or `none`, with `owner_user`, or `owner_instance` and `owner_conversation`; checks keep the columns consistent with the kind), `shared`, `core`, `created_at`, `updated_at`, `source_session`. |
+| `memories`      | `id` (integer, what the model names a memory by), `content`, owner (`owner_kind` of `user`, `group`, or `none`, with `owner_user`, or `owner_instance` (the id of the group's channel instance in `doozers.db`) and `owner_conversation`; checks keep the columns consistent with the kind), `shared`, `core`, `created_at`, `updated_at`, `source_session`. |
 | `memory_search` | FTS5 over `content`, `rowid` = memory id.                                            |
 
 `source_session` is the `doozers.db` session the memory was written in. It is only recorded: the
@@ -317,10 +337,20 @@ update of `content`, and on delete, so no code path can forget to update the ind
 
 **Owner.** The owner is who created the memory: a user (internal user id), a group (channel instance
 and conversation), or nobody (`none`: a config job, which has no requester). It is kept for shared
-memories too, as their author.
+memories too, as their author. A group's instance is an id because the instance can be renamed;
+another file can't hold a foreign key, but ids are never reused, so the id names the same instance
+for good. The methods take and return the instance's name, the way other rows call it:
+`<owner>:<name>` for a user's instance and a plain name for a global one. `MemoryStore` looks the id
+up in the `instances` table of the `doozers.db` it was opened with, and a name with no live instance
+matches no memory. A plain name finds a global instance only, so a user's `discord` never takes the
+place of the global `discord`, and writing a memory for a user's instance that isn't there fails
+with `NoSuchInstance`. A new instance that takes the name of a removed one starts with no memories.
+An id with no row, which a restored copy of a database can have, shows as `(unknown instance <id>)`,
+so the agent's other memories stay readable.
 
 **Visibility.** Every method takes a `MemoryViewer`: the session's owner scope (`MemoryOwner::User`,
-`Group`, or `None`) and `can_write_shared`, true for admins' turns and for config jobs.
+`Group`, or `None`) and `can_write_shared`, true for admins' turns, for config jobs, and for the
+turns of a user agent's owner.
 
 - A private memory is visible to viewers whose owner scope equals its owner exactly: one user's
   sessions, or one group conversation. Two users, two groups (same conversation id on another
@@ -359,7 +389,7 @@ memories too, as their author.
   like `recall`. It is the web page's listing; the same visibility as `recall`, so another user's or
   another group's private memories never appear.
 - `group_owners()`: the group conversations that own private memories, as `MemoryGroup` (`instance`,
-  `conversation`, `memories`), ordered by instance and then conversation. Only private memories
+  `conversation`, `memories`), ordered by instance name and then conversation. Only private memories
   count: a shared memory a group authored is everyone's and doesn't list its group, and user-owned
   or ownerless memories never do. It isn't filtered by viewer; the caller restricts it (the web page
   shows it to admins only, who then lists a group's memories with a `MemoryViewer` for that group).
@@ -442,9 +472,9 @@ and the next attempt time. Only one sender loop may run, since rows aren't lease
 
 Config jobs live in `agent.toml`; runtime jobs (from the `schedule` tool) are `jobs` rows with the
 agent, the creator, and the scheduler's JSON `spec`, which the store doesn't interpret except for
-`conversation.channel` in an instance rename ([Instance names](#instance-names)). Their ids use
-`AUTOINCREMENT`, so a deleted job's id is never reused. `job_runs` keeps the last run of every job,
-keyed by agent and `JobKey`: `Config(id)` is stored as `config:<id>` and `Runtime(id)` as
+`conversation.channel`, which is the `channel_instance_id` column ([Instances](#instances)). Their
+ids use `AUTOINCREMENT`, so a deleted job's id is never reused. `job_runs` keeps the last run of
+every job, keyed by agent and `JobKey`: `Config(id)` is stored as `config:<id>` and `Runtime(id)` as
 `runtime:<row id>`, so config and runtime ids can't collide. A trigger deletes a runtime job's
 `job_runs` row with the job.
 
@@ -467,45 +497,143 @@ exclusive; the admin `UsageReport`). The prompt cache hit rate,
 cache reads + cache writes), since `input_tokens` excludes cached tokens. Token counts above
 `i64::MAX` are rejected, not truncated.
 
-## Instance names
+## Instances
 
-Instance names (PLAN 7.2) are stored in different places for each kind, and the store's operations
-take the kind and touch only that kind's places:
+`instances` gives each plugin instance (PLAN 7.2) an id that is never reused. Names are what people
+see, and they won't stay unique across the install, so no row refers to an instance by name: rows
+hold the id, as a foreign key. A name is unique per kind ignoring case, among the instances that
+aren't deleted.
 
-- A channel is named in `sessions.channel`, `inbox.instance`, `outbox.instance`,
-  `workspaces.channel`, `routes.channel`, and the `conversation.channel` field of a runtime job's
-  `spec` JSON.
-- A provider is named in `usage.provider` and in the `provider` field of an assistant message's
-  `meta` JSON.
-- An environment is named in `workspaces.environment` and `ssh_known_hosts.environment`.
-  `workspaces.channel` also names the channel of a conversation that owns a workspace (a job run's
-  workspace has no channel).
-- A toolset is named in none of these. A stored toolset is a row of its own in `toolsets`.
+A removed instance keeps its row with `deleted_at` set, a tombstone. Rows that refer to it keep
+their key, and its name is free for a new instance, which gets a new id. A name in a store method
+always means the live instance of that name, so a new instance starts with no history.
+
+- `ensure_instance(kind, name)` and `ensure_instances(...)` return the live instance of that name
+  and create it if there is none. Doozers calls the second for every configured instance when it
+  starts. A method that writes a row for a name does the same inside its transaction, so a name that
+  no configuration mentions (a route to a removed channel) still gets a row.
+- `instance(kind, name)` finds a live instance, and `instances()` lists every row, tombstones
+  included.
+- `remove_instance(kind, name, at)` leaves a tombstone, which keeps its `plugin` and loses its
+  `settings`.
+
+Migration 0028 creates the table and gives every exact spelling of every name the existing rows use
+a row. Spellings that differ only in case can't all be live, so the all-lowercase one (else the
+first in name order) stays live and the others are tombstones, which keep their rows. An empty name
+gets a row too: the store refuses one, but a migration must not stop Doozers from starting.
+Migration 0029 turns each name into a reference to the row, and rebuilds the tables to do it.
+Migration 0031 adds the columns of a managed instance; every existing row starts with no plugin.
+Migration 0032 adds `instances_awaiting_import`.
+
+Every row has an `instance_key`: 128 random bits, given to the row when it is created (a trigger
+does it, so no insert has to), kept by a rename, and left with a tombstone. It is neither the name,
+which changes and which a new instance can take, nor the id, which two Doozers installs that share a
+remote plugin server would both use. It is what tells one instance from every other to something
+outside the database that keeps state for it. Migration 0033 adds the column, gives each existing
+row a key, and adds the trigger.
+
+### Managed instances
+
+A row with a `plugin` is a managed instance: one the web UI creates, edits, and removes while
+Doozers runs (providers, toolsets, and channels). A row with none only names an instance, for the
+data that refers to it. `settings` is the JSON object of the settings that aren't secrets, keyed the
+way the plugin's fields name them (a dotted key such as `imap.host` is a nested object). The store
+keeps it as given and checks nothing: parsing and validating it is the core's business
+(`doozers_core::instances`). Secrets never reach the store, they are in the secret store at
+`instances/<id>/<field>`, or `users/<user>/instances/<id>/<field>` for an instance a user owns.
+`owner` is null for a global instance and the user's id for one that user created.
+
+Rows that refer to a channel instance by name (sessions, the inbox, the outbox, routes, runtime
+jobs, workspaces, search scopes) call a global instance by its name and a user's by
+`<owner>:<name>`, which no global name can be, because names never contain `:`. A user's `libera`
+and the global `libera` are two channels with their own sessions and routes. The store finds an
+instance's id from the name it is called by and reads the name back the same way. Writing a row for
+a user's instance that isn't there fails with `NoSuchInstance` and never creates one: its owner
+does.
+
+| Method                                          | Contract                                       |
+| ----------------------------------------------- | ---------------------------------------------- |
+| `managed_instances(kind)`                       | The live instances of the kind that have a plugin, ordered by lower-cased name. |
+| `instance_by_id(id)`                            | The live instance with the id.                 |
+| `instance_create(kind, name, plugin, settings, now)` | Adds a global instance, or adopts the row that only names a live instance of that name, so the history of the name stays with it. `InstanceExists` if a managed instance has the name ignoring case. |
+| `instance_update(id, settings, expected_updated_at, now)` | Replaces the settings and stamps `updated_at` with `now`, or just past the stored value if that is later. `StaleInstance` if `expected_updated_at` is set and differs. The compare and the write are one transaction. |
+| `instance_restore(row)`                         | Writes a row's name, settings, and both times back, for a caller that has to undo a change. |
+| `instance_unmanage(before)`                     | Makes an instance a row that only names one again, as `before` had it, for a caller that has to undo an `instance_create` that adopted such a row. |
+| `instance_create_owned(kind, owner, name, plugin, settings, now)` | Adds an instance a user owns. Names are unique per owner and kind, ignoring case, and never checked against the global instances' or another owner's: `InstanceExists`. |
+| `instance_rename_owned(id, new, now)`           | Renames an instance a user owns. Rows that refer to it do so by its id. |
+| `remove_instance(kind, name, at)`, `remove_owned_instance(kind, owner, name, at)` | Turn the live instance into a tombstone. A global instance's access list is forgotten. |
+| `instances_forget_user(user, kind, at)`         | Tombstones every live instance of the kind the user owns and gives every row of theirs of that kind no owner, with the name `my:<name>`, which no live instance can have. Their instances of another kind keep their owner, for that kind's own step. Idempotent. What removing a user does last for their instances of a kind. |
+| `instance_admin_disabled(id)`, `instance_admin_disabled_set(id, disabled)` | Whether an admin disabled the live instance, and sets it. `NoSuchInstance` for an instance that isn't live; `InvalidRequest` when setting it on a global instance. |
+| `instance_access(id)`, `instance_accesses(kind)` | The `Access` of a live global instance (`Everyone`, or `Users(set)`), or of every listed instance of a kind. `NoSuchInstance` for an instance that isn't live and global. |
+| `instance_access_set(id, access)`               | Replaces who may use the instance in their own agents, in one transaction. |
+| `instance_create_with_access(kind, name, plugin, settings, access, now)` | `instance_create` that writes the access in the same transaction as the row, so a new instance is never seen with another. |
+| `instance_access_of(user)`, `instance_access_forget_user(user)` | The live instances whose list names the user, and the same with the user taken out of every list. A list this empties stays listed, so no user's agents use the instance. Idempotent. |
+| `instance_awaiting_import(id)`                  | Whether the instance was imported before its settings could be, and still waits for them. |
+| `instance_import_complete(id, settings, now)`   | Stores the settings of an instance that waits for them, stamps it, and ends the wait, in one transaction. `None`, changing nothing, if it doesn't wait (an edit or an earlier completion ended it). |
+| `instances_imported(kind)`                      | Whether the import below has run.              |
+| `instances_import(kind, instances, now)`        | Runs the import once.                          |
+| `instances_import_awaiting(kind, instances, awaiting, now)` | The import with instances that wait for their settings: each of `awaiting` is stored and marked in the same transaction. |
+
+`instances_import` is the one-time import of the `[<kind>.<name>]` tables, with the same shape as
+the [routes](#routes) and [plugin connections](#plugin-connections) imports. If `instances_imported`
+has no row for the kind it inserts one, and makes each instance given an instance of its plugin,
+unless a managed instance already has its name. The marker and the rows are one transaction. It
+returns how many instances it stored, or `None` when the import had run before, whatever it was
+given. `instances_import_awaiting` marks the instances it is given as awaiting in
+`instances_awaiting_import`: a channel's plugin says which of its table's settings are secrets, so
+the channel is stored with no settings until the plugin has answered, and `instance_import_complete`
+stores them. `instance_update` ends the wait too, because what an admin saved is the instance's
+settings.
+
+### What refers to an instance
+
+The store's operations take the kind and touch only that kind's columns. Their methods still take
+and return names, and look the id up (or create the row) inside the transaction.
+
+- A channel is referred to by `sessions.channel_instance_id`, `inbox.instance_id`,
+  `outbox.instance_id`, `workspaces.channel_instance_id` (the channel of a conversation that owns a
+  workspace; a job run's workspace has none), `routes.channel_instance_id`,
+  `archived_conversations.channel_instance_id`, `conversation_titles.channel_instance_id`, and
+  `jobs.channel_instance_id`, the channel of the conversation a runtime job was scheduled in.
+  `Store::job` puts it back into the spec's `conversation.channel`.
+- A provider is referred to by `usage.provider_instance_id` and by `messages.provider_instance_id`,
+  the provider that wrote an assistant message. `MessageMeta::provider` is that instance's name in
+  the stored messages the store returns, and isn't in the `meta` column.
+- An environment is referred to by `workspaces.environment_instance_id` and
+  `ssh_known_hosts.environment_instance_id`.
+- A toolset is referred to by none of these.
 
 Nothing else holds one: `inbox.payload` and `outbox.payload` carry conversations and text but no
 instance name, and identities use the namespace the channel reports, not the instance name.
 
-`instance_rows(kind)` returns, per name, how many rows of that kind use it: sessions, inbox, and
-outbox rows, and workspaces for a channel, usage rows for a provider, workspaces and known SSH hosts
-for an environment, and nothing for a toolset. Workspace rows count in every state, so a `deleted`
-row the sweep hasn't pruned yet still holds its environment's name. It's what the rename commands
-read to see which names have data. It leaves `routes.channel` out on purpose: routes are settings,
-not data, and a route to a removed instance is kept (the routes page flags it), so counting it would
-keep that name from being given to another instance. `instance_routes` returns, per channel
-instance, how many routes name it; `doozers channel rename` reads it to see that a name is used.
+### Renaming
 
-`rename_instance(kind, old, new, hook)` moves the kind's places to the new name in one `IMMEDIATE`
-transaction, runs `hook` inside it after the updates and before the commit, and returns the number
-of rows moved. Rows of another kind with the same name don't move. For a toolset it updates nothing
-and only runs the hook. It refuses with `Conflict` if any row of that kind already uses `new`, so
-two instances' data are never merged (a runtime job whose conversation is on `new` counts, as
+`instance_rows(kind)` returns, per name of a live instance, how many rows of that kind refer to it:
+sessions, inbox, and outbox rows, and workspaces for a channel, usage rows for a provider,
+workspaces and known SSH hosts for an environment, and nothing for a toolset, which the database
+doesn't key by name. Workspace rows count in every state, so a `deleted` row the sweep hasn't pruned
+yet still holds its environment. It's what the rename command reads to see which names have data. It
+leaves routes out on purpose: routes are settings, not data, and a route to a removed instance is
+kept (the routes page flags it), so counting it would keep that name from being given to another
+instance. The rename of a channel instance is the instance manager's, and routes refer to the id.
+The rows of a tombstone don't count.
+
+`rename_instance(kind, old, new, hook)` is one update of the instance's `instances` row, in one
+`IMMEDIATE` transaction that runs `hook` after the update and before the commit. No other row
+changes, because none of them holds the name. It returns how many rows refer to the instance
+(counted before the update), which is what the commands print. Rows of another kind with the same
+name aren't touched. A rename stamps the instance's `updated_at`, so a form opened before is stale.
+A failing hook rolls the update back and comes back as `Error::Hook`; the caller does its filesystem
+work in the hook, so that work and the rename succeed or fail together. The caller still has to undo
+that work if the commit itself fails.
+
+It refuses with `Conflict` if rows of that kind already refer to an instance named `new`, so two
+instances' data are never merged (a runtime job whose conversation is on `new` counts, as
 `RenamedRows::jobs`, and so do an archived chat and a chat title, as
-`RenamedRows::archived_conversations` and `RenamedRows::titles`); routes that already name `new`
-don't count as data and are kept (`RenamedRows::routes` counts the routes moved). A failing hook
-rolls everything back and comes back as `Error::Hook`; the caller does its filesystem work in the
-hook, so that work and the rows succeed or fail together. The caller still has to undo that work if
-the commit itself fails. `messages.meta` is updated without a trigger on the column, so the search
-index is untouched.
+`RenamedRows::archived_conversations` and `RenamedRows::titles`). An instance named `new` with no
+data, such as a configured instance that never ran, gives up the name: it becomes a tombstone, and
+the routes that named it name the renamed instance. Routes don't count as data
+(`RenamedRows::routes` counts the routes of the renamed instance).
 
 ## Web sessions
 
@@ -551,6 +679,7 @@ agent exist, and that no rule hides a later one, is checked by the core before i
 | `route_insert(at, route)`               | Inserts at an index (past the end appends); returns the id.      |
 | `route_update(id, route)`               | Replaces a rule, keeping its place; `false` if there is no such route. |
 | `route_remove(id)`                      | Deletes a route; `false` if there is none.                       |
+| `routes_remove_instance(id)`            | Deletes every route that names the channel instance, live or a tombstone, and returns how many. |
 | `route_move(id, to)`                    | Moves a route to an index; `false` if there is none.             |
 | `routes_imported`                       | Whether the import below has run.                                |
 | `routes_import(routes, now)`            | The one-time import, below.                                      |
@@ -659,11 +788,30 @@ pending code in the sender's namespace, because a wrong code can't be told apart
 of them, and a code for another namespace can't be what the sender guessed at. So two messages with
 one code can't both link, and a code is never used up by a link that failed.
 
+With `channel`, the `<owner>:<name>` of a user's own channel instance, which a message through that
+channel sets, the redemption is scoped to the channel. The owner of a channel decides which sender
+it reports (an IRC server of their own, a mailbox they can write into), so what they link through it
+is theirs on that channel and nowhere else.
+
+- Only the owner's codes are read, and a wrong code is counted against the owner's code alone. A
+  code of another user sent through the channel is a wrong code.
+- The identity goes into `user_channel_identities`, not `user_identities`. It is never one of the
+  user's identities, and no other channel, outbox lookup, or admin page reads it.
+- Whether another user has the same identity elsewhere doesn't matter. `Error::IdentityTaken` is for
+  an identity that is linked on the same channel already.
+- A channel that isn't live refuses the link (`LinkRedeemed::Refused`), and the name of a global
+  instance is `Error::InvalidRequest`.
+- Removing the channel instance and forgetting the user delete the rows, and so does revoking one
+  link, which the owner does on the channel's page.
+
 | Method                                                                 | Contract                                                         |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | `user_link_code_create(user, namespace, code, salt, now, expires_at)`  | Stores a code, replacing the user's code for the namespace. `Error::NoSuchUser`, or `Error::InvalidRequest` for an empty namespace or code or an `expires_at` that isn't after `now`. |
 | `user_link_codes(user)`                                                | The user's codes (namespace, created, expires, attempts), expired ones included, by namespace. |
-| `user_link_code_redeem(namespace, native_id, code, now, max_attempts)` | Links the identity or counts a wrong guess, as above. Returns `LinkRedeemed::Linked(user)` or `LinkRedeemed::Refused`. |
+| `user_link_code_redeem(namespace, native_id, code, now, max_attempts, channel)` | Links the identity or counts a wrong guess, as above. Returns `LinkRedeemed::Linked(user)` or `LinkRedeemed::Refused`. |
+| `user_channel_identities()`                                            | Every identity linked through a live channel instance, as (`channel`, `identity`, `user`, `verified_at`), with the channel as `<owner>:<name>`. |
+| `user_channel_identities_of(channel)`                                  | The same for one channel instance, by id. The channel's page lists them. |
+| `user_channel_identity_remove(channel, identity)`                      | Deletes one link of a channel instance (`identity` is the joined `<namespace>:<native id>`); `false` if there was none. The owner revokes a link this way. |
 | `user_link_codes_prune(cutoff)`                                        | Deletes the codes that expired at or before `cutoff`.            |
 
 ## User passwords
@@ -822,35 +970,68 @@ user disabled:
    `chat_deleted` for a conversation's and `job_run_ended` for a job run's), then calls
    `workspaces_forget_user`. A plugin that can't be reached leaves the workspace `deleting`, which
    the sweep finishes.
-5. It deletes every secret under `users/<user>/` in the secret store, SSH keys included.
-6. It deletes the user's private memories in every `agents/<agent>/memory.db`.
-7. It removes `users/<user>/`.
-8. It deletes the user (`Users::remove`), which cascades to their identities.
-9. It writes the summaries of the group sessions `user_data_forget` returned again
-   (`AgentLoop::recompact_session`). It starts right after step 3, since only that call knows which
-   sessions lost summaries, and runs in the background, so the admin doesn't wait for the model and
-   the removal's lock is released. It compacts as a turn does, outside a turn: summary requests to
-   the agent's compaction model, each rolling the previous summary and the next messages into one,
-   until the history is under the compaction threshold. The size is estimated from the messages,
-   never from recorded usage. It is best effort: a provider that can't be reached is logged, and the
-   session's next turn compacts what is left.
+5. It stops and removes the instances the user owns, each through the manager of its kind
+   (`ForgetOptions::instances`, [Instances](instances.md#instances-users-own)), which deletes the
+   instance's secrets and data. After each manager, it calls `Store::instances_forget_user` for the
+   manager's kind, which turns the user's remaining live rows of that kind into tombstones with no
+   settings, clears the owner of every row, and names each `my:<name>`, so the usage history that
+   refers to an instance by id outlives the user without them. The call finds nothing the second
+   time. An instance that its manager refuses to remove, one of a locked plugin, is logged and
+   skipped, so it can't keep the user from being removed. The model providers aren't in this step:
+   step 7 removes them.
+6. It deletes every secret under `users/<user>/` in the secret store, SSH keys included.
+7. It removes the model providers the user owns through the provider manager (`owned_rows`, then
+   `remove` for each, which stops and withdraws the provider and deletes its secrets), then calls
+   `instances_forget_user` for the provider kind, which gives the tombstones no owner and the name
+   `my:<name>` and leaves the user's instances of another kind to that kind's own step. It takes the
+   user out of every global provider's access list (`forget_access`, which also tells the registry).
+   Running it again finds nothing to do.
+8. It deletes the agents the user owns (`AgentConfig::owner`), one by one, holding the agent
+   manager's lock so that none is created or edited meanwhile. Each is taken out of the running
+   configuration (`LiveConfig::remove_agent`), its `memory.db` is closed (`MemoryDbs::close`), its
+   runtime jobs and last-run times are deleted (`agent_jobs_delete`), and `agents/<agent>/` is
+   renamed atomically to `agents/.<agent>.deleting`, which config loading skips like any dot name,
+   and then deleted with everything in it, shared memories included. The rename comes first so a
+   deletion that fails partway can't leave an `agents/<agent>/` without its `agent.toml`, which
+   would stop the next start. The directory is deleted, not moved to `trash/agents/` as an admin's
+   removal of an agent does, because the memories are the user's data and the trash isn't read by
+   Doozers or backed up. If the jobs or the rename fail, the agent is put back in the configuration
+   (`LiveConfig::add_agent`) untouched and the removal stops, so a retry finds the agent again. If
+   deleting the renamed directory fails, it is logged and the removal goes on; the sweep of
+   unfinished creations at startup (`remove_stale_staging`) deletes `.<agent>.deleting` directories
+   too.
+9. It deletes the user's private memories in every other `agents/<agent>/memory.db`. The agents
+   deleted in step 8 are gone from `agents/`, so they have none left to read.
+10. It removes `users/<user>/`.
+11. It deletes the user (`Users::remove`), which cascades to their identities.
+12. It writes the summaries of the group sessions `user_data_forget` returned again
+    (`AgentLoop::recompact_session`). It starts right after step 3, since only that call knows which
+    sessions lost summaries, and runs in the background, so the admin doesn't wait for the model and
+    the removal's lock is released. It compacts as a turn does, outside a turn: summary requests to
+    the agent's compaction model, each rolling the previous summary and the next messages into one,
+    until the history is under the compaction threshold. The size is estimated from the messages,
+    never from recorded usage. It is best effort: a provider that can't be reached is logged, and
+    the session's next turn compacts what is left.
 
 Every step finds its work again from what is stored, so a retry skips what is done: the user row,
-which names the user until step 8, is how a retry finds them. A disabled user that is forgotten
-again is handled as any other. `trash/agents/` holds the `memory.db` of agents removed earlier,
-which Doozers doesn't read, so it isn't touched. Blobs that only deleted messages referenced are
-left to the [blob sweep](#sweep), which finds references by scanning the tables, so a message that
-is gone keeps none.
+which names the user until step 11, is how a retry finds them, and the agents' `owner` is how it
+finds theirs. A disabled user that is forgotten again is handled as any other. `trash/agents/` holds
+the `memory.db` of agents removed earlier, which Doozers doesn't read, so it isn't touched. Blobs
+that only deleted messages referenced are left to the [blob sweep](#sweep), which finds references
+by scanning the tables, so a message that is gone keeps none.
 
 ## Toolsets
 
-`toolsets` holds the MCP toolsets that the web UI creates and edits: one row per toolset, `spec`
-being the JSON of its definition. The store keeps the spec as the text it was given and checks
-nothing about it; parsing it and validating it (the command, the sandbox, the secrets) is the core's
-business (`doozers_core::config`), done before it writes. `name` is the primary key with
-`COLLATE NOCASE`, so `Files` and `files` can't both exist and every lookup by name ignores ASCII
-case; the row keeps the spelling it was written with. Because the table is in `doozers.db`, a
-[backup](backups.md) covers the toolsets with no extra step, and a restore brings them back.
+`toolsets` holds the remote MCP servers that earlier versions stored, one row per server, `spec`
+being the JSON of its definition. Toolsets are instances now, rows of [`instances`](#instances), and
+Doozers imports each stored server as an instance of the built-in `mcp` plugin every time it starts
+(`toolset_import`), which deletes the row. A row stays when an instance already has its name or its
+spec can't be read, and the MCP servers page lists it until it is imported. The store keeps the spec
+as the text it was given and checks nothing about it; parsing it is the core's business
+(`doozers_core::config`). `name` is the primary key with `COLLATE NOCASE`, so `Files` and `files`
+can't both exist and every lookup by name ignores ASCII case; the row keeps the spelling it was
+written with. Because the table is in `doozers.db`, a [backup](backups.md) covers the rows that are
+left with no extra step, and a restore brings them back.
 
 | Method                                         | Contract                                                      |
 | ---------------------------------------------- | ------------------------------------------------------------- |
@@ -858,24 +1039,43 @@ case; the row keeps the spelling it was written with. Because the table is in `d
 | `toolset_insert(name, spec, now)`              | Adds a toolset; `Error::ToolsetExists` if the name is taken in any case. |
 | `toolset_update(name, spec, expected_updated_at, now)` | Replaces the spec and sets `updated_at`; `Error::NoSuchToolset` if absent, `Error::StaleToolset` on a stale expectation. |
 | `toolset_remove(name)`                         | Deletes a toolset; `false` if there is none.                  |
-| `toolset_rename(old, new, now)`                | Renames a row, keeping `created_at`; `Error::NoSuchToolset` if `old` is absent, `Error::ToolsetExists` if `new` is another toolset's name. A change of case alone is allowed. |
-| `toolset_restore(name, row)`                   | Writes a row it read before over the toolset called `name`: its name, spec, and both times, exactly. `Error::NoSuchToolset` if `name` is absent, `Error::ToolsetExists` if `row.name` is another toolset's name. |
+| `toolset_import(name, plugin, settings, now)`  | Makes the stored toolset `name` an instance of `plugin` with `settings`, and deletes its row, in one transaction. The instance keeps the id the name had, and adopts the row that only names a live instance of that name, so its history stays with it. `Error::NoSuchToolset` if `name` has no row, `Error::InstanceExists` if a managed toolset instance has the name. |
 
-All of them return the stored row (`StoredToolset`: name, spec, `created_at`, `updated_at`) except
-`toolsets`, `toolset_remove`, and `toolset_restore`, which a caller uses to take back a change it
-made (a failed rename), leaving the row as it was, `updated_at` included. `toolset_insert`,
-`toolset_update`, and `toolset_rename` take a `now` as their last argument, like the other methods
-that depend on the current time. Insert stamps both times with it. Update and rename stamp
-`updated_at` with it too, but never earlier than a millisecond past the stored value, so two changes
-in one millisecond, or after the clock stepped back, are told apart.
+`toolset_insert` and `toolset_update` return the stored row (`StoredToolset`: name, spec,
+`created_at`, `updated_at`), `toolsets` returns every row, `toolset_remove` whether it removed one,
+and `toolset_import` returns the new instance. `toolset_insert` and `toolset_update` take a `now` as
+their last argument, like the other methods that depend on the current time. Insert stamps both
+times with it. Update stamps `updated_at` with it too, but never earlier than a millisecond past the
+stored value, so two changes in one millisecond, or after the clock stepped back, are told apart.
 
 `updated_at` is the stale-update token, as it is for memories. A caller that loaded a toolset passes
 the `updated_at` it saw; if the stored value differs, someone changed the toolset in between, and
 `toolset_update` fails with `Error::StaleToolset` without changing anything. The compare and the
-write are one transaction. `None` skips the check, for a caller that means to overwrite. A rename
-also moves `updated_at`, so a form loaded before a rename is stale too (and its name no longer finds
-the row). The absence check comes first: a missing toolset is `NoSuchToolset` whatever else is
-wrong.
+write are one transaction. `None` skips the check, for a caller that means to overwrite. The absence
+check comes first: a missing toolset is `NoSuchToolset` whatever else is wrong.
+
+## Plugin connections
+
+`plugins` holds how the core connects to each remote plugin: one row per plugin that has had its
+credentials set, `connection` being the JSON of the settings the core owns (the auth method, and for
+OAuth the token URL, client id, and scopes). The credentials are secrets, in the secret store, so
+the table holds none. The store keeps `connection` as the text it was given and checks nothing about
+it; the core parses and validates it before it writes. A plugin with no row has no credentials yet.
+Only channels and environments have rows (`Error::InvalidRequest` for another kind), and `name` is
+`COLLATE NOCASE`, as it is for toolsets.
+
+| Method                                    | Contract                                                         |
+| ----------------------------------------- | ---------------------------------------------------------------- |
+| `plugins`                                 | Every row, ordered by kind, then lower-cased name.               |
+| `plugin(kind, name)`                      | The row, if the plugin has one.                                  |
+| `plugin_set(kind, name, connection, now)` | Adds the row, or replaces `connection` and `updated_at` and keeps the name and `created_at`. |
+| `plugins_imported`                        | Whether the import below has run.                                |
+| `plugins_import(plugins, now)`            | Runs the import once.                                            |
+
+`plugins_import` is the one-time import of the `auth` of the `doozers.toml` tables, with the same
+shape as the [routes](#routes) import. If `plugins_imported` has no row it inserts one, and stores
+each plugin that has no row yet. The marker and the rows are one transaction. It returns how many
+rows it stored, or `None` when the import had run before, whatever it was given.
 
 ## Secrets
 
@@ -923,12 +1123,13 @@ secret.
 
 `ssh_known_hosts` holds the host keys that `ssh` in a workspace trusts, one set per environment
 instance ([SSH](ssh.md#known-hosts)). A row is one key of one host: a host may have a key of each
-type, and `UNIQUE (environment, host, port, public_key)` allows no key twice. The core normalizes
-the host, parses and fingerprints the key, and decides what a lookup means. The store enforces the
-uniqueness and makes the two ways in atomic. `id` is `AUTOINCREMENT`, so a deleted key's id is never
-reused and a page that was open before a delete can't delete the next key recorded. Rows move with
-`doozers environment rename` (`InstanceRows::known_hosts`, `RenamedRows::known_hosts`), and a
-[backup](backups.md) holds them with the rest of `doozers.db`.
+type, and `UNIQUE (environment_instance_id, host, port, public_key)` allows no key twice. The core
+normalizes the host, parses and fingerprints the key, and decides what a lookup means. The store
+enforces the uniqueness and makes the two ways in atomic. `id` is `AUTOINCREMENT`, so a deleted
+key's id is never reused and a page that was open before a delete can't delete the next key
+recorded. A row refers to its environment instance by id, so it stays with the instance through
+`doozers environment rename` (`InstanceRows::known_hosts` counts them), and a [backup](backups.md)
+holds them with the rest of `doozers.db`.
 
 | Method                                         | Contract                                                         |
 | ---------------------------------------------- | ---------------------------------------------------------------- |
@@ -947,9 +1148,9 @@ cycle, the sweep, and the reconciliation are in [Environments](environments.md).
 `id` (`ws-` and 20 hex digits), and the plugin labels its resources with it, so a plugin's list and
 the table meet on the id alone.
 
-An owner is a conversation (`agent`, `channel`, `conversation`: the key of a session, and `user_id`
-for a direct conversation, null for a group's) or an isolated job run (`job_session`, a
-`sessions.id` with no foreign key, because a run that replies `NO_REPLY` deletes its session while
+An owner is a conversation (`agent`, `channel_instance_id`, `conversation`: the key of a session,
+and `user_id` for a direct conversation, null for a group's) or an isolated job run (`job_session`,
+a `sessions.id` with no foreign key, because a run that replies `NO_REPLY` deletes its session while
 the workspace may still need cleaning up). A `CHECK` allows exactly one form. `state` is `creating`,
 `active`, `deleting` (the owner's slot is free but the plugin hasn't confirmed the delete), or
 `deleted`; `deleted_at` and `delete_reason` are set exactly when the state is `deleting` or

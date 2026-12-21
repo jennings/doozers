@@ -1,20 +1,24 @@
 # Writing a plugin
 
-This page shows how to write a channel plugin in Rust with the `doozers-plugin-sdk` crate.
+This page shows how to write a channel or provider plugin in Rust with the `doozers-plugin-sdk`
+crate.
 
 Channels other than the built-in web chat are plugins. A channel plugin is a binary named
 `doozers-channel-<name>`, found in `<DOOZERS_HOME>/plugins/` or on `PATH`. Doozers starts one
-process for each configured instance.
+process for each configured instance. A model provider that Doozers doesn't have built in is a
+plugin too, named `doozers-provider-<name>`. [Writing a provider](#writing-a-provider) shows how it
+differs.
 
-Model providers are built in for now. Toolsets are ordinary MCP servers and need no SDK.
+Toolsets are ordinary MCP servers and need no SDK.
 
 ## What Doozers does for you
 
 Doozers starts the plugin in a sandbox. The only directory it can write to is the instance's data
-directory, `<DOOZERS_HOME>/data/channel/<instance>/`.
+directory, `<DOOZERS_HOME>/data/channel/<id>/`, named by the instance's id (shown as **Id** on the
+channel's page in the web UI), so a rename moves nothing.
 
 Doozers sends the plugin the instance's `config` table with secrets already filled in. A plugin
-never reads `doozers.toml` or `secrets.toml`, and never listens on a socket.
+never reads `doozers.toml`, and never listens on a socket.
 
 The SDK handles the connection to Doozers. You write a type that implements the `Channel` trait from
 `doozers-types`. It says what the channel can do, produces inbound events, takes acks, and sends
@@ -119,6 +123,7 @@ says that it's a Doozers plugin and exits. An operator can also run it as a
   jobs and login codes need it.
 - `requested_grants`: sandbox grants to suggest to the operator. They're shown in `doozers status`
   and never applied by themselves.
+- `instance_fields`: the settings an instance has ([Declare your settings](#declare-your-settings)).
 
 Call `run(configure)` first thing in `main` and return its exit code. `configure` runs when Doozers
 sends the instance config.
@@ -132,6 +137,52 @@ non-empty, without spaces. Instances in the same namespace share identities.
 
 Keep your state, such as session files and cursors, in `ctx.data_dir()`. It's the instance's own
 directory, kept across restarts and upgrades. The `doozers-sdk/` subdirectory belongs to the SDK.
+
+## Declare your settings
+
+List the settings your channel accepts with `instance_fields`. Each `InstanceField` has a key, a
+label and help text for a form, a type, whether it's required, a default, and whether it's a secret:
+
+```rust
+use doozers_plugin_sdk::doozers_types::InstanceField;
+
+ChannelPlugin::new("example", env!("CARGO_PKG_VERSION"))
+    .instance_fields([
+        InstanceField::string("server")
+            .label("Server")
+            .help("The chat server's host name.")
+            .required(),
+        InstanceField::integer("port").label("Port").default_value(6697),
+        InstanceField::choice("tls", ["implicit", "starttls"]).label("TLS"),
+        InstanceField::string_list("rooms").label("Rooms to join"),
+        InstanceField::string("password").label("Password").secret(),
+    ])
+```
+
+The types are:
+
+- `string`, `integer`, `boolean`, and `choice` (an enum, with its values, and optionally a label for
+  each value that a form shows in place of it)
+- `string_list`, a list of strings
+- `byte_size`, a whole number of bytes or text such as `"50 MiB"`, the way `ByteSize` reads it
+- `duration`, text such as `"30s"` or `"1h30m"`, the way `HumanDuration` reads it
+- `string_map`, a table of strings to strings, such as HTTP headers
+
+A key is a name in the instance's `config` table. Write `imap.host` for the `host` key of an `imap`
+table. A secret is a `string` or a `string_map`. Mark a value that spans lines, such as a PEM
+certificate, with `multiline`, so a form offers a text area.
+
+Doozers checks an instance's `config` against the fields before it calls your `configure`. It
+refuses a key that no field declares, a required field that isn't set, and a value of the wrong
+type. List every key your `configure` accepts. Your own validation still runs afterwards, for what a
+field can't say, such as a port range.
+
+A setting left blank, an empty string or one of only spaces, counts as not set. Your `configure`
+doesn't see it at all, so it applies the default as it does for a key that isn't there.
+
+A plugin that declares no fields isn't checked, and declaring an empty list says it has no settings.
+
+Check your list with `doozers_types::check_fields` in a test.
 
 ## Inbound events
 
@@ -176,6 +227,109 @@ They're only valid until `send` returns.
 If a recipient can't be reached right now, such as an IRC account that isn't online, return
 `Error::Unavailable`. Doozers retries later.
 
+## Writing a provider
+
+A provider plugin gives agents a model API that Doozers doesn't have built in. It's a binary named
+`doozers-provider-<name>` that hands a `Provider` from `doozers-types` to `ProviderPlugin::run`. The
+Cargo setup, the settings, the TLS, lifecycle, and logging advice, and
+[running it remotely](#running-a-plugin-remotely) are as for a channel. The sandbox gives a provider
+network access by default.
+
+```rust
+use std::process::ExitCode;
+
+use futures::stream::{self, BoxStream, StreamExt as _};
+use doozers_plugin_sdk::doozers_types::{
+    Block, BlockKind, CompletionEvent, CompletionRequest, InstanceField, ModelInfo, Provider,
+    Result, StopReason, Usage,
+};
+use doozers_plugin_sdk::{Configure, ProviderPlugin, async_trait};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    api_key: String,
+}
+
+struct Example {
+    api_key: String,
+}
+
+#[async_trait]
+impl Provider for Example {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        // ask the service which models this API key can use
+        Ok(vec![ModelInfo {
+            id: "example-1".into(),
+            display_name: Some("Example 1".into()),
+            context_window: Some(32_000),
+            max_output_tokens: None,
+            media_types: vec!["image/png".into()],
+            reasoning: false,
+        }])
+    }
+
+    async fn complete(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<BoxStream<'static, Result<CompletionEvent>>> {
+        // send req to the service and translate its streamed answer
+        let text = "Hello!".to_owned();
+        Ok(stream::iter([
+            CompletionEvent::BlockStart { index: 0, kind: BlockKind::Text, tool: None },
+            CompletionEvent::TextDelta { index: 0, text: text.clone() },
+            CompletionEvent::BlockStop { index: 0, block: Block::text(text) },
+            CompletionEvent::Usage(Usage::default()),
+            CompletionEvent::Stop(StopReason::EndTurn),
+        ])
+        .map(Ok)
+        .boxed())
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    ProviderPlugin::new("example", env!("CARGO_PKG_VERSION"))
+        .media_types(["image/png"])
+        .instance_fields([InstanceField::string("api_key").label("API key").required().secret()])
+        .run(|ctx: Configure| async move {
+            let config: Config = ctx.parse_config()?;
+            Ok(Example { api_key: config.api_key })
+        })
+        .await
+}
+```
+
+Install the binary where Doozers finds it and define the plugin in `doozers.toml`. A provider plugin
+has no `config` table: you add its instances on the **Model providers** page of the web UI, where
+the form is built from your `instance_fields`.
+
+```toml
+[provider.example]
+```
+
+What a provider does:
+
+- `list_models` returns the models the instance serves. Say what each accepts in `media_types` and
+  whether it can `reasoning`, and give a `context_window` if you know it. Doozers works against it
+  when it compacts a long conversation.
+- `complete` returns a stream of events in the order the `Provider` trait describes. Each block is a
+  `BlockStart`, deltas for its index, and a `BlockStop` with the whole block. The whole block is
+  what Doozers stores, so include any provider data that must go back unchanged in an `Opaque`
+  block. A usage event carries running totals, and the last one wins. The stream ends with `Stop`.
+- Return `Error::Unavailable` for a failure that may pass on its own, such as a rate limit,
+  overload, a timeout, or a service that's down. Any other error is final. Either one ends the turn
+  with its message, so don't put a secret in it.
+- Dropping the stream cancels the completion. Stop the request to the service when yours is dropped,
+  which usually happens by itself.
+- Doozers uploads the media a request refers to before it calls `complete`. Read the bytes with
+  `ctx.blobs().read(&media)`, which you keep a clone of in your provider, while you build your
+  request or stream the answer. They're deleted when the response stream is dropped.
+
+A provider gets the instance's settings in `Configure`. Mark the API key `secret`, so Doozers keeps
+it out of logs and never shows it again. A remote provider plugin gets one connection for each
+instance, so its operator should know that it holds every connected instance's keys in memory.
+
 ## TLS
 
 For outgoing TLS connections, use the SDK's `tls` module, which is on by default. Its `rustls`
@@ -202,8 +356,8 @@ the network as a [remote plugin](configuration.md#remote-plugins).
 
 A plugin built with `run` already does this: `doozers-channel-example serve` takes its listen
 address, data directory, TLS files, and token from flags or a file, as
-[Running a plugin on another machine](remote-plugins.md) describes. The plugin's own settings still
-come from the instance's `config` in `doozers.toml`.
+[Running a plugin on another machine](remote-plugins.md) describes. The plugin's own settings come
+from each instance, in `Configure`.
 
 For your own command line, call `serve_remote` instead of `run`. The rest of `src/main.rs` stays as
 above, and `tokio` needs its `net` feature:
@@ -236,16 +390,17 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-The directory you pass is the plugin's data directory (`ctx.data_dir()`). It's created if it doesn't
-exist.
+The directory you pass is where the plugin keeps its state. It's created if it doesn't exist. Each
+instance gets a subdirectory of its own as `ctx.data_dir()`, which is kept across connections and
+deleted when Doozers removes the instance.
 
 Choose how the plugin checks Doozers' calls:
 
-- `RemoteAuth::Bearer(token)` accepts only calls carrying the token from the instance's
-  `auth = { bearer = ... }`.
-- With `auth = { oauth = ... }`, Doozers gets access tokens from your OAuth server. Check them with
-  `RemoteAuth::verify(|token| ...)`, by signature or introspection. It runs on every call, so cache
-  slow checks.
+- `RemoteAuth::Bearer(token)` accepts only calls carrying the bearer token that an admin set on the
+  plugin's page in the web UI.
+- With OAuth client credentials set on that page, Doozers gets access tokens from your OAuth server.
+  Check them with `RemoteAuth::verify(|token| ...)`, by signature or introspection. It runs on every
+  call, so cache slow checks.
 - `RemoteAuth::None` accepts anyone who can reach the port.
 
 `.tls(...)` takes your certificate chain and key in PEM. Doozers checks the certificate against the
@@ -253,9 +408,25 @@ public Mozilla roots and the host name in `address`, so use a certificate from a
 Let's Encrypt. Without TLS, Doozers only connects to an address on its own machine, unless the
 instance sets `insecure = true`.
 
-Doozers connects at its startup and again after a lost connection. It calls `configure` only the
-first time, and the channel you built stays. Restart the plugin to change its config. Events not yet
-acknowledged wait in the data directory for the next connection.
+Doozers opens a connection for each instance of your plugin, at its startup and again after a lost
+connection, and calls `configure` with that instance's settings on each. Each connection has its own
+channel, so two instances with different settings run side by side in one process. Closing a
+connection drops its channel, and the next connection of the instance builds a new one.
+
+An instance's files and unacknowledged events outlive its connections. The SDK keeps `data_dir()`,
+the blobs, and the events Doozers hasn't acknowledged in a directory of the instance's own, and a
+new connection of the instance finds them there. Doozers drops an event it already stored, by event
+id, so an event sent again does no harm. The SDK deletes the directory when Doozers removes the
+instance, and when no connection has used it for 30 days.
+
+Only one channel of an instance exists at a time. If a connection configures an instance that
+another connection still holds, the SDK closes the old one and drops its channel before it calls
+`configure`, so a plugin logs in to its network once. Doozers reconnects now and then, so stop a
+channel's own tasks when the channel is dropped.
+
+**The plugin holds the settings of every connected instance in its memory, secrets included.** Keep
+one instance's settings and data away from another's, and don't share them in statics or between the
+channels you build. Operators should launch plugins whose users don't trust each other.
 
 The plugin runs until it gets `SIGINT` or `SIGTERM`, or the future given to `shutdown_on` completes.
 Doozers never stops it.

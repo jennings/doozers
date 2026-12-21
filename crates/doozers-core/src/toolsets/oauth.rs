@@ -2,15 +2,17 @@
 //! authorization spec): the authorization code grant with PKCE, against endpoints discovered from
 //! the server's URL, through `rmcp`'s `auth` module.
 //!
-//! A user's tokens are one secret of their own space, `users/<user>/toolsets/<name>/oauth-token`
+//! A user's tokens are one secret of their own space, `users/<user>/instances/<id>/oauth-token`
 //! ([`credentials::user_token_path`]): `rmcp`'s `StoredCredentials` as JSON, written when they
 //! sign in and each time a token is refreshed ([`UserTokens`]), with the authorization server's
 //! issuer and token endpoint as they were at sign-in. A connection is refused when the server now
 //! names another authorization server, so a server that changes hands can't collect the refresh
 //! tokens and the client secret.
 //!
-//! Every OAuth request goes through [`OAuthHttp`], which keeps them to the addresses the MCP
-//! server's URL allows ([`address`]).
+//! Every OAuth request goes through [`OAuthHttp`], which keeps them to the addresses allowed for
+//! the MCP server. For a server an admin created, those are the addresses its URL names
+//! ([`address`]). For a server a user created, they are the public addresses and the networks of
+//! `[core] user_networks`, over HTTPS ([`AddressPolicy`]).
 //!
 //! [`UserOAuthToolset`] is the toolset the registry holds for such a server. It is
 //! [per-user](Toolset::per_user): each user is offered the tools their own connection lists, and
@@ -24,7 +26,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::Response;
-use doozers_store::BlobStore;
+use doozers_store::{BlobStore, InstanceId};
 use doozers_types::{
     CallContext, Error, Result, Skill, SkillSummary, ToolCall, ToolCallHandle, ToolSpec, Toolset,
     UserId,
@@ -40,8 +42,9 @@ use url::Url;
 
 use self::address::{Policy, Resolver};
 use super::credentials;
-use crate::config::{InstanceName, Remote, Secret, UserOAuth};
+use crate::config::{InstanceName, Remote, Secret, ToolsetInstance, UserOAuth};
 use crate::mcp::{HttpServer, McpToolset};
+use crate::net::AddressPolicy;
 use crate::secrets::{SecretError, SecretPath, SecretProvider};
 
 /// How long one OAuth request (discovery, registration, token) may take.
@@ -55,90 +58,134 @@ const MAX_OAUTH_BODY: usize = 1 << 20;
 const MAX_OAUTH_REDIRECTS: usize = 5;
 
 mod address;
+#[cfg(test)]
+mod tests;
 
 /// The client name a dynamically registered client gets.
 const CLIENT_NAME: &str = "Doozers";
 
+/// The rule an [`OAuthHttp`] keeps its requests to.
+enum Rule {
+    /// An MCP server an admin created: the addresses its own URL names ([`address::Policy`]).
+    Server(Policy),
+    /// An MCP server a user created: [`AddressPolicy::user`].
+    User(AddressPolicy),
+}
+
+impl Rule {
+    /// Why a request to `url` is refused, if it is. The names of the user rule are resolved, so
+    /// that the reason names the address.
+    async fn check(&self, url: &Url) -> std::result::Result<(), String> {
+        match self {
+            Self::Server(policy) if policy.allows_url(url) => Ok(()),
+            Self::Server(_) => Err(format!(
+                "an OAuth request to {url} is refused: the MCP server may not send Doozers there"
+            )),
+            Self::User(addresses) => addresses
+                .check_saved(url)
+                .await
+                .map_err(|refusal| format!("an OAuth request to {url} is refused: {refusal}")),
+        }
+    }
+}
+
 /// The HTTP client of the OAuth requests for one MCP server: Doozers' TLS settings
-/// ([`tls_client_builder`](crate::net::tls_client_builder): bundled roots only), a timeout, a
-/// limit on the body, and only the addresses the server's URL allows ([`address::Policy`]), for
-/// the request, each address its host resolves to, and each redirect. Redirects are followed only
-/// where `rmcp` asks for it (dynamic client registration), never for a token request, which
-/// carries the client secret or a code.
+/// ([`tls_client_builder_for`](crate::net::tls_client_builder_for): bundled roots only), a
+/// timeout, a limit on the body, and only the addresses its [`Rule`] allows, for the request, each
+/// address its host resolves to, and each redirect. Redirects are followed only where `rmcp` asks
+/// for it (dynamic client registration), never for a token request, which carries the client
+/// secret or a code.
 struct OAuthHttp {
-    policy: Policy,
+    rule: Rule,
     follow: reqwest::Client,
     stop: reqwest::Client,
 }
 
 impl OAuthHttp {
-    fn for_server(server: &Url) -> Result<Self> {
-        let policy = Policy::for_server(server);
+    /// The client for the MCP server at `server`, created by an admin if `addresses` is
+    /// unrestricted, and by a user otherwise.
+    fn for_server(server: &Url, addresses: &AddressPolicy) -> Result<Self> {
+        let (rule, follow) = if addresses.is_restricted() {
+            (
+                Rule::User(addresses.clone()),
+                addresses.redirect_policy(MAX_OAUTH_REDIRECTS),
+            )
+        } else {
+            let policy = Policy::for_server(server);
+            let checked = policy.clone();
+            let follow = reqwest::redirect::Policy::custom(move |attempt| {
+                if !checked.allows_url(attempt.url()) {
+                    let refused = format!("a redirect to {} is refused", attempt.url());
+                    attempt.error(refused)
+                } else if attempt.previous().len() > MAX_OAUTH_REDIRECTS {
+                    attempt.error("too many redirects")
+                } else {
+                    attempt.follow()
+                }
+            });
+            (Rule::Server(policy), follow)
+        };
         let build = |redirect| {
-            crate::net::tls_client_builder()?
+            let builder = crate::net::tls_client_builder_for(addresses)?;
+            let builder = match &rule {
+                Rule::Server(policy) => builder.dns_resolver(Arc::new(Resolver(policy.clone()))),
+                Rule::User(_) => builder,
+            };
+            builder
                 .timeout(OAUTH_TIMEOUT)
-                .dns_resolver(Arc::new(Resolver(policy.clone())))
                 .redirect(redirect)
                 .build()
                 .map_err(Error::other)
         };
-        let checked = policy.clone();
-        let follow = reqwest::redirect::Policy::custom(move |attempt| {
-            if !checked.allows_url(attempt.url()) {
-                let refused = format!("a redirect to {} is refused", attempt.url());
-                attempt.error(refused)
-            } else if attempt.previous().len() > MAX_OAUTH_REDIRECTS {
-                attempt.error("too many redirects")
-            } else {
-                attempt.follow()
-            }
-        });
         Ok(Self {
             follow: build(follow)?,
             stop: build(reqwest::redirect::Policy::none())?,
-            policy,
+            rule,
         })
+    }
+}
+
+impl OAuthHttp {
+    /// Sends `request` if the [`Rule`] allows it, following redirects if `follow`.
+    async fn send(
+        &self,
+        request: reqwest::Request,
+        follow: bool,
+    ) -> std::result::Result<Response<Vec<u8>>, OAuthHttpClientError> {
+        let client = if follow { &self.follow } else { &self.stop };
+        if let Err(refused) = self.rule.check(request.url()).await {
+            return Err(refused.into());
+        }
+        let response = client
+            .execute(request)
+            .await
+            .map_err(|error| Box::new(error) as OAuthHttpClientError)?;
+        let mut builder = Response::builder().status(response.status());
+        for (name, value) in response.headers() {
+            builder = builder.header(name, value);
+        }
+        let mut body = Vec::new();
+        let mut chunks = response.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|error| Box::new(error) as OAuthHttpClientError)?;
+            if body.len() + chunk.len() > MAX_OAUTH_BODY {
+                return Err(format!("the response is larger than {MAX_OAUTH_BODY} bytes").into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        builder
+            .body(body)
+            .map_err(|error| Box::new(error) as OAuthHttpClientError)
     }
 }
 
 impl OAuthHttpClient for OAuthHttp {
     fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
         Box::pin(async move {
-            let client = match request.redirect_policy {
-                OAuthHttpRedirectPolicy::Follow => &self.follow,
-                _ => &self.stop,
-            };
+            let follow = matches!(request.redirect_policy, OAuthHttpRedirectPolicy::Follow);
             let request = reqwest::Request::try_from(request.request)
                 .map_err(|error| Box::new(error) as OAuthHttpClientError)?;
-            if !self.policy.allows_url(request.url()) {
-                return Err(format!(
-                    "an OAuth request to {} is refused: the MCP server may not send Doozers there",
-                    request.url()
-                )
-                .into());
-            }
-            let response = client
-                .execute(request)
-                .await
-                .map_err(|error| Box::new(error) as OAuthHttpClientError)?;
-            let mut builder = Response::builder().status(response.status());
-            for (name, value) in response.headers() {
-                builder = builder.header(name, value);
-            }
-            let mut body = Vec::new();
-            let mut chunks = response.bytes_stream();
-            while let Some(chunk) = chunks.next().await {
-                let chunk = chunk.map_err(|error| Box::new(error) as OAuthHttpClientError)?;
-                if body.len() + chunk.len() > MAX_OAUTH_BODY {
-                    return Err(
-                        format!("the response is larger than {MAX_OAUTH_BODY} bytes").into(),
-                    );
-                }
-                body.extend_from_slice(&chunk);
-            }
-            builder
-                .body(body)
-                .map_err(|error| Box::new(error) as OAuthHttpClientError)
+            self.send(request, follow).await
         })
     }
 }
@@ -166,10 +213,10 @@ impl OAuthContext {
         }
     }
 
-    /// The tokens of `user` for the toolset `name`, as `rmcp` stores them, issued by the
+    /// The tokens of `user` for the toolset instance `id`, as `rmcp` stores them, issued by the
     /// authorization server `endpoints` names.
-    fn tokens(&self, user: &UserId, name: &str, endpoints: Endpoints) -> Result<UserTokens> {
-        let path = credentials::user_token_path(user, name).map_err(Error::InvalidRequest)?;
+    fn tokens(&self, user: &UserId, id: InstanceId, endpoints: Endpoints) -> Result<UserTokens> {
+        let path = credentials::user_token_path(user, id).map_err(Error::InvalidRequest)?;
         let lock = self
             .refreshing
             .lock()
@@ -186,36 +233,37 @@ impl OAuthContext {
         })
     }
 
-    /// An authorization manager for the MCP server at `url` with no client and no tokens yet:
-    /// discovery runs on it.
-    async fn manager(&self, url: &Url) -> std::result::Result<AuthorizationManager, AuthError> {
+    /// An authorization manager for the MCP server at `url`, whose requests `addresses` limits,
+    /// with no client and no tokens yet: discovery runs on it.
+    async fn manager(
+        &self,
+        url: &Url,
+        addresses: &AddressPolicy,
+    ) -> std::result::Result<AuthorizationManager, AuthError> {
         let http: Arc<dyn OAuthHttpClient> = Arc::new(
-            OAuthHttp::for_server(url)
+            OAuthHttp::for_server(url, addresses)
                 .map_err(|error| AuthError::InternalError(error.to_string()))?,
         );
         AuthorizationManager::new_with_oauth_http_client(url.as_str(), http).await
     }
 
-    /// The users signed in to the toolset `name`, ordered by id.
+    /// The users signed in to the toolset instance `id`, ordered by id.
     ///
     /// # Errors
     ///
     /// The secret store failed.
     pub(crate) async fn signed_in(
         &self,
-        name: &str,
+        id: InstanceId,
     ) -> std::result::Result<Vec<UserId>, SecretError> {
-        Ok(credentials::owned(self.secrets.as_ref(), name)
-            .await?
-            .iter()
-            .filter_map(credentials::token_owner)
-            .collect())
+        credentials::signed_in(self.secrets.as_ref(), id).await
     }
 
-    /// Starts `user`'s sign-in to the toolset `name` at `url`: discovers the authorization
+    /// Starts `user`'s sign-in to the toolset instance `id` at `url`: discovers the authorization
     /// server, registers a client if `oauth` names none, and makes the authorization URL to send
     /// the user to, which comes back to `redirect_uri`. The tokens are stored only when the sign-in
-    /// is finished ([`SignIn::finish`]).
+    /// is finished ([`SignIn::finish`]). `addresses` limits the requests, as the toolset's
+    /// connections are limited: it is [`AddressPolicy::user`] for a toolset a user created.
     ///
     /// # Errors
     ///
@@ -223,20 +271,24 @@ impl OAuthContext {
     /// metadata failed.
     pub(crate) async fn begin_sign_in(
         &self,
-        name: &str,
+        id: InstanceId,
         url: &Url,
+        addresses: &AddressPolicy,
         oauth: &UserOAuth,
         user: &UserId,
         redirect_uri: &str,
     ) -> std::result::Result<SignIn, String> {
-        let mut manager = self.manager(url).await.map_err(|error| error.to_string())?;
+        let mut manager = self
+            .manager(url, addresses)
+            .await
+            .map_err(|error| error.to_string())?;
         let resolution = manager
             .resolve_metadata()
             .await
             .map_err(|error| format!("cannot find the server's sign-in endpoints: {error}"))?;
         let endpoints = Endpoints::of(&resolution.metadata);
         let tokens = self
-            .tokens(user, name, endpoints)
+            .tokens(user, id, endpoints)
             .map_err(|error| error.to_string())?;
         manager.set_metadata(resolution.metadata);
         manager.set_credential_store(tokens);
@@ -264,26 +316,30 @@ impl OAuthContext {
         Ok(SignIn { state, session })
     }
 
-    /// `user`'s connection to the toolset `name` at `url`, with their stored tokens, or `None`
+    /// `user`'s connection to the toolset `instance` at `url`, with their stored tokens, or `None`
     /// if they haven't signed in. The connection refreshes the access token as needed and stores
     /// the new tokens.
     async fn connect_user(
         &self,
-        name: &InstanceName,
+        instance: &ToolsetInstance,
         server: &HttpServer,
         oauth: &UserOAuth,
         user: &UserId,
         blobs: &BlobStore,
     ) -> Result<Option<McpToolset>> {
+        let name = &instance.name;
         let path =
-            credentials::user_token_path(user, name.as_str()).map_err(Error::InvalidRequest)?;
+            credentials::user_token_path(user, instance.id).map_err(Error::InvalidRequest)?;
         let Some(stored) = stored_tokens(self.secrets.as_ref(), &path)
             .await
             .map_err(auth_error(name))?
         else {
             return Ok(None);
         };
-        let mut manager = self.manager(&server.url).await.map_err(auth_error(name))?;
+        let mut manager = self
+            .manager(&server.url, &server.addresses)
+            .await
+            .map_err(auth_error(name))?;
         let resolution = manager.resolve_metadata().await.map_err(auth_error(name))?;
         // The tokens, and the client secret, go only to the authorization server that issued
         // them.
@@ -295,7 +351,7 @@ impl OAuthContext {
             )));
         }
         manager.set_metadata(resolution.metadata);
-        manager.set_credential_store(self.tokens(user, name.as_str(), stored.endpoints)?);
+        manager.set_credential_store(self.tokens(user, instance.id, stored.endpoints)?);
         // Drops tokens of another issuer, and configures the client the tokens were issued to.
         if !manager
             .initialize_from_store()
@@ -484,6 +540,7 @@ impl CredentialStore for UserTokens {
 /// for the supervisor.
 pub(crate) struct UserOAuthToolset {
     name: InstanceName,
+    instance: ToolsetInstance,
     server: HttpServer,
     oauth: UserOAuth,
     context: Arc<OAuthContext>,
@@ -504,34 +561,37 @@ impl fmt::Debug for UserOAuthToolset {
 }
 
 impl UserOAuthToolset {
-    /// Connects the toolset `name` at `remote` over the connection of the first signed-in user
-    /// whose connection works.
+    /// Connects the toolset `instance` at `remote`, whose connections and OAuth requests the
+    /// instance's `addresses` limit, over the connection of the first signed-in user whose
+    /// connection works.
     ///
     /// # Errors
     ///
     /// [`Error::Unavailable`] if no user is signed in, or no signed-in user's connection works
     /// (the last one's error).
     pub(crate) async fn connect(
-        name: &InstanceName,
+        instance: &ToolsetInstance,
         remote: &Remote,
         oauth: &UserOAuth,
         context: Arc<OAuthContext>,
         blobs: BlobStore,
     ) -> Result<Self> {
-        let server = HttpServer::new(remote.url.clone());
+        let name = &instance.name;
+        let server = HttpServer::new(remote.url.clone(), instance.addresses.clone());
         let users = context
-            .signed_in(name.as_str())
+            .signed_in(instance.id)
             .await
             .map_err(|error| Error::unavailable(format!("toolset {name}: {error}")))?;
         let mut last = None;
         for user in users {
             match context
-                .connect_user(name, &server, oauth, &user, &blobs)
+                .connect_user(instance, &server, oauth, &user, &blobs)
                 .await
             {
                 Ok(Some(connection)) => {
                     return Ok(Self {
                         name: name.clone(),
+                        instance: instance.clone(),
                         server,
                         oauth: oauth.clone(),
                         context,
@@ -577,7 +637,7 @@ impl UserOAuthToolset {
         users.remove(user);
         let Some(connection) = self
             .context
-            .connect_user(&self.name, &self.server, &self.oauth, user, &self.blobs)
+            .connect_user(&self.instance, &self.server, &self.oauth, user, &self.blobs)
             .await?
         else {
             return Ok(None);

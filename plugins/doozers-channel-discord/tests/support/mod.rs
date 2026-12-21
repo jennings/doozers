@@ -15,7 +15,7 @@ use doozers_channel_discord::fake::FakeDiscord;
 use doozers_channel_discord::session::Timing;
 use doozers_plugin_sdk::convert::event_from_proto;
 use doozers_plugin_sdk::doozers_types::{ChannelEvent, ChannelStatus, OutputMode};
-use doozers_plugin_sdk::{ChannelPlugin, Configure, RemoteAuth, RemoteServer};
+use doozers_plugin_sdk::{ChannelPlugin, Configure, RemoteAuth, RemoteServer, instance_data_dir};
 use doozers_proto::channel::v1::channel_service_client::ChannelServiceClient;
 use doozers_proto::channel::v1::{EventAck, EventsRequest, EventsResponse, events_request};
 use doozers_proto::plugin::v1::ConfigureRequest;
@@ -31,6 +31,9 @@ pub const TOKEN: &str = "MTIzNDU2.Gabcde.not-a-real-token-1234567890";
 
 /// Upper bound for anything in a test that must not hang.
 pub const WAIT: Duration = Duration::from_secs(10);
+
+/// The instance key the harness configures the plugin with, as a core would.
+const KEY: &[u8] = b"discord test instance";
 
 /// A Discord plugin served over loopback TCP, in this process.
 pub struct Served {
@@ -74,7 +77,8 @@ impl Served {
         Self {
             addr,
             channel,
-            data: dir.path().to_owned(),
+            // The plugin keeps the instance's state under the key the core configures it with.
+            data: instance_data_dir(dir.path(), KEY),
             client,
             stop: Some(stop),
             _dir: dir,
@@ -95,6 +99,7 @@ impl Served {
             .configure(ConfigureRequest {
                 instance: "test".into(),
                 config_json: config.to_string(),
+                instance_key: KEY.to_vec(),
             })
             .await?;
         Ok(response.into_inner().identity_namespace)

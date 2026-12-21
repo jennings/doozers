@@ -9,11 +9,13 @@
 //! first use only when the host has none ([`Store::known_host_record_first_use`]), and pinning one
 //! unless that exact key is already there ([`Store::known_host_pin`]).
 //!
-//! Rows move with an environment instance's rename ([`crate::RenamedRows::known_hosts`]).
+//! Rows belong to an environment instance by its id, so they stay with it through a rename
+//! ([`crate::RenamedRows::known_hosts`] counts them).
 
-use doozers_types::{Timestamp, UserId};
+use doozers_types::{Kind, Timestamp, UserId};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::instances::{ensure_id, live_id};
 use crate::time::to_millis;
 use crate::{Error, Result, Store, get_opt_time, get_time, parse_id, query_all, row_id};
 
@@ -79,7 +81,8 @@ pub struct NewKnownHost {
     pub added_by: Option<UserId>,
 }
 
-const COLUMNS: &str = "id, environment, host, port, key_type, public_key, fingerprint, \
+const COLUMNS: &str = "id, (SELECT i.name FROM instances i WHERE i.id = environment_instance_id) \
+                       AS environment, host, port, key_type, public_key, fingerprint, \
                        first_seen_at, first_workspace, first_agent, first_user, added_by, \
                        last_used_at";
 
@@ -115,14 +118,16 @@ fn find(conn: &Connection, id: KnownHostId) -> Result<Option<KnownHostRecord>> {
 }
 
 fn insert(conn: &Connection, new: &NewKnownHost, now: Timestamp) -> Result<KnownHostRecord> {
+    let environment = ensure_id(conn, Kind::Environment, &new.environment)?;
     conn.prepare_cached(
-        "INSERT INTO ssh_known_hosts (environment, host, port, key_type, public_key, fingerprint,
+        "INSERT INTO ssh_known_hosts (environment_instance_id, host, port, key_type, public_key,
+                                      fingerprint,
                                       first_seen_at, first_workspace, first_agent, first_user,
                                       added_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
-        new.environment,
+        environment,
         new.host,
         new.port,
         new.key_type,
@@ -151,11 +156,16 @@ impl Store {
             let known: i64 = conn
                 .prepare_cached(
                     "SELECT count(*) FROM ssh_known_hosts
-                     WHERE environment = ?1 AND host = ?2 AND port = ?3",
+                     WHERE environment_instance_id = ?1 AND host = ?2 AND port = ?3",
                 )?
-                .query_row(params![new.environment, new.host, new.port], |row| {
-                    row.get(0)
-                })?;
+                .query_row(
+                    params![
+                        live_id(conn, Kind::Environment, &new.environment)?,
+                        new.host,
+                        new.port
+                    ],
+                    |row| row.get(0),
+                )?;
             if known > 0 {
                 return Ok(None);
             }
@@ -175,10 +185,16 @@ impl Store {
             let known: i64 = conn
                 .prepare_cached(
                     "SELECT count(*) FROM ssh_known_hosts
-                     WHERE environment = ?1 AND host = ?2 AND port = ?3 AND public_key = ?4",
+                     WHERE environment_instance_id = ?1 AND host = ?2 AND port = ?3
+                       AND public_key = ?4",
                 )?
                 .query_row(
-                    params![new.environment, new.host, new.port, new.public_key],
+                    params![
+                        live_id(conn, Kind::Environment, &new.environment)?,
+                        new.host,
+                        new.port,
+                        new.public_key
+                    ],
                     |row| row.get(0),
                 )?;
             if known > 0 {
@@ -198,9 +214,12 @@ impl Store {
     ) -> Result<Vec<KnownHostRecord>> {
         let (environment, host) = (environment.to_owned(), host.to_owned());
         self.read(move |conn| {
+            let Some(environment) = live_id(conn, Kind::Environment, &environment)? else {
+                return Ok(Vec::new());
+            };
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM ssh_known_hosts
-                 WHERE environment = ?1 AND host = ?2 AND port = ?3 ORDER BY id"
+                 WHERE environment_instance_id = ?1 AND host = ?2 AND port = ?3 ORDER BY id"
             ))?;
             query_all(&mut stmt, params![environment, host, port], from_row)
         })
@@ -500,7 +519,7 @@ mod tests {
             .unwrap();
 
         let moved = store
-            .rename_instance(Kind::Environment, "docker", "sandbox", |_| Ok(()))
+            .rename_instance(Kind::Environment, "docker", "sandbox", at(0), |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -555,7 +574,7 @@ mod tests {
             .await
             .unwrap();
         let err = store
-            .rename_instance(Kind::Environment, "docker", "sandbox", |_| Ok(()))
+            .rename_instance(Kind::Environment, "docker", "sandbox", at(0), |_| Ok(()))
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err}");

@@ -350,16 +350,18 @@ impl Harness {
             &mut config,
             [("github", "url = \"https://example.com/mcp\"\n")],
         );
-        let memory_dbs = MemoryDbs::new(root.clone(), JournalMode::Wal);
+        let store = Store::open(dir.path().join("doozers.db")).await.unwrap();
+        let memory_dbs = MemoryDbs::new(root.clone(), JournalMode::Wal, store.clone());
         let config = Arc::new(config);
         let registry = Arc::new(Registry::new(root, config.clone()));
         registry
             .users()
             .set(crate::users::legacy_owner_users(&config));
         let provider = Arc::new(FakeProvider::default());
-        registry
-            .register_provider(&name("anthropic"), provider.clone())
-            .unwrap();
+        registry.register_provider_settings(
+            crate::providers::ProviderSettings::from(&config.providers["anthropic"]),
+            provider.clone(),
+        );
         let toolset = Arc::new(FakeToolset::default());
         registry
             .register_toolset(&name("github"), toolset.clone())
@@ -383,7 +385,6 @@ impl Harness {
                 }),
             )
             .unwrap();
-        let store = Store::open(dir.path().join("doozers.db")).await.unwrap();
         let (session, _) = store
             .open_session(
                 SessionKey {
@@ -1223,6 +1224,25 @@ async fn a_display_name_with_instructions_in_it_stays_a_quoted_value() {
 }
 
 #[tokio::test]
+async fn a_turn_whose_model_names_no_provider_fails_with_that_reason() {
+    let mut h = Harness::with_agent("models = [\"gone/test-model\"]\n").await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    let TurnOutcome::Failed(reason) = outcome else {
+        panic!("not a failure: {outcome:?}");
+    };
+    assert!(reason.contains("there is no provider `gone`"), "{reason}");
+    let sent = h.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].starts_with("Sorry, something went wrong: there is no provider `gone`"),
+        "{}",
+        sent[0]
+    );
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
 async fn a_turn_for_an_unknown_agent_fails_with_a_notice() {
     let mut h = Harness::new().await;
     let (mut turn, _) = h.turn(&["Hi"]);
@@ -1236,6 +1256,57 @@ async fn a_turn_for_an_unknown_agent_fails_with_a_notice() {
         h.sent(),
         ["Sorry, something went wrong: agent `gone` is not configured"]
     );
+}
+
+#[tokio::test]
+async fn a_turn_of_another_user_for_a_user_agent_fails_with_a_notice() {
+    let mut h = Harness::with_agent("owner = \"ann\"\nmodels = [\"anthropic/test-model\"]\n").await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Failed("agent `jeeves` belongs to another user".to_owned())
+    );
+    assert_eq!(
+        h.sent(),
+        ["Sorry, something went wrong: agent `jeeves` belongs to another user"]
+    );
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_for_a_disabled_agent_fails_with_the_reason() {
+    let mut h = Harness::with_agent("disabled = true\nmodels = [\"anthropic/test-model\"]\n").await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    let reason = "agent `jeeves` is disabled by an admin";
+    assert_eq!(outcome, TurnOutcome::Failed(reason.to_owned()));
+    assert_eq!(h.sent(), [format!("Sorry, something went wrong: {reason}")]);
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_of_a_global_agent_that_names_a_user_toolset_fails_with_the_reason() {
+    let mut h = Harness::with_agent(
+        "models = [\"anthropic/test-model\"]\ntools = [\"memory_recall\", \"my_gmail__*\"]\n",
+    )
+    .await;
+    let (turn, _) = h.turn(&["Hi"]);
+    let outcome = h.agent_loop().run_turn(turn).await;
+    let reason = "this agent can't use `my_gmail__*`: a global agent may use only global \
+                  toolsets, and this names a user's toolset";
+    assert_eq!(outcome, TurnOutcome::Failed(reason.to_owned()));
+    assert_eq!(h.sent(), [format!("Sorry, something went wrong: {reason}")]);
+    assert!(h.provider.requests().is_empty());
+
+    // The same agent owned by a user is that user's to use.
+    let mut h = Harness::with_agent(
+        "owner = \"owner\"\nmodels = [\"anthropic/test-model\"]\ntools = [\"my_gmail__*\"]\n",
+    )
+    .await;
+    h.provider.push(text("Hello."));
+    let (turn, _) = h.turn(&["Hi"]);
+    assert_eq!(h.agent_loop().run_turn(turn).await, TurnOutcome::Completed);
 }
 
 #[tokio::test]
@@ -1477,8 +1548,7 @@ async fn a_job_run_in_a_dm_stores_its_prompt_and_uses_its_model_and_the_jobs_lim
     .await;
     let ollama = Arc::new(FakeProvider::default());
     h.registry
-        .register_provider(&name("ollama"), ollama.clone())
-        .unwrap();
+        .register_provider(&name("ollama"), ollama.clone());
     ollama.push(one_call(1));
     ollama.push(text("Nothing to report."));
     let (turn, _) = job_turn(&h, "Check in.", Some("ollama/qwen3:8b"), None);
@@ -2384,9 +2454,10 @@ async fn an_unlisted_model_uses_the_context_window_its_provider_config_sets() {
     // `ollama` is an OpenAI-compatible instance whose config gives `qwen3:8b` a 2,000-token
     // window; its model list doesn't have the model.
     let mut h = Harness::with_agent("models = [\"ollama/qwen3:8b\"]\n").await;
-    h.registry
-        .register_provider(&name("ollama"), h.provider.clone())
-        .unwrap();
+    h.registry.register_provider_settings(
+        crate::providers::ProviderSettings::from(&h.registry.config().providers["ollama"]),
+        h.provider.clone(),
+    );
     let agent_loop = h.ticking_agent_loop();
     h.provider
         .push(sized(vec![Block::text("One.")], StopReason::EndTurn, 1_700));

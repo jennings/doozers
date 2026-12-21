@@ -19,6 +19,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 use tonic::{Request, Response};
 
+use doozers_proto::plugin::v1::PutBlobRequest;
+
 use super::*;
 use crate::config::Secret;
 
@@ -38,6 +40,8 @@ struct State {
     sends: Vec<SendRequest>,
     /// What `Send` fails with, if anything.
     send_error: Option<Status>,
+    /// `Send` never answers.
+    send_hangs: bool,
 }
 
 type Events = BoxStream<'static, std::result::Result<EventsResponse, Status>>;
@@ -162,8 +166,15 @@ impl ChannelService for FakeService {
         &self,
         request: Request<SendRequest>,
     ) -> std::result::Result<Response<SendResponse>, Status> {
-        let mut state = lock(&self.0.state);
-        state.sends.push(request.into_inner());
+        let hangs = {
+            let mut state = lock(&self.0.state);
+            state.sends.push(request.into_inner());
+            state.send_hangs
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        let state = lock(&self.0.state);
         match state.send_error.clone() {
             Some(status) => Err(status),
             None => Ok(Response::new(SendResponse {
@@ -187,6 +198,10 @@ struct Harness {
 
 impl Harness {
     async fn new(max_blob: u64, state: State) -> Self {
+        Self::with_limits(ChannelLimits::new(max_blob), state).await
+    }
+
+    async fn with_limits(limits: ChannelLimits, state: State) -> Self {
         let (core_end, plugin_end) = StdUnixStream::pair().unwrap();
         plugin_end.set_nonblocking(true).unwrap();
         let io = tokio::net::UnixStream::from_std(plugin_end).unwrap();
@@ -225,6 +240,7 @@ impl Harness {
                     can_initiate: true,
                 },
             )),
+            ..DescribeResponse::default()
         };
         let parts = Parts {
             instance: &InstanceName::new("fake").unwrap(),
@@ -234,7 +250,7 @@ impl Harness {
             secrets: Secrets::new(vec![Secret::new(SECRET)]),
             span: &tracing::Span::none(),
         };
-        let channel = RemoteChannel::from_parts(&parts, blobs.clone(), max_blob).unwrap();
+        let channel = RemoteChannel::from_parts(&parts, blobs.clone(), limits).unwrap();
         Self {
             channel,
             state,
@@ -727,6 +743,54 @@ async fn send_errors_keep_their_meaning_and_hide_secrets() {
         .unwrap_err();
     assert!(matches!(error, Error::NotFound(_)), "{error:?}");
     assert_eq!(lock(&h.state).sends.len(), 5);
+}
+
+fn hello() -> OutboundMessage {
+    OutboundMessage {
+        target: SendTarget::Conversation(ConversationId::new("c1").unwrap()),
+        markdown: "hi".into(),
+        attachments: vec![],
+        reply_to: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_takes_longer_than_the_deadline_is_unavailable() {
+    let limits = ChannelLimits {
+        send_deadline: Duration::from_secs(10),
+        ..ChannelLimits::new(100)
+    };
+    let state = State {
+        send_hangs: true,
+        ..State::default()
+    };
+    let h = Harness::with_limits(limits, state).await;
+    let start = Instant::now();
+    let error = h.channel.send(hello()).await.unwrap_err();
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    // The outbox sends it again, as after a restart.
+    assert!(matches!(error, Error::Unavailable { .. }), "{error:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sends_beyond_the_concurrency_limit_wait_for_a_free_call() {
+    let limits = ChannelLimits {
+        send_deadline: Duration::from_secs(10),
+        send_concurrency: 1,
+        ..ChannelLimits::new(100)
+    };
+    let state = State {
+        send_hangs: true,
+        ..State::default()
+    };
+    let h = Harness::with_limits(limits, state).await;
+    let start = Instant::now();
+    let (first, second) = tokio::join!(h.channel.send(hello()), h.channel.send(hello()));
+    assert!(first.is_err() && second.is_err());
+    // Each call got its own deadline, one after the other, so the second only reached the plugin
+    // after the first gave up.
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
+    assert_eq!(lock(&h.state).sends.len(), 2);
 }
 
 #[tokio::test]

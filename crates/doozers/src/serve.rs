@@ -10,14 +10,16 @@ use doozers_core::admin::{
 };
 use doozers_core::agent_loop::AgentLoop;
 use doozers_core::approvals::{ApprovalBoard, ChannelPresenter};
+use doozers_core::channels::PluginRestarts;
 use doozers_core::config::Config;
 use doozers_core::http;
+use doozers_core::instances::{InstanceManager, InstanceManagerOptions};
 use doozers_core::paths::DataRoot;
 use doozers_core::plugin_host::{ChannelWiring, Launcher, PluginHost};
 use doozers_core::runtime::Runtime;
 use doozers_core::sandbox::{self, HostReport};
-use doozers_core::sessions::SystemClock;
-use doozers_core::toolsets::{ToolsetHost, ToolsetLauncher, ToolsetManager, ToolsetManagerOptions};
+use doozers_core::sessions::{HeldRunner, SystemClock};
+use doozers_core::toolsets::{SignIns, ToolsetHost, ToolsetInstanceHost, ToolsetLauncher};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -80,21 +82,50 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         )
         .await,
     );
-    // The toolsets stored in the database, validated and added beside the ones of `doozers.toml`.
-    // One that fails isn't started and shows as failed; startup never fails on one. The manager is
-    // also what changes them while Doozers runs. A rename rewrites agents' files, so it holds the
-    // lock that the agent manager holds for a change to an agent.
-    let agent_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let toolset_manager = ToolsetManager::start(ToolsetManagerOptions {
+    // The toolset instances stored in the database (the stdio `[toolset.<name>]` tables and the
+    // MCP servers of earlier versions were imported as instances at startup), started in the
+    // toolset host. One that can't run is disabled with the reason and doesn't stop startup. The
+    // manager is also what changes them while Doozers runs. A rename rewrites agents' files, so it
+    // holds the lock that the agent manager holds for a change to an agent.
+    let agent_lock = runtime.agent_lock.clone();
+    let toolset_host = ToolsetInstanceHost::new(
+        runtime.registry.clone(),
+        toolsets.clone(),
+        root.clone(),
+        runtime.secrets.clone(),
+    );
+    let toolset_instances = InstanceManager::start(InstanceManagerOptions {
         store: runtime.store.clone(),
         root: root.clone(),
         secrets: runtime.secrets.clone(),
         config: runtime.registry.live_config().clone(),
-        host: toolsets.clone(),
+        host: toolset_host.clone(),
         agent_lock: agent_lock.clone(),
     })
     .await
     .context("cannot read the stored toolsets")?;
+    toolset_host.bind(&toolset_instances);
+    // A disabled user's MCP servers stop, and start again when the user is active.
+    toolset_host.follow_users();
+    // Each user's OAuth sign-in to the toolsets that need one.
+    let sign_ins = SignIns::new(
+        toolset_instances.clone(),
+        runtime.registry.clone(),
+        runtime.secrets.clone(),
+        toolsets.clone(),
+    );
+    // What doozers.toml still says that the toolset instances replaced.
+    for warning in &runtime.toolset_warnings {
+        warn!("{warning}");
+    }
+    // What is left of the remote plugins' `auth` after the import is ignored, at every start.
+    for ignored in runtime.plugins.ignored_auth() {
+        warn!("{ignored}");
+    }
+    // The providers were imported on an earlier start, so the `config` of their tables is ignored.
+    for ignored in &runtime.ignored_provider_config {
+        warn!("{ignored}");
+    }
     runtime.registry.log_summary();
 
     let listener = http::bind(config.core.http_listen).await?;
@@ -114,6 +145,17 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         Some(web) => match web.bind_proxy(&root).await? {
             Some(listener) => {
                 info!(at = %listener.describe(), "trusted-proxy listener open");
+                if matches!(listener, doozers_core::channels::web::ProxyListener::Tcp(_))
+                    && !doozers_core::channels::web::secret_is_set(runtime.secrets.as_ref())
+                        .await
+                        .context("cannot look up the trusted proxy's shared secret")?
+                {
+                    warn!(
+                        "the trusted-proxy listener refuses every request until an admin sets its \
+                         shared secret on the Trusted proxy page of the web UI \
+                         (`doozers admin login-link` still gets you in)"
+                    );
+                }
                 Some((listener, web.clone()))
             }
             None => None,
@@ -132,11 +174,14 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         runtime.registry.clone(),
     ))));
     let runner = Arc::new(AgentLoop::from_runtime(&runtime, approvals.clone()));
+    // Turns wait until the plugins have been started (below): resumed turns and the scheduler's
+    // first runs would find the models of the provider plugins not registered yet.
+    let turns = Arc::new(HeldRunner::new(runner.clone()));
     let sessions = runtime
-        .start_sessions(runner.clone(), approvals.clone(), shutdown.clone())
+        .start_sessions(turns.clone(), approvals.clone(), shutdown.clone())
         .await?;
     // Config and runtime jobs; their replies and approval prompts go through the outbox.
-    let scheduler = runtime.start_scheduler(sessions.clone(), runner.clone(), shutdown.clone());
+    let scheduler = runtime.start_scheduler(sessions.clone(), turns.clone(), shutdown.clone());
     // Removal of blobs nothing references any more, first a minute from now.
     let blob_sweep = runtime.start_blob_sweep(shutdown.clone());
     // Environment workspaces: idle ones stopped, abandoned ones deleted, and each plugin
@@ -152,7 +197,51 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     let plugins = Arc::new(PluginHost::new(
         Launcher::new(root.clone(), doozers_exe, sandbox.clone().map(drop)),
         wiring,
+        runtime.plugins.clone(),
     ));
+    // The channels of `doozers.toml` become instances of the database on the first start. Every
+    // stored instance is started (or disabled with its reason) in the plugin host, which supervises
+    // it. The manager is also what changes them while Doozers runs.
+    // A plugin that hangs in its handshake delays this, so a shutdown stops waiting for it and
+    // stops the plugins that were started.
+    let channels = tokio::select! {
+        channels = runtime.start_channels(plugins.clone()) => channels?,
+        () = shutdown.cancelled() => {
+            plugins.stop_all().await;
+            return Ok(());
+        }
+    };
+    // A table whose `config` isn't read, or is no longer, is warned about at every start.
+    for ignored in &channels.ignored_config {
+        warn!("{ignored}");
+    }
+    // What is left of the old credential sources. Known only now, which channels still await the
+    // import of their table: they run on its references and on `secrets.toml`.
+    for warning in config.legacy_warnings(&channels.awaiting_import) {
+        warn!("{warning}");
+    }
+    // The instances of provider plugins wait for the plugin host, which exists now. Their plugins
+    // are launched here, and a plugin that hangs in its handshake is stopped with the others.
+    runtime
+        .providers
+        .host()
+        .bind_plugins(plugins.clone(), runtime.store.clone());
+    tokio::select! {
+        () = runtime.providers.start_deferred() => {}
+        () = shutdown.cancelled() => {
+            plugins.stop_all().await;
+            return Ok(());
+        }
+    }
+    // A change to a remote plugin's credentials in the web UI reconnects its instances.
+    let restarts = Arc::new(PluginRestarts::new(
+        plugins.clone(),
+        channels.manager.clone(),
+        runtime.providers.clone(),
+    ));
+    runtime
+        .plugins
+        .reconnect_through(Arc::downgrade(&restarts) as std::sync::Weak<dyn PluginControl>);
     // The built-in web channel, if one is configured, says where invite and recovery links point.
     #[cfg(feature = "channel-web")]
     let invite_links = runtime
@@ -169,17 +258,17 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         sandbox,
         started_at,
         channels: Arc::new(sessions.clone()),
-        // The plugin host's channel plugins, the toolset host's toolsets, and the stored toolsets
-        // that failed to start, as one.
+        // The plugin host's channel plugins, the toolset host's toolsets, and the toolset
+        // instances that are disabled, as one.
         plugins: Some(Arc::new(MergedControl::new(vec![
             plugins.clone() as Arc<dyn PluginControl>,
             toolsets.clone() as Arc<dyn PluginControl>,
-            toolset_manager.clone() as Arc<dyn PluginControl>,
+            toolset_host.clone() as Arc<dyn PluginControl>,
         ]))),
         invite_links,
         users: runtime.users.clone(),
-        // Every toolset RPC goes through the manager, as the web pages do.
-        toolsets: Some(toolset_manager.clone() as Arc<dyn ToolsetAdmin>),
+        // Every toolset RPC goes through the instance manager, as the web pages do.
+        toolsets: Some(toolset_instances.clone() as Arc<dyn ToolsetAdmin>),
         clock: Arc::new(SystemClock),
     }));
     let builder = http::RouterBuilder::new();
@@ -187,8 +276,11 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     // in it; it deletes the chat's workspaces), the admin pages over the admin service, the agent
     // pages, which create, edit, and remove agents in the running configuration (the registry's,
     // which the web app also reads), the route pages, which change the routes the router reads, and
-    // the toolset pages, which change the stored toolsets through the manager and show how each is
-    // doing from the admin service, the workspaces page, which lists, stops, and deletes
+    // the Providers pages, which change the stored providers through their manager, the Channels
+    // pages, which add, change, and stop the stored channels through theirs while the plugin host
+    // runs them, the toolset
+    // pages, which change the stored toolsets through the manager and show how each is doing from
+    // the admin service, the workspaces page, which lists, stops, and deletes
     // environment workspaces, and the user pages, which list users and forget one (refused while the
     // session manager is working for them).
     #[cfg(feature = "channel-web")]
@@ -213,15 +305,28 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
                 Arc::new(sessions.clone()),
                 runtime.workspaces.clone(),
             );
-            let builder = web.install_agents(web.install_admin(builder, admin.clone()), manager);
+            let builder = web.install_agents(
+                web.install_admin(builder, admin.clone(), runtime.plugins.clone()),
+                manager,
+            );
             let builder = web.install_routes(builder, runtime.routes.clone());
             let builder = web.install_oidc(builder, runtime.secrets.clone());
-            let builder = web.install_connections(builder, toolset_manager.clone());
+            let builder = web.install_trusted_proxy(builder, runtime.secrets.clone());
+            let builder = web.install_connections(builder, sign_ins.clone());
+            let builder = web.install_providers(builder, runtime.providers.clone());
+            let builder = web.install_channels(
+                builder,
+                channels.manager.clone(),
+                runtime.routes.clone(),
+                runtime.users.clone(),
+                Arc::new(sessions.clone()),
+            );
             let builder = web.install_toolsets(
                 builder,
-                toolset_manager.clone(),
+                toolset_instances.clone(),
                 admin.clone(),
                 runtime.registry.clone(),
+                runtime.toolsets_not_imported.clone(),
             );
             let builder = web.install_ssh_keys(builder, runtime.ssh_keys.clone());
             let builder = web.install_identities(builder, runtime.links.clone());
@@ -232,10 +337,18 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
                     users: runtime.users.clone(),
                     root: runtime.root.clone(),
                     memory_dbs: runtime.memory_dbs.clone(),
+                    registry: runtime.registry.clone(),
+                    agent_lock: agent_lock.clone(),
                     secrets: runtime.secrets.clone(),
+                    providers: runtime.providers.clone(),
                     workspaces: runtime.workspaces.clone(),
                     approvals: approvals.clone(),
                     jobs: runtime.jobs.clone(),
+                    instances: vec![
+                        toolset_instances.clone()
+                            as Arc<dyn doozers_core::instances::UserInstances>,
+                        channels.manager.clone() as Arc<dyn doozers_core::instances::UserInstances>,
+                    ],
                     activity: Arc::new(doozers_core::forget::DaemonUserActivity {
                         sessions: sessions.clone(),
                         scheduler: scheduler.clone(),
@@ -254,11 +367,11 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     // first failure.
     #[cfg(feature = "channel-web")]
     let proxy_server = {
-        let (app, shutdown) = (app.clone(), shutdown.clone());
+        let (app, shutdown, secrets) = (app.clone(), shutdown.clone(), runtime.secrets.clone());
         async move {
             match proxy {
                 Some((listener, web)) => listener
-                    .serve(web.proxy_app(app), shutdown)
+                    .serve(web.proxy_app(app, secrets), shutdown)
                     .await
                     .context("the trusted-proxy listener failed"),
                 None => Ok(()),
@@ -278,16 +391,24 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
     let mut http_server =
         tokio::spawn(async move { tokio::try_join!(main_server, proxy_server).map(|_| ()) });
     let admin_server = tokio::spawn(admin_listener.serve(admin, shutdown.clone()));
-    // Every configured plugin channel and environment, supervised: a channel is registered and
-    // attached to the sessions as it comes up, an environment is registered once it has answered
-    // `Info`, and both are relaunched with backoff when they fail. Startup waits for each first
-    // attempt and for the first start of each toolset of `doozers.toml` (a failed toolset retries
-    // in the background; stored toolsets start in the background); a shutdown during startup stops
-    // waiting, and `stop_all` abandons the launches still running (killing their plugins).
+    // Every configured plugin environment, supervised beside the channel instances started above:
+    // a channel is registered and attached to the sessions as it comes up, an environment is
+    // registered once it has answered `Info`, and both are relaunched with backoff when they fail.
+    // Startup waits for each first attempt and for the first start of each toolset of
+    // `doozers.toml` (a failed toolset retries in the background; stored toolsets start in the
+    // background); a shutdown during startup stops waiting, and `stop_all` abandons the launches
+    // still running (killing their plugins).
     tokio::select! {
-        _ = async { tokio::join!(plugins.start(&config), toolsets.started()) } => {}
+        _ = async {
+            tokio::join!(plugins.start_environments(&config), toolsets.started());
+            plugins.started().await;
+        } => {}
         () = shutdown.cancelled() => {}
     }
+    // The plugins have had their first attempt, so a model of a plugin's provider is registered
+    // (or says why it isn't): the turns held at the start, a message queued before the restart and
+    // a job that is due, run now.
+    turns.open();
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -295,8 +416,8 @@ async fn serve(root: DataRoot, config: Config, lock: InstanceLock) -> anyhow::Re
         admin_socket = %root.admin_socket().display(),
         http = %format_args!("http://{http_addr}/"),
         agents = config.agents.len(),
-        providers = config.providers.len(),
-        channels = config.channels.len(),
+        providers = runtime.registry.providers().len(),
+        channels = runtime.registry.config().channel_instances.len(),
         environments = config.environments.len(),
         toolsets = runtime.registry.config().toolsets.len(),
         "doozers started",

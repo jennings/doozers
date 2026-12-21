@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -17,25 +18,30 @@ use doozers_proto::channel::v1::{
     ChannelCapabilities, EventsRequest, EventsResponse, SendRequest, SendResponse, events_request,
 };
 use doozers_proto::plugin::v1::{DescribeResponse, PluginKind, describe_response};
-use doozers_types::{Channel, ChannelEvent, MediaId, OutputMode, Result, SendTarget};
+use doozers_types::{
+    Channel, ChannelEvent, InstanceField, MediaId, OutputMode, Result, SendTarget,
+};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
 use tonic_health::ServingStatus;
 use tonic_health::server::HealthReporter;
 
 use crate::base::{Grants, Kind, internal};
-use crate::blobs::Blobs;
+use crate::blobs::{Blobs, OutboundBlobs};
 use crate::configure::Configure;
+use crate::convert::fields::instance_field_to_proto;
 use crate::convert::{
     event_to_proto, outbound_from_proto, output_mode_to_proto, status_from_error,
 };
+use crate::dirs::SdkDirs;
 use crate::remote::RemoteServer;
 use crate::run;
-use crate::server::{self, Context};
+use crate::server::{self, Claim, Connection, DRAIN_TIMEOUT, Remote};
 use crate::spool::Spool;
 
 /// A channel plugin: what it reports in `Describe`, and how it builds its [`Channel`].
@@ -104,6 +110,7 @@ pub struct ChannelPlugin {
     output: OutputMode,
     can_initiate: bool,
     requested_grants: Grants,
+    instance_fields: Option<Vec<InstanceField>>,
 }
 
 impl ChannelPlugin {
@@ -117,6 +124,7 @@ impl ChannelPlugin {
             output: OutputMode::Blocks,
             can_initiate: false,
             requested_grants: Grants::default(),
+            instance_fields: None,
         }
     }
 
@@ -141,15 +149,34 @@ impl ChannelPlugin {
         self
     }
 
+    /// Declares the settings an instance of the channel has, reported in `Describe`: the web forms
+    /// that create instances are built from them, and the core checks an instance's settings
+    /// against them before it calls `configure` (PLAN section 8.2).
+    ///
+    /// The settings are the instance's `config` as a JSON object. A field's key is a name in it,
+    /// or a dotted path to a name in a nested table (`imap.host`). The core refuses a setting that
+    /// no field declares, a required field with no value, and a value of the wrong type, so the
+    /// list must cover every key `configure` accepts. `configure` still validates what the fields
+    /// can't say, such as a port range or a combination of settings.
+    ///
+    /// A plugin that never calls this declares nothing: the core then passes `configure` whatever
+    /// the config holds. Declaring an empty list says the channel has no settings.
+    ///
+    /// Check the list with [`doozers_types::check_fields`] in a test: the core refuses to run a
+    /// plugin whose declarations are malformed.
+    pub fn instance_fields(mut self, fields: impl IntoIterator<Item = InstanceField>) -> Self {
+        self.instance_fields = Some(fields.into_iter().collect());
+        self
+    }
+
     /// Runs the plugin until it should exit, and returns its exit status: return it from `main`.
     ///
     /// The SDK performs the launch handshake (PLAN section 7.4), serves `PluginService`,
     /// `grpc.health.v1.Health`, and `ChannelService` on fd 3, and calls `configure` when the core
     /// sends the instance config. Errors from `configure` go back to the core:
     /// [`Error::InvalidRequest`](doozers_types::Error::InvalidRequest) for a bad config, naming the
-    /// key. After a successful `Configure`, `configure` isn't called again: a repeated
-    /// `Configure` with the same instance name and config gets the same answer, and one with a
-    /// different config fails with `FAILED_PRECONDITION`.
+    /// key. A connection configures one channel: after a successful `Configure`, `configure`
+    /// isn't called again, and another `Configure` fails with `FAILED_PRECONDITION`.
     ///
     /// It returns when the core asks the plugin to shut down or goes away (stdin closes), after
     /// giving open calls a few seconds to finish. Run by hand, it explains that it's a Doozers
@@ -169,7 +196,17 @@ impl ChannelPlugin {
             &display_name,
             Box::new(move |context| {
                 let spool = Spool::open(Arc::clone(&context.dirs), context.blobs.clone())?;
-                Ok(self.services(configure, spool, context))
+                let opened = Opened {
+                    data_dir: context.data_dir.clone(),
+                    blobs: context.blobs.clone(),
+                    spool: Arc::new(spool),
+                };
+                Ok(self.services(
+                    configure,
+                    Storage::Opened(opened),
+                    context.health.clone(),
+                    context.shutdown.clone(),
+                ))
             }),
         )
         .await
@@ -179,20 +216,37 @@ impl ChannelPlugin {
     /// shutdown signal (`SIGINT` or `SIGTERM` by default), then gives open calls a few seconds to
     /// finish and returns.
     ///
-    /// The services and `configure` work as with [`serve`](Self::serve), with the state in the
-    /// server's data directory, except for the lifecycle: one core at a time connects, and it may
-    /// disconnect and connect again (a restart, a network failure). Each connection calls
-    /// `Describe` and `Configure` again; the channel built by the first `Configure` stays, and
-    /// events not acked by the last connection are sent again on the next. `Shutdown` only ends
-    /// the core's open `Events` stream: the core is disconnecting, and the plugin keeps serving.
-    /// To change the instance's config, restart the plugin.
+    /// The services and `configure` work as with [`serve`](Self::serve), except that a remote
+    /// plugin serves many cores' connections at once and builds a channel for each one. The core
+    /// opens one connection per instance and sends it that instance's `Configure`, so each
+    /// connection's channel has the settings of one instance, and its blobs are its own.
+    ///
+    /// The channel belongs to the connection and ends with it, but the instance's state doesn't.
+    /// `Configure` carries a key the core gives the instance for life, and the SDK keeps the
+    /// instance's spool, blobs, and [`Configure::data_dir`] under it, in
+    /// `<data>/instances/<hex(sha256(key))>/` ([`instance_data_dir`](crate::instance_data_dir)).
+    /// The next connection of the instance finds the files the last channel left, and the events
+    /// the core hadn't acked, which are sent again (the core drops the ones it stored, by event
+    /// id). A connection that configures a key another holds takes it over: the older connection
+    /// is closed, and its channel is dropped and its tasks stopped before the new one's
+    /// `configure` runs, so an instance has one channel at a time. A core that sends no key (an
+    /// older one) gets a directory that is deleted with the connection.
+    ///
+    /// The state is deleted when the core removes the instance (`Shutdown` with `forget`, which
+    /// it sends if it can reach the plugin), and when nothing has used it for 30 days. Until a
+    /// connection configures, it has no state. `Shutdown` otherwise only ends the core's open
+    /// `Events` stream: the core is disconnecting, and the plugin keeps serving other connections.
+    ///
+    /// All the connections live in one process. Anything the plugin keeps in statics, or shares
+    /// between the channels it builds, is visible to every instance, and the plugin holds every
+    /// connected instance's settings (secrets included) in memory.
     ///
     /// Unlike [`serve`](Self::serve), it doesn't need to run first in `main`, and several can
     /// run in one process (each with its own data directory).
     ///
     /// # Errors
     ///
-    /// The data directory or the SDK's state in it can't be opened, or the gRPC server failed.
+    /// The data directory can't be opened, or the gRPC server failed.
     pub async fn serve_remote<F, Fut, C>(self, server: RemoteServer, configure: F) -> io::Result<()>
     where
         F: Fn(Configure) -> Fut + Send + Sync + 'static,
@@ -202,10 +256,15 @@ impl ChannelPlugin {
         let configure = configure_fn(configure);
         server::run_remote(
             server,
-            Box::new(move |context| {
-                let spool = Spool::open(Arc::clone(&context.dirs), context.blobs.clone())?;
-                Ok(self.services(configure, spool, context))
-            }),
+            Remote::PerConnection(Arc::new(move |connection| {
+                let (health, shutdown) = (connection.health.clone(), connection.shutdown.clone());
+                self.clone().services(
+                    Arc::clone(&configure),
+                    Storage::Keyed(connection),
+                    health,
+                    shutdown,
+                )
+            })),
         )
         .await
     }
@@ -272,21 +331,29 @@ impl ChannelPlugin {
 
     fn services(
         self,
-        configure: Box<ConfigureFn>,
-        spool: Spool,
-        context: &Context,
+        configure: Arc<ConfigureFn>,
+        storage: Storage,
+        health: HealthReporter,
+        shutdown: CancellationToken,
     ) -> (Arc<dyn Kind>, Routes) {
+        let opened = OnceLock::new();
+        if let Storage::Opened(state) = &storage {
+            let _ = opened.set(state.clone());
+        }
         let shared = Arc::new(Shared {
             meta: self,
             configure,
-            data_dir: context.data_dir.clone(),
-            blobs: context.blobs.clone(),
-            spool: Arc::new(spool),
-            health: context.health.clone(),
-            shutdown: context.shutdown.clone(),
+            storage,
+            opened,
+            health,
+            shutdown,
             configure_lock: tokio::sync::Mutex::new(()),
-            configured: OnceLock::new(),
+            configured: Mutex::new(None),
+            claim: Mutex::new(None),
+            forget: AtomicBool::new(false),
             pump: tokio::sync::Mutex::new(None),
+            tasks: TaskTracker::new(),
+            aborts: Mutex::new(Vec::new()),
             stream: Mutex::new(CancellationToken::new()),
         });
         let service = ChannelServiceServer::new(ChannelServer(Arc::clone(&shared)))
@@ -299,63 +366,109 @@ impl ChannelPlugin {
 type ConfigureFn = dyn Fn(Configure) -> BoxFuture<'static, Result<Arc<dyn Channel>>> + Send + Sync;
 
 /// Boxes an author's `configure`.
-fn configure_fn<F, Fut, C>(configure: F) -> Box<ConfigureFn>
+fn configure_fn<F, Fut, C>(configure: F) -> Arc<ConfigureFn>
 where
     F: Fn(Configure) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<C>> + Send + 'static,
     C: Channel + 'static,
 {
-    Box::new(move |context| {
+    Arc::new(move |context| {
         let built = configure(context);
         Box::pin(async move { Ok(Arc::new(built.await?) as Arc<dyn Channel>) })
     })
 }
 
-/// The result of the successful `Configure`.
-struct Configured {
-    instance: String,
-    config: serde_json::Value,
-    namespace: String,
-    channel: Arc<dyn Channel>,
-}
-
-/// State shared by the `Describe`/`Configure` half and `ChannelService`.
-struct Shared {
-    meta: ChannelPlugin,
-    configure: Box<ConfigureFn>,
+/// A connection's open state: the SDK's directories in the data directory, the blob store, and the
+/// spool of events the core hasn't acked.
+#[derive(Clone)]
+struct Opened {
+    /// What `Configure::data_dir` is.
     data_dir: PathBuf,
     blobs: Blobs,
     spool: Arc<Spool>,
+}
+
+/// When a connection's state opens.
+enum Storage {
+    /// Open already: a launched plugin's, in the data directory it was launched with.
+    Opened(Opened),
+    /// Opened by `Configure` in the directory of the instance key it carries: a connection of a
+    /// remote plugin, which has no state until the core says which instance it is.
+    Keyed(Connection),
+}
+
+/// State shared by the `Describe`/`Configure` half and `ChannelService`: one connection's.
+struct Shared {
+    meta: ChannelPlugin,
+    configure: Arc<ConfigureFn>,
+    storage: Storage,
+    /// The state, once it's open and the connection is configured. Calls that need it before fail
+    /// with `FAILED_PRECONDITION`.
+    opened: OnceLock<Opened>,
     health: HealthReporter,
+    /// Cancelled when the connection ends, or the plugin does.
     shutdown: CancellationToken,
     /// Serializes `Configure` calls.
     configure_lock: tokio::sync::Mutex<()>,
-    configured: OnceLock<Configured>,
+    /// The channel the connection's `Configure` built, until the connection ends.
+    configured: Mutex<Option<Arc<dyn Channel>>>,
+    /// The connection's right to its instance's state, for a remote plugin.
+    claim: Mutex<Option<Claim>>,
+    /// Whether the core said the instance is gone (`Shutdown` with `forget`).
+    forget: AtomicBool,
     /// Moves events from the channel into the spool; started by the first `Events` call.
     pump: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// The pump and the tasks reading acks, which the end of the connection waits for.
+    tasks: TaskTracker,
+    /// What stops them if they don't end when told to.
+    aborts: Mutex<Vec<AbortHandle>>,
     /// Cancels the current `Events` stream when a newer one opens.
     stream: Mutex<CancellationToken>,
 }
 
+/// Locks `mutex`. Nothing under these locks panics.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().expect("never poisoned")
+}
+
 impl Shared {
     fn channel(&self) -> Result<Arc<dyn Channel>, Status> {
-        self.configured
-            .get()
-            .map(|configured| Arc::clone(&configured.channel))
+        lock(&self.configured)
+            .clone()
             .ok_or_else(|| Status::failed_precondition("the plugin isn't configured yet"))
+    }
+
+    fn opened(&self) -> Result<&Opened, Status> {
+        self.opened
+            .get()
+            .ok_or_else(|| Status::failed_precondition("the plugin isn't configured yet"))
+    }
+
+    /// Spawns a task of the connection: the end of the connection waits for it, and stops it if
+    /// it doesn't end.
+    fn spawn_task(&self, task: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        let handle = self.tasks.spawn(task);
+        let mut aborts = lock(&self.aborts);
+        aborts.retain(|abort| !abort.is_finished());
+        aborts.push(handle.abort_handle());
+        handle
     }
 
     /// Starts the pump unless it's running: on the first `Events` call, and again after the
     /// channel's stream ended.
-    async fn ensure_pump(&self, channel: &Arc<dyn Channel>) -> Result<(), Status> {
+    async fn ensure_pump(
+        &self,
+        channel: &Arc<dyn Channel>,
+        spool: &Arc<Spool>,
+    ) -> Result<(), Status> {
         let mut pump = self.pump.lock().await;
         if pump.as_ref().is_some_and(|task| !task.is_finished()) {
             return Ok(());
         }
         let events = channel.events().await.map_err(status_from_error)?;
-        *pump = Some(tokio::spawn(pump_events(
+        *pump = Some(self.spawn_task(pump_events(
             events,
-            Arc::clone(&self.spool),
+            Arc::clone(spool),
             self.shutdown.clone(),
         )));
         Ok(())
@@ -364,10 +477,7 @@ impl Shared {
     /// A token for a new `Events` stream, cancelling the previous stream's.
     fn new_stream(&self) -> CancellationToken {
         let token = self.shutdown.child_token();
-        let previous = std::mem::replace(
-            &mut *self.stream.lock().expect("never poisoned"),
-            token.clone(),
-        );
+        let previous = std::mem::replace(&mut *lock(&self.stream), token.clone());
         previous.cancel();
         token
     }
@@ -486,6 +596,13 @@ impl Kind for ChannelKind {
             name: meta.name.clone(),
             version: meta.version.clone(),
             requested_grants: Some(meta.requested_grants.clone().into()),
+            instance_fields: meta
+                .instance_fields
+                .iter()
+                .flatten()
+                .map(instance_field_to_proto)
+                .collect(),
+            declares_instance_fields: meta.instance_fields.is_some(),
             capabilities: Some(describe_response::Capabilities::Channel(
                 ChannelCapabilities {
                     output: output_mode_to_proto(meta.output)
@@ -500,27 +617,169 @@ impl Kind for ChannelKind {
     async fn configure(
         &self,
         instance: String,
+        instance_key: Vec<u8>,
         config: serde_json::Value,
     ) -> Result<String, Status> {
         let shared = &self.0;
         let _serialized = shared.configure_lock.lock().await;
-        if let Some(configured) = shared.configured.get() {
-            // A remote plugin's core reconnecting configures it again.
-            return if configured.instance == instance && configured.config == config {
-                Ok(configured.namespace.clone())
-            } else {
-                Err(Status::failed_precondition(
-                    "the plugin is already configured with another instance name or config; \
-                     restart it to change them",
-                ))
-            };
+        if lock(&shared.configured).is_some() {
+            return Err(Status::failed_precondition(
+                "this connection is already configured; open another connection to configure \
+                 another instance",
+            ));
         }
         tracing::info!(%instance, "configuring");
+        let opened = match &shared.storage {
+            Storage::Opened(opened) => opened.clone(),
+            Storage::Keyed(connection) => self.open_keyed(connection, &instance_key).await?,
+        };
+        match self.build(instance, config, &opened).await {
+            Ok((channel, namespace)) => {
+                if shared.shutdown.is_cancelled() {
+                    // The connection ended while the channel was being built.
+                    drop(channel);
+                    let claim = lock(&shared.claim).take();
+                    if let Some(claim) = claim {
+                        claim.discard().await;
+                    }
+                    return Err(Status::unavailable(
+                        "the connection ended while the instance was being configured",
+                    ));
+                }
+                let _ = shared.opened.set(opened);
+                *lock(&shared.configured) = Some(channel);
+                shared
+                    .health
+                    .set_service_status(
+                        channel_service_server::SERVICE_NAME,
+                        ServingStatus::Serving,
+                    )
+                    .await;
+                Ok(namespace)
+            }
+            Err(status) => {
+                // The connection doesn't have the instance after all: let go of it, and of the
+                // directory if this made it.
+                let claim = lock(&shared.claim).take();
+                if let Some(claim) = claim {
+                    claim.discard().await;
+                }
+                Err(status)
+            }
+        }
+    }
+
+    fn blobs(&self) -> Result<Blobs, Status> {
+        Ok(self.0.opened()?.blobs.clone())
+    }
+
+    fn core_detached(&self, forget: bool) {
+        if forget {
+            self.0.forget.store(true, Ordering::SeqCst);
+        }
+        lock(&self.0.stream).cancel();
+    }
+
+    async fn ended(&self) {
+        let shared = &self.0;
+        shared.shutdown.cancel();
+        // A `Configure` still running finishes first: it sees the cancelled token, drops the
+        // channel it built, and lets go of the claim. Otherwise it would build a second channel
+        // for the instance after this one's claim is released.
+        let configuring = tokio::time::timeout(DRAIN_TIMEOUT, shared.configure_lock.lock())
+            .await
+            .ok();
+        if configuring.is_none() {
+            tracing::warn!(
+                "a Configure didn't finish within {DRAIN_TIMEOUT:?}; going on without it"
+            );
+        }
+        shared.tasks.close();
+        if tokio::time::timeout(DRAIN_TIMEOUT, shared.tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "the channel's tasks didn't stop within {DRAIN_TIMEOUT:?}; stopping them"
+            );
+            for task in lock(&shared.aborts).drain(..) {
+                task.abort();
+            }
+            // An aborted task ends at its next poll, so this is quick. Only then is the channel
+            // dropped and the key let go of: nothing of the old connection still runs.
+            shared.tasks.wait().await;
+        }
+        // The channel goes before its state is let go of: it may hold what it runs on.
+        drop(lock(&shared.configured).take());
+        let claim = lock(&shared.claim).take();
+        let Some(claim) = claim else {
+            return;
+        };
+        // A connection a newer one took the instance from has no say in what happens to it.
+        let superseded = matches!(&shared.storage, Storage::Keyed(connection) if connection.taken_over.is_cancelled());
+        if claim.is_kept() && !(shared.forget.load(Ordering::SeqCst) && !superseded) {
+            claim.touch();
+        } else {
+            claim.delete().await;
+        }
+    }
+}
+
+impl ChannelKind {
+    /// Takes the instance with `key` over from whichever connection has it, and opens its state:
+    /// the SDK's directories, the blob store, and the spool, with the events the core hadn't acked
+    /// when the last connection ended.
+    async fn open_keyed(&self, connection: &Connection, key: &[u8]) -> Result<Opened, Status> {
+        let mut claim = connection
+            .instances
+            .claim(key, connection.id, &connection.taken_over)
+            .await?;
+        let dir = claim.dir().to_owned();
+        let opening = tokio::task::spawn_blocking(move || {
+            let opened = (|| {
+                claim.create()?;
+                let dirs = Arc::new(SdkDirs::open(&dir)?);
+                let blobs = Blobs::new(Arc::clone(&dirs));
+                let spool = Spool::open(dirs, blobs.clone())?;
+                claim.touch();
+                Ok::<_, io::Error>(Opened {
+                    data_dir: dir,
+                    blobs,
+                    spool: Arc::new(spool),
+                })
+            })();
+            (claim, opened)
+        })
+        .await;
+        let (claim, opened) = opening.map_err(internal)?;
+        match opened {
+            Ok(opened) => {
+                *lock(&self.0.claim) = Some(claim);
+                Ok(opened)
+            }
+            Err(e) => {
+                claim.discard().await;
+                Err(Status::internal(format!(
+                    "cannot open the instance's state: {e}"
+                )))
+            }
+        }
+    }
+
+    /// Builds the channel from `config` with the author's `configure`, and checks what it says it
+    /// is against the plugin's declarations. Returns it with its identity namespace.
+    async fn build(
+        &self,
+        instance: String,
+        config: serde_json::Value,
+        opened: &Opened,
+    ) -> Result<(Arc<dyn Channel>, String), Status> {
+        let shared = &self.0;
         let context = Configure::new(
-            instance.clone(),
-            config.clone(),
-            shared.data_dir.clone(),
-            shared.blobs.clone(),
+            instance,
+            config,
+            opened.data_dir.clone(),
+            opened.blobs.clone(),
         );
         let channel = (shared.configure)(context)
             .await
@@ -542,21 +801,7 @@ impl Kind for ChannelKind {
             )));
         }
         let namespace = info.identity_namespace.clone();
-        let _ = shared.configured.set(Configured {
-            instance,
-            config,
-            namespace: namespace.clone(),
-            channel,
-        });
-        shared
-            .health
-            .set_service_status(channel_service_server::SERVICE_NAME, ServingStatus::Serving)
-            .await;
-        Ok(namespace)
-    }
-
-    fn core_detached(&self) {
-        self.0.stream.lock().expect("never poisoned").cancel();
+        Ok((channel, namespace))
     }
 }
 
@@ -573,35 +818,31 @@ impl ChannelService for ChannelServer {
     ) -> Result<Response<Self::EventsStream>, Status> {
         let shared = &self.0;
         let channel = shared.channel()?;
-        shared.ensure_pump(&channel).await?;
+        let spool = &shared.opened()?.spool;
+        shared.ensure_pump(&channel, spool).await?;
         let stream = shared.new_stream();
-        tokio::spawn(read_acks(
+        shared.spawn_task(read_acks(
             request.into_inner(),
-            Arc::clone(&shared.spool),
+            Arc::clone(spool),
             channel,
             stream.clone(),
         ));
-        Ok(Response::new(pending_events(
-            Arc::clone(&shared.spool),
-            stream,
-        )))
+        Ok(Response::new(pending_events(Arc::clone(spool), stream)))
     }
 
     async fn send(&self, request: Request<SendRequest>) -> Result<Response<SendResponse>, Status> {
         let shared = &self.0;
         let channel = shared.channel()?;
+        let blobs = &shared.opened()?.blobs;
         let message = outbound_from_proto(request.into_inner()).map_err(status_from_error)?;
         // The core's blobs are valid until this RPC ends, however it ends; then it releases its
         // reference to each distinct one (another Send may share the bytes).
-        let mut ids: Vec<MediaId> = message.attachments.iter().map(|m| m.id.clone()).collect();
-        ids.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        ids.dedup();
-        let _outbound = OutboundBlobs {
-            blobs: shared.blobs.clone(),
-            ids,
-        };
+        let _outbound = OutboundBlobs::new(
+            blobs.clone(),
+            message.attachments.iter().map(|m| m.id.clone()),
+        );
         for media in &message.attachments {
-            if !shared.blobs.exists(&media.id).await.map_err(internal)? {
+            if !blobs.exists(&media.id).await.map_err(internal)? {
                 return Err(Status::invalid_argument(format!(
                     "unknown blob handle {}",
                     media.id
@@ -617,18 +858,6 @@ impl ChannelService for ChannelServer {
         Ok(Response::new(SendResponse {
             message_id: message_id.to_string(),
         }))
-    }
-}
-
-/// Deletes the core's blobs used by a `Send` when dropped.
-struct OutboundBlobs {
-    blobs: Blobs,
-    ids: Vec<MediaId>,
-}
-
-impl Drop for OutboundBlobs {
-    fn drop(&mut self) {
-        self.blobs.drop_outbound(std::mem::take(&mut self.ids));
     }
 }
 

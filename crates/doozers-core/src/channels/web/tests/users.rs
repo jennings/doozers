@@ -12,7 +12,7 @@ use super::chat_actions::Chats;
 use super::jobs::create as create_job;
 use super::memory::{MEMORY, owner_viewer};
 use super::ssh_keys::Ssh;
-use super::toolsets::spec as toolset_spec;
+use super::toolsets::settings as toolset_settings;
 use super::*;
 use crate::ssh::KeyType;
 
@@ -785,18 +785,24 @@ async fn signing_out_of_a_connection_leaves_another_users_tokens() {
     let env = env().await;
     stored_users(&env).await;
     let t = env.toolsets("").await;
-    t.manager
+    let notes = t
+        .manager
         .add(
+            "mcp",
             "notes",
-            &toolset_spec(
-                r#"{ "url": "http://127.0.0.1:9/mcp", "auth": { "oauth": { "client_id": "doozers" } } }"#,
-            ),
+            toolset_settings(serde_json::json!({
+                "url": "http://127.0.0.1:9/mcp",
+                "auth_method": "oauth",
+                "oauth": { "client_id": "doozers" },
+            })),
         )
         .await
         .unwrap();
     let owner_browser = Browser::log_in(&env, "owner").await;
     let mia = Browser::log_in(&env, "mia").await;
-    let token = crate::secrets::SecretPath::new("users/owner/toolsets/notes/oauth-token").unwrap();
+    let token =
+        crate::secrets::SecretPath::new(format!("users/owner/instances/{}/oauth-token", notes.id))
+            .unwrap();
     t.secrets
         .put(&token, &crate::config::Secret::new("{}"), None)
         .await

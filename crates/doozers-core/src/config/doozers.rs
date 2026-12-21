@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use doozers_store::JournalMode;
+use doozers_types::UserId;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
 
 use super::error::{ConfigError, KeyPath};
 use super::instances::{RawChannel, RawEnvironment, RawProvider};
+use crate::net::{AddressPolicy, Cidr};
 use crate::paths::DataRoot;
 
 /// The HTTP listener when `[core]` sets no `http_listen`: `127.0.0.1:8080`.
@@ -33,6 +35,27 @@ pub struct CoreConfig {
     pub secret_key_file: PathBuf,
     /// The time zone of users who set none. `None`: the system time zone.
     pub timezone: Option<TimeZone>,
+    /// The networks beyond public addresses that instances users create may reach
+    /// (`user_networks`). Empty unless set.
+    pub user_networks: Vec<Cidr>,
+}
+
+impl CoreConfig {
+    /// The limit on what instances that users create may reach: public addresses and
+    /// [`user_networks`](Self::user_networks), over HTTPS.
+    pub fn user_addresses(&self) -> AddressPolicy {
+        AddressPolicy::user(self.user_networks.iter().copied())
+    }
+
+    /// The limit on what an instance owned by `owner` may reach: none for a global instance
+    /// (`None`), and [`user_addresses`](Self::user_addresses) for an instance a user owns. Code
+    /// that connects for an instance gets its policy here, from the instance's owner.
+    pub fn addresses_for(&self, owner: Option<&UserId>) -> AddressPolicy {
+        match owner {
+            None => AddressPolicy::unrestricted(),
+            Some(_) => self.user_addresses(),
+        }
+    }
 }
 
 /// The secret store's key file for `core.secret_key_file = configured`: relative to the data root,
@@ -111,6 +134,7 @@ struct RawCore {
     journal_mode: Option<String>,
     secret_key_file: Option<PathBuf>,
     timezone: Option<String>,
+    user_networks: Option<Vec<String>>,
 }
 
 impl RawDoozers {
@@ -145,11 +169,28 @@ impl RawDoozers {
                 })
             })
             .transpose()?;
+        let user_networks = self
+            .core
+            .user_networks
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, text)| {
+                text.parse::<Cidr>().map_err(|reason| {
+                    let path = KeyPath::root()
+                        .key("core")
+                        .key("user_networks")
+                        .index(index);
+                    ConfigError::at(file, path, reason)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CoreConfig {
             http_listen: self.core.http_listen.unwrap_or(DEFAULT_HTTP_LISTEN),
             journal_mode,
             secret_key_file,
             timezone,
+            user_networks,
         })
     }
 }

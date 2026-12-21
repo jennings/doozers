@@ -25,44 +25,63 @@ use doozers_proto::channel::v1::needs_auth::Challenge;
 use doozers_proto::channel::v1::{ChannelStatus, NeedsAuth};
 use doozers_proto::plugin::v1::SandboxGrants;
 use doozers_store::Role;
+use doozers_types::Kind;
 use serde::Deserialize;
 use tonic::{Code, Request};
 use tracing::error;
 
 use super::auth::{WebUser, check_csrf};
 use super::pages::{WebApp, error_page, no_store};
+use super::plugin_credentials;
 use super::qr;
 use super::shell::{Nav, Shell};
 use super::times::{Sentence, TimeView, Times};
+use crate::config::{LiveConfig, Plugin, PluginLocation, PluginSource};
 use crate::http::{self, RouterBuilder};
+use crate::plugins::{AuthMethod, ConnectionView, Plugins};
 
 /// How often the status page reloads itself while a channel needs linking, in seconds, so it
 /// shows the newest QR code (WhatsApp replaces its code about every 20 seconds).
 pub const ADMIN_REFRESH_SECS: u32 = 5;
 
-/// The admin pages' state: the admin service.
+/// The admin pages' state: the admin service, the running configuration, which says what plugins
+/// there are, and the remote plugins' credentials.
 #[derive(Clone)]
-struct AdminPages {
-    admin: Arc<dyn AdminRpc>,
+pub(super) struct AdminPages {
+    pub(super) admin: Arc<dyn AdminRpc>,
+    pub(super) config: LiveConfig,
+    pub(super) plugins: Plugins,
     app: WebApp,
 }
 
 impl WebApp {
     /// Adds the admin pages over `admin` (in `doozers serve`, the [`AdminService`] the admin socket
-    /// serves) to `builder`, behind the same authentication middleware as the chat pages. Every
-    /// answer on these routes (pages, errors, redirects, the login page) is `no-store`: they show
-    /// live state.
+    /// serves) to `builder`, behind the same authentication middleware as the chat pages. The
+    /// forms that set a remote plugin's credentials change them through `plugins`. Every answer on
+    /// these routes (pages, errors, redirects, the login page) is `no-store`: they show live state.
     ///
     /// [`AdminService`]: crate::admin::AdminService
-    pub fn install_admin(&self, builder: RouterBuilder, admin: Arc<dyn AdminRpc>) -> RouterBuilder {
+    pub fn install_admin(
+        &self,
+        builder: RouterBuilder,
+        admin: Arc<dyn AdminRpc>,
+        plugins: Plugins,
+    ) -> RouterBuilder {
         let auth = from_fn_with_state(self.clone(), super::login::authenticate);
         builder.merge(
             Router::new()
                 .route("/admin", get(status_page))
                 .route("/admin/plugins", get(plugins_page))
                 .route("/admin/plugins/{kind}/{instance}/restart", post(restart))
+                .route(
+                    "/admin/plugins/{kind}/{name}/credentials",
+                    get(plugin_credentials::credentials_page)
+                        .post(plugin_credentials::set_credentials),
+                )
                 .with_state(AdminPages {
                     admin,
+                    config: self.inner.agents.clone(),
+                    plugins,
                     app: self.clone(),
                 })
                 .route_layer(auth)
@@ -114,19 +133,19 @@ fn time(times: &Times, at: Option<prost_types::Timestamp>) -> Option<TimeView> {
 
 /// How to link a channel that reported `NeedsAuth`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Linking {
+pub(super) struct Linking {
     /// The QR code as an `<svg>` element.
-    qr: Option<String>,
+    pub(super) qr: Option<String>,
     /// Set if the QR payload can't be drawn.
-    qr_error: Option<String>,
+    pub(super) qr_error: Option<String>,
     /// A code to enter on the device.
-    pair_code: Option<String>,
+    pub(super) pair_code: Option<String>,
     /// A URL to open, as reported.
-    url: Option<String>,
+    pub(super) url: Option<String>,
     /// The URL again if it's `http` or `https`, so the page can link it.
-    url_href: Option<String>,
+    pub(super) url_href: Option<String>,
     /// When the challenge stops working.
-    expires: Option<TimeView>,
+    pub(super) expires: Option<TimeView>,
 }
 
 /// A channel's last status: a short text, the same as a word for its pill and the details, a CSS
@@ -207,6 +226,11 @@ fn status_view(status: Option<&ChannelStatus>, times: &Times) -> StatusView {
             }
         }
     }
+}
+
+/// How to link the channel whose last status is `status`, if it needs linking or a login.
+pub(super) fn linking_of(status: Option<&ChannelStatus>, times: &Times) -> Option<Linking> {
+    status_view(status, times).linking
 }
 
 /// A configured channel on the status page.
@@ -325,6 +349,10 @@ pub(super) fn plugin_row(plugin: &pb::PluginInstance, times: &Times) -> PluginRo
             "bad",
             Sentence::new().text(if plugin.kind() == pb::InstanceKind::Toolset {
                 "not retried until it's restarted"
+            } else if plugin.sandbox.is_none() {
+                // A remote plugin fails for good only while it waits for its connection
+                // credentials, and saving them restarts it.
+                "waiting for connection credentials"
             } else {
                 "not retried until its binary changes or it's restarted"
             }),
@@ -456,16 +484,121 @@ async fn status_page(State(pages): State<AdminPages>, user: WebUser) -> Response
     }
 }
 
+/// A plugin, as the plugins page lists it: what defines it, where it runs, and how it is doing.
+#[derive(Debug)]
+struct PluginDefRow {
+    name: String,
+    /// The kind, as the page says it.
+    kind: &'static str,
+    /// The kind as the routes spell it.
+    route_kind: &'static str,
+    /// A built-in's name, a binary's component, or a stdio toolset's command.
+    component: String,
+    /// `built in`, or `doozers.toml` for a plugin a table defines.
+    source: &'static str,
+    /// What the component is, and where it runs: `built in`, the binary, the command, or the
+    /// address.
+    location: String,
+    state_word: &'static str,
+    class: &'static str,
+    detail: Sentence,
+    /// The connection credentials of a remote plugin.
+    connection: Option<ConnectionRow>,
+}
+
+/// A remote plugin's connection credentials, as the plugins page shows them.
+#[derive(Debug)]
+struct ConnectionRow {
+    /// Which method is set, or that none is.
+    summary: &'static str,
+    /// The form that changes them.
+    href: String,
+}
+
+impl ConnectionRow {
+    fn new(plugin: &Plugin, view: &ConnectionView) -> Self {
+        let summary = match view.method {
+            None => "not set",
+            Some(AuthMethod::None) => "no authentication",
+            Some(AuthMethod::Bearer) if view.bearer_token_set => "bearer token",
+            Some(AuthMethod::Bearer) => "bearer token missing",
+            Some(AuthMethod::OAuth) if view.client_secret_set => "OAuth client credentials",
+            Some(AuthMethod::OAuth) => "OAuth client secret missing",
+        };
+        Self {
+            summary,
+            href: format!(
+                "/admin/plugins/{}/{}/credentials",
+                plugin.kind.as_str(),
+                plugin.name
+            ),
+        }
+    }
+}
+
+/// The kind as the page says it.
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Provider => "provider",
+        Kind::Channel => "channel",
+        Kind::Toolset => "MCP server",
+        Kind::Environment => "environment",
+    }
+}
+
+impl PluginDefRow {
+    /// `plugin`, with the state of its instance in `instances` (the page's rows of what
+    /// supervision reports), if supervision has one, and for a remote plugin its credentials as
+    /// `credentials` has them. A remote plugin that lacks them isn't connected, whatever
+    /// supervision last saw.
+    fn new(plugin: &Plugin, instances: &[PluginRow], credentials: Option<&ConnectionView>) -> Self {
+        let route = plugin.kind.as_str();
+        let instance = instances
+            .iter()
+            .find(|row| row.route_kind == route && row.instance == plugin.name.as_str());
+        let (state_word, class, detail) = match (&plugin.location, instance, credentials) {
+            (PluginLocation::BuiltIn, _, _) => ("built in", "ok", Sentence::new()),
+            (_, _, Some(view)) if view.needs_credentials() => {
+                ("needs connection credentials", "warn", Sentence::new())
+            }
+            (_, Some(row), _) => (row.state_word, row.class, row.detail.clone()),
+            (_, None, _) => ("unknown", "unknown", Sentence::new()),
+        };
+        Self {
+            name: plugin.name.to_string(),
+            kind: kind_label(plugin.kind),
+            route_kind: route,
+            component: plugin.component.clone(),
+            source: match plugin.source {
+                PluginSource::BuiltIn => "built in",
+                PluginSource::Table => "doozers.toml",
+            },
+            location: match &plugin.location {
+                PluginLocation::BuiltIn => "built in".to_owned(),
+                PluginLocation::Binary(binary) => binary.clone(),
+                PluginLocation::Command(command) => command.clone(),
+                PluginLocation::Remote(url) => url.to_string(),
+            },
+            state_word,
+            class,
+            detail,
+            connection: credentials.map(|view| ConnectionRow::new(plugin, view)),
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "web/admin_plugins.html")]
 struct PluginsPage {
     shell: Shell,
+    definitions: Vec<PluginDefRow>,
     plugins: Vec<PluginRow>,
     csrf: String,
 }
 
-/// `GET /admin/plugins`: every plugin instance with what supervision knows, and a restart button
-/// for each supervised one.
+/// `GET /admin/plugins`: every plugin, built in or defined in `doozers.toml`, with where it runs
+/// and how it is doing, and below it every plugin instance with what supervision knows and a
+/// restart button for each supervised one.
 async fn plugins_page(State(pages): State<AdminPages>, user: WebUser) -> Response {
     if !may_administer(&user) {
         return forbidden();
@@ -475,19 +608,40 @@ async fn plugins_page(State(pages): State<AdminPages>, user: WebUser) -> Respons
         .list_plugins(Request::new(pb::ListPluginsRequest {}))
         .await
     {
-        Ok(listed) => http::render(&PluginsPage {
-            shell: Shell::new(&user, Nav::Plugins),
-            plugins: {
-                let times = pages.app.times(&user.user);
-                listed
-                    .get_ref()
-                    .plugins
-                    .iter()
-                    .map(|plugin| plugin_row(plugin, &times))
-                    .collect()
-            },
-            csrf: user.csrf,
-        }),
+        Ok(listed) => {
+            let times = pages.app.times(&user.user);
+            let plugins: Vec<PluginRow> = listed
+                .get_ref()
+                .plugins
+                .iter()
+                .map(|plugin| plugin_row(plugin, &times))
+                .collect();
+            let mut definitions = Vec::new();
+            for plugin in pages.config.get().plugins() {
+                let credentials = if plugin.is_remote() {
+                    match pages.plugins.view(plugin.kind, plugin.name.as_str()).await {
+                        Ok(view) => Some(view),
+                        Err(err) => {
+                            error!(error = %err, plugin = %plugin.name, "cannot read a plugin's credentials");
+                            return error_page(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Something went wrong",
+                                "Doozers couldn't read the plugins' credentials. The error is in its log.",
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                definitions.push(PluginDefRow::new(&plugin, &plugins, credentials.as_ref()));
+            }
+            http::render(&PluginsPage {
+                shell: Shell::new(&user, Nav::Plugins),
+                definitions,
+                plugins,
+                csrf: user.csrf,
+            })
+        }
         Err(status) => call_failed("ListPlugins", "Plugins unavailable", &status),
     }
 }
@@ -669,9 +823,19 @@ mod tests {
         assert_eq!(row.tools, Some(0));
         assert!(row.restartable);
         plugin.kind = pb::InstanceKind::Channel.into();
+        plugin.sandbox = Some(pb::SandboxStatus {
+            enabled: true,
+            ..pb::SandboxStatus::default()
+        });
         assert_eq!(
             plugin_row(&plugin, &times()).detail.as_html(),
             "not retried until its binary changes or it&#39;s restarted; 2 restarts"
+        );
+        // A remote plugin (no sandbox) that failed for good is waiting for its credentials.
+        plugin.sandbox = None;
+        assert_eq!(
+            plugin_row(&plugin, &times()).detail.as_html(),
+            "waiting for connection credentials; 2 restarts"
         );
 
         // With no note of its own the detail is the restarts alone, without a leading "; ".

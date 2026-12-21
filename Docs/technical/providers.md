@@ -14,23 +14,38 @@ formats.
 Both are on by default. The shared modules below are compiled when either is, so `doozers-core`
 builds with no provider, either one, or both (`--no-default-features --features provider-openai`).
 
+## Instances
+
+A provider instance is a row of the database ([Instances in the database](instances.md)), not a
+table of `doozers.toml`. `providers::build(&ProviderSettings, &MediaSource)` builds the built-in
+provider a component names from the settings (one arm per component), and returns the keys the
+component ignored. `ProviderHost` is the instance manager's host for providers: it checks and starts
+an instance by building it and registering it in the registry, or, for a
+[provider plugin](#provider-plugins), by supervising it in the plugin host. A `[provider.<name>]`
+table of `doozers.toml` only defines the plugin `<name>`, that is, which component its instances
+run. `providers::import_tables` turns the tables' `config` into instances once.
+
 ## Shared plumbing
 
 ### HTTP
 
 `providers::http` holds what every HTTP provider needs:
 
-- `client(&HttpOptions)` builds a `reqwest` client from `net::tls_client_builder()`, the core's
-  ungated outbound HTTP setup (also used by the MCP client): rustls trusting only the Mozilla roots
-  bundled by `webpki-root-certs` (`tls_certs_only`), never the OS trust store. The binary behaves
-  the same on every host and container, and never consults the macOS trust daemon. Redirects are not
-  followed, so an API key header can't be forwarded to another host. `HttpOptions` has a connect
-  timeout (default 10 s) and a read timeout (default 5 min) that applies to each read, so a stream
-  stays open while data keeps coming but a silent connection fails.
+- `client(&HttpOptions, base_url, &AddressPolicy)` builds a `reqwest` client from
+  `net::tls_client_builder_for`, the core's ungated outbound HTTP setup (also used by the MCP
+  client): rustls trusting only the Mozilla roots bundled by `webpki-root-certs` (`tls_certs_only`),
+  never the OS trust store. The binary behaves the same on every host and container, and never
+  consults the macOS trust daemon. Redirects are not followed, so an API key header can't be
+  forwarded to another host. `HttpOptions` has a connect timeout (default 10 s) and a read timeout
+  (default 5 min) that applies to each read, so a stream stays open while data keeps coming but a
+  silent connection fails. The [address policy](address-policy.md) is an argument of `client` and of
+  each provider's `new`, with no default. For a user's provider, `client` refuses a `base_url` that
+  isn't `https` or names an address the policy refuses (`InvalidRequest`, "`base_url` is refused:
+  ..."), and the client filters what every host name resolves to on each connection.
 - `status_error(status, retry_after, message)` classifies a failed response: 408, 429, and 5xx
   (including Anthropic's 529 "overloaded") become `Error::Unavailable` with the server's retry hint,
-  which the core treats as retryable and a reason to fall back to the next model (PLAN section
-  6.10); 404 becomes `Error::NotFound`; other 4xx become `Error::InvalidRequest`.
+  which the core treats as retryable (PLAN section 6.10); 404 becomes `Error::NotFound`; other 4xx
+  become `Error::InvalidRequest`.
 - `retry_after(headers)` reads `Retry-After` in its delay-seconds form, the form model APIs use.
 - `transport_error` maps connect, TLS, timeout, and reset failures to `Error::Unavailable`, with the
   error's source chain in the message. `body_stream` applies it to a streamed body, and `error_body`
@@ -43,7 +58,8 @@ builds with no provider, either one, or both (`--no-default-features --features 
   local servers and proxies.
 
 The `reqwest` feature set is `rustls` (aws-lc-rs), `http2`, and `stream`, without `system-proxy`.
-Proxies from `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` still apply.
+Proxies from `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` still apply, except to a user's provider, whose
+client uses no proxy ([address policy](address-policy.md#where-its-enforced)).
 
 ### Server-sent events
 
@@ -97,6 +113,12 @@ nothing. Every request carries `x-api-key`, `anthropic-version`, and, when `beta
 already resolved, and returns `Error::InvalidRequest` naming the bad key (never the API key). The
 keys are in [Providers](../user/providers.md); `api_key` is an `http::ApiKey`. The connect and read
 timeouts (`HttpOptions`) are fields of the struct, not config keys.
+
+`anthropic::instance_fields()` declares the settings an instance has, for the forms that create
+instances and for the check of an instance's settings (PLAN section 8.2): every key of the config,
+with `api_key` required and a secret. A built-in has no `Describe`, so it declares the list in Rust,
+and `providers::instance_fields(component)` returns the list of a built-in by name. A test checks
+that the declared keys are the config's `KEYS`.
 
 ### Media
 
@@ -152,7 +174,7 @@ treated as new models (adaptive thinking, no `disabled`, no sampling parameters)
 `temperature`, `top_p`, and `top_k` for every model, and Claude 4.7 and later reject a non-default
 `temperature` on every API version. So with the default `anthropic_version` (`2023-06-01`) it goes
 only to Claude 4.6 and 4.5 models; elsewhere the request samples at the default rather than failing
-with an error that model fallback wouldn't retry.
+with an error nothing would retry.
 
 ### Prompt caching
 
@@ -257,8 +279,8 @@ the response is an event stream, failures arrive as an `Err` item that ends the 
 | a malformed or out-of-order event        | `Other`                                          |
 
 Error messages are `anthropic <status> <error type>: <message>` from the API's error body (or the
-first 64 KiB of a body that isn't the API's JSON). The core retries `Unavailable` on the next model
-(PLAN section 6.10).
+first 64 KiB of a body that isn't the API's JSON). `Unavailable` is the retryable error (PLAN
+section 6.10).
 
 ### Models
 
@@ -281,12 +303,13 @@ segments: `claude-opus-4-5` matches `claude-opus-4-5-20251101` but not `claude-o
 ### Tests
 
 Unit tests next to each module cover the pure parts: SSE parsing at every chunk boundary, config
-validation, request bodies, the stream state machine, and model mapping. `tests/anthropic.rs` runs
-the provider against a local HTTP server on 127.0.0.1 (`tests/support/`, shared by the provider
-tests) that records requests and replays hand-written responses in the documented wire format
-(`tests/fixtures/anthropic/*.sse`, `models_page*.json`) in 7-byte chunks. It checks exact request
-bodies and headers, exact event sequences, that the stored blocks of a response reproduce the API's
-blocks when sent back, and the error mapping. Nothing calls the real API.
+validation (and that the declared instance fields are keys the config accepts), request bodies, the
+stream state machine, and model mapping. `tests/anthropic.rs` runs the provider against a local HTTP
+server on 127.0.0.1 (`tests/support/`, shared by the provider tests) that records requests and
+replays hand-written responses in the documented wire format (`tests/fixtures/anthropic/*.sse`,
+`models_page*.json`) in 7-byte chunks. It checks exact request bodies and headers, exact event
+sequences, that the stored blocks of a response reproduce the API's blocks when sent back, and the
+error mapping. Nothing calls the real API.
 
 ## OpenAI-compatible
 
@@ -307,7 +330,14 @@ configured extra headers.
 ### Configuration
 
 `OpenAiConfig::from_json` validates the instance's `config` table like the Anthropic one; the keys
-are in [Providers](../user/providers.md). The struct:
+are in [Providers](../user/providers.md). `openai::instance_fields()` declares the settings an
+instance has as `anthropic`'s does: every key of the config but `models`, with `base_url` defaulting
+to `https://api.openai.com/v1`, `dialect` an enum with no default (it follows the `base_url` host),
+and `api_key` and `headers` (a string map) secret. `models` is a table of model ids to tables of
+settings, which no field type holds, so it isn't declared: `providers::extra_setting_keys("openai")`
+lists it as a key the instance keeps beside its fields, and `from_json` checks it
+([Instances in the database](instances.md#settings-the-fields-dont-hold)). The Model providers page
+has a Models section for it. The struct:
 
 - `api_key: Option<http::ApiKey>`: optional, since local servers need none.
 - `base_url`: the API root including its version path (`https://api.openai.com/v1`,
@@ -502,3 +532,115 @@ a mid-stream upstream error), and Ollama (whole tool calls, `reasoning`, no key)
 headers, exact event sequences, that the stored blocks of a response are sent back correctly (tool
 calls, relocated tool-result images, reasoning), the HTTP and mid-stream error mapping with
 `Retry-After`, key redaction, and the three model lists. Nothing calls a real API.
+
+## Provider plugins
+
+A `[provider.<name>]` table whose component isn't built in defines a provider plugin: a launched
+`doozers-provider-<component>`, or a remote one with `address` ([Configuration](config.md#plugins)).
+Its instances are rows of the database like any provider's, kept by the same manager, and
+`ProviderHost` runs each one in the [plugin host](plugin-host.md#provider-plugins) instead of
+building a client. The plugin serves `ProviderService` ([PLAN section 8.4](../PLAN.md)), and the
+core adapts it to `Provider` (`RemoteProvider`).
+
+`ProviderHost::table(plugin)` tells the two apart: it finds the plugin's table, and a table whose
+runtime isn't built in is a plugin. For one, the host differs from the built-in path in these
+places:
+
+- **Settings.** `refresh(plugin)` asks the plugin what its settings are
+  (`PluginHost::describe_provider_plugin`, once per binary or address, kept in `Descriptions`), and
+  `fields` returns them, checked with `check_fields`. A plugin that declares none can't have
+  instances, and says so. The core adds nothing of its own: `deadline` and `concurrency` are the
+  table's, and `extra_keys` is empty. `check` accepts the settings, because the plugin checks its
+  own when it is configured, and a refusal there disables the instance with the plugin's reason.
+- **Start.** `start` reads the instance's row for its key, builds the `ProviderSettings`, and calls
+  `PluginHost::start_provider(id, key, label, table, settings, limits)`, which returns once the
+  instance is supervised. The label is `<plugin>/<instance>`, and `<plugin>/<user>/<instance>` for a
+  user's instance, which the plugin sees as `Configure.instance` and the logs show. Until the plugin
+  is up and registers its provider, the registry says `its plugin is starting` for the instance's
+  models.
+- **Status.** `status(id)` is the plugin host's: `Starting`, `Running`, `BackingOff`, `Failed`. A
+  disabled instance is `Disabled` with its reason, and its plugin is stopped.
+- **Stop.** `stop` stops the plugin and unregisters the provider. `stop_removed` also tells a remote
+  plugin to forget the instance's state, and `removed(id)` deletes the data directory, pid file,
+  sandbox spec, and `Describe` cache entry the plugin host kept under the id.
+- **Later.** The plugin host is made after the runtime, so the host is bound to it afterwards
+  (`bind_plugins`, a `OnceLock`), and until then the instances of plugins are left to
+  `InstanceManager::start_deferred` ([Instances](instances.md#starting-later)). `serve` binds the
+  host and calls it once the channels have started.
+
+User instances and access lists work as for any provider, since they live in the registry and the
+manager: a user's instance is registered under its owner and resolves for `my:` models of their
+agents only, and a global plugin instance has an access that the registry applies where a model is
+resolved ([Who may use a global provider](#who-may-use-a-global-provider)). A plugin that is
+restarted or withdrawn keeps the access, because withdrawing it for lack of a running plugin only
+records a reason, and the manager sets the access again before each start.
+
+A plugin makes its own connections, so the [address policy](address-policy.md) doesn't limit what an
+instance of one reaches, whoever owns it. A user's instance of a launched plugin is still limited by
+the plugin's sandbox grants.
+
+An error from the plugin keeps its meaning: `UNAVAILABLE` and the codes that mean the plugin died
+are retryable, and a plugin's own failure (a refused key) isn't, and never shows the instance's
+secrets ([RemoteProvider](plugin-host.md#remoteprovider)). The agent loop has no fallback, so either
+one ends the turn with the provider's message.
+
+### Tests
+
+The paths of `providers/host.rs` are covered end to end by `tests/instances.rs` of
+`plugins/doozers-provider-echo`: a real `AgentLoop` turn through the instance manager, with a
+launched and a remote echo plugin, on a global instance and a user's own, for streaming, a tool
+round trip, and an attachment; a failure with a secret in it; an access list that holds through an
+edit, a restart, and a plugin restart; and instances stored before a start, which wait for the
+plugin host and come up when the host is bound. The manager's own hook is tested with a fake host
+(`instances/fake.rs`), and `crates/doozers/tests/e2e/providers.rs` runs it through `doozers serve`
+([End-to-end tests](e2e-tests.md)).
+
+## User providers
+
+A provider instance can have an owner (`instances.owner`). The registry keeps a user's providers in
+a map of their own, by owner and name, so a user's `ollama` and the global `ollama` are different
+providers. A model reference starting with `my:` (`ModelRef::user`) resolves in the registry of the
+agent's owner only: `resolve_model` takes the owner of the agent, and a global agent has no owner,
+so it is refused. `agents/references.rs` reports that as a scope problem, and a missing, disabled,
+or owner-disabled provider as a model problem.
+
+A user's provider doesn't start while its owner is disabled or gone, and stops when the owner is
+disabled, so a plugin of theirs doesn't launch or connect: `ProviderHost::owner_unavailable` gives
+the reason, and the instance manager follows the users ([Instances](instances.md#user-channels)). A
+user's remote plugin instance that was stopped for that reason and is removed later is still told to
+forget its state (`forgets_stopped`, `PluginHost::forget_provider`).
+
+A user's provider is built with `CoreConfig::addresses_for(owner)`. Its constructor refuses a
+`base_url` the policy rejects (`check_url`), and the client filters what a host name resolves to on
+each connection. The host's `check_saved` (`AddressPolicy::check_saved`) looks the name up when the
+provider is added or edited, before the instance manager takes its lock: a name that resolves only
+to refused addresses is stored and shown disabled with the reason. Starting the provider makes no
+lookup. Its secrets are kept at `users/<user>/instances/<id>/<field>`.
+
+A turn records its usage against the instance id, which the manager gave the provider as
+`ProviderSettings::id`, so renaming or removing the provider during the turn doesn't lose the row.
+The usage totals label a user's provider `my:<name>`. A message from it keeps the label `my:<name>`
+in its metadata.
+
+## Who may use a global provider
+
+A global provider has an access (`doozers_store::Access`): every user, the default, or a list of
+users. The store keeps it with the instance's row (`instances.access_listed` and `instance_access`).
+The instance manager writes it with the row of a new global instance, in one transaction
+(`InstanceManager::add_with_access`), reads it before each start of a global instance, and gives it
+to the host (`InstanceHost::set_access`), so a new provider is registered with its access before it
+starts. `InstanceManager::set_access` changes it without restarting the provider. The provider host
+puts it in the registry with `Registry::set_provider_access`, which keeps it with the provider slots
+under one lock.
+
+The registry applies it where a model is resolved. `resolve_model` and `model_problem` refuse a
+global provider's model for the agent of a user who isn't on the list, with
+`RegistryError::ProviderNotAllowed`. A global agent has no owner, so access never limits it, and a
+user's `my:` provider has no access. `providers_for` leaves the provider out of what a user's forms
+suggest. An agent whose owner lost access is flagged the way an agent with a missing provider is, by
+`agents::model_problems`, and its turns fail with the same reason.
+
+Withdrawing a global provider from the registry forgets its access, and the manager tells the
+registry again before it starts the instance from the database: at startup, on a restart, and after
+a rename. An edit replaces the running provider and leaves the access as it is. An access that can't
+be read closes the provider to every user's agents until the next start.

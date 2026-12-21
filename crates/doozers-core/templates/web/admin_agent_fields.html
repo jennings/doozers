@@ -42,6 +42,15 @@
 {%- endfor %}
 </fieldset>
 {%- endif %}
+{%- if !picker.own_toolsets.is_empty() %}
+<fieldset class="card">
+<legend>{% if mine %}Your MCP servers{% else %}The owner's MCP servers{% endif %}</legend>
+<p class="help">{% if mine %}Only your agents can use your own MCP servers.{% else %}Only the owner's agents can use the owner's own MCP servers.{% endif %} Tick one to allow all of its tools.</p>
+{%- for tool in picker.own_toolsets %}
+<label class="check"><input type="checkbox" name="tool:{{ tool.value }}"{% if tool.is_on() %} checked{% endif %}{% if tool.via().is_some() %} disabled{% endif %}> <span><code>{{ tool.value }}</code>{% if let Some(entry) = tool.via() %} Allowed by <code>{{ entry }}</code> in Other tools.{% endif %}</span></label>
+{%- endfor %}
+</fieldset>
+{%- endif %}
 <section class="card">
 <div class="field">
 <label for="tools">Other tools</label>

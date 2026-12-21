@@ -49,6 +49,7 @@ mod agent_edit;
 mod agent_environments;
 mod agent_remove;
 mod agents;
+mod channels;
 mod chat_actions;
 mod fake_oidc;
 mod identities;
@@ -57,11 +58,15 @@ mod memory;
 mod oidc;
 mod passkeys;
 mod passwords;
+mod providers;
 mod reverify;
 mod routes;
 mod ssh_hosts;
 mod ssh_keys;
 mod toolsets;
+mod trusted_proxy;
+mod user_agents;
+mod user_toolsets;
 mod users;
 mod workspaces;
 
@@ -106,6 +111,10 @@ struct Env {
     jobs: crate::scheduler::JobChanges,
     app: WebApp,
     shutdown: CancellationToken,
+    /// The remote plugins' credentials, over the database and a secret store of the test root.
+    plugins: crate::plugins::Plugins,
+    /// The secret store `plugins` keeps secrets in.
+    secrets: Arc<dyn crate::secrets::SecretProvider>,
 }
 
 async fn env() -> Env {
@@ -190,6 +199,29 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
     let shutdown = CancellationToken::new();
     let root = crate::paths::DataRoot::new(dir.path(), &dir.path().join("tmp")).unwrap();
     let config = Arc::new(load_config(dir.path(), identities, extra));
+    let secrets: Arc<dyn crate::secrets::SecretProvider> = Arc::new(
+        crate::secrets::LocalSecrets::open(
+            store.clone(),
+            &crate::secrets::KeyFile::new(&root, &root.secret_key_file()),
+            Arc::new(SystemClock),
+        )
+        .await
+        .unwrap(),
+    );
+    // The import of `doozers.toml`'s `auth` has run (a table with none is "no authentication"), so
+    // a remote plugin of a test configuration has no credentials until a test sets them.
+    store
+        .plugins_import(Vec::new(), Timestamp::now())
+        .await
+        .unwrap();
+    let plugins = crate::plugins::Plugins::open(
+        store.clone(),
+        secrets.clone(),
+        config.clone(),
+        Arc::new(SystemClock),
+    )
+    .await
+    .unwrap();
     let registry = Arc::new(crate::registry::Registry::new(root, config));
     let jobs = crate::scheduler::JobChanges::default();
     let route_list = RouteList::new(vec![Route {
@@ -209,11 +241,12 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
     );
     Env {
         _dir: dir,
-        store,
         memory_dbs: crate::memory_dbs::MemoryDbs::new(
             registry.root().clone(),
             doozers_store::JournalMode::Wal,
+            store.clone(),
         ),
+        store,
         blobs,
         channel,
         registry,
@@ -223,6 +256,8 @@ async fn env_with_toml(config: WebConfig, identities: &[&str], extra: &str) -> E
         jobs,
         app,
         shutdown,
+        plugins,
+        secrets,
     }
 }
 
@@ -264,6 +299,16 @@ async fn call(
 }
 
 impl Env {
+    /// Runs each stdio `[toolset.<name>]` table of the test configuration as the instance of the
+    /// same name, as the toolset host does once Doozers has started.
+    fn run_stdio_toolsets(&self) {
+        let mut running = crate::config::Config::clone(&self.registry.config());
+        crate::config::test_toolsets::run_plugins(&mut running);
+        for toolset in running.toolsets.into_values() {
+            self.registry.live_config().add_toolset(toolset).unwrap();
+        }
+    }
+
     /// The whole application as the main listener serves it.
     fn main_app(&self) -> axum::Router {
         self.app.install(RouterBuilder::new()).build()
@@ -271,7 +316,7 @@ impl Env {
 
     /// The whole application as the trusted-proxy listener serves it.
     fn proxy_app(&self) -> axum::Router {
-        self.app.proxy_app(self.main_app())
+        self.app.proxy_app(self.main_app(), self.secrets.clone())
     }
 
     /// The whole application, as `user` (none: not logged in).
@@ -2754,31 +2799,69 @@ async fn a_link_is_for_the_user_it_was_made_for() {
 }
 
 #[tokio::test]
-async fn a_tcp_proxy_listener_needs_the_shared_secret() {
-    let secret = "0123456789abcdef";
+async fn a_tcp_proxy_listener_needs_the_shared_secret_in_the_secret_store() {
     let env = env_with(
         proxy_config(serde_json::json!({
             "identity_header": "x-user",
             "listen": "127.0.0.1:0",
-            "secret": secret,
         })),
         &["web:owner"],
     )
     .await;
     let owner = ("x-user", "owner");
+    let header = "x-doozers-proxy-secret";
+    async fn status(env: &Env, headers: &[(&str, &str)]) -> StatusCode {
+        call(env.proxy_app(), Method::GET, "/", headers, None)
+            .await
+            .status()
+    }
+
+    // Nothing is set, so no request passes, whatever it sends.
+    assert_eq!(status(&env, &[owner]).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        status(&env, &[owner, (header, "0123456789abcdef")]).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // The secret is set in the secret store (the Trusted proxy page does it).
+    let path = super::proxy::secret_path();
+    env.secrets
+        .put(&path, &crate::config::Secret::new("0123456789abcdef"), None)
+        .await
+        .unwrap();
     for headers in [
         vec![owner],
-        vec![owner, ("x-doozers-proxy-secret", "0123456789abcdeF")],
+        vec![owner, (header, "0123456789abcdeF")],
+        vec![owner, (header, "")],
     ] {
-        let response = call(env.proxy_app(), Method::GET, "/", &headers, None).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{headers:?}");
+        assert_eq!(
+            status(&env, &headers).await,
+            StatusCode::FORBIDDEN,
+            "{headers:?}"
+        );
     }
-    let with_secret = [owner, ("x-doozers-proxy-secret", secret)];
+    let with_secret = [owner, (header, "0123456789abcdef")];
     let response = call(env.proxy_app(), Method::GET, "/", &with_secret, None).await;
     assert_eq!(response.status(), StatusCode::OK);
     // The main listener believes neither.
     let response = call(env.main_app(), Method::GET, "/", &with_secret, None).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // A new secret applies at once, to the listener that is already serving.
+    let serving = env.proxy_app();
+    env.secrets
+        .put(
+            &path,
+            &crate::config::Secret::new("a different secret!"),
+            None,
+        )
+        .await
+        .unwrap();
+    let old = call(serving.clone(), Method::GET, "/", &with_secret, None).await;
+    assert_eq!(old.status(), StatusCode::FORBIDDEN);
+    let new = [owner, (header, "a different secret!")];
+    let response = call(serving, Method::GET, "/", &new, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -2809,7 +2892,6 @@ async fn the_proxy_listener_binds_where_configured() {
         proxy_config(serde_json::json!({
             "identity_header": "x-user",
             "listen": "127.0.0.1:0",
-            "secret": "0123456789abcdef",
         })),
         &["web:owner"],
     )
@@ -3010,6 +3092,15 @@ impl doozers_types::Provider for SlowProvider {
 /// the only agent, which every message is routed to. Cancel `env.shutdown` and wait for the
 /// sessions to close at the end.
 async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sessions::Sessions) {
+    let (env, sessions, _) = daemon_with(provider, "").await;
+    (env, sessions)
+}
+
+/// [`daemon`], with `extra` (TOML) appended to `doozers.toml`, and the runtime.
+async fn daemon_with(
+    provider: Arc<dyn doozers_types::Provider>,
+    extra: &str,
+) -> (Env, crate::sessions::Sessions, crate::runtime::Runtime) {
     let dir = tempfile::tempdir().unwrap();
     let root = crate::paths::DataRoot::new(dir.path(), &dir.path().join("tmp")).unwrap();
     root.create_layout().unwrap();
@@ -3020,11 +3111,13 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
     };
     write(
         "doozers.toml",
-        "[core]\nhttp_listen = \"127.0.0.1:0\"\n\
-         [owner]\nidentities = [\"web:owner\"]\n\
-         [provider.fake]\ncomponent = \"openai\"\nconfig = { base_url = \"http://127.0.0.1:9/v1\" }\n\
-         [channel.web]\n\
-         [[routes]]\nagent = \"jeeves\"\n",
+        &format!(
+            "[core]\nhttp_listen = \"127.0.0.1:0\"\n\
+             [owner]\nidentities = [\"web:owner\"]\n\
+             [provider.fake]\ncomponent = \"openai\"\nconfig = {{ base_url = \"http://127.0.0.1:9/v1\" }}\n\
+             [channel.web]\n\
+             [[routes]]\nagent = \"jeeves\"\n{extra}"
+        ),
     );
     write(
         "agents/jeeves/agent.toml",
@@ -3044,8 +3137,7 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
         .unwrap();
     runtime
         .registry
-        .register_provider(&InstanceName::new("fake").unwrap(), provider)
-        .unwrap();
+        .register_provider(&InstanceName::new("fake").unwrap(), provider);
     let shutdown = CancellationToken::new();
     let approvals = Arc::new(crate::approvals::ApprovalBoard::default());
     let sessions = runtime
@@ -3071,9 +3163,11 @@ async fn daemon(provider: Arc<dyn doozers_types::Provider>) -> (Env, crate::sess
         jobs: runtime.jobs.clone(),
         app: WebApp::from_runtime(&runtime, shutdown.clone()).unwrap(),
         shutdown,
+        plugins: runtime.plugins.clone(),
+        secrets: runtime.secrets.clone(),
         _dir: dir,
     };
-    (env, sessions)
+    (env, sessions, runtime)
 }
 
 /// A post becomes a turn whose streamed text reaches the open page live, then the transcript.

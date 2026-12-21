@@ -1,0 +1,55 @@
+{% extends "web/app.html" %}
+
+{% block title %}{{ title }} - {{ kind.plural }} - Doozers{% endblock %}
+
+{% block head %}
+<script src="{{ crate::http::assets::choice_fields_script_path() }}" defer></script>
+{% endblock %}
+
+{% block content %}
+{%- if editing %}
+<a class="back" href="{{ kind.path }}/{{ view.name }}">{{ view.name }}</a>
+{%- else %}
+<a class="back" href="{{ kind.path }}/new">Choose another plugin</a>
+{%- endif %}
+<h1>{{ title }}</h1>
+{%- if let Some(error) = error %}
+<p class="banner banner-error" role="alert">{{ error }}</p>
+{%- endif %}
+{%- if view.stale %}
+<p class="banner banner-warn"><span><a href="{{ kind.path }}/{{ view.name }}/edit">Reload the current values</a>. What you typed here is not saved.</span></p>
+{%- endif %}
+{%- if let Some(notice) = view.notice %}
+<p class="banner banner-info" role="status">{{ notice }}</p>
+{%- endif %}
+<form class="card form form-wide" method="post" action="{{ action }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="plugin" value="{{ view.plugin }}">
+{%- if editing %}
+<input type="hidden" name="updated_at" value="{{ view.updated_at }}">
+<div class="field">
+<span class="field-label">Name</span>
+<code class="field-value">{{ view.name }}</code>
+<p class="help">{{ name_help_edit|safe }} <a href="{{ kind.path }}/{{ view.name }}/rename">Rename the {{ kind.noun }}</a> to change it.</p>
+</div>
+{%- else %}
+<div class="field">
+<label for="name">Name</label>
+<input id="name" name="name" value="{{ view.name }}" required class="mono">
+<p class="help">{{ kind.name_help_new|safe }}</p>
+</div>
+{%- endif %}
+<div class="field">
+<span class="field-label">Plugin</span>
+<code class="field-value">{{ view.plugin }}</code>
+</div>
+{% include "web/instance_fields.html" %}
+{%- if let Some(extra) = view.extra %}
+{{ extra|safe }}
+{%- endif %}
+<div class="form-actions">
+<button type="submit" class="button-primary">{{ submit }}</button>
+<a class="button button-quiet" href="{% if editing %}{{ kind.path }}/{{ view.name }}{% else %}{{ kind.path }}{% endif %}">Cancel</a>
+</div>
+</form>
+{% endblock %}

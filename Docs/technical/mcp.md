@@ -9,7 +9,7 @@ server and implements the `doozers_types::Toolset` trait, so the rest of the cor
 | Constructor                                                            | Transport                                       |
 | ---------------------------------------------------------------------- | ----------------------------------------------- |
 | `McpToolset::connect_stdio(instance, cmd, secrets, trampoline, media)` | Spawns a `tokio::process::Command`, stdio pipes |
-| `McpToolset::connect_http(instance, &server, blobs)`                   | Streamable HTTP, optional bearer token          |
+| `McpToolset::connect_http(instance, &server, blobs)`                   | Streamable HTTP, optional bearer or basic auth  |
 | `McpToolset::connect_io(instance, rd, wr, media)`                      | An open byte stream pair (in-process servers)   |
 
 `media` (`McpMedia::new(blobs)`) and `blobs` name the blob store that keeps the media the server's
@@ -74,22 +74,42 @@ instance's `env` values ([Toolsets](toolsets.md)).
 
 ### Streamable HTTP
 
-`HttpServer { url, bearer, connect_timeout }` describes a remote server: an `http` or `https`
-`url::Url` (any other scheme is `InvalidRequest`), an optional bearer token (a `config::Secret`),
-and a connect timeout (10 s by default). The deprecated HTTP+SSE transport isn't supported (PLAN
+`HttpServer { url, auth, connect_timeout, addresses }` describes a remote server: an `http` or
+`https` `url::Url` (any other scheme is `InvalidRequest`), optional credentials (`HttpAuth::Bearer`
+with a `config::Secret`, or `HttpAuth::Basic` with a user name and a password), a connect timeout
+(10 s by default), and the [address policy](address-policy.md) of its connections, which
+`HttpServer::new(url, addresses)` requires. The deprecated HTTP+SSE transport isn't supported (PLAN
 section 7.10).
 
-- **Auth.** The token is sent as `Authorization: Bearer <token>` on every request; `reqwest` marks
-  the header sensitive so its own logging hides it, and the token is scrubbed from error messages
-  (an HTTP error body can echo it). A 401 or 403 during the handshake, with or without
-  `WWW-Authenticate`, is `InvalidRequest` ("rejected the credentials"), not `Unavailable`: retrying
-  the same token won't help. OAuth is not supported.
-- **HTTP client.** `net::tls_client_builder()`, shared with the built-in providers: rustls trusting
-  only the bundled Mozilla roots (`webpki-root-certs`), no native-tls or OpenSSL, and no redirects,
-  so the token can't be forwarded to another host. MCP adds the connect timeout and no read timeout:
-  the server's event stream can be quiet for a long time.
+- **Auth.** A bearer token is sent as `Authorization: Bearer <token>` on every request, through
+  `rmcp`'s `auth_header`; `reqwest` marks the header sensitive so its own logging hides it. Basic
+  credentials are sent as `Authorization: Basic <base64 of user:password>`, which `rmcp` has no
+  setting for, so the transport sets the header as a custom header, marked sensitive too. The
+  secrets are scrubbed from error messages (an HTTP error body can echo the header): the bearer
+  token, or the password and the base64 form of `user:password`. A 401 or 403 during the handshake,
+  with or without `WWW-Authenticate`, is `InvalidRequest` ("rejected the credentials"), not
+  `Unavailable`: retrying the same credentials won't help. A user's OAuth sign-in is a separate
+  transport (`connect_http_oauth`).
+- **HTTP client.** `net::tls_client_builder_for(&addresses)`, shared with the built-in providers:
+  rustls trusting only the bundled Mozilla roots (`webpki-root-certs`), no native-tls or OpenSSL,
+  and no redirects, so the token can't be forwarded to another host. MCP adds the connect timeout
+  and no read timeout: the server's event stream can be quiet for a long time.
+- **Addresses.** For a server a user created, `addresses` is the user policy. `connect_http` and
+  `connect_http_oauth` first check the URL and what its host name resolves to
+  (`AddressPolicy::check_saved`), so a refused server fails with `InvalidRequest` naming the address
+  and `[core] user_networks`, not with a connect error from inside the HTTP client. The client then
+  filters what the name resolves to on the connection itself, which is what stops a name that
+  changes after the check. If the filter refuses during the handshake, `init_error` finds the
+  refusal in the transport error (`rmcp` keeps the HTTP client's error out of the source chain, so
+  it looks inside `StreamableHttpError::Client`) and reports `InvalidRequest`.
 - Sessions, the `GET` event stream, and session re-creation after an expired session (HTTP 404) are
   `rmcp`'s defaults.
+- **Instance settings.** The settings of a remote server are the fields of the built-in `mcp` plugin
+  (`mcp_fields()` in `toolsets/instances.rs`): `url`, `auth_method` (none, bearer, basic, or OAuth),
+  the credentials of the method, `insecure`, `deadline`, `parallel`, and `skills`.
+  `toolsets/spec.rs` turns them into a `ToolsetSpec`, which the launcher connects with an
+  `HttpServer`. Which credentials an instance keeps follows from `auth_method`
+  ([Toolsets](toolsets.md#credentials)).
 
 ## Mapping MCP to the toolset trait
 
@@ -194,10 +214,11 @@ counts against, unlike an `ask` approval) ends the call, which cancels the quest
 **Media inputs** (PLAN sections 5 and 7.10). The dispatcher resolves each `{"$media": "<id>"}` in a
 tool input against the session's media and puts the media in `ToolCall::media`
 ([Agent loop](agent-loop.md)). For a connection made with `McpMedia::files_in(dir)` (the toolset
-launcher passes the stdio server's `TMPDIR`, `data/toolset/<instance>/tmp/`), `call` copies each
-blob into `dir` and replaces every reference object with the copy's absolute path, as a string,
-before sending `tools/call`; an id missing from `ToolCall::media` is `InvalidRequest`
-(`unknown media <id>`), and so is an input that is a reference itself. The copies (`mcp/files.rs`):
+launcher passes the stdio server's `TMPDIR`, `data/toolset/<id>/tmp/`, keyed by the instance's id),
+`call` copies each blob into `dir` and replaces every reference object with the copy's absolute
+path, as a string, before sending `tools/call`; an id missing from `ToolCall::media` is
+`InvalidRequest` (`unknown media <id>`), and so is an input that is a reference itself. The copies
+(`mcp/files.rs`):
 
 - are named `doozers-media-<16 random hex>-<name>`: the media's name reduced to its last path
   component and ASCII letters, digits, `.`, `-`, `_` (others become `_`), at most 100 bytes keeping
@@ -256,11 +277,12 @@ runs:
   that ignores stdin closing, and that the server's own child dies with it, whether the toolset is
   dropped or the server crashes.
 - over streamable HTTP (`tests/mcp_http.rs`): `rmcp`'s `StreamableHttpService` in `axum` on
-  `127.0.0.1`, behind a middleware that requires the bearer token. It checks listing, progress, and
-  cancellation with the right token; rejection of a wrong, missing, or forbidden one (the 403 body
-  echoes the token, which must come back scrubbed); an unreachable server; that a call with media is
-  refused; and that with two calls running, a question reaches the one whose response stream it came
-  on.
+  `127.0.0.1`, behind a middleware that requires the bearer token, or the `Authorization: Basic`
+  header of a user name and a password that holds a `:`. It checks listing, progress, and
+  cancellation with the right token; rejection of a wrong, missing, or forbidden token or password
+  (the 403 body echoes the header, which must come back scrubbed, in base64 too for basic); that
+  basic authentication sends the header; an unreachable server; that a call with media is refused;
+  and that with two calls running, a question reaches the one whose response stream it came on.
 
 `mcp/files.rs` unit tests cover the copy (contents, mode 0600, gone on drop, nothing left after a
 missing blob), a link in place of the directory (refused, nothing written where it points), the

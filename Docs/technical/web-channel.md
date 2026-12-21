@@ -13,7 +13,7 @@ feature `channel-web` (default on, forwarded by the `doozers` crate). It has two
   with `WebApp::from_runtime(&runtime, shutdown)` (from `Registry::web_channel()`, the typed handle;
   it also spawns the hourly expired-session cleanup) and `web.install(RouterBuilder::new())`, which
   replaces the placeholder `/` with the chat list and merges the other routes, all behind the
-  authentication middleware. `web.install_admin(builder, admin)` adds the admin pages
+  authentication middleware. `web.install_admin(builder, admin, plugins)` adds the admin pages
   ([Admin pages](#admin-pages)). If a trusted proxy is configured, `serve` also opens
   `web.bind_proxy(&root)` before startup completes and serves `web.proxy_app(app)` on it
   ([Login](#login)).
@@ -71,6 +71,10 @@ the live-output hook.
 | `GET /admin`                   | The status page ([Admin pages](#admin-pages)).                   |
 | `GET /admin/plugins`           | The plugins page.                                                |
 | `POST /admin/plugins/<k>/<i>/restart` | Restarts the `<k>` instance `<i>` (CSRF-checked), 303 back. |
+| `GET /admin/plugins/<k>/<n>/credentials` | The form that sets how Doozers authenticates to the remote plugin `<n>` (`<k>` is `channel` or `environment`). |
+| `POST /admin/plugins/<k>/<n>/credentials` | Stores the credentials and reconnects the plugin (CSRF-checked), 303 back to the plugins page. |
+| `GET /agents`, `/agents/new`, `/agents/<agent>`, `/agents/<agent>/edit`, `/agents/<agent>/remove`, `/agents/<agent>/memory` | The same pages for a user's own agents ([Agent pages](#agent-pages)). |
+| `POST /agents`, `/agents/<agent>/edit`, `/agents/<agent>/remove`, `/agents/<agent>/memory` and its `/edit` and `/forget` | The same posts (CSRF-checked); another user's agent is a 404. |
 | `GET /admin/agents`            | Every agent ([Agent pages](#agent-pages)).                       |
 | `GET /admin/agents/new`        | The form that creates an agent.                                  |
 | `POST /admin/agents`           | Creates the agent (CSRF-checked), 303 to its page.               |
@@ -100,6 +104,8 @@ the live-output hook.
 | `POST /admin/identity-providers/<id>/enabled` | Enables or disables the provider (CSRF-checked), 303 to the list. |
 | `GET /admin/identity-providers/<id>/remove` | What removing the provider does, and the button. |
 | `POST /admin/identity-providers/<id>/remove` | Removes the provider, its connections, and its secret (CSRF-checked), 303 to the list. |
+| `GET /admin/trusted-proxy`     | How the trusted-proxy listener is set up, and whether its shared secret is set ([Trusted proxy page](#trusted-proxy-page)). |
+| `POST /admin/trusted-proxy/secret` | Sets the shared secret of a TCP listener (CSRF-checked), 303 back with `?saved=1`; the page again with the reason (400, or 409 for a listener with no secret). |
 | `GET /login/oidc/<id>` | Starts a sign-in: 303 to the provider ([OpenID Connect](#openid-connect)). |
 | `GET /setup/oidc/<id>?csrf=` | Starts connecting an account to the logged-in user: 303 to the provider. |
 | `GET /auth/oidc/<id>/callback` | Where the provider sends the browser back; finishes the sign-in or connection. |
@@ -132,19 +138,19 @@ pages' Chat buttons and the picker below post that way.
 
 A chat with no message yet shows an agent picker in its header: `form#chat-agent.agent-switch`
 posting `agent=<id>` and the CSRF token to `/chats/new`, a `select` labelled "Agent" that lists the
-agents the user may start a chat with (`agent_choices`, read from the running configuration,
-`WebApp`'s `LiveConfig`, so an agent added while Doozers runs is offered at once), and a
-**Switch agent** button. It works without a script, and there is none. Every user, admin or member,
-may use every agent; with per-user allowlists, that function is where they apply. The jobs page
-offers the same agents. The picker has the agent that answers the chat now selected. Nothing is
-stored for a chat before its first message, so switching is starting another chat: the post answers
-303 to the new chat, and the old id is left unused. When no route matches the chat, no option is
-selected: the `select` is `required`, with a disabled "Choose an agent" option first, so
-**Switch agent** does nothing until an agent is picked. That is how a user fixes a chat nothing
-answers, and the banner below stays. The chat has no message while the transcript, the waiting inbox
-rows, and the live items are all empty (the same test as the "New chat" title). Once it has one, the
-page renders `span#chat-agent.muted`, "with <agent>", in the picker's place. The update of the first
-message ([Outbound and live output](#outbound-and-live-output)) carries the same span with
+agents the user may start a chat with (`agent_choices`: the global agents and the user's own, not
+the disabled ones, read from the running configuration, `WebApp`'s `LiveConfig`, so an agent added
+while Doozers runs is offered at once), and a **Switch agent** button. It works without a script,
+and there is none. The jobs page offers the same agents. The picker has the agent that answers the
+chat now selected. Nothing is stored for a chat before its first message, so switching is starting
+another chat: the post answers 303 to the new chat, and the old id is left unused. When no route
+matches the chat, no option is selected: the `select` is `required`, with a disabled "Choose an
+agent" option first, so **Switch agent** does nothing until an agent is picked. That is how a user
+fixes a chat nothing answers, and the banner below stays. The chat has no message while the
+transcript, the waiting inbox rows, and the live items are all empty (the same test as the "New
+chat" title). Once it has one, the page renders `span#chat-agent.muted`, "with <agent>", in the
+picker's place. The update of the first message
+([Outbound and live output](#outbound-and-live-output)) carries the same span with
 `hx-swap-oob="true"`, which replaces the picker in an open page. It's left out when no agent answers
 the chat, because the message is dropped, so the picker stays.
 
@@ -155,6 +161,11 @@ routed chat shows the agent the routes pick now, not the agent of the session it
 a changed route can leave behind. No agent is shown if no route matches, and the banner below says
 so. If the agent isn't configured (any more), `POST /chats/new` with that `agent`, the chat page,
 and both POSTs answer 404 "No such agent" (and the router would drop the message anyway).
+
+An admin can disable an agent (`AgentConfig::disabled`). A chat with it still opens, so its history
+can be read, but the chat page shows the notice `pages::AGENT_DISABLED` above the message box, and
+`POST /chats/<id>/messages` and `/approvals` answer 409 with it, for the chosen agent and for the
+one the routes pick, so a message isn't left to the router's `DisabledAgent` drop without a word.
 
 Every chat page also names who answers it, in the message box and in an empty chat's pane. The
 answering agent is the chosen one, or else the agent `RouteList::route` picks for
@@ -214,7 +225,7 @@ exception: they are about the instance, not about an object of someone's, and an
 | Approval prompt | The turn's requester | The button is a chat route; the core matches the user and the session | 404 on the web; an ordinary message elsewhere ([Approvals](approvals.md#replies)) |
 | Scheduled job | Its creator | `jobs::own_job` loads the job and compares `creator` | 404 |
 | Config job | The user `owner` | The page lists config jobs only for that user, whatever their role | Not listed |
-| Memory | `MemoryOwner::User`, or shared | The memory store, asked as the user's viewer; a group's section is admins' | 404 "no memory you can see"; shared ones are admins' to write |
+| Memory | `MemoryOwner::User`, or shared | The memory store, asked as the user's viewer; a group's section is admins' | 404 "no memory you can see"; shared ones are admins' to write, and the owner's in a user agent |
 | SSH key | Its user | `SshKeys` compares the key's user on every call | 404 |
 | OAuth connection | The user | Tokens live under `users/<user>/..`; a pending sign-in is bound to the user who began it | "Expired" |
 | Workspace | Its conversation or job run | Reached through its chat, and listed for admins on the [Workspaces page](#workspaces-page) | The chat's 404 |
@@ -262,11 +273,15 @@ scrubbed of secrets):
   `core.http_listen` (`WebChannel::set_listen_addr` after the bind, so port 0 shows the real port),
   with an unspecified address shown as loopback.
 - `proxy.identity_header` (required in `proxy`): the header naming the user. `proxy.listen`
-  (optional TCP address) requires `proxy.secret` (at least 16 bytes; held as a `config::Secret`, so
-  `Debug` output of `WebConfig` redacts it) and takes `proxy.secret_header` (default
-  `X-Doozers-Proxy-Secret`, must differ from the identity header); without `listen`, `secret` and
-  `secret_header` are errors and the listener is the Unix socket. Neither header may be
-  `Authorization`, `Cookie`, `Host`, `X-CSRF-Token`, `X-Forwarded-Proto`, or `Last-Event-ID`.
+  (optional TCP address) takes `proxy.secret_header` (default `X-Doozers-Proxy-Secret`, must differ
+  from the identity header); without `listen`, `secret_header` is an error and the listener is the
+  Unix socket. Neither header may be `Authorization`, `Cookie`, `Host`, `X-CSRF-Token`,
+  `X-Forwarded-Proto`, or `Last-Event-ID`.
+- `proxy.secret` isn't a setting any more. The shared secret of a TCP listener is in the secret
+  store at `web/proxy-secret` and is set on the [Trusted proxy page](#trusted-proxy-page). A table
+  that still has `secret` is parsed into `ProxyConfig::legacy_secret` (a `config::Secret`, so
+  `Debug` redacts it) for the import ([The trusted-proxy listener](#the-trusted-proxy-listener)),
+  and a `secret` without `listen` is an error, as it always was.
 
 ### Invite and recovery links
 
@@ -390,12 +405,24 @@ there.
   An existing socket that accepts a connection is `InUse` (another Doozers); a stale one is removed;
   anything that isn't a socket is `NotASocket` and left alone. The new socket is chmod 0600 (the
   directory is 0700 already). For TCP, a plain bind. `doozers serve` binds it before
-  `start_sessions`, so a failure stops startup, and logs `trusted-proxy listener open at=<where>`.
-- `WebApp::proxy_app(app)` wraps the main listener's whole application: the Unix socket marks every
-  request; TCP first compares the SHA-256 of the secret header with the configured secret's and
-  answers a bare 403 (logged) on a mismatch. `ProxyListener::serve(app, shutdown)` serves it like
+  `start_sessions`, so a failure stops startup, and logs `trusted-proxy listener open at=<where>`. A
+  TCP listener whose shared secret isn't set starts anyway, with a warning, so that
+  `doozers admin login-link` and the Trusted proxy page can set it.
+- `WebApp::proxy_app(app, secrets)` wraps the main listener's whole application: the Unix socket
+  marks every request. TCP reads the shared secret at `web/proxy-secret` from the secret store for
+  every request, so a change applies at once, and compares the SHA-256 of the secret header with the
+  stored secret's. A mismatch is a bare 403 (logged). A secret that isn't set is a bare 403 too,
+  logged once each time the secret goes from set to not set, because a proxy's health checks would
+  fill the log. A store that fails is a 503. `ProxyListener::serve(app, shutdown)` serves it like
   `http::serve` and removes the socket file afterwards. `serve` runs both servers in one task that
   ends at the first failure.
+- `import_secret(secrets, &WebConfig)` runs in `Runtime::start`, right after the secret store opens.
+  A `proxy.secret` in the table (`ProxyConfig::legacy_secret`, text or a reference that the
+  configuration resolved) is copied to `web/proxy-secret` if the store has none and it is 16 bytes
+  or more. Only the length is checked, so a secret that worked before the move goes on working even
+  if the page wouldn't take it. If the store has one, the table's is ignored with a warning, so an
+  admin's change on the page is never undone by an old table. It needs no marker: with no secret in
+  the store the import is a copy, and the page can't delete it.
 - With the mark, a request carrying the identity header is that identity: if
   `UserDirectory::resolve("web", value)` finds an active user, a `WebUser` for that user with that
   `sender`; otherwise a 403 page, for a value no user has and for a disabled user (the value is
@@ -1105,8 +1132,8 @@ the archived list, the heading, and the document title.
   retitled, however little of it is stored. Other open pages of a renamed chat show the new name
   when they are reloaded or the chat is opened again.
 - **Deleting and renaming the instance.** `Store::delete_conversation` deletes the row, and so does
-  forgetting a user for the conversations nothing else is in. `doozers channel rename` moves
-  `conversation_titles.channel` with the instance's other rows.
+  forgetting a user for the conversations nothing else is in. Renaming the instance leaves
+  `conversation_titles` alone: its rows refer to the instance by id.
 
 ## Archiving and deleting chats
 
@@ -1247,7 +1274,7 @@ but change only in `agent.toml` ([Scheduler](scheduler.md)).
 
 PLAN sections 8.7 and 10; code in `admin.rs` (pages) and `qr.rs` (QR codes). The admin pages are a
 client of the admin service ([Admin service](admin.md)), like `doozers status`, but in-process:
-`WebApp::install_admin(builder, admin: Arc<dyn AdminService>)` takes the generated
+`WebApp::install_admin(builder, admin: Arc<dyn AdminService>, plugins: Plugins)` takes the generated
 `doozers.admin.v1` server trait, and `doozers serve` passes the same `Arc<AdminService>` it serves
 on the admin socket (`AdminListener::serve` takes the `Arc`). So the pages show exactly what the CLI
 shows, and there's no token to handle: the socket's token keeps local processes (plugins included)
@@ -1263,19 +1290,41 @@ implementation of the trait.
   (always unset in v1), every configured channel with its runtime and last status (and when it
   arrived), and a table of the plugins (instance, kind, one-word state, and for a toolset the number
   of tools it offers) linking to the plugins page.
-- `GET /admin/plugins` calls `ListPlugins`: per plugin its state with details (pid, start time,
-  retry time, restarts), last error, channel status, location, version, the number of tools a
-  toolset offers (`tool_count`), sandbox, what the sandbox lacks on this host, and the grants it
-  requested. A plugin with a known state (supervision reports it) has a **Restart** form: channel
-  plugins and toolsets alike, since `serve` merges both hosts into one `PluginControl`. A failed
-  toolset's state says only a restart retries it (a failed channel plugin's also names a changed
-  binary).
+- `GET /admin/plugins` lists every plugin first (`Config::plugins()`,
+  [Configuration](config.md#plugins)): the built-ins and the tables of `doozers.toml`, each with its
+  kind, where it is defined, its component, where it runs (built in, the binary, the command, or the
+  address), and its state. A plugin that runs as an instance takes the state of the instance of its
+  name from the same `ListPlugins` call as below; a built-in says `built in`. A remote channel or
+  environment also has its connection credentials (below) and, until they are set, the state
+  `needs connection credentials`. Rows are `def-<kind>-<name>`, so they don't clash with the
+  instances' anchors. Below that the page calls `ListPlugins`: per plugin instance its state with
+  details (pid, start time, retry time, restarts), last error, channel status, location, version,
+  the number of tools a toolset offers (`tool_count`), sandbox, what the sandbox lacks on this host,
+  and the grants it requested. A plugin with a known state (supervision reports it) has a
+  **Restart** form: channel plugins and toolsets alike, since `serve` merges both hosts into one
+  `PluginControl`. A failed toolset's state says only a restart retries it (a failed channel
+  plugin's also names a changed binary, and a failed remote plugin, which is only waiting for its
+  connection credentials, says so).
 - `POST /admin/plugins/<kind>/<instance>/restart` checks the role, then CSRF (`check_csrf`: the
   `csrf` field or the `X-CSRF-Token` header), then calls `RestartPlugin` with the kind (`channel`,
   `toolset`, or `provider`; any other is a 404) and the instance, and answers 303 to
   `/admin/plugins`. Each plugin's form names its own kind. Errors show the service's message:
   `NOT_FOUND` as 404, `FAILED_PRECONDITION` as 409, `UNAVAILABLE` as 503, `INVALID_ARGUMENT` as 400;
   anything else is logged and a generic 500.
+- `GET` and `POST /admin/plugins/<kind>/<name>/credentials` (`plugin_credentials.rs`) set the
+  [connection credentials](plugin-host.md#connection-credentials) of a remote channel or environment
+  (`kind` is `channel` or `environment`; any other, and a plugin that isn't a remote one of
+  `doozers.toml`, is a 404; the name matches ignoring case). The form has the method (none, bearer
+  token, or OAuth client credentials) and, with `data-show-when` and the shared choice-fields
+  script, the fields of the method. The token and the client secret are write-only: the form never
+  has a value in them, and shows `stored; leave blank to keep it` when one is stored
+  (`Plugins::view` asks the secret store for its metadata, never the value). A blank field keeps the
+  stored secret, and the fields the chosen method doesn't use are ignored (and their stored secrets
+  deleted). The post checks the role, then CSRF, then calls `Plugins::set` with the signed-in user,
+  which stores the secrets and the settings and makes the plugin host reconnect the plugin, and
+  answers 303 to `/admin/plugins`. A value that isn't valid (`PluginsError::Invalid`: no token, a
+  token URL that isn't `https`, no client id or secret) shows the form again with the field's name
+  and the reason as a 400, with what was typed (never a secret) and nothing stored.
 - Every answer on the admin routes (pages, error pages, the 401 login page, redirects) is
   `Cache-Control: no-store`: a `map_response` route layer outside the authentication middleware
   applies `pages::no_store`, the helper the login routes use too. Times are the signed-in user's
@@ -1305,12 +1354,48 @@ aren't part of `Status`, and remote URLs can't carry credentials (config validat
 
 In `agents.rs`: `web.install_agents(builder, Arc<agents::AgentManager>)`, which `serve` calls after
 `install_admin` with a manager over the runtime's registry (so the chat list, reading the same
-`LiveConfig`, offers a new agent at once). Like the admin pages: the same authentication middleware,
-`may_administer` (admins only; a member gets 403, no login 401) on every route including the POST
-(except the memory page's, see [Memory page](#memory-page)), `no-store` on every answer, and
-`check_csrf` on the POST. Unlike them, they call the core directly (`doozers_core::agents`) rather
-than the admin service: there are no agent RPCs yet (PLAN section 8.7).
+`LiveConfig`, offers a new agent at once). It mounts the pages twice from one set of handlers and
+templates (`agent_routes`), each with its own `AgentPages` state whose `Section` says which set it
+is:
 
+- `Section::Admin` is `/admin/agents`, nested under `/admin`. It is the admin pages' set: every
+  agent, `may_administer` (admins only; a member gets 403, no login 401) on every route including
+  the POST (except the memory page's, see [Memory page](#memory-page)).
+- `Section::Mine` is `/agents`, for every signed-in user and their own agents. A user has the agents
+  they own: the list shows only those, and an agent page, edit form, removal page, or post for any
+  other agent, global ones included, is a 404, as if it didn't exist (`AgentPages::agent`). Its nav
+  link is "Agents" in the "You" group; the admin one, "Agents" in "Admin", has a screen-reader hint
+  to tell the two apart.
+
+Both have the same authentication middleware, `no-store` on every answer, and `check_csrf` on the
+POST. The templates take a `base` (`/admin/agents` or `/agents`) for every link and form action, and
+`mine` for the few differences (no Id field on the new-agent form, shorter wording on the removal
+pages). They call the core directly (`doozers_core::agents`) rather than the admin service: there
+are no agent RPCs yet (PLAN section 8.7).
+
+- **Creating as a user** sets `NewAgent::owner` to the user and ignores a posted `id`: `create_mine`
+  derives the id from the name (`agent_id_from_name`) and tries it, then `<id>-2`, `<id>-3`, up to
+  100 attempts, each one a `CreateError::Exists` or `Reserved` away from the next. Agent ids share
+  one namespace, so the ids other users' agents have decide the suffix. A name with no letter or
+  digit gives no id: a 400.
+- **Editing as a user** posts `AgentEdit::owner` as the agent's own owner, never a posted one.
+- **The Owner menu** (`admin_agent_owner.html`, left out when `mine`) is on both admin forms. Its
+  options are the global choice (an empty value) and every user of the channel's `UserList`
+  (`owner_choices`), labelled `Name (id)`; an owner the file names that isn't a user gets an extra
+  "(not a user)" option, so opening and saving the form never changes it unseen. The create form
+  posts `owner` as text (`parse_owner`: empty is global). The edit form posts it as an `Option`: a
+  post that leaves the field out keeps the agent's owner, as does every post of the `/agents`
+  section. A refusal of the owner change, `EditError::OwnerChange` (a route, or another user's job,
+  depends on the agent), shows the form again with the reason and a 409 like `Stale`; an unknown
+  user or a user agent with `[[jobs]]` is `Invalid`, a 400; a failed read of what depends on the
+  agent (`Database`) is the 500 error page. The list's Owner column and the agent page's Owner row
+  come from `owner_label`. The jobs a creator makes take turns with owner changes: the `/jobs` POST
+  and the `schedule` tool hold `LiveConfig::agent_lock()`, the same lock as the agent manager's,
+  while they check that the agent is the creator's and insert the job, so a job can't be made for an
+  agent after it has changed hands. The form's help text warns that a new owner sees the agent's
+  shared memories.
+- The list's Chat button, and the agent page's Chat and Memory buttons, are left out for an agent
+  the viewer can't use (`AgentConfig::usable_by`): an admin looking at another user's agent.
 - The list reads the running configuration: id, label (`Name (id)`), models, a link to the page, and
   a Chat button, a form that posts to `/chats/new` with the agent
   ([Choosing an agent](#choosing-an-agent)).
@@ -1338,16 +1423,19 @@ than the admin service: there are no agent RPCs yet (PLAN section 8.7).
   (`agents::split_list`).
 - Tools are chosen with checkboxes (`agents::tool_picker`), shared by the create and edit forms.
   `agent.toml` keeps `tools` as a list of globs; a box stands for one entry: a core tool's name
-  (`CORE_TOOLS`, with a one-line note each) or `<instance>__*` for each toolset in the running
-  configuration, of `doozers.toml` or stored. A box is posted as the field `tool:<entry>` (browsers
-  send only ticked boxes, so the forms read them through a flattened map). Any other entry is the
-  "Other tools" text (`tools`): `split` separates the two when the form is filled in, `compose`
-  joins them on save (boxes in the picker's order, then the text as written, without repeats), so a
-  hand-written `github__create_*` or `memory*` survives a save. An entry in the text that covers a
-  box (`glob::matches(entry, <box's entry>)`; for a toolset the probe is `<instance>__*` itself, so
-  `*` covers it and `github__create_*` doesn't) shows the box ticked and disabled, and `compose`
-  leaves that box out. A posted `tool:` field that no box stands for is ignored. Saving rewrites
-  `tools` only if the resulting list differs from the file's.
+  (`CORE_TOOLS`, with a one-line note each), `<instance>__*` for each global toolset in the running
+  configuration, of `doozers.toml` or stored, or `my_<instance>__*` for each toolset the agent's
+  owner has. `ToolPicker::new`, `split`, and `compose` take the owner: the signed-in user in their
+  own section, the owner the admin's form names or else the agent's, and none for a global agent,
+  which has no such box. A box is posted as the field `tool:<entry>` (browsers send only ticked
+  boxes, so the forms read them through a flattened map). Any other entry is the "Other tools" text
+  (`tools`): `split` separates the two when the form is filled in, `compose` joins them on save
+  (boxes in the picker's order, then the text as written, without repeats), so a hand-written
+  `github__create_*` or `memory*` survives a save. An entry in the text that covers a box
+  (`glob::matches(entry, <box's entry>)`; for a toolset the probe is `<instance>__*` itself, so `*`
+  covers it and `github__create_*` doesn't) shows the box ticked and disabled, and `compose` leaves
+  that box out. A posted `tool:` field that no box stands for is ignored. Saving rewrites `tools`
+  only if the resulting list differs from the file's.
 - Environments are chosen with checkboxes too (`agents::environment_picker`), between Models and
   Tools, on both forms. A box is posted as `environment:<instance>`, read from the same flattened
   map as the tool boxes (`picked_environments`). The boxes are the instances of the running
@@ -1488,11 +1576,16 @@ the module docs; in short, under the manager's lock:
    isolated run's turn goes straight to the turn runner, so the session manager can't see it; the
    scheduler counts each run (`JobsRunning`) from the moment a job's time comes, before the run
    reads the agent's configuration, until it ends. Busy is `RemoveError::Busy` (a 409 page).
-2. `Routes::hold_unrouted(agent)` takes the routes' change lock, reads the stored routes, and
-   returns the guard only if none names the agent (`HoldError::Routed` otherwise, which the page
-   lists with links `/admin/routes#route-<id>`). `Routes::add` and `update` now validate (the agent
-   exists) *after* taking the same lock, so no route can be made for an agent between the check and
-   its removal, and none for a removed agent afterwards.
+2. `Routes::hold_unrouted(agent)` takes the routes' change lock, reads the stored routes of the
+   global channels, and returns the guard only if none names the agent (`HoldError::Routed`
+   otherwise, which the page lists, numbered in the admin's list, with links to
+   `/admin/routes#route-<id>` for an admin and none for a member, who is told to ask an admin). The
+   routes of users' channels that name the agent don't hold it: `RemovalPreview` lists them
+   (`channel_routes`) on the confirmation page, and they stay, flagged on their owners' routes
+   pages. A member sees each with a link to the page of their channel, `/channels/<name>/routes`,
+   and an admin sees the channel and its owner and has no page to link to. `Routes::add` and
+   `update` now validate (the agent exists) *after* taking the same lock, so no route can be made
+   for an agent between the check and its removal, and none for a removed agent afterwards.
 3. `LiveConfig::remove_agent`, then `is_busy` again. From the take-out on no turn or job run can
    start (a turn reads the agent when it starts; a job run reads it after it has been counted), so
    what this second look sees is all there is. Work seen: the agent is put back with `add_agent` (a
@@ -1549,15 +1642,19 @@ In `memory.rs`, routed by `install_agents` (its `AgentPages` state, `agents.rs`)
 pages' middleware (authentication, `no-store`). Unlike the other agent pages it is **not**
 `may_administer`-gated: it shows each signed-in user what they could ask the agent to recall anyway.
 Any signed-in user, member or admin, uses it; the handlers read `WebUser::user` and `WebUser::role`,
-and tests sign in as a member and as a second admin.
+and tests sign in as a member and as a second admin. It is also mounted under `/agents` for a user's
+own agents. `find_agent` answers a 404 for an agent the user may not use (`AgentConfig::usable_by`:
+another user's agent, even for an admin), and under `/agents` for a global one.
 
-- **The viewer** is the store's `MemoryViewer`, built by `user_viewer(&WebUser)`:
-  `MemoryViewer::new(MemoryOwner::User(user.user), may_administer(user))`, the same rule as
-  `memory::viewer` for a tool call: own private memories plus shared ones, writing shared ones only
-  for admins. The store enforces everything (visibility, the shared-write rule, the 1,000-character
-  limit, the core cap); the forms only leave out what it would refuse (no *shared* box for a member,
-  no edit or forget buttons on a shared memory they can't write), and a crafted post gets the
-  store's refusal. The cap is the agent's `memory_cap`.
+- **The viewer** is the store's `MemoryViewer`, built by `user_viewer(&WebUser, Option<&UserId>)`:
+  `MemoryViewer::new(MemoryOwner::User(user.user), may_administer(user) || agent_owner == user)`,
+  where `agent_owner` is the agent's `owner`; the same rule as `memory::viewer` for a tool call: own
+  private memories plus shared ones, writing shared ones only for admins, and for the owner of a
+  user agent. The group sections stay admins'. The store enforces everything (visibility, the
+  shared-write rule, the 1,000-character limit, the core cap); the forms only leave out what it
+  would refuse (no *shared* box for someone who can't write shared memories, no edit or forget
+  buttons on a shared memory they can't write), and a crafted post gets the store's refusal. The cap
+  is the agent's `memory_cap`.
 - **The store** comes from `AgentManager::memory_dbs().get(&agent_id)` for each request and is
   dropped with it ([Removing](#removing) needs no handle left open). An agent that isn't configured,
   or whose id isn't a valid name, is a 404 before anything is opened, so such a request creates no
@@ -1675,100 +1772,364 @@ every POST. [Environment workspaces](environments.md#calls) describes the calls 
 
 ## Toolset pages
 
-The web UI calls stored toolsets MCP servers: the sidebar entry, the pages, and their addresses
-(`/admin/mcp-servers`). The code and the rest of the docs keep the name toolset.
+The web UI calls toolset instances MCP servers: the sidebar entry, the pages, and their addresses
+(`/admin/mcp-servers` for the shared ones, `/mcp-servers` for a user's own). The code and the rest
+of the docs keep the name toolset.
 
-In `toolsets.rs`: `web.install_toolsets(builder, manager, admin, registry)`, which `serve` calls
-last, with the `Arc<ToolsetManager>`, the `Arc<dyn AdminService>` the admin socket serves, and the
-runtime's `Arc<Registry>`. Like the route pages: the same authentication middleware,
+In `toolsets.rs`: `web.install_toolsets(builder, manager, admin, registry, not_imported)`, which
+`serve` calls last, with the `Arc<InstanceManager<ToolsetInstanceHost>>`, the
+`Arc<dyn AdminService>` the admin socket serves, the runtime's `Arc<Registry>`, and the stored
+servers the start couldn't import. Like the route pages: the same authentication middleware,
 `may_administer` on every route including the POSTs, `no-store` on every answer, and `check_csrf`
-(header or field) on every POST. Every change is one `ToolsetManager` call, which validates the
-spec, stores it, and starts, restarts, or stops the server before it returns
-([Toolsets](toolsets.md)), so the next conversation has the new tool list. The agent form's tool
-picker reads the same `LiveConfig` and shows the new box at once. The pages take the admin service
-for what `ListPlugins` knows (state, last error, and tool count, built by the plugins page's
-`plugin_row`) and the registry for the tool list, because the manager has neither.
+(header or field) on every POST. Every change is one manager call, which validates the settings,
+stores them, and starts, restarts, or stops the server before it returns
+([Toolsets](toolsets.md#toolset-instances)), so the next conversation has the new tool list. The
+agent form's tool picker reads the same `LiveConfig` and shows the new box at once. The pages take
+the admin service for what `ListPlugins` knows (state, last error, and tool count, built by the
+plugins page's `plugin_row`) and the registry for the tool list, because the manager has neither.
 
-| Route                                    | Does                                                    |
-| ---------------------------------------- | ------------------------------------------------------- |
-| `GET /admin/mcp-servers`                 | every toolset: name, transport, location, state, tools  |
-| `GET /admin/mcp-servers/new`             | the form                                                |
-| `POST /admin/mcp-servers`                | `ToolsetManager::add`, then 303 to the toolset's page   |
-| `GET /admin/mcp-servers/<name>`          | the settings, the tools (name and description), buttons |
-| `GET /admin/mcp-servers/<name>/edit`     | the form, filled in, with `updated_at`                  |
-| `POST /admin/mcp-servers/<name>/edit`    | `ToolsetManager::update`, then 303 to the page          |
-| `GET /admin/mcp-servers/<name>/remove`   | the confirmation                                        |
-| `POST /admin/mcp-servers/<name>/remove`  | `ToolsetManager::remove`, then 303 to the list          |
-| `GET /admin/mcp-servers/<name>/rename`   | the form; with `?new=`, `rename_preview` and the button |
-| `POST /admin/mcp-servers/<name>/rename`  | `ToolsetManager::rename`, then 303 to the new page      |
-| `POST /admin/mcp-servers/<name>/restart` | `RestartPlugin` (`Toolset`), then 303 to the page       |
+| Route                                    | Does                                                          |
+| ---------------------------------------- | ------------------------------------------------------------- |
+| `GET /admin/mcp-servers`                 | every instance: name, plugin, state, tools, and the stored servers that weren't imported |
+| `GET /admin/mcp-servers/new`             | the plugins to choose from, or with `?plugin=`, its blank form |
+| `POST /admin/mcp-servers`                | `InstanceManager::add`, then 303 to the instance's page       |
+| `GET /admin/mcp-servers/<name>`          | the settings, the tools (name and description), buttons       |
+| `GET /admin/mcp-servers/<name>/edit`     | the form, filled in, with `updated_at`                        |
+| `POST /admin/mcp-servers/<name>/edit`    | `InstanceManager::update`, then 303 to the page               |
+| `GET /admin/mcp-servers/<name>/remove`   | the confirmation                                              |
+| `POST /admin/mcp-servers/<name>/remove`  | `InstanceManager::remove`, then 303 to the list               |
+| `GET /admin/mcp-servers/<name>/rename`   | the form; with `?new=`, `rename_preview` and the button       |
+| `POST /admin/mcp-servers/<name>/rename`  | `InstanceManager::rename`, then 303 to the new page           |
+| `POST /admin/mcp-servers/<name>/restart` | `RestartPlugin` (`Toolset`), then 303 to the page             |
 
-- **The list** has one row per `ToolsetManager::list` entry, with Edit and Remove for stored
-  toolsets only, which are remote servers. A toolset of `doozers.toml` (`ToolsetSource::File`), a
-  stdio server, is listed with how it runs (from the running configuration), marked, and read-only,
-  and a page for editing, renaming, or removing one is a 409 with the manager's `Unsupported`
-  message. The state and tool count come from `ListPlugins` by instance name; a stored toolset that
-  failed to start is there as `Failed` with its reason, because `serve` merges the manager into the
+- **The list** has one row per instance, with its plugin, whether it is a remote server or an
+  instance of a stdio plugin, and Edit and Remove. The state and tool count come from `ListPlugins`
+  by instance name; an instance that is disabled (its plugin is gone, or its settings stopped
+  validating) is there as `Failed` with its reason, because `serve` merges the toolset host into the
   admin service's `PluginControl`. Where the service has nothing, the row shows the manager's
-  `failure`.
-- **The toolset page** shows the settings from the stored spec (a toolset of `doozers.toml` has no
-  spec to show), the state, the tools the viewer's new conversations get (`Registry::tools_for`,
-  prefixed name and description), and a Restart form when the service knows the instance. The
-  restart route exists next to the others so it can return to this page; `RestartPlugin` is the same
-  call as on the plugins page. The route looks the name up in the manager first (any case) and
-  answers 404 for a name that isn't a toolset, so it can't restart a channel or a provider.
-- **The form** is one template for add and edit, and it describes a remote server only, because the
-  manager stores nothing else: name, `url`, `insecure`, the bearer token (none, or the name of a
-  secret in `secrets.toml`), `deadline`, `parallel`, and `skills` (one per line). The `insecure` box
-  ("Allow insecure connections") applies only to a URL that starts with `http:` (ASCII case
-  ignored): the page renders it `hidden` for any other URL, `mcp-server-form.js` shows and hides it
-  as the owner types, and `ToolsetForm::spec` drops it for any other URL, so a box left ticked
-  behind a changed URL stores nothing. `auth` works the same way: `ToolsetForm::spec` reads the
-  bearer token only for `token` and the OAuth fields only for `oauth`, and ignores the others, so a
-  token typed before the choice changed stores nothing. The token field and the OAuth fields carry
-  `data-show-when="auth=…"`, and `choice-fields.js` hides and disables the ones the choice doesn't
-  use, so the browser doesn't submit them (they all show without the script). The posted form is
-  read as a map of names to text, and names the form doesn't have are ignored, so a post shaped like
-  a stdio server has no `url` and the manager refuses it at `url`. `ToolsetForm::spec` turns the
-  text into JSON with the keys of a `[toolset.<name>]` table and parses it with
-  `ToolsetSpec::from_json`, so a value of the wrong type comes back with the key, as does everything
-  the manager and `validate_toolset` find. The manager refuses `new` as a toolset's name, because it
-  is the address of the form.
-- **Errors** come back on the form with what was typed and `<key>: <reason>` from the manager or the
-  form: 400 for a value that isn't valid, 409 for a name that is taken (`Exists`, an instance of
-  `doozers.toml`) or a toolset the manager can't start as a whole, and 409 for a stale edit.
-  Anything else is logged and answered 500, and a toolset that is gone is a 404.
+  status. A stored server that the import left in the `toolsets` table is listed under "Not
+  imported" with the reason.
+- **The toolset page** shows the settings (a secret only as stored or not), the state, the tools the
+  viewer's new conversations get (`Registry::tools_for`, prefixed name and description), and a
+  Restart form when the service knows the instance. The restart route exists next to the others so
+  it can return to this page; `RestartPlugin` is the same call as on the plugins page. The route
+  looks the name up in the manager first (any case) and answers 404 for a name that isn't a toolset,
+  so it can't restart a channel or a provider.
+- **The form** is one template for add and edit, built by `instance_form` from the plugin's settings
+  fields, as the Model providers form is. For `mcp` they are `mcp_fields()`: the URL, the
+  authentication (a select), the settings of each method, "Allow insecure connections", the
+  deadline, parallel tools, and skill directories. The fields of one authentication method carry
+  `data-show-when="field-auth_method=…"`, and `choice-fields.js` hides and disables the ones the
+  choice doesn't use, so the browser doesn't submit them (they all show without the script). The
+  manager's `adjust` hook drops them anyway. The "Allow insecure connections" select (default, yes,
+  or no) is always shown. An instance of a stdio plugin has the plugin's fields, each an environment
+  variable of the server. A disabled instance whose plugin is missing has no fields to build the
+  form from, so it can't be edited. The manager refuses `new` as a name, because it is the address
+  of the form.
+- **Errors** come back on the form with what was typed and `<key>: <reason>` from the manager: 400
+  for a value that isn't valid, 409 for a name that is taken (`Exists`) or a toolset the manager
+  can't start as a whole, and 409 for a stale edit. Anything else is logged and answered 500, and a
+  toolset that is gone is a 404.
 - **Stale edits.** The edit form carries the `updated_at` the toolset had when the form was made.
-  The post gives it to `ToolsetManager::update` as `expected_updated_at`. A toolset changed
+  The post gives it to `InstanceManager::update` as `expected_updated_at`. A toolset changed
   meanwhile gives `Stale`, shown as a 409 with the typed values, the old `updated_at`, and a link
   that reloads the form, so submitting the same form again can't overwrite the change.
-- **Credentials.** A bearer token is the name of a secret, shown by name; nothing reads a secret's
-  value. A stored spec whose token isn't a secret reference (only an older database can hold one)
-  fills the form with no token, and its token is never shown.
+- **Credentials.** A bearer token, a basic password, an OAuth client secret, and a secret field of a
+  stdio plugin are write-only boxes. A blank box keeps the stored secret, and the page only says
+  that one is stored. An edit that points the URL at another scheme, host, or port needs the token
+  or the password typed again, and drops a stored OAuth client secret
+  ([Toolsets](toolsets.md#credentials)). The password isn't trimmed. The user name is shown, because
+  it isn't a secret. Nothing reads a secret's value.
 - **Removal.** The confirmation lists the agents whose `tools` or `ask` have an entry that starts
-  with `<name>__`. The manager leaves them alone, and the page says so. A stored toolset has no data
-  directory, so nothing else is removed.
+  with `<name>__`. The manager leaves them alone, and the page says so. Removing deletes the
+  instance's secrets, its users' tokens, and its data directory.
 - **Renaming.** The form is a plain `GET` with the new name in `?new=`, so the preview needs no
-  script and no state between steps: `ToolsetManager::rename_preview` runs every check of the rename
-  and lists, per agent, the `tools` and `ask` globs that change, and the page shows them with a
-  CSRF-checked POST form that carries the name. The POST calls `ToolsetManager::rename` (the checks
-  run again under the manager's lock, so a change between the two steps is caught) and answers 303
-  to the page under the new name. The Rename link is shown for stored toolsets only. A toolset of
-  `doozers.toml` is the same 409 as for edit. What the manager refuses comes back on the form with
+  script and no state between steps: `InstanceManager::rename_preview` runs every check of the
+  rename and lists, per agent, the `tools` and `ask` globs that change, and the page shows them with
+  a CSRF-checked POST form that carries the name. The POST calls `InstanceManager::rename` (the
+  checks run again under the manager's lock, so a change between the two steps is caught) and
+  answers 303 to the page under the new name. What the manager refuses comes back on the form with
   the typed name, or on the error page:
 
   - On the form, 400 for a name that isn't valid and for `Refused` (a glob that would stop matching,
     or an `agent.toml` that isn't valid TOML or that the edit form can't edit, with the agents and
     globs listed by the manager).
-  - On the form, 409 for a name that can't be used: another stored toolset, an instance of
-    `doozers.toml`, or the toolset's own name (all `Problem::of`).
+  - On the form, 409 for a name that can't be used: another instance's, or the toolset's own name
+    (all `Problem::of`).
   - On the form, 500 for `Failed`, which shows the step, the error, and the undo errors if there are
     any. The preview can show it too, for an agent file that can't be read, and says nothing was
     changed.
-  - On the error page, 404 for a toolset that is gone, 409 for a toolset of `doozers.toml`, and 500
-    for a database error (`Store`).
+  - On the error page, 404 for a toolset that is gone, and 500 for a database error (`Store`).
 
   The page says that running conversations keep the old tool names.
+
+The same routes are under `/mcp-servers` for a user's own servers: `install_toolsets` merges two
+copies of the router, each with its own `ToolsetPages` state whose `Scope` says which it is, as the
+agent pages do. `Scope::Admin` is everything above, behind `may_administer`. `Scope::Mine` is for
+every signed-in user and their own instances only:
+
+- **Calls.** Every call goes through `manager.owned_by(&user)` with the signed-in user, so another
+  user's server, and a shared one, is a 404 as if it didn't exist: a name is looked up among the
+  owner's instances only. The routes are `/mcp-servers`, `/mcp-servers/new`, `/mcp-servers/<name>`,
+  and the `edit`, `rename`, `remove`, and `restart` pages under it, with the same answers.
+- **Navigation.** The link is "MCP servers" in the "You" group (`Nav::MyMcpServers`). The admin one,
+  "MCP servers" in "Admin", has the screen-reader hint "shared by all users".
+- **The form.** It leaves out the settings a user's server can't have: `skills` and `insecure` of
+  `mcp` (`USER_HIDDEN`), so a posted one is never read. The name help and the pages show the tool
+  prefix as `my_<name>`. A user's server is checked before it is stored:
+  `AddressPolicy::check_saved` (`ToolsetPages::check_address`) refuses a plain `http` URL,
+  `localhost`, a private or link-local address, and a host name that resolves to one, as a 400 on
+  the `url` field. The connection checks again.
+- **State.** The admin service lists the global instances only, so a user's page shows the state
+  that the manager reports from the supervisor (`InstanceHost::status`), and the tool count and the
+  tools from `ToolIndex::owned_tools`.
+- **Sign-in callback.** The page of an OAuth server shows `/connections/my_<name>/callback` in a
+  read-only box with a copy button, as the shared one does.
+- **Agent links.** The removal and rename pages list the owner's agents (`/agents/<id>/edit`) whose
+  entries start with `my_<name>__`.
+
+## Provider pages
+
+In `providers.rs`: `web.install_providers(builder, manager)`, with the
+`Arc<InstanceManager<ProviderHost>>` of the runtime ([Instances in the database](instances.md)). It
+mounts the pages twice from one set of handlers and templates (`provider_routes`), each with its own
+`ProviderPages` state whose `Section` says which set it is:
+
+- `Section::Admin` is `/admin/providers`, nested under `/admin`, with the sidebar entry Model
+  providers in "Admin". It is the admin pages' set over the global providers, which every agent may
+  use. `may_administer` (admins only; a member gets 403, no login 401) applies on every route
+  including the POSTs.
+- `Section::Mine` is `/providers`, for every signed-in user and the providers they own, which only
+  their own agents use, written `my:<name>/<model>`. Its nav link is Model providers in the "You"
+  group. Every handler reaches the providers through `InstanceManager::owned_by(user)`
+  (`ProviderPages::providers`), which finds only that owner's rows. A provider page, edit form,
+  removal page, or post for any other provider, a global one or another user's, is a 404, as if it
+  didn't exist. The admin's list shows the providers users own in a section of its own
+  ([Users' instances for admins](#users-instances-for-admins)), and has no page for one.
+
+Both have the same authentication middleware, `no-store` on every answer, and `check_csrf` on every
+POST. The templates take a `base` (`/admin/providers` or `/providers`) for every link and form
+action, and `mine` for the few differences (the wording, no Who may use it section). Every change is
+one manager call, which validates the settings, stores the secrets and the row, and registers the
+provider before it returns, so the next turn uses it. The routes below are under either base.
+
+| Route                                      | Does                                                       |
+| ------------------------------------------ | ---------------------------------------------------------- |
+| `GET /admin/providers`                     | every provider: name, plugin, state, why it isn't running  |
+| `GET /admin/providers/new`                 | the plugins to choose from; with `?plugin=`, its form      |
+| `POST /admin/providers`                    | `add`, or `add_with_access` with an access, then 303 to the provider's page |
+| `GET /admin/providers/<name>`              | the settings, the models, who may use it, the agents that use it, buttons |
+| `GET /admin/providers/<name>/edit`         | the form, filled in, with `updated_at`                     |
+| `POST /admin/providers/<name>/edit`        | `InstanceManager::update`, then 303 to the page            |
+| `GET /admin/providers/<name>/remove`       | the confirmation, with the agents that name the provider   |
+| `POST /admin/providers/<name>/remove`      | `InstanceManager::remove`, then 303 to the list            |
+| `GET /admin/providers/<name>/rename`       | the form; with `?new=`, `rename_preview` and the button    |
+| `POST /admin/providers/<name>/rename`      | `InstanceManager::rename`, then 303 to the new page        |
+| `POST /admin/providers/<name>/restart`     | `InstanceManager::restart`, then 303 to the page           |
+
+On `/providers` the same routes call the `OwnedInstances` operations of the same names.
+
+- **The form** is built from the plugin's settings fields, not written for the plugin:
+  `instance_form.rs` turns each `InstanceField` into a control named `f.<key>` (a dotted key stays
+  dotted) and reads the posted text back into the settings JSON. It is the part the channel and
+  toolset pages reuse. The controls are chosen by the type:
+
+  | Field                          | Control                                                        |
+  | ------------------------------ | -------------------------------------------------------------- |
+  | string, integer, duration, size | a text box, with the default as its placeholder               |
+  | multiline string               | a text area                                                    |
+  | list of strings                | a text area, one entry per line                                |
+  | table of strings               | a text area, `Name: value` per line                            |
+  | enum                           | a select with a blank "Default" choice, unless required        |
+  | boolean                        | a select of Default, Yes, and No: a check box can't say unset  |
+
+  A blank control is a setting that isn't set. A value that isn't of its type (a number that isn't
+  one, a line of a table without a colon) is a 400 that names the field and keeps what was typed,
+  before the manager is called. A secret field is a password box (a text area for a table) that is
+  never filled in. The page says "stored; leave blank to keep it" when `InstanceView::secrets_set`
+  has the key, and a field that isn't required has a "Remove the stored value" box (`clear.<key>`),
+  which the manager reads as a secret to delete. A typed secret is not shown again after an error.
+- **Models.** A plugin whose `extra_keys` has `models` gets the Models section: a row for each model
+  of the settings and a blank row to add one, named `model.<n>.<column>` (`id`, `context_window`,
+  `max_tokens`, `media_types`, `reasoning`). A row with no id and nothing else is dropped, a row
+  with settings and no id, an id twice, and a number that isn't one are errors of `models`. The rows
+  become the `models` object that the provider's own parser validates, so a value out of range comes
+  back from the manager and is shown above the section. Emptying every id removes the setting.
+- **Disabled providers** are listed with the reason. The page keeps their settings, shows the keys
+  as stored when the plugin has no fields, and offers Restart, Rename, and Remove. Edit is a 409
+  until the plugin is back.
+- **Conflicts.** A refused name or setting is a 400 on the form, a name in use or a stale
+  `updated_at` a 409 (with a link to reload the form), and a failed rename step a 500 that lists
+  what couldn't be undone, as for toolsets. A provider that is gone is a 404.
+- **Rename.** The form is a plain `GET` with the new name in `?new=`, so the preview needs no state.
+  The preview lists the agents whose models change and how many. The POST runs the rename, which the
+  manager does under the agent manager's lock
+  ([Instance rename](instance-rename.md#renaming-a-stored-instance)).
+- **The copy field.** A provider's page has a read-only field with the start of a model that names
+  it (`ollama/` or `my:ollama/`), in an `.input-group` with a `button[data-copy-from]`, and loads
+  `copy-button.js` in the `head` block, as the SSH keys page does. The agent's `models` setting is
+  this followed by a model id.
+- **Who may use it.** Only the admin pages have it, because a user's own provider is used by that
+  user's agents alone. The provider's page shows what `InstanceManager::access` says: every user, no
+  user, or the listed users. The new and edit forms have the section (`admin_provider_access.html`):
+  the radio `access`, with the value `everyone` or `listed`, and a box `access_user:<id>` for every
+  user of the channel's `UserList`, which counts only for `listed`. A ticked id that is no user,
+  such as a removed one, is shown as "(not a user)" so the form never drops it unseen.
+  `ProviderPages::parse_access` reads it, on the admin pages only: a post without `access` leaves
+  the access as it is, a new provider is open to every user, `listed` with an id that isn't a user
+  is a 400, and any other value is a 400. Creating calls `InstanceManager::add_with_access`, which
+  stores the access with the row and registers it before the provider starts. Editing calls
+  `InstanceManager::set_access` after the update, which doesn't restart the provider. A post to
+  `/providers` ignores `access` and `access_user:<id>`. See
+  [Who may use a global provider](providers.md#who-may-use-a-global-provider).
+
+## Channel pages
+
+The sidebar entry is Channels, at `/admin/channels`. In `channel_instances.rs`:
+`web.install_channels(builder, manager, routes, statuses)`, with the
+`Arc<InstanceManager<ChannelHost>>` that `Runtime::start_channels` returns
+([Instances in the database](instances.md)), the core's `Routes`, and the `ChannelStatuses` the
+admin service reads (the session manager). The handlers are generic over the
+[`InstanceHost`](instances.md), so a test drives them with a recording host
+(`instances::fake::FakeHost`) and no plugin host. They follow the provider pages: the same
+authentication middleware, `no-store` on every answer, `check_csrf` on every POST, and the form
+built by `instance_form.rs`. As for the providers, the routes are mounted twice from one set of
+handlers and templates (`channel_routes_of`), once per `Section`: `Admin` (`/admin/channels`,
+`may_administer` on every route including the POSTs) and `Mine` (`/channels`, see
+[User channel pages](#user-channel-pages)). The routes below are under `/admin/channels`.
+
+| Route                                         | Does                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `GET /admin/channels`                         | every channel: name, plugin, state, why; a restart per plugin |
+| `GET /admin/channels/new`                     | the plugins to choose from; with `?plugin=`, its form         |
+| `POST /admin/channels`                        | `InstanceManager::add`, then 303 to the channel's page        |
+| `GET /admin/channels/<name>`                  | the settings, the state, and the buttons                      |
+| `GET /admin/channels/<name>/edit`             | the form, filled in, with `updated_at`                        |
+| `POST /admin/channels/<name>/edit`            | `InstanceManager::update`, then 303 to the page               |
+| `GET /admin/channels/<name>/remove`           | the confirmation                                              |
+| `POST /admin/channels/<name>/remove`          | `InstanceManager::remove`, then 303 to the list               |
+| `GET /admin/channels/<name>/rename`           | the form                                                      |
+| `POST /admin/channels/<name>/rename`          | `InstanceManager::rename`, then 303 to the new page           |
+| `POST /admin/channels/<name>/restart`         | `InstanceManager::restart`, then 303 to the page              |
+| `POST /admin/channel-plugins/<plugin>/restart` | `InstanceManager::restart_plugin`, then 303 to the list      |
+| `POST /channels/<name>/links/remove`          | a member's own channel only: `Users::remove_channel_link`, then 303 to the page |
+
+A member's channel page also lists the accounts linked through the channel (`Users::channel_links`,
+the `user_channel_identities` of its instance) with a **Remove** button for each. The post is
+CSRF-checked and scoped like every member page: the channel is found among the signed-in user's own,
+so another user's channel is a 404, and the admin's path answers 404.
+
+- **The form** has the plugin's fields from its `Describe` and the `core.*` group that
+  `ChannelHost::fields` adds. A control is named `f.core.<key>`, and `instance_form::parse` sets the
+  dotted key, so the settings have a `core` object that the host reads and the plugin never sees.
+  The plugin is asked before its form is built: the page calls `InstanceManager::refresh`, which
+  launches a plugin that hasn't been asked (or connects to a remote one), and the host caches the
+  answer ([Plugin host](plugin-host.md)). A plugin that can't be asked is listed as unavailable with
+  the reason.
+- **State.** `InstanceView::status` is the host's report, read when the page is rendered: `Running`,
+  `Starting`, `BackingOff { until, error }`, `Failed`, or `Disabled`. The list shows the state as a
+  pill, the error, and the time of the next attempt. A change returns once the program is launched,
+  so a channel that is slow to come up shows `starting` at first. Nothing updates the page: the
+  reader reloads it.
+- **The web channel** is the one instance of the built-in plugin `web`, which `InstanceHost::locked`
+  marks. Its page offers no Edit (it has no fields), Rename, or Remove, the routes answer 409 with
+  the host's reason, and Restart works. The plugin picker doesn't list `web`, so it can't be added
+  again.
+- **Restart** calls `InstanceManager::restart`, which has the host forget a failed ask of the plugin
+  (`InstanceHost::retry`) and starts the instance again from its stored settings. The list's
+  per-plugin button calls `restart_plugin`, which does that once for the plugin and then restarts
+  its instances in name order under one lock. The route is under `/admin/channel-plugins/`, not
+  `/admin/channels/`, where the second segment is a channel's name.
+- **Conflicts.** As for providers: a refused name or setting is a 400 on the form, a name in use or
+  a stale `updated_at` a 409, a channel that is gone a 404, and a rename that failed part-way a 500
+  that lists what couldn't be undone. A rename has no preview, because no agent refers to a channel.
+
+### User channel pages
+
+`Section::Mine` is `/channels`, in the "You" group of the sidebar, for every signed-in user and the
+channels they own. Every handler reaches the channels through `InstanceManager::owned_by(user)`
+(`ChannelPages::channels`), which finds only that owner's rows, so a page or a post for any other
+channel, a global one or another user's, is a 404 as if it didn't exist, and the admin pages never
+list a user's channels. The `/admin/channel-plugins/<plugin>/restart` route exists only under
+`/admin`. The templates take a `base` and `mine`, as the provider pages do.
+
+- **The form** leaves out `core.unknown_senders` (`ChannelPages::visible`): the setting says what to
+  do with a sender who is nobody's identity, and a user's channel drops every sender but its owner
+  ([Identity and routing](identity-and-routing.md)). The same filter applies when a form is read, so
+  a posted `f.core.unknown_senders` is ignored, and to the fields of a stored channel, so the detail
+  and edit pages don't show it.
+- **Linking.** The channel's page reads the channel's last status, keyed by `<owner>:<name>`, from
+  `ChannelStatuses`. A `NeedsAuth` status shows as the QR code, pair code, or address, through the
+  same `linking_of` the admin status page uses, with a read-only field and a copy button for the
+  pair code and the address, and the page reloads itself while it shows one. Only the owner's page
+  reads it. Admins see a user's channel on the Plugins page, with its state, but no secrets, and in
+  the section of their Channels page that lists users' channels, with no status at all.
+- **Routes.** `channel_routes.rs` adds the owner's routes of a channel, under
+  `/channels/<name>/routes`. The channel is found through `owned_by`, and the routes through
+  `Routes::of` with the channel's `<owner>:<name>`, which reads and changes only the routes that
+  name that channel. A route id that belongs to another channel is `RouteError::NotFound`, a 404.
+  The form has no channel box, and the agent box lists the agents `AgentConfig::usable_by` the
+  owner. The admin's route form doesn't list a user's channel, and the admin's route list never
+  shows these routes.
+
+| Route                                        | Does                                                        |
+| -------------------------------------------- | ----------------------------------------------------------- |
+| `GET /channels/<name>/routes`                | the channel's routes in order, with what is wrong with each |
+| `GET /channels/<name>/routes/new`            | the form, with the global agents and the owner's own        |
+| `POST /channels/<name>/routes`               | `Routes::of(channel).add`, then 303 to the list             |
+| `GET /channels/<name>/routes/<id>/edit`      | the form, filled in                                         |
+| `POST /channels/<name>/routes/<id>`          | `update`, keeping the route's place                         |
+| `POST /channels/<name>/routes/<id>/remove`   | `remove`, then 303 to the list                              |
+| `POST /channels/<name>/routes/<id>/move`     | `move_route` up or down, refused if it would hide a route   |
+
+## Users' instances for admins
+
+An admin lists, disables, enables, and deletes the providers, MCP servers, and channels that users
+own. The three admin list pages (`/admin/providers`, `/admin/mcp-servers`, `/admin/channels`) each
+end with a section **Users' providers** (and so on) from the shared template `user_instances.html`.
+The section is not a page of its own and is not an owner filter, because a user's name is only
+unique among their own instances, so the same list page serves each kind. A member's pages
+(`Section::Mine`) don't get the section. Each page builds it with
+`InstanceManager::list_user_instances` and `user_instances::Section::of`, and the page's `install_*`
+function mounts `user_instances::routes` with its manager beside the admin routes, nested under
+`/admin`.
+
+`user_instances.rs` holds the section and the forms. They don't depend on the kind of instance:
+`routes` takes the kind's `AdminInstances` (every `InstanceManager` is one,
+[Instances in the database](instances.md#admin-oversight)) and a `UserKind` that names the kind
+(`PROVIDERS`, `MCP_SERVERS`, `CHANNELS`) and what its deletion also deletes.
+
+| Route                                                 | Does                                                  |
+| ----------------------------------------------------- | ----------------------------------------------------- |
+| `POST /admin/<kind>/users/<owner>/<name>/disable`     | `set_admin_disabled(true)`, then 303 to the section   |
+| `POST /admin/<kind>/users/<owner>/<name>/enable`      | `set_admin_disabled(false)`, then 303 to the section  |
+| `GET /admin/<kind>/users/<owner>/<name>/remove`       | the confirmation, from `list_user_instances`          |
+| `POST /admin/<kind>/users/<owner>/<name>/remove`      | `remove_user_instance`, then 303 to the section       |
+
+`<kind>` is `providers`, `mcp-servers`, or `channels`. A segment `users` after it is a static
+segment next to the `{name}` of the global instance pages, which axum resolves, so a global provider
+named `users` keeps its own pages (a test checks it).
+
+- **Who may.** Every handler checks `may_administer` first (403 for a member, 401 without a login),
+  before the CSRF token (`check_csrf`, header or field) and before anything is read. The GET of the
+  confirmation is gated too. The `routes` are never mounted under `Section::Mine`.
+- **What is found.** The owner is parsed as a `UserId` and the name is looked up among that owner's
+  instances through `OwnedInstances`. An invalid or unknown owner, a name that is gone, and a global
+  instance's name all answer 404, so these routes can't act on a global instance.
+- **What an admin sees.** The section shows the owner as the pages name users (`owner_label`), the
+  name, the plugin, the state, and for a disabled instance the reason the core gave
+  (`ADMIN_DISABLED`, a missing plugin, a disabled owner). It shows no setting and no secret, and
+  there is no detail page. A backoff or failure shows the state only: what the program or server
+  said can carry the address its owner gave, and an address can carry a token. A channel's status
+  (its pairing challenge, QR code, and address) isn't read, so none of it is in the page. The secret
+  fields are not in `InstanceView` as values at all, only as `secrets_set`. The Plugins page and
+  `doozers status` come from the admin service, which does the same for a user's instance:
+  `listed_status` replaces a channel's pairing challenge and its error text with a fixed message,
+  and `apply_runtime` leaves out `last_error` for an owned instance.
+- **What the owner sees.** The change is in the manager, so the owner's own page shows the state
+  `disabled` and the reason "An admin disabled it", and their agents' `my:` models and `my_` tools
+  are flagged as for any disabled instance. Their Restart and their edits leave it disabled.
+- **Logging.** A change is logged with the admin, the kind, the owner, and the instance name.
 
 ## Connections page
 
@@ -1779,10 +2140,16 @@ answer is `no-store`.
 
 | Route                                  | Does                                                           |
 | -------------------------------------- | -------------------------------------------------------------- |
-| `GET /connections`                     | the toolsets with `auth.oauth`, and whether the user is signed in |
+| `GET /connections`                     | the global toolsets with `auth.oauth` and the user's own as `my_<name>`, and whether the user is signed in |
 | `GET /connections/<name>/sign-in?csrf=` | `check_csrf`, `begin_sign_in`, then 303 to the authorization server |
 | `GET /connections/<name>/callback`     | `finish_sign_in` for `<name>` with `code`, `state`, and `iss`; 303 back |
 | `POST /connections/<name>/sign-out`    | `check_csrf`, then `sign_out`; 303 back                        |
+
+The routes are the same for the user's own servers, with `my_<name>` in the place of `<name>`:
+`/connections/my_notes/sign-in`, `/callback`, and `/sign-out`. A global instance name never has a
+`_`, so `Target::of` tells them apart by the prefix: a `my_` name is the signed-in user's own
+instance (`SignIns::begin_sign_in_of` and its siblings take the owner), and no other user can reach
+it. For another user the name is a server they don't have, and the sign-in is a 404.
 
 - **GETs that leave Doozers.** The sign-in and the callback are `GET`s, as the redirects are. The
   pages' `form-action 'self'` would stop a form post that redirects to another origin. The sign-in
@@ -1793,9 +2160,10 @@ answer is `no-store`.
   signs no one in. The session cookie is `SameSite=Lax`, so it comes with the top-level redirect
   back.
 - **The callback URL** is `WebChannel::link_base()` (`public_url`, else the listener's address) plus
-  `/connections/<name>/callback`, one per toolset, with the name as stored. The toolset's page shows
-  it as **Sign-in callback**, for the owner to register with the server's OAuth app. A rename
-  changes it.
+  `/connections/<name>/callback`, one per toolset, with the name as stored, or
+  `/connections/my_<name>/callback` for a user's own. The toolset's page shows it as
+  **Sign-in callback**, in a read-only box with a copy button, for the owner to register with the
+  server's OAuth app. A rename changes it.
 - **Errors.** An `error` from the authorization server is a 400 page naming it. A sign-in that can't
   start or finish is a 502 page with the reason, and a toolset that isn't there or isn't running is
   a 404.
@@ -1920,6 +2288,25 @@ store.
   then its secret (a failure to delete the secret is logged and doesn't undo the removal).
 
 Everything a provider's name, client id, or issuer says is escaped by the templates.
+
+## Trusted proxy page
+
+In `trusted_proxy.rs`, added by `web.install_trusted_proxy(builder, secrets)`. Admins only, behind
+the login: every route answers 403 to anyone else, and the sidebar's **Trusted proxy** link, last
+under **Admin**, is shown to admins only. Every answer is `no-store`, the `POST` is
+`check_csrf`-checked, and the form works without JavaScript.
+
+The page reads the channel's `proxy` setting, which only `doozers.toml` changes, and shows one of
+three things: no proxy configured, the Unix socket (which needs no secret), or the TCP address with
+whether the secret store has a shared secret, and the form. The address and the headers the proxy
+must use (identity, and for TCP the secret header) are read-only fields with copy buttons, as the
+SSH keys page has. The secret is write-only like every other: it goes to the secret store at
+`web/proxy-secret` with the admin as `updated_by`, the page says only whether one is set
+(`SecretProvider::metadata`), and an empty or invalid value never overwrites it. `check_secret`
+refuses a value shorter than 16 bytes, with a space at either end, or with anything but printable
+ASCII, because a proxy sends it in a header. The listener reads the store for every request, so a
+saved secret applies at once without a restart. There is no way to delete it: an admin who wants the
+listener closed removes `proxy.listen` from `doozers.toml`.
 
 ## User pages
 
@@ -2496,12 +2883,17 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   channel gets an `<svg>` (a new payload, a new code), the refresh, and never the payload text; pair
   codes and URLs are escaped, and a `javascript:` URL isn't a link; the plugins page shows details
   and a restart form only for supervised plugins, including a running and a failed toolset (state,
-  tool count, and error); the status summary has the tool count; restarting needs the CSRF token
-  (field or header), works for a toolset, and shows the service's `NOT_FOUND` escaped; every admin
-  answer, refusals and redirects included, is `no-store`. `qr.rs` checks that the SVG draws exactly
-  the code's dark modules inside the quiet zone, and that an oversized payload is an error.
-  `crates/doozers/tests/serve.rs` checks that the daemon serves `/admin` from its own admin service,
-  behind the login.
+  tool count, and error); it lists the built-in plugins and the tables of `doozers.toml` with where
+  each runs and a remote plugin's credentials (a remote plugin with none says it needs them); saving
+  a bearer token or OAuth client credentials stores the secret (never shown again on either page,
+  kept by a blank field, the old method's secret deleted), records who set it, and reconnects the
+  plugin, an invalid form is shown again with its reason and stores nothing, the form needs the CSRF
+  token and a remote plugin of the kind, and the name matches ignoring case; the status summary has
+  the tool count; restarting needs the CSRF token (field or header), works for a toolset, and shows
+  the service's `NOT_FOUND` escaped; every admin answer, refusals and redirects included, is
+  `no-store`. `qr.rs` checks that the SVG draws exactly the code's dark modules inside the quiet
+  zone, and that an oversized payload is an error. `crates/doozers/tests/serve.rs` checks that the
+  daemon serves `/admin` from its own admin service, behind the login.
 - Route pages (`tests/routes.rs`, over the test configuration): anonymous requests get 401 and a
   member 403 on every route including the POSTs, with nothing changed; every POST needs the CSRF
   token (a wrong or missing one is 403, the header works as well as the field); the list is in order
@@ -2536,34 +2928,34 @@ plus unit tests in `hub.rs`, `render.rs`, `pages.rs`, `auth.rs`, `config.rs`, `i
   use, and the turn's next `open` fails), is finished later when the environment is down, and leaves
   the page without the workspace; ids that are gone, invalid, or still being created, and a stop
   with the environment down, answer as described above.
-- Toolset pages (`tests/toolsets.rs`, over the test configuration, a real `ToolsetManager` whose
-  remote servers never answer, and the admin tests' fake service): anonymous requests get 401 and a
-  member 403 on every route including the POSTs, with nothing changed; every POST needs the CSRF
-  token (field or header); the list shows state, tool count, and error from the service, in order,
-  with escaped values, and the stdio toolset of `doozers.toml` without Edit or Remove; the form has
-  only the settings of a remote server; creating stores the spec, adds the toolset to the running
-  configuration, and the agent form offers its box; a post shaped like a stdio server is a 400 at
-  `url` and stores nothing; an invalid form (a missing secret, a bad duration, a bad URL, plain
-  `http` to another machine) is a 400 on the form with the key and the typed values and stores
-  nothing; a stored name, a name of `doozers.toml`, and a channel's name are 409, and `new` and an
-  invalid name are 400; an edit replaces the settings and one made from an older `updated_at` is a
-  409 with a reload link; editing or removing a toolset of `doozers.toml` is a 409; the removal page
-  lists the agents that mention the toolset and removing takes the box away; values are escaped on
-  every page; a secret's value and a token stored as text never appear, and saving that toolset with
-  a secret starts it; Restart goes through the admin service and returns to the page, and refuses a
-  name that is not a toolset; a failed stored toolset shows its reason and starts when saved with a
-  working setting; a stored spec that can't be read gets an empty form and can be removed.
+- Toolset pages (`channels/web/tests/toolsets.rs`, over the test configuration, a real
+  `InstanceManager<ToolsetInstanceHost>` whose remote servers never answer, and the admin tests'
+  fake service): anonymous requests get 401 and a member 403 on every route including the POSTs,
+  with nothing changed; every POST needs the CSRF token (field or header); the list shows state,
+  tool count, and error from the service, with escaped values, and the stored servers that weren't
+  imported; the form is built from the plugin's fields and has the chosen authentication method's
+  settings only; creating stores the instance, adds it to the running configuration, and the agent
+  form offers its box; an invalid form (a missing secret, a bad duration, a bad URL, plain `http` to
+  another machine) is a 400 on the form with the key and the typed values and stores nothing; a name
+  another instance has is a 409, and `new` and an invalid name are 400; an edit replaces the
+  settings and one made from an older `updated_at` is a 409 with a reload link; the credentials a
+  chosen method doesn't use are dropped and their secrets deleted, and a URL that points at another
+  server needs the token or the password typed again; the removal page lists the agents that mention
+  the toolset and removing takes the box away; values are escaped on every page; a secret's value
+  never appears; Restart goes through the admin service and returns to the page, and refuses a name
+  that is not a toolset; a disabled instance shows its reason and starts when saved with a working
+  setting.
 - Renaming a toolset: the preview lists the agents whose globs change and changes nothing; posting
   renames the toolset, rewrites the agent's file, and redirects to the new name, and the old name is
   a 404; a glob such as `box*` is a 400 with the manager's reason and the typed name, on the preview
-  and on the post, and nothing changes; a stored name, a name of `doozers.toml`, and an invalid name
-  come back on the form; the name is escaped; a toolset of `doozers.toml` has no Rename link and is
-  a 409; every rename route is 401 without a login and 403 for a member, and the POST needs the CSRF
-  token. An agent's `agent.toml` made unreadable (skipped when running as root) fails the check: the
-  preview and the post are a 500 on the form with the step, the reason, "Nothing was changed", and
-  the typed name, and the toolset and the agent are as they were. Undoing a failed step can't be
-  provoked from the router, so a unit test in `toolsets.rs` renders the page for a `Failed` error
-  with undo errors: the list to put right by hand, escaped, and no "Nothing was changed".
+  and on the post, and nothing changes; a name another instance has and an invalid name come back on
+  the form; the name is escaped; every rename route is 401 without a login and 403 for a member, and
+  the POST needs the CSRF token. An agent's `agent.toml` made unreadable (skipped when running as
+  root) fails the check: the preview and the post are a 500 on the form with the step, the reason,
+  "Nothing was changed", and the typed name, and the toolset and the agent are as they were. Undoing
+  a failed step can't be provoked from the router, so a unit test in `toolsets.rs` renders the page
+  for a `Failed` error with undo errors: the list to put right by hand, escaped, and no "Nothing was
+  changed".
 - The user pages (`tests/admin_users.rs`, with the fake environment as `box`): every route is 401
   without a login and 403 for a member; the list shows each user's username, display name, role, and
   state, a Remove link each, and the Users link marked current; the confirmation counts a user's

@@ -47,7 +47,7 @@ pub mod plugin {
 }
 
 pub mod provider {
-    //! `doozers.provider.v1`: provider plugins. For now only the capabilities in `Describe`.
+    //! `doozers.provider.v1`: provider plugins.
 
     /// Version 1 of the package.
     #[allow(missing_docs, clippy::all, clippy::pedantic)]
@@ -262,6 +262,7 @@ mod tests {
                 channel::v1::channel_service_server::SERVICE_NAME,
                 environment::v1::environment_service_server::SERVICE_NAME,
                 plugin::v1::plugin_service_server::SERVICE_NAME,
+                provider::v1::provider_service_server::SERVICE_NAME,
             ]
         );
         assert_eq!(

@@ -4,14 +4,17 @@
 //!
 //! [`AgentManager::remove`], under the manager's lock (shared with creation and editing):
 //!
-//! 1. **Refuses** while a stored route names the agent ([`RemoveError::Routed`], listing them for
-//!    the page to link to `/admin/routes`), and while the agent is being worked on
-//!    ([`RemoveError::Busy`]): a session of it has a turn running, a holder, or queued messages
-//!    (the session manager), or one of its jobs is running, an isolated run's turn included (the
-//!    scheduler; see [`AgentActivity`]). `/stop` the chats, wait, and try again. Nothing is
-//!    cascaded: the owner decides what each route should do instead. The routes are held
-//!    ([`Routes::hold_unrouted`](crate::routes::Routes::hold_unrouted)) until the agent is gone,
-//!    so no route can be made for it in between.
+//! 1. **Refuses** while a stored route of the global channels names the agent
+//!    ([`RemoveError::Routed`], listing them for the page to link to `/admin/routes`), and while
+//!    the agent is being worked on ([`RemoveError::Busy`]): a session of it has a turn running, a
+//!    holder, or queued messages (the session manager), or one of its jobs is running, an isolated
+//!    run's turn included (the scheduler; see [`AgentActivity`]). `/stop` the chats, wait, and try
+//!    again. Nothing is cascaded: the owner decides what each route should do instead. The routes
+//!    are held ([`Routes::hold_unrouted`](crate::routes::Routes::hold_unrouted)) until the agent
+//!    is gone, so no route can be made for it in between. A route on a user's channel doesn't
+//!    refuse the removal: it belongs to its owner, who is the only one with a page for it. It
+//!    stays, shows as broken ("There is no agent ...") on its owner's routes page, and is listed
+//!    on the confirmation page ([`RemovalPreview::channel_routes`]).
 //! 2. **Takes the agent out of the running configuration**, so it can't be chatted with (the chat
 //!    chooser, the agent pages, and the router, which drops a chat for an agent that doesn't
 //!    exist, no longer have it) and no turn or job run can start for it, and its config jobs stop
@@ -59,11 +62,11 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use doozers_store::RouteId;
-use doozers_types::AgentId;
+use doozers_types::{AgentId, UserId};
 use tracing::{error, info, warn};
 
 use super::manager::AgentManager;
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, InstanceName};
 use crate::routes::{HoldError, RouteError, RouteView};
 use crate::scheduler::Scheduler;
 use crate::sessions::Sessions;
@@ -113,13 +116,29 @@ impl From<RouteView> for RouteRef {
     }
 }
 
+/// A route of a user's channel that names an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRouteRef {
+    /// The channel it is on, `<owner>:<name>`; its owner's routes page is
+    /// `/channels/<name>/routes`.
+    pub channel: InstanceName,
+    /// The 1-based position among that channel's routes.
+    pub position: usize,
+    /// What the route matches, in words.
+    pub criteria: String,
+}
+
 /// What removing an agent would do now, for the confirmation page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalPreview {
     /// The agent.
     pub id: AgentId,
-    /// The routes that name it; while there are any, removal is refused.
+    /// The routes of the global channels that name it, in the admin's list; while there are any,
+    /// removal is refused.
     pub routes: Vec<RouteRef>,
+    /// The routes of users' channels that name it. They don't keep the agent from being removed:
+    /// they stay, and show as broken on their owners' routes pages.
+    pub channel_routes: Vec<ChannelRouteRef>,
     /// How many runtime jobs (made with the `schedule` tool) would be deleted.
     pub runtime_jobs: usize,
     /// How many `[[jobs]]` of its `agent.toml` would stop (they're in the files kept).
@@ -214,10 +233,22 @@ impl AgentManager {
             .filter(|view| view.route.agent == agent.id)
             .map(RouteRef::from)
             .collect();
+        let channel_routes = self
+            .routes
+            .channel_routes_naming(&agent.id)
+            .await?
+            .into_iter()
+            .map(|(channel, view)| ChannelRouteRef {
+                channel,
+                position: view.position,
+                criteria: view.route.criteria(),
+            })
+            .collect();
         let runtime_jobs = self.store.jobs(Some(agent.id.clone()), None).await?.len();
         Ok(RemovalPreview {
             busy: self.activity.is_busy(&agent.id).await,
             routes,
+            channel_routes,
             runtime_jobs,
             config_jobs: agent.jobs.len(),
             id: agent.id,
@@ -230,8 +261,31 @@ impl AgentManager {
     ///
     /// A [`RemoveError`]; the files, the configuration, and the jobs are as they were.
     pub async fn remove(&self, id: &str) -> Result<Removed, RemoveError> {
+        self.remove_checked(id, None).await
+    }
+
+    /// Removes agent `id` for its owner `user`: [`remove`](Self::remove), but
+    /// [`RemoveError::NotFound`] unless the agent's owner is `user` when the manager's lock is
+    /// held. A member's page checked the owner from an earlier snapshot, and an admin may have
+    /// changed it since.
+    ///
+    /// # Errors
+    ///
+    /// As [`remove`](Self::remove).
+    pub async fn remove_owned_by(&self, id: &str, user: &UserId) -> Result<Removed, RemoveError> {
+        self.remove_checked(id, Some(user)).await
+    }
+
+    async fn remove_checked(
+        &self,
+        id: &str,
+        only_owned_by: Option<&UserId>,
+    ) -> Result<Removed, RemoveError> {
         let _one_at_a_time = self.lock.lock().await;
         let agent = self.configured_agent(id)?;
+        if only_owned_by.is_some_and(|user| agent.owner.as_ref() != Some(user)) {
+            return Err(RemoveError::NotFound(id.to_owned()));
+        }
         if self.activity.is_busy(&agent.id).await {
             return Err(RemoveError::Busy);
         }

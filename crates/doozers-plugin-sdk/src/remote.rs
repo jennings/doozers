@@ -9,7 +9,7 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -119,10 +119,21 @@ impl fmt::Debug for RemoteServer {
     }
 }
 
+/// The directory where a remote channel plugin serving with `data_dir` keeps the state of the
+/// instance the core configured with `instance_key` (`ConfigureRequest.instance_key`): the
+/// instance's [`Configure::data_dir`](crate::Configure::data_dir), with the SDK's own state in
+/// its `doozers-sdk/` subdirectory. It's `<data_dir>/instances/<hex(sha256(key))>`. For tests that
+/// look at what a plugin keeps; a plugin never needs it.
+pub fn instance_data_dir(data_dir: &Path, instance_key: &[u8]) -> PathBuf {
+    crate::server::instance_dir(data_dir, instance_key)
+}
+
 impl RemoteServer {
-    /// Serves on `listener`, keeping the plugin's state in `data_dir` (created if missing; the
-    /// SDK's own state goes in its `doozers-sdk/` subdirectory, as with a launched plugin's
-    /// `DOOZERS_PLUGIN_DATA`), and accepting the calls `auth` allows. Plain TCP until
+    /// Serves on `listener`, keeping the plugin's state in `data_dir` (created if missing). A
+    /// channel plugin keeps each instance's state in `instances/<hash of the instance key>/`
+    /// there ([`instance_data_dir`]); an environment plugin's is the directory itself, with the
+    /// SDK's own state in its `doozers-sdk/` subdirectory as with a launched plugin's
+    /// `DOOZERS_PLUGIN_DATA`. It accepts the calls `auth` allows. Plain TCP until
     /// [`tls`](Self::tls); the core refuses plain TCP to a host other than its own unless the
     /// instance sets `insecure = true`. Runs until `SIGINT` or `SIGTERM` unless
     /// [`shutdown_on`](Self::shutdown_on) says otherwise.

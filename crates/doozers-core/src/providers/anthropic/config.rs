@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use doozers_types::Error;
+use doozers_types::{Error, InstanceField};
 use reqwest::header::HeaderValue;
 use serde_json::Value;
 
@@ -34,6 +34,35 @@ pub struct AnthropicConfig {
     /// Keys of the config table that this provider doesn't know: ignored, and reported by the
     /// caller. Empty unless [`from_json`](Self::from_json) found some.
     pub unknown_keys: Vec<KeyPath>,
+}
+
+/// The settings of an Anthropic instance, as a form lists them: every key of
+/// [`AnthropicConfig::from_json`], with `api_key` required and a secret.
+pub fn instance_fields() -> Vec<InstanceField> {
+    vec![
+        InstanceField::string("api_key")
+            .label("API key")
+            .help("From the API keys page of the Anthropic Console.")
+            .required()
+            .secret(),
+        InstanceField::string("base_url")
+            .label("Base URL")
+            .help("The API root without `/v1`, for a gateway or proxy in front of the API.")
+            .default_value(DEFAULT_BASE_URL),
+        InstanceField::string("anthropic_version")
+            .label("API version")
+            .help(
+                "Sent as `anthropic-version`. From `2026-10-21` on, the API rejects \
+                 `temperature`, so the provider leaves it out.",
+            )
+            .default_value(DEFAULT_ANTHROPIC_VERSION),
+        InstanceField::string_list("beta")
+            .label("Beta features")
+            .help("Names sent in the `anthropic-beta` header."),
+        InstanceField::integer("max_tokens")
+            .label("Output limit")
+            .help("The output limit for a request that doesn't set one, before the model's own maximum."),
+    ]
 }
 
 impl AnthropicConfig {
@@ -163,6 +192,61 @@ mod tests {
             Err(Error::InvalidRequest(message)) => message,
             other => panic!("expected InvalidRequest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_declared_fields_are_the_keys_the_config_accepts() {
+        use doozers_types::{check_fields, validate_settings};
+
+        let fields = instance_fields();
+        check_fields(&fields).unwrap();
+        // Every key of the config is declared, and nothing else is.
+        let mut declared: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
+        declared.sort_unstable();
+        let mut keys = KEYS.to_vec();
+        keys.sort_unstable();
+        assert_eq!(declared, keys);
+        let api_key = fields.iter().find(|f| f.key == "api_key").unwrap();
+        assert!(api_key.secret && api_key.required);
+        assert_eq!(fields.iter().filter(|f| f.secret).count(), 1);
+
+        // A config that sets every key fits the fields and is read without an unknown key.
+        let all = json!({
+            "api_key": "sk-ant-1",
+            "base_url": "https://gateway.example/anthropic",
+            "anthropic_version": "2026-10-21",
+            "beta": ["files-api-2025-04-14"],
+            "max_tokens": 8192,
+        });
+        assert_eq!(validate_settings(&fields, &all), Ok(()));
+        let config = AnthropicConfig::from_json(&all).unwrap();
+        assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
+        // The declared defaults are the config's.
+        let defaults = AnthropicConfig::from_json(&json!({"api_key": "k"})).unwrap();
+        let default_of = |key: &str| {
+            fields
+                .iter()
+                .find(|f| f.key == key)
+                .unwrap()
+                .default
+                .clone()
+        };
+        assert_eq!(default_of("base_url"), Some(defaults.base_url.into()));
+        assert_eq!(
+            default_of("anthropic_version"),
+            Some(defaults.anthropic_version.into())
+        );
+
+        let missing = validate_settings(&fields, &json!({})).unwrap_err();
+        assert_eq!(missing[0].to_string(), "api_key: is required");
+        // The value is a string, and it never shows in the refusal.
+        let wrong = validate_settings(&fields, &json!({"api_key": 5})).unwrap_err();
+        assert_eq!(wrong[0].to_string(), "api_key: must be a string");
+        let unknown = validate_settings(&fields, &json!({"api_key": "sk-ant-1", "key": "x"}));
+        assert_eq!(
+            unknown.unwrap_err()[0].to_string(),
+            "key: is not a setting of this plugin"
+        );
     }
 
     #[test]

@@ -145,6 +145,10 @@ memory only in these places:
 A member's message in a group, and a member's direct conversations, can't write shared memories. The
 agent can still keep private memories about that group.
 
+An agent you own (see [Your agents](web.md#your-agents)) is the exception. Only you use it, so the
+agent writes shared memories in all your conversations with it, and you can write them on its memory
+page.
+
 A job from `agent.toml` has no user. It sees only the shared memories, and what it remembers is
 shared too.
 
@@ -167,7 +171,9 @@ changes that would make it longer are refused until it's under again.
 
 Each agent's memories are in `agents/<agent>/memory.db`, a SQLite database.
 [`doozers backup`](backups.md) includes it, and it moves with the agent's directory when you
-[remove the agent](web.md#removing-an-agent) in the web UI.
+[remove the agent](web.md#removing-an-agent) in the web UI. When an admin
+[removes a user](web.md#removing-a-user), Doozers deletes the memories of each agent the user owns
+along with the agent, `memory.db` included.
 
 Don't open or copy it while Doozers runs, for the same reasons as `doozers.db`.
 

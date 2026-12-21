@@ -137,6 +137,7 @@ fn request(namespace: &str, sender: &str, code: Option<&str>) -> LinkRequest {
         conversation: ConversationId::new(sender).unwrap(),
         code: code.map(str::to_owned),
         linked: false,
+        channel: None,
     }
 }
 
@@ -409,6 +410,274 @@ async fn a_code_works_in_its_own_namespace_only() {
             .unwrap()
             .starts_with("Done.")
     );
+}
+
+/// Ann's own Discord channel `mine`, which the store has and the router knows as `ann:mine`.
+async fn ann_channel(w: &World) -> InstanceName {
+    w.store
+        .instance_create_owned(
+            doozers_types::Kind::Channel,
+            &id("ann"),
+            "mine",
+            "discord",
+            &serde_json::json!({}),
+            at(0),
+        )
+        .await
+        .unwrap();
+    InstanceName::owned(&id("ann"), &InstanceName::new("mine").unwrap())
+}
+
+/// What the router does with a message of `sender` through `channel` now.
+fn classify_through(w: &World, channel: &InstanceName, sender: &str) -> crate::router::Inbound {
+    let agent = AgentId::new("jeeves").unwrap();
+    let agents: Arc<dyn AgentPolicies> =
+        Arc::new(HashMap::from([(agent.clone(), AgentPolicy::default())]));
+    let route = |channel| Route {
+        channel,
+        kind: None,
+        conversation: None,
+        agent: agent.clone(),
+    };
+    let router = Router::new(
+        w.list.clone(),
+        RouteList::new(vec![
+            route(Some(InstanceName::owned(
+                &id("ann"),
+                &InstanceName::new("mine").unwrap(),
+            ))),
+            route(Some(InstanceName::owned(
+                &id("bob"),
+                &InstanceName::new("mine").unwrap(),
+            ))),
+            route(None),
+        ]),
+        agents,
+    );
+    let source = crate::router::ChannelSource {
+        instance: channel,
+        component: "discord",
+        identity_namespace: "discord",
+    };
+    router.classify(
+        &source,
+        &EventId::new("e1").unwrap(),
+        &dm(sender, "hello"),
+        &NoPendingApprovals,
+    )
+}
+
+fn routed_user(inbound: crate::router::Inbound) -> Option<UserId> {
+    match inbound {
+        crate::router::Inbound::Message(to) => Some(to.user),
+        crate::router::Inbound::Drop(_) => None,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn wrong_codes_through_a_users_channel_dont_lock_the_sender_on_other_channels() {
+    const BOSS: &str = "82198898841029460";
+    let w = world().await;
+    let mine = ann_channel(&w).await;
+    let bob = w.links.start(&id("bob"), "discord").await.unwrap();
+    // Ann's channel says the sender is Boss, who sends five wrong codes through it: locked there.
+    let mut wrong = request("discord", BOSS, Some("WRONG222"));
+    wrong.channel = Some(mine.clone());
+    for _ in 0..SENDER_ATTEMPTS {
+        assert!(w.link(&wrong).await.is_some());
+    }
+    assert_eq!(w.link(&wrong).await, None, "locked on her channel");
+    // On a global channel the same sender is not locked and can link with the right code.
+    let right = request("discord", BOSS, Some(&bob.code));
+    assert!(w.link(&right).await.unwrap().starts_with("Done."));
+    assert_eq!(w.resolve("discord", BOSS), Some(id("bob")));
+}
+
+#[tokio::test]
+async fn a_link_through_a_users_channel_doesnt_clear_the_count_of_a_global_sender() {
+    const BOSS: &str = "82198898841029460";
+    let w = world().await;
+    let mine = ann_channel(&w).await;
+    let ann = w.links.start(&id("ann"), "discord").await.unwrap();
+    let wrong = request("discord", BOSS, Some("WRONG222"));
+    for _ in 0..SENDER_ATTEMPTS - 1 {
+        w.link(&wrong).await.unwrap();
+    }
+    // Linking the same sender through her own channel leaves the global count as it was.
+    let mut own = request("discord", BOSS, Some(&ann.code));
+    own.channel = Some(mine);
+    assert!(w.link(&own).await.unwrap().starts_with("Done."));
+    assert!(
+        w.link(&wrong)
+            .await
+            .unwrap()
+            .contains("Too many wrong codes")
+    );
+    assert_eq!(w.link(&wrong).await, None);
+}
+
+#[tokio::test]
+async fn filling_the_channel_table_locks_no_sender_on_a_global_channel() {
+    let w = world().await;
+    let mine = ann_channel(&w).await;
+    let bob = w.links.start(&id("bob"), "discord").await.unwrap();
+    let now = w.clock.now().as_millisecond();
+    // A member's channel makes up enough locked senders to fill the table for channels.
+    for n in 0..MAX_TRACKED {
+        for _ in 0..SENDER_ATTEMPTS {
+            lock(&w.links.channel_senders).failed(&format!("ann:mine|discord:{n}"), now);
+        }
+    }
+    let mut fresh = request("discord", "82198898841029461", Some("WRONG222"));
+    fresh.channel = Some(mine);
+    assert_eq!(
+        w.link(&fresh).await,
+        None,
+        "no new sender through a channel"
+    );
+    // Global channels have a table of their own.
+    let global = request("discord", "82198898841029460", Some(&bob.code));
+    assert!(w.link(&global).await.unwrap().starts_with("Done."));
+    assert!(!lock(&w.links.senders).locked("discord:82198898841029462", now));
+}
+
+#[tokio::test]
+async fn the_owner_can_revoke_a_link_made_through_their_channel() {
+    const NOBODY: &str = "82198898841029461";
+    let w = world().await;
+    let mine = ann_channel(&w).await;
+    let code = w.links.start(&id("ann"), "discord").await.unwrap();
+    let mut claim = request("discord", NOBODY, Some(&code.code));
+    claim.channel = Some(mine.clone());
+    assert!(w.link(&claim).await.unwrap().starts_with("Done."));
+    let channel = w
+        .store
+        .instance_owned(doozers_types::Kind::Channel, &id("ann"), "mine")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let links = w.users.channel_links(channel).await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].identity, format!("discord:{NOBODY}"));
+    assert_eq!(
+        routed_user(classify_through(&w, &mine, NOBODY)),
+        Some(id("ann"))
+    );
+    // Revoked, the sender is nobody on the channel from the next message, and once only.
+    assert!(
+        w.users
+            .remove_channel_link(channel, &links[0].identity)
+            .await
+            .unwrap()
+    );
+    assert_eq!(routed_user(classify_through(&w, &mine, NOBODY)), None);
+    assert!(
+        !w.users
+            .remove_channel_link(channel, &links[0].identity)
+            .await
+            .unwrap()
+    );
+    assert!(w.users.channel_links(channel).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn on_a_users_own_channel_only_the_owners_code_links() {
+    let w = world().await;
+    let mine = ann_channel(&w).await;
+    let (ann, bob) = (
+        w.links.start(&id("ann"), "discord").await.unwrap(),
+        w.links.start(&id("bob"), "discord").await.unwrap(),
+    );
+    // Through Ann's channel, Bob's right code is a wrong one for a stranger: nothing is linked.
+    let mut stranger = request("discord", "82198898841029460", Some(&bob.code));
+    stranger.channel = Some(mine.clone());
+    let reply = w.link(&stranger).await.unwrap();
+    assert!(reply.starts_with("That code didn't work."), "{reply}");
+    assert_eq!(w.resolve("discord", "82198898841029460"), None);
+    assert_eq!(
+        routed_user(classify_through(&w, &mine, "82198898841029460")),
+        None
+    );
+    // Ann's code does work there, and Bob's still works on a global channel.
+    let mut owner = request("discord", "82198898841029461", Some(&ann.code));
+    owner.channel = Some(mine.clone());
+    assert!(w.link(&owner).await.unwrap().starts_with("Done."));
+    let global = request("discord", "82198898841029460", Some(&bob.code));
+    assert!(w.link(&global).await.unwrap().starts_with("Done."));
+    assert_eq!(w.resolve("discord", "82198898841029460"), Some(id("bob")));
+    // What Ann linked is hers on her channel only: no shared lookup sees it.
+    assert_eq!(w.resolve("discord", "82198898841029461"), None);
+    assert_eq!(
+        routed_user(classify_through(&w, &mine, "82198898841029461")),
+        Some(id("ann"))
+    );
+}
+
+#[tokio::test]
+async fn an_identity_a_member_links_through_their_channel_never_becomes_theirs_elsewhere() {
+    const VICTIM: &str = "82198898841029460";
+    const NOBODY: &str = "82198898841029461";
+    let w = world().await;
+    let mine = ann_channel(&w).await;
+    let theirs = InstanceName::owned(&id("bob"), &InstanceName::new("mine").unwrap());
+    let global = InstanceName::new("discord").unwrap();
+    // Bob is the victim: the identity is his, on every channel.
+    w.users
+        .add_identity(&id("bob"), "discord", VICTIM, Verification::Admin, at(0))
+        .await
+        .unwrap();
+    assert_eq!(
+        routed_user(classify_through(&w, &global, VICTIM)),
+        Some(id("bob"))
+    );
+
+    // Ann claims the victim's identity and one nobody has, both through her own channel.
+    for claimed in [VICTIM, NOBODY] {
+        let code = w.links.start(&id("ann"), "discord").await.unwrap();
+        let mut claim = request("discord", claimed, Some(&code.code));
+        claim.channel = Some(mine.clone());
+        assert!(w.link(&claim).await.unwrap().starts_with("Done."));
+    }
+    // On her channel both are hers. That is how she can use a network only she uses.
+    assert_eq!(
+        routed_user(classify_through(&w, &mine, VICTIM)),
+        Some(id("ann"))
+    );
+    assert_eq!(
+        routed_user(classify_through(&w, &mine, NOBODY)),
+        Some(id("ann"))
+    );
+    // Anywhere else they are what they were: the victim's messages are his, and the other
+    // identity is no one's, so it is dropped and never reaches Ann's agents.
+    assert_eq!(w.resolve("discord", VICTIM), Some(id("bob")));
+    assert_eq!(w.resolve("discord", NOBODY), None);
+    assert!(!w.list.get().has_identity(&format!("discord:{NOBODY}")));
+    assert_eq!(
+        routed_user(classify_through(&w, &global, VICTIM)),
+        Some(id("bob"))
+    );
+    assert_eq!(routed_user(classify_through(&w, &global, NOBODY)), None);
+    assert_eq!(routed_user(classify_through(&w, &theirs, NOBODY)), None);
+    // Ann's profile shows none of it.
+    let ann = w.list.get().user(&id("ann")).cloned().unwrap();
+    assert!(
+        ann.identities
+            .iter()
+            .all(|held| held.identity.as_str().starts_with("web:"))
+    );
+
+    // Removing the channel takes what was linked through it.
+    w.store
+        .remove_owned_instance(doozers_types::Kind::Channel, &id("ann"), "mine", at(5))
+        .await
+        .unwrap();
+    w.users.reload().await.unwrap();
+    assert_eq!(routed_user(classify_through(&w, &mine, NOBODY)), None);
+    // A new channel of the same name starts with no links.
+    let again = ann_channel(&w).await;
+    assert_eq!(routed_user(classify_through(&w, &again, NOBODY)), None);
 }
 
 #[tokio::test]
