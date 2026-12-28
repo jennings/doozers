@@ -33,7 +33,7 @@ struct Launched {
 struct FakeLaunch {
     /// Plans for the next launches; once empty, launches come up and stay up.
     plans: Mutex<VecDeque<Plan>>,
-    binary: Mutex<Option<[u8; 32]>>,
+    binary: Mutex<Option<Program>>,
     launched: mpsc::UnboundedSender<Launched>,
     stopped: mpsc::UnboundedSender<u32>,
     healthy: Arc<AtomicBool>,
@@ -45,9 +45,8 @@ struct FakeLaunch {
 
 #[async_trait]
 impl Launch for FakeLaunch {
-    async fn binary(&self) -> Option<(PathBuf, [u8; 32])> {
-        let hash = (*lock(&self.binary))?;
-        Some((PathBuf::from("/plugins/doozers-channel-irc"), hash))
+    async fn binary(&self) -> Option<Program> {
+        lock(&self.binary).clone()
     }
 
     async fn launch(&self) -> Result<Box<dyn Running>, LaunchFailure> {
@@ -171,7 +170,7 @@ impl Harness {
         let (stopped_tx, stopped) = mpsc::unbounded_channel();
         let fake = Arc::new(FakeLaunch {
             plans: Mutex::new(plans.iter().copied().collect()),
-            binary: Mutex::new(Some([1; 32])),
+            binary: Mutex::new(Some(Program::fake(1))),
             launched: launched_tx,
             stopped: stopped_tx,
             healthy: Arc::new(AtomicBool::new(true)),
@@ -368,7 +367,7 @@ async fn a_failure_that_wont_pass_waits_for_a_new_binary() {
     assert!(h.launched.try_recv().is_err());
 
     // A new binary is picked up at the next check.
-    *lock(&h.fake.binary) = Some([2; 32]);
+    *lock(&h.fake.binary) = Some(Program::fake(2));
     let changed = Instant::now();
     let second = h.next_launch().await;
     assert!(
@@ -405,7 +404,7 @@ async fn a_plugin_waiting_for_its_credentials_is_only_launched_by_a_restart_requ
 
     // No backoff, and no new binary to wait for: it stays as it is however long it waits, and
     // even when its binary (none, for a remote plugin) is checked.
-    *lock(&h.fake.binary) = Some([2; 32]);
+    *lock(&h.fake.binary) = Some(Program::fake(2));
     tokio::time::sleep(Duration::from_secs(60 * 60)).await;
     assert!(h.launched.try_recv().is_err());
     assert_eq!(h.status().state, PluginState::Failed);
@@ -447,7 +446,7 @@ fn another_launch(
     let (stopped_tx, stopped) = mpsc::unbounded_channel();
     let fake = Arc::new(FakeLaunch {
         plans: Mutex::new(plans.iter().copied().collect()),
-        binary: Mutex::new(Some([1; 32])),
+        binary: Mutex::new(Some(Program::fake(1))),
         launched: launched_tx,
         stopped: stopped_tx,
         healthy: Arc::new(AtomicBool::new(true)),
@@ -499,7 +498,7 @@ struct Owned(Arc<FakeLaunch>);
 
 #[async_trait]
 impl Launch for Owned {
-    async fn binary(&self) -> Option<(PathBuf, [u8; 32])> {
+    async fn binary(&self) -> Option<Program> {
         self.0.binary().await
     }
 
@@ -774,11 +773,50 @@ async fn the_describe_cache_shows_capabilities_while_the_plugin_is_down() {
     assert!(status.describe_cached);
 
     // Another binary: nothing cached for it.
-    *lock(&h.fake.binary) = Some([9; 32]);
+    *lock(&h.fake.binary) = Some(Program::fake(9));
     *lock(&h.fake.plans) = VecDeque::from([Plan::Fail { retryable: false }]);
     h.next_launch().await;
     h.settle().await;
     let status = h.status();
     assert_eq!(status.describe, None);
     assert!(!status.describe_cached);
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_change_of_the_binarys_identity_relaunches_a_failed_plugin() {
+    let mut h = Harness::new(&[
+        Plan::Fail { retryable: false },
+        Plan::Fail { retryable: false },
+        Plan::Fail { retryable: false },
+        Plan::Fail { retryable: false },
+        Plan::Fail { retryable: false },
+    ]);
+    h.start();
+    h.next_launch().await;
+    h.settle().await;
+    assert_eq!(h.status().state, PluginState::Failed);
+
+    // The same file, rebuilt to the same size: only its modification time differs.
+    let first = Program::fake(1);
+    let rebuilt = Program {
+        modified: first.modified.map(|time| time + Duration::from_secs(1)),
+        ..first.clone()
+    };
+    *lock(&h.fake.binary) = Some(rebuilt);
+    h.next_launch().await;
+    h.settle().await;
+
+    // The file replaced by one of another size, with the same modification time.
+    *lock(&h.fake.binary) = Some(Program { size: 99, ..first });
+    h.next_launch().await;
+    h.settle().await;
+
+    // The binary disappearing and appearing again counts too.
+    *lock(&h.fake.binary) = None;
+    h.next_launch().await;
+    h.settle().await;
+    *lock(&h.fake.binary) = Some(Program::fake(1));
+    h.next_launch().await;
+    h.settle().await;
+    assert_eq!(h.status().state, PluginState::Failed);
 }

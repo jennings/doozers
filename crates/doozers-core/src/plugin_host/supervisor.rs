@@ -18,6 +18,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{Instrument as _, error, info, warn};
 
 use super::describe_cache::{DescribeCache, DescribeInfo};
+use super::descriptions::Program;
 use crate::config::{ConfigHash, InstanceName, Kind};
 
 /// How often a running plugin's health is checked (PLAN section 7.5).
@@ -35,8 +36,8 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// How long a plugin must run for its backoff to start again from [`FIRST_BACKOFF`].
 pub const HEALTHY_RESET: Duration = Duration::from_secs(10 * 60);
 
-/// How often the binary of a plugin that failed for good is hashed again, to relaunch it once
-/// it changes.
+/// How often the binary of a plugin that failed for good is looked at again (its path, size, and
+/// modification time), to relaunch it once it changes.
 pub const BINARY_RECHECK: Duration = Duration::from_secs(60);
 
 /// Where a supervised plugin is in its lifecycle (PLAN section 7.5).
@@ -107,9 +108,9 @@ pub(crate) struct LaunchFailure {
 /// One plugin instance's launches, as supervision sees them.
 #[async_trait]
 pub(crate) trait Launch: Send + Sync {
-    /// The binary a launch would run now and its SHA-256, or `None` if there is none (or it
-    /// can't be read).
-    async fn binary(&self) -> Option<(PathBuf, [u8; 32])>;
+    /// The binary a launch would run now, identified by its path, size, and modification time, or
+    /// `None` if there is none (or it can't be read).
+    async fn binary(&self) -> Option<Program>;
 
     /// Launches the plugin and registers it.
     async fn launch(&self) -> Result<Box<dyn Running>, LaunchFailure>;
@@ -397,17 +398,17 @@ impl Supervisor {
     }
 
     /// Looks up the binary and, while the plugin isn't running, shows its cached `Describe`.
-    async fn find_binary(&self) -> Option<[u8; 32]> {
+    async fn find_binary(&self) -> Option<Program> {
         let found = self.launch.binary().await;
         let cached = found
             .as_ref()
-            .and_then(|(_, hash)| self.cache.load(&self.key, hash, &self.config_hash));
+            .and_then(|program| self.cache.load(&self.key, program, &self.config_hash));
         self.update(|status| {
-            status.binary = found.as_ref().map(|(path, _)| path.clone());
+            status.binary = found.as_ref().map(|program| program.path.clone());
             status.describe_cached = cached.is_some();
             status.describe = cached;
         });
-        found.map(|(_, hash)| hash)
+        found
     }
 
     async fn run(self, first: oneshot::Sender<()>) {
@@ -442,7 +443,7 @@ impl Supervisor {
             }
             let (failure, crashed) = match launched {
                 Ok(plugin) => {
-                    let ended = self.watch(plugin, binary).await;
+                    let ended = self.watch(plugin, binary.as_ref()).await;
                     self.launch.ended().await;
                     match ended {
                         Ended::Stopped => return self.stopped(),
@@ -506,10 +507,10 @@ impl Supervisor {
 
     /// Runs a launched plugin until shutdown, a restart request, a crash, or a failed health
     /// check.
-    async fn watch(&self, mut plugin: Box<dyn Running>, binary: Option<[u8; 32]>) -> Ended {
+    async fn watch(&self, mut plugin: Box<dyn Running>, binary: Option<&Program>) -> Ended {
         let pid = plugin.pid();
         let describe = plugin.describe();
-        if let (Some(describe), Some(binary)) = (&describe, &binary)
+        if let (Some(describe), Some(binary)) = (&describe, binary)
             && let Err(error) = self
                 .cache
                 .store(&self.key, binary, &self.config_hash, describe)
@@ -560,9 +561,9 @@ impl Supervisor {
         }
     }
 
-    /// Resolves once the binary's hash differs from `failed` (the binary of the failed launch),
-    /// checking every [`BINARY_RECHECK`].
-    async fn binary_change(&self, failed: Option<[u8; 32]>) {
+    /// Resolves once the binary differs from `failed` (the binary of the failed launch): its path,
+    /// size, or modification time, or it appeared or disappeared. Checks every [`BINARY_RECHECK`].
+    async fn binary_change(&self, failed: Option<Program>) {
         loop {
             tokio::time::sleep(BINARY_RECHECK).await;
             let now = self.find_binary().await;

@@ -388,8 +388,8 @@ fails, and supervision reconnects, which requests a new token first.
 whose `launch` is `connect_remote` followed by `ChannelWiring::attach_remote`, so each connection
 registers its new `RemoteChannel` and attaches it to the session manager. The differences:
 
-- No binary: no hash, no `Describe` cache, `PluginStatus::binary` stays `None` (the admin service
-  shows the address as the location), and `Running { pid: None }`.
+- No binary: no identity to watch, no `Describe` cache, `PluginStatus::binary` stays `None` (the
+  admin service shows the address as the location), and `Running { pid: None }`.
 - Every failure is retried with backoff (1 s doubling to 5 min), whatever `is_retryable` says: the
   core can't see the plugin being started, upgraded, or restarted with another config, so it never
   waits in `Failed`. While it's down, the instance has no channel registered (or a stale one that
@@ -565,12 +565,13 @@ doubling up to `MAX_BACKOFF` (5 min); the delay starts over at 1 s if the plugin
 `HEALTHY_RESET` (10 min). A failed launch is retried the same way if `LaunchError::is_retryable`.
 One that isn't (the sandbox trampoline's 125 or macOS `sandbox-exec`'s 71, no shared protocol (76),
 a `Describe` mismatch, a rejected config, a bad namespace, no binary, no sandbox on this host) is
-logged as `cannot launch the plugin; not retrying until its binary changes`, and the task hashes the
-binary (SHA-256 of the file `Launcher::find_binary` resolves, the same lookup as the launch) every
-`BINARY_RECHECK` (1 min) and relaunches once the hash differs from the failed launch's (a binary
-appearing or disappearing counts), or on a restart request. A plugin that exits after a successful
-launch is always retried: the trampoline's codes only mean something before the handshake. Shutdown
-interrupts any wait at once.
+logged as `cannot launch the plugin; not retrying until its binary changes`, and the task looks at
+the binary (the file `Launcher::find_binary` resolves, the same lookup as the launch) every
+`BINARY_RECHECK` (1 min) and relaunches once its identity, the path, size, and modification time
+(`Program`, never a hash of the contents, which takes seconds for a large binary), differs from the
+failed launch's (a binary appearing or disappearing counts), or on a restart request. A plugin that
+exits after a successful launch is always retried: the trampoline's codes only mean something before
+the handshake. Shutdown interrupts any wait at once.
 
 ### Supervision by key
 
@@ -651,24 +652,29 @@ one again and so also try the ones that never started (`PluginRestarts`). `serve
 
 `DescribeCache` (PLAN section 7.9) keeps what each instance's binary reported in `Describe`, as
 `DescribeInfo`, in `<root>/cache/describe/channel/<key>.json` (mode 0600, written atomically): the
-binary's SHA-256, the instance's config hash (`ChannelInstance::config_hash`, taken from its
-settings without the secrets), and the answer with its version, requested grants, and declared
-instance fields (`None` for a plugin that doesn't declare them, which is also how an entry written
-before the fields existed reads). Each launch rewrites it. Before each launch, and at each binary
-check, supervision looks up the entry for the binary and config at hand and shows it in
-`PluginStatus::describe` (with `describe_cached`) until the plugin is up, so `doozers status` can
-show the requested grants of a plugin that is failing or backing off. The lookup can't know the
-version before a launch, so it matches the binary and the config and returns the version recorded
-with them. A damaged file is a miss. The cache keeps one directory per kind, so instances of
+binary's identity (`program`: its path, its size, and its modification time as seconds and
+nanoseconds since the Unix epoch, which `Launch::binary` and `Stamp` share as `Program`; never a
+hash of the contents, since hashing a binary of 150 MB takes seconds), the instance's config hash
+(`ChannelInstance::config_hash`, taken from its settings without the secrets), and the answer with
+its version, requested grants, and declared instance fields (`None` for a plugin that doesn't
+declare them, which is also how an entry written before the fields existed reads). Each launch
+rewrites it. Before each launch, and at each binary check, supervision looks up the entry for the
+binary and config at hand and shows it in `PluginStatus::describe` (with `describe_cached`) until
+the plugin is up, so `doozers status` can show the requested grants of a plugin that is failing or
+backing off. The lookup can't know the version before a launch, so it matches the binary and the
+config and returns the version recorded with them. A damaged file is a miss, and so is one written
+when the key was a SHA-256 of the binary (it has no `program`). A rebuilt or replaced binary is a
+miss through its size or modification time. The cache keeps one directory per kind, so instances of
 different kinds with one name never share a file.
 
 A plugin has an entry of its own too, `plugin-<name>.json`, which holds what the plugin reported
 when it was last asked what it is without an instance (`DescribeCache::store_plugin`): for the
-program (or, for a remote plugin, the address) that its fingerprint, a SHA-256, names. The settings
-a plugin declares belong to the plugin, so `PluginHost::describe_channel_plugin` answers from it
-without starting anything while the program is unchanged, and `last_plugin` gives the last answer
-for a program that can't be asked now. When it does ask, the plugin is started with `Describe` only,
-no `Configure` (a `PluginInstance` with `probe` set, under the key `probe-<name>`, whose files are
+program that its fingerprint (a `Stamp`: the same path, size, and modification time) names or, for a
+remote plugin, the address (`{"type": "remote", "address": ...}` on disk). The settings a plugin
+declares belong to the plugin, so `PluginHost::describe_channel_plugin` answers from it without
+starting anything while the program is unchanged, and `last_plugin` gives the last answer for a
+program that can't be asked now. When it does ask, the plugin is started with `Describe` only, no
+`Configure` (a `PluginInstance` with `probe` set, under the key `probe-<name>`, whose files are
 deleted after), or, for a remote plugin, connected to and disconnected from without a `Shutdown`. A
 plugin that has answered `Describe` in an instance's launch has been asked already, so the
 `described` hook of `start_channel` records the answer with `PluginHost::record_channel_plugin`,
@@ -788,13 +794,16 @@ withdrawals.
 - `plugin_host/supervisor/tests.rs`: supervision against fake launches in paused Tokio time: backoff
   1 s doubling to 5 min after crashes and failed launches, the reset after 10 minutes up (and none
   after 9), health checks every 30 s and a failed one stopping and relaunching the plugin, a failure
-  that won't pass waiting until the binary's hash changes, a plugin waiting for its credentials
-  launched only by a restart request, restart requests, shutdown of a running plugin and during a
-  backoff, and the `Describe` cache shown while the plugin is down (only for the binary it came
-  from), instances under different keys with their own status and backoff, a replaced instance
-  launching only after the old plugin has stopped, a removed one stopped and forgotten, and every
-  log line of an instance carrying `channel{name=<name>}`. `describe_cache.rs` unit tests: matching
-  on binary and config, rewriting, mode 0600, a damaged file, a plugin's own entry.
+  that won't pass waiting until the binary's identity changes (its size, its modification time, or
+  its appearing or disappearing), a plugin waiting for its credentials launched only by a restart
+  request, restart requests, shutdown of a running plugin and during a backoff, and the `Describe`
+  cache shown while the plugin is down (only for the binary it came from), instances under different
+  keys with their own status and backoff, a replaced instance launching only after the old plugin
+  has stopped, a removed one stopped and forgotten, and every log line of an instance carrying
+  `channel{name=<name>}`. `describe_cache.rs` unit tests: matching on binary (path, size, and
+  modification time) and config, the on-disk form of the program, a file written with a SHA-256 of
+  the binary being a miss, rewriting, mode 0600, a damaged file, a plugin's own entry, and a remote
+  plugin's address.
 - `plugins/doozers-channel-echo/tests/instances.rs`: channel instances in a running core with the
   echo plugin: added, changed (a new process), renamed, and removed while running, with the files
   keyed by id and deleted with the instance; one instance backing off while another keeps answering;
