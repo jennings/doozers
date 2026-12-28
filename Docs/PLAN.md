@@ -985,7 +985,7 @@ Failures:
 - No line within 10 seconds, a malformed line, or an exit before the line: the launch fails, the
   plugin's stderr is logged, and the restart backoff (section 7.5) applies.
 - No shared protocol version: the plugin writes an error to stderr and exits. The core logs it and
-  doesn't retry until the binary's hash changes.
+  doesn't retry until the binary changes (its path, size, or modification time).
 
 Orphaned plugins: if the core dies without stopping its plugins (SIGKILL, crash), two mechanisms
 clean up:
@@ -1126,9 +1126,12 @@ Every instance starts at boot, so problems show up then, not at the first tool c
 exists so a toolset can stop when idle and still have its tools offered to the model.
 
 - Cached in `<root>/cache/`: `Describe` output for gRPC plugins, and each toolset's tool list.
-- Key: the binary's SHA-256, the version the server reports (`Describe.version` or MCP
-  `serverInfo.version`), and a hash of the instance config taken before secrets are resolved. The
-  version catches upgrades of interpreted servers whose launcher script doesn't change.
+- Key: the program, the version the server reports (`Describe.version` or MCP `serverInfo.version`),
+  and a hash of the instance config taken before secrets are resolved. A gRPC plugin's binary is
+  identified by its path, size, and modification time, never by a hash of its contents (hashing a
+  large binary takes seconds, at every launch); a stdio toolset's program by its SHA-256, and a
+  remote server by its address. The version catches upgrades of interpreted servers whose launcher
+  script doesn't change.
 - Refreshed on every start of the instance (at boot, and whenever an idle toolset relaunches) and
   whenever an MCP server sends `notifications/tools/list_changed`. A refreshed list reaches new
   sessions only (section 6.4).

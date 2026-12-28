@@ -238,7 +238,7 @@ The questions this doc used to leave open are settled in `PLAN.md`:
 | ------------------------- | --------------------------------------------------------------------------------------- | --------- |
 | Remote plugin connections | TLS optional but recommended; bearer token or OAuth client credentials; no OAuth authorization code grant in v1; an unreachable plugin leaves Doozers running degraded, retrying with backoff | 7.6 |
 | Plugin interface shape    | A shared base service plus one service per kind                                         | 8.2       |
-| Tool discovery            | Query at every start; cache keyed on the binary's hash, the reported version, and the instance config | 7.9 |
+| Tool discovery            | Query at every start; cache keyed on the program, the reported version, and the instance config | 7.9 |
 | Identity mapping          | v1 declares the owner's identities in `doozers.toml`; the multi-user design is deferred | 1.1, 3    |
 | Config ownership          | `doozers.toml` holds startup settings and what runs a program on the host (stdio toolsets, plugins, sandbox grants); Doozers never edits it and manages the rest, remote MCP servers included, in the web UI | 11.2 |
 | Core sandboxing           | Landlock and seccomp on Linux, Seatbelt on macOS, mandatory by default                  | 12        |

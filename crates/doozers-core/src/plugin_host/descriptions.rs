@@ -3,7 +3,8 @@
 //! the plugin is asked again only after it changes.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
 
@@ -16,12 +17,54 @@ use crate::config::RemoteAddress;
 /// that start together don't each wait for the same failure.
 pub(crate) const FAILURE_MEMORY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What identifies a plugin's program: its path, size, and modification time. Reading the
+/// program's contents would take seconds for a large binary, and a program that was rebuilt or
+/// replaced differs in at least one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Program {
+    /// The path, with symlinks resolved.
+    pub(crate) path: PathBuf,
+    /// The size in bytes.
+    pub(crate) size: u64,
+    /// When it was last modified, if the file system says.
+    pub(crate) modified: Option<SystemTime>,
+}
+
+impl Program {
+    /// The program at `path` as it is now.
+    ///
+    /// # Errors
+    ///
+    /// The file's metadata can't be read.
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+#[cfg(test)]
+impl Program {
+    /// A program at a fixed path that differs from `fake(m)` in its size and modification time
+    /// when `n != m`.
+    pub(crate) fn fake(n: u64) -> Self {
+        Self {
+            path: PathBuf::from("/plugins/doozers-channel-irc"),
+            size: n,
+            modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000 + n, 7)),
+        }
+    }
+}
+
 /// What identifies the program or address a plugin was asked about: another one has to be asked
 /// again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Stamp {
-    /// The path, size, and modification time of the program, or `None` if there is none.
-    Binary(Option<(PathBuf, u64, Option<SystemTime>)>),
+    /// The program, or `None` if there is none.
+    Binary(Option<Program>),
     /// The address of a remote plugin.
     Remote(String),
 }
@@ -42,8 +85,7 @@ impl Stamp {
         let component = component.to_owned();
         let found = tokio::task::spawn_blocking(move || {
             let path = launcher.find_binary(kind, &component)?;
-            let meta = std::fs::metadata(&path).ok()?;
-            Some((path, meta.len(), meta.modified().ok()))
+            Program::of(&path).ok()
         })
         .await
         .ok()

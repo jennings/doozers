@@ -65,7 +65,7 @@ use tonic_health::pb::health_check_response::ServingStatus;
 use tracing::{Instrument as _, info, warn};
 
 pub use self::describe_cache::{DescribeCache, DescribeInfo, RequestedGrants};
-pub(crate) use self::descriptions::{Descriptions, Stamp};
+pub(crate) use self::descriptions::{Descriptions, Program, Stamp};
 pub use self::grpc::{CallMetadata, PluginConnection, PluginTransport};
 use self::instance::{InstanceRuntime, PluginInstance, check_describe, declared_fields};
 pub(crate) use self::instance_files::remove_instance_files;
@@ -1418,28 +1418,31 @@ impl PluginHost {
         }
     }
 
-    /// What names the program of `probe` (its SHA-256) or, for a remote plugin, its address.
-    async fn plugin_fingerprint(&self, probe: &PluginInstance) -> Result<[u8; 32], String> {
+    /// What names the program of `probe` (its path, size, and modification time) or, for a remote
+    /// plugin, its address.
+    async fn plugin_fingerprint(&self, probe: &PluginInstance) -> Result<Stamp, String> {
         match &probe.runtime {
             InstanceRuntime::Launched(_) => {
                 let launcher = self.launcher.clone();
                 let (kind, component) = (probe.kind(), probe.component.clone());
                 let found = tokio::task::spawn_blocking(move || {
                     let path = launcher.find_binary(kind, &component)?;
-                    sha256_file(&path).ok()
+                    Program::of(&path).ok()
                 })
                 .await
                 .ok()
                 .flatten();
-                found.ok_or_else(|| {
-                    format!(
-                        "plugin binary {} not found in {} or on PATH",
-                        plugin_binary(kind, &probe.component),
-                        self.launcher.root().plugins_dir().display()
-                    )
-                })
+                found
+                    .map(|program| Stamp::Binary(Some(program)))
+                    .ok_or_else(|| {
+                        format!(
+                            "plugin binary {} not found in {} or on PATH",
+                            plugin_binary(kind, &probe.component),
+                            self.launcher.root().plugins_dir().display()
+                        )
+                    })
             }
-            InstanceRuntime::Remote(remote) => Ok(sha256_bytes(remote.url.as_str().as_bytes())),
+            InstanceRuntime::Remote(remote) => Ok(Stamp::Remote(remote.url.to_string())),
         }
     }
 
@@ -1824,17 +1827,16 @@ struct PluginLaunch {
 
 #[async_trait]
 impl Launch for PluginLaunch {
-    async fn binary(&self) -> Option<(PathBuf, [u8; 32])> {
+    async fn binary(&self) -> Option<Program> {
         let path = self
             .launcher
             .find_binary(self.instance.kind(), &self.instance.component)?;
         tokio::task::spawn_blocking(move || {
-            let hash = sha256_file(&path)
+            Program::of(&path)
                 .inspect_err(|error| {
-                    warn!(path = %path.display(), %error, "cannot hash the plugin binary");
+                    warn!(path = %path.display(), %error, "cannot read the plugin binary's metadata");
                 })
-                .ok()?;
-            Some((path, hash))
+                .ok()
         })
         .await
         .ok()
@@ -1928,7 +1930,7 @@ struct RemoteLaunch {
 #[async_trait]
 impl Launch for RemoteLaunch {
     /// None: the core doesn't run the plugin, so there is no binary or `Describe` cache.
-    async fn binary(&self) -> Option<(PathBuf, [u8; 32])> {
+    async fn binary(&self) -> Option<Program> {
         None
     }
 
@@ -2056,28 +2058,6 @@ async fn check_health(
             other => Err(format!("{service} is {}", other.as_str_name())),
         },
     }
-}
-
-/// The SHA-256 of a file's contents.
-fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
-    use std::io::Read as _;
-
-    use sha2::Digest as _;
-    let mut file = fs::File::open(path)?;
-    let mut hasher = sha2::Sha256::new();
-    let mut buf = vec![0; 64 * 1024];
-    loop {
-        match file.read(&mut buf)? {
-            0 => return Ok(hasher.finalize().into()),
-            n => hasher.update(&buf[..n]),
-        }
-    }
-}
-
-/// The SHA-256 of `bytes`.
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    use sha2::Digest as _;
-    sha2::Sha256::digest(bytes).into()
 }
 
 #[cfg(test)]
