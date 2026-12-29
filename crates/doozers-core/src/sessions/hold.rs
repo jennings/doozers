@@ -1,4 +1,4 @@
-//! [`HeldRunner`]: a [`TurnRunner`] that runs no turn until it is opened.
+//! [`HeldRunner`]: a [`TurnRunner`] that isn't ready until it is opened.
 
 use std::sync::Arc;
 
@@ -7,15 +7,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Turn, TurnOutcome, TurnRunner};
 
-/// Runs turns on another runner once [`open`](Self::open) has been called, and holds each one
-/// until then. The daemon holds its turns while the plugins it starts later are launched
-/// ([`InstanceHost::starts_later`](crate::instances::InstanceHost::starts_later)): a message that
-/// was queued before a restart is resumed, and a job that is due runs, as soon as the sessions and
-/// the scheduler start, and a turn that finds the model of a plugin's provider not registered yet
-/// would fail where it only needed to wait.
+/// Runs turns on another runner, and isn't [`ready`](TurnRunner::ready) until
+/// [`open`](Self::open) has been called. The daemon holds its turns while the plugins it starts
+/// later are launched ([`InstanceHost::starts_later`](crate::instances::InstanceHost::starts_later)):
+/// a message that was queued before a restart is resumed, and a job that is due runs, as soon as
+/// the sessions and the scheduler start, and a turn that finds the model of a plugin's provider not
+/// registered yet would fail where it only needed to wait.
 ///
-/// A held turn counts as started, as one that runs does: a shutdown that cancels it leaves its
-/// inbox rows `started` for the next start's recovery.
+/// The sessions and the scheduler wait for `ready` before they record a turn as started, so a
+/// turn held when Doozers stops runs at the next start.
 pub struct HeldRunner {
     inner: Arc<dyn TurnRunner>,
     opened: CancellationToken,
@@ -46,14 +46,12 @@ impl std::fmt::Debug for HeldRunner {
 
 #[async_trait]
 impl TurnRunner for HeldRunner {
+    async fn ready(&self) {
+        self.opened.cancelled().await;
+        self.inner.ready().await;
+    }
+
     async fn run_turn(&self, turn: Turn) -> TurnOutcome {
-        // `biased`: an open runner hands every turn to `inner`, which handles a turn that was
-        // cancelled already as it does without the hold.
-        tokio::select! {
-            biased;
-            () = self.opened.cancelled() => {}
-            () = turn.cancel.cancelled() => return TurnOutcome::Cancelled,
-        }
         self.inner.run_turn(turn).await
     }
 }

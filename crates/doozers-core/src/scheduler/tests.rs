@@ -108,10 +108,19 @@ struct FakeRunner {
     /// While set, a turn creates a workspace for its session in the environment `box`, as a
     /// workspace tool would.
     workspaces: Mutex<Option<Workspaces>>,
+    /// While set, the runner isn't ready until it is cancelled.
+    ready: Mutex<Option<CancellationToken>>,
 }
 
 #[async_trait]
 impl TurnRunner for FakeRunner {
+    async fn ready(&self) {
+        let ready = self.ready.lock().unwrap().clone();
+        if let Some(ready) = ready {
+            ready.cancelled().await;
+        }
+    }
+
     async fn run_turn(&self, turn: Turn) -> TurnOutcome {
         let job = turn.job.expect("only job turns in these tests");
         assert!(turn.reply.is_none());
@@ -299,6 +308,7 @@ impl Harness {
             changes: changes.clone(),
             gate: Mutex::default(),
             workspaces: Mutex::default(),
+            ready: Mutex::default(),
         });
         let shutdown = CancellationToken::new();
         let sessions = Sessions::start(
@@ -608,6 +618,32 @@ async fn runs_missed_while_down_are_coalesced_into_one_at_startup() {
     assert!(next[1].prompt.contains("Tock."));
     h.assert_nothing_ran().await;
     h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_held_at_shutdown_is_left_for_the_next_start() {
+    let mut h = Harness::new(
+        "[[jobs]]\nid = \"hourly\"\ncron = \"0 * * * *\"\nprompt = \"Tick.\"\n",
+        &[],
+    )
+    .await;
+    let missed = ts("2026-10-22T09:00:00Z");
+    h.store
+        .job_set_last_run(AgentId::new(AGENT).unwrap(), config_key("hourly"), missed)
+        .await
+        .unwrap();
+    *h.replies.ready.lock().unwrap() = Some(CancellationToken::new());
+
+    // The run that came due while Doozers was down waits for the runner, and isn't recorded.
+    h.start().await;
+    h.assert_nothing_ran().await;
+    let store = h.store.clone();
+    h.stop().await;
+    let last_run = store
+        .job_last_run(AgentId::new(AGENT).unwrap(), config_key("hourly"))
+        .await
+        .unwrap();
+    assert_eq!(last_run, Some(missed));
 }
 
 #[tokio::test(start_paused = true)]

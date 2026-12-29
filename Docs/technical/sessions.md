@@ -12,8 +12,8 @@ each channel. The agent loop plugs in as a `TurnRunner`; the decision before any
 | `SessionHold`            | Exclusive use of a session between its turns: `session`, `cancel`; released on drop |
 | `SessionsOptions`        | Store, `Router`, `AgentPolicies`, `ChannelLookup`, `TurnRunner`, `Approvals`, `Clock` |
 | `AgentPolicies`          | An agent's `AgentPolicy` (`busy_mode`, `idle_reset`), looked up when needed; implemented by `LiveConfig` (agents created at runtime included) and by a `HashMap` for tests |
-| `TurnRunner`             | `async fn run_turn(&self, turn: Turn) -> TurnOutcome`; the agent loop implements it |
-| `HeldRunner`             | A `TurnRunner` that holds every turn until `open()`, then runs them on the runner it wraps |
+| `TurnRunner`             | `async fn run_turn(&self, turn: Turn) -> TurnOutcome`, and `ready`, which callers wait for before they start a turn (at once by default); the agent loop implements it |
+| `HeldRunner`             | A `TurnRunner` that isn't `ready` until `open()`, and runs turns on the runner it wraps |
 | `Turn`                   | `session`, `requester`, `messages: Vec<TurnMessage>`, `busy_mode`, `cancel`, `steering`, `reply`, `job` |
 | `JobTurn`                | A job run's `prompt` message, `model`, and approval target (the scheduler builds it) |
 | `Steering`               | The requester's messages during a turn: `changed`, `take` (`detached` for tests) |
@@ -208,11 +208,13 @@ the DM between turns (§6.11). It does so through a hold:
 Resuming wakes sessions as soon as `Sessions::start` returns, and the scheduler runs the jobs that
 are due as soon as it starts. Both run turns before the plugins that start later have been launched,
 and a turn on one of their providers would fail (see [Starting later](instances.md#starting-later)).
-`HeldRunner::new(runner)` wraps the runner the sessions and the scheduler are given and holds every
-turn at its start until `open()`, which the caller calls once those plugins have been tried. A held
-turn counts as started: its inbox rows are `started` as for a turn that runs, and a shutdown that
-cancels it (`Turn::cancel`) leaves them for the next start's recovery. Once open, it passes every
-turn on unchanged.
+`HeldRunner::new(runner)` wraps the runner the sessions and the scheduler are given, and isn't
+`ready` until `open()`, which the caller calls once those plugins have been tried. A session's
+driver that has rows to run waits for `ready` before it marks them `started`, then reads the queue
+again, so messages that arrived meanwhile join the turn. The scheduler waits for it before it
+records a run ([One run](scheduler.md#one-run)). A shutdown during the wait leaves the rows `queued`
+and the run unrecorded, so the next start runs them and sends no restart notice for them. Holders
+([`Sessions::hold`](#holds)) don't wait.
 
 ## Pruning
 

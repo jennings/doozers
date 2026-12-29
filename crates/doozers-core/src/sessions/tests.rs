@@ -1309,33 +1309,51 @@ async fn a_held_runner_holds_the_resumed_turn_until_it_is_opened() {
     let mut setup = Setup::new(queue()).await;
     setup.hold = true;
     let rows = seed_interrupted(&setup).await;
+    let events = setup.channel.push_stream();
 
-    // The queued message resumes as the sessions start, and its turn waits. It counts as started,
-    // as a turn that runs does.
+    // The queued message resumes as the sessions start, and waits, still queued. A message that
+    // arrives meanwhile joins its turn.
     let mut h = setup.start().await;
     h.assert_no_turn().await;
-    assert_eq!(h.state(rows[3]).await, InboxState::Started);
+    assert_eq!(h.state(rows[3]).await, InboxState::Queued);
+    send(&events, message("e5", "five"));
+    h.ack().await;
+    h.assert_no_turn().await;
     h.gate.as_ref().expect("held").open();
     let turn = h.turn().await;
-    assert_eq!(turn.texts, ["four"]);
+    assert_eq!(turn.texts, ["four", "five"]);
     turn.complete();
     h.assert_no_turn().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_shutdown_ends_a_held_turn_and_leaves_its_row_for_recovery() {
+async fn a_turn_held_at_shutdown_runs_at_the_next_start() {
     let mut setup = Setup::new(queue()).await;
     setup.hold = true;
     let rows = seed_interrupted(&setup).await;
 
     let mut h = setup.start().await;
+    assert_notice(&h.setup.sent.try_recv().expect("no notice sent"));
     h.assert_no_turn().await;
     h.shutdown.cancel();
     tokio::time::timeout(WAIT, h.sessions.closed())
         .await
         .expect("tasks still running after shutdown");
     h.assert_no_turn().await;
-    assert_eq!(h.state(rows[3]).await, InboxState::Started);
+    assert_eq!(h.state(rows[3]).await, InboxState::Queued);
+
+    // The next start runs it, and has no interrupted turn to tell anyone about.
+    let Harness { mut setup, .. } = h;
+    setup.hold = false;
+    let mut h = setup.start().await;
+    let turn = h.turn().await;
+    assert_eq!(turn.texts, ["four"]);
+    turn.complete();
+    h.assert_no_turn().await;
+    assert!(
+        h.setup.sent.try_recv().is_err(),
+        "a notice for a turn that never ran"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -19,6 +19,12 @@ use crate::config::{BusyMode, ModelRef};
 /// Runs turns. The agent loop implements it.
 #[async_trait]
 pub trait TurnRunner: Send + Sync {
+    /// Resolves once the runner runs turns; at once by default. Callers wait for it before they
+    /// record a turn as started (its inbox rows `started`, a job's run), so a turn that a shutdown
+    /// cuts off while it waits is left for the next start: its rows stay `queued`, and the job's
+    /// run isn't recorded.
+    async fn ready(&self) {}
+
     /// Runs one turn to its end. The session code marks the turn's inbox rows `started` before
     /// calling this and `done` when it returns, whatever the outcome. It must return promptly
     /// once [`Turn::cancel`] is cancelled (`/stop`, shutdown).

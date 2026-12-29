@@ -74,10 +74,10 @@ users, starting tasks for new rows and stopping the tasks of deleted ones. It ke
 task started from: a row whose spec changed (an edit) has its task stopped and a new one started
 from the new spec, and a spec with `disabled = true` gets no task, so a disabled job keeps its row
 and never runs. Stopping a job's task (deleting, editing, or disabling the job, or shutdown) ends
-its run's waits before the turn (for an idle DM, for the DM's hold); a turn already started runs to
-its end and its reply is delivered, so a job that cancels itself in its last run still reports. Only
-`/stop` in the DM (a `dm` run) and shutdown cut a started turn off. A spec it can't parse is logged
-and skipped.
+its run's waits before the turn (for the runner, for an idle DM, for the DM's hold); a turn already
+started runs to its end and its reply is delivered, so a job that cancels itself in its last run
+still reports. Only `/stop` in the DM (a `dm` run) and shutdown cut a started turn off. A spec it
+can't parse is logged and skipped.
 
 ## One run
 
@@ -94,9 +94,11 @@ and skipped.
    registered channel's namespace and `:` start the identity, or, not registered yet, whose
    component is its first segment (`Store::latest_direct_session`). Its reply goes to the default
    identity.
-2. **`idle_only`**: waits until the DM has no running turn, hold, or queued message
-   (`Sessions::wait_idle`). Then `active_hours` is checked again: a run whose wait ended outside
-   them is skipped and not recorded.
+2. **Waits.** First until the runner is ready (`TurnRunner::ready`; the daemon's holds turns at
+   startup, see [Holding turns](sessions.md#holding-turns)). A shutdown before then ends the run
+   unrecorded, so the next start runs it for the time it missed. Then, with `idle_only`, until the
+   DM has no running turn, hold, or queued message (`Sessions::wait_idle`), and `active_hours` is
+   checked again: a run whose wait ended outside them is skipped and not recorded.
 3. Records the run's start in `job_runs`, then reads the prompt (`prompt_file` at each run).
 4. **Approvals.** Without `ask_to`, `ask` tools are denied as unattended. With
    `ask_to = "deliver_to"` and a DM, the target is the user in that DM, with prompts queued through

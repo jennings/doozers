@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use doozers_store::{InboxEntry, InboxId, Session, SessionId};
 use doozers_types::{Timestamp, UserId};
+use futures::FutureExt;
 use tokio::sync::{Notify, oneshot};
 use tracing::{debug, error, info, warn};
 
@@ -105,6 +106,15 @@ pub(super) async fn drive(inner: Arc<Inner>, session: SessionId) {
         }
         let go_on = if holder {
             hand_off(&inner, loaded).await
+        } else if inner.runner.ready().now_or_never().is_none() {
+            // The rows stay `queued` until the runner is ready, so a shutdown before then leaves
+            // them for the next start. Then the queue is read again: messages that arrived
+            // meanwhile join the turn.
+            tokio::select! {
+                biased;
+                () = inner.shutdown.cancelled() => false,
+                () = inner.runner.ready() => true,
+            }
         } else {
             // Rows received after a waiting holder asked don't join this turn: they're after
             // the holder's turn.
