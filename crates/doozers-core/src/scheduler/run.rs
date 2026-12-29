@@ -135,6 +135,13 @@ pub(super) async fn run(
             None
         }
     };
+    // Until the runner is ready the run isn't recorded, so a shutdown before then leaves it for
+    // the next start.
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => return false,
+        () = context.runner.ready() => {}
+    }
     if job.idle_only
         && let Some(dm) = home.as_ref().and_then(|home| home.session.as_ref())
     {
